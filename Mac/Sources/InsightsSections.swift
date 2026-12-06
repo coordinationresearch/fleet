@@ -221,6 +221,8 @@ struct InsightsSections: View, Equatable {
         }
         let projected = todayProjected.flatMap { p in days.last.flatMap { $0.date == todayKey && p > $0.claude ? p : nil } }
         let sel = days.first { $0.date == day } ?? days.last
+        let usesClaude: Bool = days.contains { $0.claude > 0 }
+        let usesCodex: Bool = days.contains { $0.codex > 0 }
         let rate = store.dollarsPerPoint
         // Unused points as API-price dollars, at each provider's own rate over the last 14 days.
         func wasted(_ key: String) -> Double {
@@ -304,9 +306,10 @@ struct InsightsSections: View, Equatable {
             if let sel {
                 HStack(spacing: 12) {
                     Text(dayLabel(sel.date)).fontWeight(.semibold)
-                    Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude")
-                        .help(target.map { "The dashed line is \(Format.money($0)) a day, what \(store.fleet.subs.count) subs sustain at the last 14 days' dollars per point. Claude's bar is green under 0.9× of it, amber to 1.1×, then orange-red deepening to full red at 2.5×, as the 24-hour bars are." } ?? "")
-                    Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex")
+                    // A service with no spend in the 30 days isn't in use, so it isn't named.
+                    if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude")
+                        .help(target.map { "The dashed line is \(Format.money($0)) a day, what \(store.fleet.subs.count) subs sustain at the last 14 days' dollars per point. Claude's bar is green under 0.9× of it, amber to 1.1×, then orange-red deepening to full red at 2.5×, as the 24-hour bars are." } ?? "") }
+                    if usesCodex { Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex") }
                     // Shown on every day while the 30 days had any, so the grey always has its name beside it.
                     if unusedPoints >= 0.5 {
                         let u = store.unused[sel.date] ?? UnusedDay()
