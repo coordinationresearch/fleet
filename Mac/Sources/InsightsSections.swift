@@ -1,0 +1,382 @@
+import Charts
+import SwiftUI
+
+/// Under spend now: the 7-day runway and spend by day. Sessions
+/// by hour moved to Pipeline on November 23. The popover owns the keys and passes `extra` and `day` in.
+struct InsightsSections: View, Equatable {
+    var store: UsageStore
+    var extra: Int
+    var day: String?
+    /// Bumps on every refresh, so moving the selection in the list doesn't redraw these charts.
+    var version: Int
+    var setExtra: (Int) -> Void
+    var setDay: (String) -> Void
+    /// Claude's spend today from the live ledger, and where today's pace ends it at midnight (LiveSeries.today).
+    var todaySoFar: Double? = nil
+    var todayProjected: Double? = nil
+    /// The runway sits under spend now; spend by day goes at the popover's bottom.
+    enum Part: Sendable { case runway, spend, both }
+    var part: Part = .both
+    /// The window whose rate the runway projects, picked in the burn row and kept across launches.
+    @AppStorage("runwayMinutes") private var rateMinutes = TimeRange.d1.minutes
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.part == b.part && a.extra == b.extra && a.day == b.day && a.version == b.version
+            && a.todaySoFar?.rounded() == b.todaySoFar?.rounded() && a.todayProjected?.rounded() == b.todayProjected?.rounded()
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if part != .spend { runway }
+            if part != .runway { spend }
+        }
+    }
+
+    private var now: Date { store.updatedAt ?? .now }
+
+    // MARK: runway
+
+    private var runway: some View {
+        let fleet = store.fleet
+        // cswap's log gives every window; before it loads, only Fleet's own 24 hours exist.
+        let rates = store.runwayRates(minutes: rateMinutes, now: now)
+        let window = store.burn == nil ? "24h" : TimeRange(rawValue: rateMinutes)?.label ?? "24h"
+        let base = Runway.project(subs: fleet.subs, rates: rates, extraSubs: 0, now: now)
+        let plus = Runway.project(subs: fleet.subs, rates: rates, extraSubs: extra, now: now)
+        let needs = Runway.extraNeeded(subs: fleet.subs, rates: rates, now: now)
+        let past = store.pastLeft
+        // A new segment wherever the samples skip an hour, so a gap stays open.
+        let segment = Self.segments(past)
+        // Each past hour's pace, colored as the burn tiles are; without cswap's log, plain blue.
+        let pace = store.burnSteps.isEmpty ? [:] : Runway.pace(steps: store.burnSteps, subs: fleet.subs.count, now: now)
+        let pieces = Self.pieces(past, segment: segment)
+        let top = Double(max(1, fleet.subs.count + extra) * 100)
+        let weakest = base.weakest(extraNeeded: needs)
+        let resets = resetHours(fleet)
+        // Left at each hour if the fleet ran at the floor: where the projection sits above it at a reset, points expire.
+        let floorLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.floor], extraSubs: 0, now: now) }
+        return Card(title: "Runway at the last \(window)'s rate", trailing: {
+            Menu("\(fleet.subs.count) + \(extra) subs") {
+                ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+        }) {
+            Chart {
+                // Each empty hour is shaded by how many extra subs would fill it: light for +1, dark for more than +5.
+                ForEach(needs.keys.sorted(), id: \.self) { h in
+                    // With extra subs picked, the hours they still leave empty turn the dashed line's blue.
+                    let short = extra > 0 && needs[h]! > extra
+                    RectangleMark(xStart: .value("h", h), xEnd: .value("h", h + 1))
+                        .foregroundStyle(short ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(needs[h]!)))
+                        .cornerRadius(2)
+                }
+                // The past, one short piece per hour, each in its hour's pace color.
+                ForEach(pieces, id: \.from.hour) { piece in
+                    let color = pace[piece.from.hour].map { BurnRow.heat($0) } ?? Theme.claude
+                    ForEach([piece.from, piece.to], id: \.hour) { p in
+                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "past\(piece.from.hour)"))
+                            .foregroundStyle(color).lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
+                    }
+                }
+                RuleMark(x: .value("now", 0)).foregroundStyle(Color.secondary.opacity(0.7))
+                // Each sub's reset as a short tick on the baseline, so only day lines cross the chart.
+                ForEach(resets, id: \.self) { h in
+                    RuleMark(x: .value("reset", h), yStart: .value("left", 0), yEnd: .value("left", top * 0.12))
+                        .foregroundStyle(Color.secondary.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.5))
+                }
+                if extra > 0 {
+                    ForEach(plus.points, id: \.hour) { p in
+                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "plus"))
+                            .foregroundStyle(Theme.session).lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                    }
+                }
+                if let floorLine {
+                    ForEach(floorLine.points, id: \.hour) { p in
+                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "floor"))
+                            .foregroundStyle(Theme.amber.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                    }
+                }
+                ForEach(base.points, id: \.hour) { p in
+                    LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "base"))
+                        .foregroundStyle(Color.primary).lineStyle(StrokeStyle(lineWidth: 2))
+                }
+                if let w = weakest, let p = base.points.first(where: { $0.hour == w }) {
+                    PointMark(x: .value("h", Double(w) + 0.5), y: .value("left", p.left))
+                        .symbolSize(40).foregroundStyle(Color.primary)
+                }
+            }
+            .chartXScale(domain: -Runway.hours...Runway.hours)
+            // Each sub holds 100% of its week, so the top is every sub full.
+            .chartYScale(domain: 0...Double(max(1, fleet.subs.count + extra) * 100))
+            .chartXAxis {
+                // A grid line every day; a label every other day, so two weeks fit the width.
+                AxisMarks(values: Array(stride(from: -Runway.hours, through: Runway.hours, by: 24))) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Color.secondary.opacity(0.25))
+                }
+                AxisMarks(values: Array(stride(from: -Runway.hours + 24, through: Runway.hours - 24, by: 48))) { v in
+                    AxisValueLabel {
+                        if let h = v.as(Int.self) { Text(h == 0 ? "now" : Format.weekday(now.addingTimeInterval(Double(h) * 3600))) }
+                    }
+                }
+            }
+            .chartYAxis { AxisMarks(position: .leading, values: YScale(peak: Double(max(1, fleet.subs.count + extra) * 100)).ticks.filter { $0 <= Double(max(1, fleet.subs.count + extra) * 100) }) }
+            .frame(height: 110)
+            Text(runwayLine(base, plus, needs: needs, weakest: weakest)).font(.callout)
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(LinearGradient(colors: [BurnRow.heat(0.7), BurnRow.heat(1), BurnRow.heat(1.3)], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: 12, height: 8)
+                    Text("Pace").foregroundStyle(.secondary)
+                }
+                .help("Points left across today's Claude subs, from Fleet's samples every 10 minutes. Colored by that hour's use against what the subs sustain, as the burn tiles are: green under 70%, red over 130%.")
+                // With extra subs picked, their "+N" swatch takes this room.
+                // The floor's swatch takes the Reset legend's room; the ticks explain themselves on hover.
+                if extra == 0 && store.band == nil {
+                    HStack(spacing: 4) {
+                        Rectangle().fill(Color.secondary).frame(width: 1.5, height: 8)
+                        Text("Reset").foregroundStyle(.secondary)
+                    }
+                    .help("A sub's weekly reset.")
+                }
+                if let band = store.band {
+                    Legend(color: Theme.amber, text: "Floor")
+                        .help("Left at each hour at \(String(format: "%.1f", band.floor)) points an hour, the steady pace that spends every account before it resets. Above this line at a reset, points expire.")
+                }
+                Legend(color: .primary, text: fleet.subs.count == 1 ? "1 sub" : "\(fleet.subs.count) subs")
+                    .help("The next 7 days: the last \(window)'s rate, spread over the hours the way last week used it.")
+                if extra > 0 { Legend(color: Theme.session, text: "+\(extra)") }
+                Text("Empty:").foregroundStyle(.secondary)
+                    .help("Extra subs count as new ones: capped at about \(Int(Runway.capPoints)) points per 5 hours for their first ~\(Runway.capDays) days.")
+                ForEach(1...6, id: \.self) { k in
+                    Legend(color: extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(k)),
+                           text: k > 5 ? "more" : "+\(k)")
+                        .help(k > 5 ? "Even +5 leaves \(Self.emptyText(needs, extra: 5))" : "With +\(k): \(Self.emptyText(needs, extra: k))")
+                }
+            }
+            .font(.caption)
+        }
+    }
+
+    /// Each past hour's segment number, starting a new one after every skipped hour.
+    private static func segments(_ points: [Runway.Point]) -> [Int: Int] {
+        var out: [Int: Int] = [:]
+        var n = 0
+        for (i, p) in points.enumerated() {
+            if i > 0, p.hour - points[i - 1].hour > 1 { n += 1 }
+            out[p.hour] = n
+        }
+        return out
+    }
+
+    /// Neighboring past points as one-hour pieces, none across a gap.
+    struct Piece { var from: Runway.Point; var to: Runway.Point }
+    private static func pieces(_ points: [Runway.Point], segment: [Int: Int]) -> [Piece] {
+        zip(points, points.dropFirst()).compactMap { a, b in segment[a.hour] == segment[b.hour] ? Piece(from: a, to: b) : nil }
+    }
+
+    /// Hours of the next week still empty with `extra` subs added, and their share of it.
+    private static func emptyText(_ needs: [Int: Int], extra: Int) -> String {
+        let h = needs.values.filter { $0 > extra }.count
+        return h == 0 ? "never empty" : "\(h)h empty (\(Int((Double(h) / Double(Runway.hours) * 100).rounded()))%)"
+    }
+
+    /// Red opacity for an empty hour that `k` extra subs would fill, from clearly visible at +1 to near solid past +5.
+    private static func shade(_ k: Int) -> Double { [0.30, 0.42, 0.54, 0.66, 0.78, 0.90][min(max(k, 1), 6) - 1] }
+
+    private func runwayLine(_ base: Runway, _ plus: Runway, needs: [Int: Int], weakest: Int?) -> AttributedString {
+        var s: String
+        let at = { (h: Int) in Format.when(now.addingTimeInterval(Double(h) * 3600), now: now) }
+        if let w = weakest, let k = needs[w] {
+            let fix = k > 5 ? "more than +5" : "+\(k)"
+            s = "Weakest **\(at(w))**, needs **\(fix)**. \(base.dryHours.count)h empty this week."
+        } else if let w = weakest, let p = base.points.first(where: { $0.hour == w }) {
+            s = "Lasts the week. Lowest **\(at(w))**, \(Int(p.left.rounded())) pts left."
+        } else {
+            s = "Lasts the week."
+        }
+        if extra > 0 { s += " With +\(extra): **\(plus.dryHours.count)h** empty." }
+        return (try? AttributedString(markdown: s)) ?? AttributedString(s)
+    }
+
+    private func resetHours(_ fleet: Fleet) -> [Double] {
+        var out: [Double] = []
+        for sub in fleet.subs {
+            guard let reset = sub.weekReset else { continue }
+            let h = reset.timeIntervalSince(now) / 3600
+            if h > 0 && h < Double(Runway.hours) { out.append(h) }
+        }
+        return out
+    }
+
+    // MARK: spend
+
+    private var spend: some View {
+        // Today's Claude part from the live ledger when it's ahead of CodexBar's, which lags hours behind.
+        let todayKey = Archive.dayName(.now)
+        let days = store.days.map { d -> Day in
+            var d = d
+            if d.date == todayKey, let s = todaySoFar { d.claude = max(d.claude, s) }
+            return d
+        }
+        let projected = todayProjected.flatMap { p in days.last.flatMap { $0.date == todayKey && p > $0.claude ? p : nil } }
+        let sel = days.first { $0.date == day } ?? days.last
+        let rate = store.dollarsPerPoint
+        // Unused points as API-price dollars, at each provider's own rate over the last 14 days.
+        func wasted(_ key: String) -> Double {
+            let u = store.unused[key] ?? UnusedDay()
+            return u.claude * (rate.claude ?? 0) + u.codex * (rate.codex ?? 0)
+        }
+        let unusedPoints = days.reduce(0) { $0 + (store.unused[$1.date]?.total ?? 0) }
+        // What today's Claude subs sustain in a day (n × 100 / 7 points), in dollars at the last 14 days' rate.
+        let target = rate.claude.map { Double(store.fleet.subs.count) * 100 / 7 * $0 }
+        let peak = max(target ?? 0, days.map { $0.claude + $0.codex + wasted($0.date) }.max() ?? 0,
+                       projected.map { $0 + (days.last?.codex ?? 0) + wasted(todayKey) } ?? 0)
+        func claudeColor(_ v: Double) -> Color { target.map { LiveSpend.barColor(v / max($0, 0.01)) } ?? Theme.claude }
+        func stat(_ label: String, _ n: Int) -> some View {
+            let span = days.suffix(n)
+            return Stat(label: label, value: Format.money(span.reduce(0) { $0 + $1.total }),
+                        sub: n == 1 ? projected.map { "~\(Format.money($0 + (days.last?.codex ?? 0))) by 12am" } ?? "at API prices" : "\(Format.money(span.reduce(0) { $0 + $1.total } / Double(max(1, span.count))))/day")
+        }
+        // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
+        let claudeRate: String = rate.claude.map { String(format: " ($%.0f a Claude point", $0) } ?? " (Claude's rate isn't known yet"
+        let codexRate: String = rate.codex.map { String(format: ", $%.0f a Codex point).", $0) } ?? ")."
+        let unusedHelp: String = "Points still left on a Claude account or Codex when its week reset, priced at what a point cost at API prices over the last 14 days\(claudeRate)\(codexRate) 100 points is one sub's full week. Grey on the bars, on the day of the reset."
+        let unusedMoney: Double = days.reduce(0.0) { $0 + wasted($1.date) }
+        return Card(title: "Spend by day", trailing: { EmptyView() }) {
+            HStack(alignment: .top) {
+                stat("Today", 1)
+                stat("14 days", 14)
+                stat("30 days", 30)
+                Stat(label: "Unused 30 days", value: Format.money(unusedMoney), sub: "\(Int(unusedPoints.rounded())) pts at resets")
+                    .help(unusedHelp)
+            }
+            Chart {
+                ForEach(days) { d in
+                    // Claude's part is colored against the line, as the 24-hour spend bars are.
+                    // Solid colors: dimming the other days turned red and amber brown on the dark popover.
+                    BarMark(x: .value("day", d.date), y: .value("spend", d.claude))
+                        .foregroundStyle(claudeColor(d.claude)).cornerRadius(2)
+                    BarMark(x: .value("day", d.date), y: .value("spend", d.codex))
+                        .foregroundStyle(Theme.codex).cornerRadius(2)
+                    // Quota that expired unused that day, stacked on the spend in the same dollars.
+                    BarMark(x: .value("day", d.date), y: .value("spend", wasted(d.date)))
+                        .foregroundStyle(Theme.unused).cornerRadius(2)
+                }
+                // Today's projection: a faint bar from what's spent up to where today's pace ends at midnight.
+                if let projected, let t = days.last {
+                    let top = t.claude + t.codex + wasted(t.date)
+                    BarMark(x: .value("day", t.date), yStart: .value("spend", top), yEnd: .value("spend", top + projected - t.claude))
+                        .foregroundStyle(claudeColor(projected).opacity(0.35)).cornerRadius(2)
+                }
+                // The picked day: a white tick under its bar.
+                if let sel {
+                    BarMark(x: .value("day", sel.date), yStart: .value("spend", -peak * 0.06), yEnd: .value("spend", -peak * 0.02))
+                        .foregroundStyle(Color.white).cornerRadius(1)
+                }
+                if let target {
+                    RuleMark(y: .value("target", target)).foregroundStyle(Color.white.opacity(0.9))
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
+                }
+            }
+            .chartLegend(.hidden)
+            .chartYAxis(.hidden)
+            .chartXAxis(.hidden)
+            .chartOverlay { proxy in
+                GeometryReader { _ in
+                    Rectangle().fill(.clear).contentShape(Rectangle())
+                        .onTapGesture { location in
+                            if let s: String = proxy.value(atX: location.x) { setDay(s) }
+                        }
+                }
+            }
+            .frame(height: 90)
+            // The ends' dates under the chart rather than as axis labels, which centered on the first bar and ran off the edge.
+            HStack {
+                Text(days.first.map { dayLabel($0.date) } ?? "")
+                Spacer()
+                // The dashed line's value, between the ends.
+                if let target { Text("╌ \(Format.money(target))/day target"); Spacer() }
+                Text("today")
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            // The picked day's numbers double as the legend.
+            if let sel {
+                HStack(spacing: 12) {
+                    Text(dayLabel(sel.date)).fontWeight(.semibold)
+                    Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude")
+                        .help(target.map { "The dashed line is \(Format.money($0)) a day, what \(store.fleet.subs.count) subs sustain at the last 14 days' dollars per point. Claude's bar is green under 0.9× of it, amber to 1.1×, then orange-red deepening to full red at 2.5×, as the 24-hour bars are." } ?? "")
+                    Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex")
+                    // Shown on every day while the 30 days had any, so the grey always has its name beside it.
+                    if unusedPoints >= 0.5 {
+                        let u = store.unused[sel.date] ?? UnusedDay()
+                        Legend(color: Theme.unused, text: "\(Format.money(wasted(sel.date))) unused")
+                            .help("\(Int(u.claude.rounded())) Claude and \(Int(u.codex.rounded())) Codex points left when their weeks reset this day")
+                    }
+                    Spacer()
+                }
+                .font(.callout).monospacedDigit()
+                .help("Click a bar, or press ← and →, to pick a day")
+            }
+        }
+    }
+
+    private func dayLabel(_ key: String) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: key).map { $0.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) } ?? key
+    }
+}
+
+struct Card<Trailing: View, Content: View>: View {
+    var title: String
+    @ViewBuilder var trailing: () -> Trailing
+    @ViewBuilder var content: () -> Content
+
+    /// Open until clicked closed; the trailing control stays, since it's a control or a number the chart doesn't say.
+    @State private var open = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SectionTitle.below) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Button { open.toggle() } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        SectionTitle(title)
+                        FoldChevron(open: open)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityValue(open ? "Expanded" : "Collapsed")
+                Spacer()
+                trailing().font(.caption)
+            }
+            if open { content().fadesIn() }
+        }
+        .padding(.horizontal, 4).padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct Stat: View {
+    var label: String, value: String, sub: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title2.weight(.bold)).monospacedDigit()
+            Text(sub).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct Legend: View {
+    var color: Color, text: String
+    var round = false
+    var body: some View {
+        HStack(spacing: 4) {
+            RoundedRectangle(cornerRadius: round ? 4 : 2).fill(color).frame(width: 8, height: 8)
+            Text(text).foregroundStyle(.secondary)
+        }
+    }
+}

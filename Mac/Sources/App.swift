@@ -1,0 +1,180 @@
+import AppKit
+import Carbon.HIToolbox
+import ServiceManagement
+import SwiftUI
+
+@main
+struct QuotasApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    var body: some Scene {
+        // A menu bar app: LSUIElement hides the Dock icon. The Settings scene
+        // exists so the app has a main menu for ⌘R, ⌘W, and ⌘Q.
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appTermination) {
+                    Button("Close Window") { NSApp.keyWindow?.performClose(nil) }
+                        .keyboardShortcut("w")
+                    Button("Quit Fleet") { NSApp.terminate(nil) }
+                        .keyboardShortcut("q")
+                }
+                CommandMenu("Usage") {
+                    Button("Refresh") { Task { await appDelegate.store.refreshUsage(); await appDelegate.store.refreshSpend() } }
+                        .keyboardShortcut("r")
+                }
+            }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    // Lazy, so a pipeline snapshot never reads the usage history on the Desktop.
+    lazy var store = UsageStore()
+    private var statusItem: StatusItemController?
+    private let popover = NSPopover()
+    private let live = LiveStore()
+    private let pipelinePopover = NSPopover()
+    let macs = MacsStore()
+    private var macsItem: MacsItemController?
+    private let macsPopover = NSPopover()
+    lazy var battery = BatteryStore()
+    private var batteryItem: BatteryItemController?
+    private let batteryPopover = NSPopover()
+    private var hotKeys: [HotKey] = []
+    private lazy var alerts = Alerts()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        TimeRange.migrateSaved()
+        #if DEBUG
+        // As the unit tests' host, start nothing: no menu bar items, no reads of the Desktop.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        if let dir = Screenshots.directory {
+            Task { await Screenshots.run(store: store, to: dir) }
+            return
+        }
+        #endif
+        // Created first, so it starts rightmost; its autosave name keeps it wherever the user drags it.
+        if BatteryStore.present {
+            batteryItem = BatteryItemController(store: battery, target: self, action: #selector(toggleBattery))
+            batteryPopover.behavior = .transient
+            batteryPopover.delegate = self
+            batteryPopover.contentViewController = NSHostingController(rootView: BatteryView(store: battery, macs: macs))
+            battery.start()
+            macs.onHereEnergy = { [battery] groups in battery.noteEnergy(groups) }
+        }
+        statusItem = StatusItemController(store: store, target: self, action: #selector(togglePopover))
+        popover.behavior = .transient
+        popover.delegate = self
+        popover.contentViewController = NSHostingController(rootView: PopoverView(store: store, live: live))
+        store.start()
+        live.subs = { [unowned self] in max(self.store.claude.count, 1) }
+        live.start()
+        // Created last, so it sits leftmost, where WorkerStats was.
+        macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
+        macsPopover.behavior = .transient
+        macsPopover.delegate = self
+        macsPopover.contentViewController = NSHostingController(rootView: MacsView(store: macs))
+        macs.start()
+        hotKeys = [
+            HotKey(keyCode: kVK_ANSI_RightBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.togglePopover() },
+            HotKey(keyCode: kVK_ANSI_LeftBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleMacs() },
+            HotKey(keyCode: kVK_ANSI_Minus, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleBattery() },
+        ]
+        #if !DEBUG
+        // Start at login, like the menu bar apps it sits beside.
+        // The login item remembers the app's path, so when the app moves (Quotas.app became
+        // Fleet.app), register again from here instead of trusting the old entry.
+        let path = Bundle.main.bundlePath
+        if UserDefaults.standard.string(forKey: "loginItemPath") != path {
+            try? SMAppService.mainApp.unregister()
+            if (try? SMAppService.mainApp.register()) != nil { UserDefaults.standard.set(path, forKey: "loginItemPath") }
+        } else if SMAppService.mainApp.status != .enabled {
+            try? SMAppService.mainApp.register()
+        }
+        #endif
+    }
+
+
+    /// Opens the Macs popover unless it's open already.
+    private func showMacs() {
+        guard open !== macsPopover, let button = macsItem?.button else { return }
+        toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
+    }
+
+    @objc private func toggleBattery() {
+        guard let button = batteryItem?.button else { return }
+        toggle(batteryPopover, from: button) { [battery] in battery.popoverOpened() }
+    }
+
+    @objc private func toggleMacs() {
+        guard let item = macsItem, let button = item.button else { return }
+        // The popover opens on this Mac wherever the click lands; while it's open, a click on
+        // another Mac's graph switches to that Mac.
+        let key = NSApp.currentEvent.flatMap { e in e.window === button.window ? item.key(at: button.convert(e.locationInWindow, from: nil).x) : nil }
+        if open === macsPopover, let key, key != macs.selected {
+            macs.selected = key
+            Task { await macs.refreshSelected() }
+            return
+        }
+        toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
+    }
+
+
+    @objc private func togglePopover() {
+        guard let button = statusItem?.button else { return }
+        toggle(popover, from: button) { [store] in store.refreshIfStale() }
+    }
+
+    /// The popover open now, not counting one animating closed, which still reports isShown.
+    private weak var open: NSPopover?
+    /// The app that was in front before a popover opened, to hand focus back when it closes.
+    private var previous: NSRunningApplication?
+
+    /// Opens one popover, or closes it with its animation if it's the one open.
+    /// Switching closes the others at once, without animating, so a shortcut can
+    /// go straight from one to another.
+    private func toggle(_ target: NSPopover, from button: NSStatusBarButton, beforeShow: () -> Void) {
+        if open === target {
+            target.performClose(nil)
+            return
+        }
+        for p in [popover, pipelinePopover, macsPopover, batteryPopover] where p.isShown {
+            p.animates = false
+            p.close()
+            p.animates = true
+        }
+        beforeShow()
+        if let front = NSWorkspace.shared.frontmostApplication, front != .current { previous = front }
+        NSApp.activate()
+        // Size to the content before showing: AppKit places the popover on screen by the size it
+        // has at show time, and a hosting view that grows afterwards ran off the right edge.
+        if let view = target.contentViewController?.view {
+            view.layoutSubtreeIfNeeded()
+            let size = view.fittingSize
+            if size.width > 0, size.height > 0 { target.contentSize = size }
+        }
+        target.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        target.contentViewController?.view.window?.makeKey()
+        open = target
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        if let p = notification.object as? NSPopover, p === open { open = nil }
+        if (notification.object as? NSPopover) === batteryPopover { battery.popoverClosed() }
+        if (notification.object as? NSPopover) === macsPopover { macs.popoverClosed() }
+    }
+
+    /// Hands focus back to the app that was in front, once no popover is left open. A switch
+    /// between popovers shows the next one before this runs, and a click into another app has
+    /// already made that app active, so neither is overridden.
+    func popoverDidClose(_ notification: Notification) {
+        DispatchQueue.main.async { [self] in
+            guard [popover, pipelinePopover, macsPopover, batteryPopover].allSatisfy({ !$0.isShown }), NSApp.isActive,
+                  let app = previous, !app.isTerminated else { return }
+            previous = nil
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+    }
+
+}

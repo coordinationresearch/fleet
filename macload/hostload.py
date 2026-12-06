@@ -1,0 +1,1471 @@
+#!/usr/bin/env python3
+"""Both Macs' load and the one rule that picks where heavy work runs.
+
+The session-start hook, the build-time hook, `heavy`, and the watchdog read
+load through this file, so the threshold lives in one place.
+
+Load per core here is min(1-minute, 5-minute) load divided by cores. The
+1-minute figure spikes for a few seconds when a build starts, and the
+5-minute one lags a Mac that has already drained. Taking the lower of the two
+reads a Mac as busy only while it is busy now and has been for a while.
+
+Load per core is what people read, but since 2026-11-23 it isn't what decides.
+The load average counts processes waiting, not only running: on 2026-11-22 the
+worker read 50 to 66 on 10 cores with a quarter of its CPU idle, from many short
+node processes and background work queued on its efficiency cores. A Mac counts
+as overloaded (overloaded()) only when its cores are really busy, meaning under
+a tenth of its CPU time idle (cpu_busy, from the kernel's tick counters) with
+load per core at BUSY or more. A load of RUNAWAY per core counts whatever the
+CPU reads, for a Mac that thrashes. Free memory limits room on its own, in
+slot_math. Once a Mac's cores count as saturated they stay so until under
+UNSATURATED of its CPU is in use (cpu_saturated, kept with the tick sample), so
+the gate doesn't flip with each sample near SATURATED. Routing ranks Macs by load
+per core, as before; CPU decides only whether a Mac is overloaded (saturated()).
+
+The daily Mac keeps itself free (added 2026-11-25): its heavy sends each run to another
+Mac that would take it and is under SPARE_UNDER per core, even while it has room of its
+own, so your laptop stays quiet and Atlas does the builds.
+
+Power and heat (power_busy, added 2026-11-23): a Mac at thermal state serious or
+above, drawing more than ADAPTER_MARGIN_W beyond what its adapter gives, or on
+battery counts as busy. Other Macs send it no heavy work, and its own heavy
+sends new jobs to another Mac with room, running them here only when none has.
+That covers your three rules: the daily Mac on battery sends new jobs
+elsewhere, a worker on battery counts as busy, and a throttling Mac or one
+draining its battery on the charger takes nothing new. Every reading carries
+"thermal" (read live: macOS already smooths its thermal pressure level), and
+"on_battery", "adapter_deficit" and "adapter_busy" from power.json, which nice.py
+rewrites every 15 s (power_tick). adapter_busy turns on after two consecutive
+ticks over the line and off after two under it, so one power spike doesn't flip
+routing. No hook, probe or heavy path runs ioreg: on a loaded Laptop it took
+up to 1.7 s. A power.json missing or over POWER_MAX_AGE old reads as unread,
+and an unread value, or a reading from an older copy, counts as fine.
+
+A UI hold (ui-hold, in this folder) makes a Mac count as busy while the
+process that took it lives: heavy and the build hook start no new heavy work
+there, and the other Macs send it none. See the README's "UI hold".
+
+The Macs are the entries of hosts.json beside this file, keyed by the start of
+each Mac's LocalHostName. Adding a Mac is one entry there, copied to every Mac.
+
+Slots: each reading carries free cores (from the CPU's idle ticks), free
+memory (the RAM less Activity Monitor's Memory Used, less swap beyond half the RAM), and
+how many of heavy's slots are in use. slot_math() turns those into heavy's
+slot count: at least min_slots (Laptop 3, the worker 2, else cores // 6),
+raised by one per JOB_CORES free cores up to max_slots, and lowered below
+the floor only when free memory (JOB_GB per job) runs short, and to none while the Mac is overloaded
+with a job running. Routing runs a job here while this Mac has room and isn't
+overloaded, else on the fastest Mac with room (speed_rank), then the one with the most room.
+
+    hostload.py          prints every Mac and the choice as JSON
+    hostload.py --brief  prints one line, as the hooks show it
+    hostload.py --holds  prints this Mac's live UI holds as one JSON line
+    hostload.py --holds --probe  also prints this Mac's resources as a second JSON line
+"""
+import ctypes
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+BUSY = 4.0          # load per core at which a Mac whose cores are saturated counts as overloaded
+SATURATED = 0.9     # share of CPU time in use at which a Mac's cores count as saturated (cpu_busy)
+UNSATURATED = 0.8   # share under which saturated cores stop counting as saturated (cpu_saturated's hysteresis)
+RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
+CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
+SPARE_UNDER = 2.0   # the daily Mac hands a run to another Mac under this load per core even with room of its own
+CACHE_TTL = 15.0    # seconds a remote reading stays fresh
+SSH_TIMEOUT = 3.0
+# What one heavy job takes, measured 2026-11-19: a test or UI run used 1 to 3 cores and 2 to 5 GB, a Swift
+# build spikes to every core for a minute, and Xcode's SourceKit beside it holds 4 GB.
+JOB_CORES = 4.0     # free cores per extra job
+JOB_GB = 8.0        # free memory per extra job
+RECENT = 30.0       # seconds a newly taken slot counts as a full job before its load shows
+JOB_MIN = 0.25      # the least share of a slot a running job fills, however little CPU it uses
+JOB_LIMIT = 2       # a Mac runs at most this many times max_slots jobs, however light they are
+SIM_HOURS = 6.0     # a simulator booted longer than this is reported, and reap.py shuts it down when unused
+ADAPTER_MARGIN_W = 3.0  # watts drawn beyond what the adapter gives before a Mac counts as busy (power_busy)
+POWER_GAP = 2.0     # seconds two power ticks must be apart to count as consecutive (power_tick)
+POWER_MAX_AGE = 60.0  # seconds after which power.json no longer counts, for readers and for the next tick
+HOT = ("serious", "critical")  # thermal states at which a Mac counts as busy: macOS is throttling it
+
+HERE_DIR = os.path.dirname(os.path.realpath(__file__))
+HOSTS = os.environ.get("MAC_LOAD_HOSTS") or os.path.join(HERE_DIR, "hosts.json")
+
+
+def load_hosts(path=HOSTS):
+    """hosts.json: LocalHostName prefix -> {"name", "ssh", "host_id", optional "max_slots"}."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if not k.startswith("_") and isinstance(v, dict)}
+
+
+MACS = load_hosts()
+STATE = os.path.expanduser("~/.local/state/mac-load")
+# heavy's slot locks, slot1.lock and up. In your home, not the shared /tmp, where another account
+# could make the folder first and plant a lock name that links to one of his files.
+SLOT_DIR = os.path.join(STATE, "heavy-slots")
+TICKS = os.path.join(STATE, "cpu-ticks.json")
+POWER = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick); readers use power_reading
+CACHE = os.path.join(STATE, "remote-load.json")
+# One file per holding pid, named by the pid. MAC_LOAD_HOLD_DIR moves it, for tests.
+HOLD_DIR = os.environ.get("MAC_LOAD_HOLD_DIR") or os.path.join(STATE, "ui-hold")
+# A hold older than this lapses unless renewed (taken again; `ui-hold run` renews its own). MAC_LOAD_HOLD_MAX_AGE
+# shortens it, for tests.
+HOLD_MAX_AGE = float(os.environ.get("MAC_LOAD_HOLD_MAX_AGE") or 3600)
+# ps prints lstart in the reader's locale and time zone, so a reader in another one would take a live hold for a
+# reused pid. Every ps here runs in this one.
+PS_ENV = dict(os.environ, LC_ALL="C", TZ="UTC")
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "ControlMaster=auto",
+            "-o", "ControlPath=" + os.path.expanduser("~/.ssh/cm-swiftbar-%r@%h"), "-o", "ControlPersist=120"]
+
+
+def this_mac():
+    # The LocalHostName first: gethostname() follows the network and read
+    # "Mac-27.lan" on Laptop on 2026-11-06.
+    names = []
+    try:
+        names.append(subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True,
+                                    text=True, timeout=1).stdout.strip())
+    except (subprocess.SubprocessError, OSError):
+        pass
+    names.append(socket.gethostname().split(".")[0])
+    return match_mac(names)
+
+
+def match_mac(names, macs=None):
+    """The hosts.json key whose `hostnames` (or, without them, the key itself) starts one of names.
+
+    `hostnames` lets an entry keep its role's key ("Laptop" for the daily Mac) on a Mac named otherwise:
+    on 2026-11-25 Nova took Laptop's role and Atlas became a worker."""
+    macs = MACS if macs is None else macs
+    for name in names:
+        for key, facts in macs.items():
+            if any(name.startswith(prefix) for prefix in (facts.get("hostnames") or [key])):
+                return key
+    return None
+
+
+def others(here=None):
+    """Every configured Mac but this one, in hosts.json's order."""
+    here = here or this_mac()
+    return [mac for mac in MACS if mac != here] if here else []
+
+
+def other_mac(here=None):
+    """The first other Mac, for callers that name one."""
+    found = others(here)
+    return found[0] if found else None
+
+
+def ui_macs():
+    """The Macs marked "ui" in hosts.json, where agents' UI checks run (the worker)."""
+    return [mac for mac, facts in MACS.items() if facts.get("ui")]
+
+
+def mac_name(mac):
+    return MACS[mac].get("name") or MACS[mac].get("label") or mac if mac in MACS else "this Mac"
+
+
+def mac_label(mac):
+    """The Mac's own name (hosts.json's label, such as Nova), which the battery saver's lines use."""
+    facts = MACS.get(mac) or {}
+    return facts.get("label") or facts.get("name") or "this Mac"
+
+
+# saver.py's modes in which the daily Mac takes no builds or tests, and "desk": the user is using the daily Mac and
+# the command is a test run that opens windows (heavy's desk_test, projects.py's desk_tests), so only that run stays off.
+DESK_MODE = "desk"
+SAVER_MODES = ("out", "check-in", DESK_MODE)
+DESK_IDLE = 5 * 60  # seconds with no key press or mouse movement before the user counts as away from the daily Mac
+# heavy sets DESK[0] to desk_state for a command projects.py lists as a desk test, so saver_state() reads the desk mode
+# for this process alone; every other process, and every other command, sees only saver.py's modes.
+DESK = [None]
+
+
+def idle_seconds(timeout=3):
+    """Seconds since the last key press or mouse movement on this Mac (IOHIDSystem's HIDIdleTime), or None."""
+    try:
+        text = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4", "-k", "HIDIdleTime"],
+                              capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'"HIDIdleTime" = (\d+)', text)
+    return int(match.group(1)) / 1e9 if match else None
+
+
+def desk_state(idle=None):
+    """The desk mode while the user is using this Mac: a key press or mouse movement under DESK_IDLE ago, or an
+    idle time ioreg can't read, since a test window on his screen costs more than a wait. None once he's away."""
+    idle = idle_seconds() if idle is None else idle
+    if idle is not None and idle >= DESK_IDLE:
+        return None
+    why = f"a key or the mouse moved {age_text(idle)} ago" if idle is not None else "ioreg couldn't read its idle time"
+    return {"mode": DESK_MODE, "why": why}
+
+
+SAVER_LAST = os.path.join(STATE, "saver-last.json")  # the daily Mac's last mode that read cleanly, and when
+SAVER_REMEMBER = 30 * 60  # seconds a remembered saver mode stands in for reads that fail
+SAVER_REFRESH = 60  # seconds between rewrites of SAVER_LAST while the mode stays the same
+SAVER_SKEW = 10  # seconds a remembered mode may sit in the future: another heavy's read that finished after this one began
+
+
+def saver_state(mac=None, now=None):
+    """saver.state() for this Mac when it is hosts.json's daily Mac and in a saver mode (SAVER_MODES), else None.
+    Any Mac with another role reads as no saver mode, and so does a daily Mac without saver.py (not deployed yet;
+    deploy-agents.py deploys it with heavy and this file).
+    A read counts only when it is clean: a dict whose mode is check-in, out, or off with pmset's power mode read.
+    Each clean read is kept in SAVER_LAST. A read that fails (saver raises, returns something else, or says off
+    because pmset timed out) gives the last clean mode while that is under SAVER_REMEMBER old, else no mode. So a
+    slow pmset never lets the daily Mac build when it was in a saver mode a moment ago, and no saver bug crashes
+    heavy or the build hook."""
+    mac = mac or this_mac()
+    if (MACS.get(mac) or {}).get("role") != "daily":
+        return None
+    desk = DESK[0]() if DESK[0] else None
+    if desk:
+        return desk  # never kept in SAVER_LAST: it stands only for this process's command
+    try:
+        import saver  # here, since saver imports this module
+    except ModuleNotFoundError as error:
+        if error.name == "saver":
+            return None
+        saver = None
+    found = None
+    try:
+        found = saver.state(role="daily") if saver else None
+    except Exception:  # noqa: BLE001
+        pass
+    # Stamped once pmset has answered, so a mode another heavy recorded during this read is never newer than now.
+    now = time.time() if now is None else now
+    mode = found.get("mode") if isinstance(found, dict) else None
+    if mode in SAVER_MODES or (mode == "off" and found.get("powermode")):
+        remember_saver(found, now)
+        return found if mode in SAVER_MODES else None
+    last = recall_saver(now)
+    if last:
+        return dict(last, why=f"{last.get('why') or 'saver.py'}, as of {age_text(now - last['ts'])} ago; "
+                              "the latest read failed")
+    return None
+
+
+def remember_saver(found, now):
+    try:
+        with open(SAVER_LAST) as f:
+            kept = json.load(f)
+        if kept.get("mode") == found["mode"] and -SAVER_SKEW <= now - kept.get("ts", 0) < SAVER_REFRESH:
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        os.makedirs(os.path.dirname(SAVER_LAST), exist_ok=True)
+        tmp = f"{SAVER_LAST}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"mode": found["mode"], "why": found.get("why") or "", "ts": now}, f)
+        os.replace(tmp, SAVER_LAST)
+    except OSError:
+        pass
+
+
+def recall_saver(now):
+    """The last clean saver mode, when it was out or check-in and is under SAVER_REMEMBER old, else None."""
+    try:
+        with open(SAVER_LAST) as f:
+            kept = json.load(f)
+        if kept.get("mode") in SAVER_MODES and -SAVER_SKEW <= now - float(kept["ts"]) <= SAVER_REMEMBER:
+            return kept
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def saver_mode(mac=None):
+    """"out" or "check-in" while saver_state() has one, else None."""
+    found = saver_state(mac)
+    return found["mode"] if found else None
+
+
+def per_core(one, five, cores):
+    return min(one, five) / max(cores, 1)
+
+
+def reading(one, five, cores, source):
+    return {"one": round(one, 2), "five": round(five, 2), "cores": cores,
+            "per_core": round(per_core(one, five, cores), 2), "source": source}
+
+
+def still_saturated(busy, before):
+    """Whether cores at busy (a share of CPU time in use) count as saturated, given whether they did at the last
+    sample: from SATURATED up, and once there, until under UNSATURATED."""
+    return busy >= SATURATED or (bool(before) and busy >= UNSATURATED)
+
+
+def saturated(r):
+    """Whether a reading's cores count as saturated: its cpu_saturated, which the Mac that took it keeps with
+    hysteresis (still_saturated), else cpu_busy at SATURATED or more. A reading with neither, from a copy older
+    than 2026-11-23 or one whose tick read failed, counts as saturated, so its load decides, as before."""
+    flag = r.get("cpu_saturated")
+    if flag is not None:
+        return bool(flag)
+    cpu = r.get("cpu_busy")
+    return cpu is None or cpu >= SATURATED
+
+
+def overloaded(r):
+    """Whether a reading's Mac takes no new heavy work while any runs: its load is at BUSY or more per core with
+    its cores saturated, or at RUNAWAY. Free memory needs no rule here: slot_math gives a Mac no more room than
+    one job per JOB_GB free, and none at critical pressure."""
+    load = r["per_core"]
+    return load >= RUNAWAY or (load >= BUSY and saturated(r))
+
+
+# ---------------------------------------------------------------- UI holds
+
+def process_start(pid):
+    """The process's start time as ps prints it in the C locale and UTC, or None when no such process runs."""
+    try:
+        out = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2, stdin=subprocess.DEVNULL, env=PS_ENV).stdout.strip()
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return out or None
+
+
+def ancestors(pid=None):
+    """pid (this process by default) and every process above it."""
+    pid = os.getpid() if pid is None else pid
+    try:
+        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=2,
+                             stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+    except (subprocess.SubprocessError, OSError):
+        return {pid}
+    parent = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            parent[int(parts[0])] = int(parts[1])
+    found = set()
+    while pid and pid not in found:
+        found.add(pid)
+        pid = parent.get(pid)
+    return found
+
+
+# A UI hold shares its Mac with one heavy job at a time (user, 2026-11-30: a phone-shot hold kept every build off
+# Atlas for 21 minutes at 0.5 per core, and they piled onto Ember and Laptop). heavy runs that job at nice 10.
+# A hold that times something keeps the whole Mac: one taken with --exclusive, or one whose "what" is listed here.
+HOLD_SHARES = 1
+EXCLUSIVE_HOLDS = ("quick-add-bench", "details-bench", "real-keys")
+
+
+def exclusive(hold):
+    """Whether a UI hold keeps every heavy job off its Mac, rather than sharing it with HOLD_SHARES."""
+    what = hold.get("what") or ""
+    return bool(hold.get("exclusive")) or what in EXCLUSIVE_HOLDS or what.endswith("-bench")
+
+
+def hold_blocks(held, jobs):
+    """Whether live holds stop one more heavy job on their Mac, which runs jobs heavy jobs now."""
+    return bool(held) and (any(exclusive(h) for h in held) or (jobs or 0) >= HOLD_SHARES)
+
+
+def reading_held(r):
+    """Whether a reading's holds stop one more heavy job there: hold_blocks with its job count, which a reading
+    without the slot math lacks, so its holds count as exclusive."""
+    held = (r or {}).get("held")
+    if not held:
+        return False
+    jobs = r.get("jobs")
+    if jobs is None:
+        jobs = r.get("slots_used")
+    return hold_blocks(held, HOLD_SHARES if jobs is None else jobs)
+
+
+def take_hold(pid, what="", folder=None, exclusive_hold=False):
+    """Records a UI hold for pid, which lasts while that process lives, until release_hold, or for HOLD_MAX_AGE
+    seconds. Taking it again renews it. exclusive_hold keeps every heavy job off this Mac (EXCLUSIVE_HOLDS)."""
+    start = process_start(pid)
+    if start is None:
+        raise ValueError(f"no process {pid}")
+    folder = folder or HOLD_DIR
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, str(pid))
+    now = time.time()
+    since = now
+    try:
+        with open(path) as f:
+            old = json.load(f)
+        if old.get("start") == start and now - (old.get("renewed") or old.get("since") or 0) <= HOLD_MAX_AGE:
+            since = old.get("since") or now  # a renewal keeps the hold's age
+            what = what or old.get("what") or ""
+            exclusive_hold = exclusive_hold or bool(old.get("exclusive"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({"pid": pid, "what": what, "since": since, "renewed": now, "start": start,
+                   **({"exclusive": True} if exclusive_hold else {})}, f)
+    os.replace(tmp, path)
+    return path
+
+
+def release_hold(pid, folder=None):
+    folder = folder or HOLD_DIR
+    try:
+        os.unlink(os.path.join(folder, str(pid)))
+        return True
+    except OSError:
+        return False
+
+
+def holds(folder=None, skip=()):
+    """This Mac's live UI holds, oldest first, as {"pid", "what", "since", "renewed"}. A hold whose process has
+    exited, whose pid now names a different process, or that is older than HOLD_MAX_AGE without renewal, is
+    stale: it is removed and doesn't count. Holds by a pid in skip (a caller's own ancestors) are left out."""
+    folder = folder or HOLD_DIR
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        if not name.isdigit():
+            continue
+        path = os.path.join(folder, name)
+        try:
+            with open(path) as f:
+                record = json.load(f)
+        except (OSError, ValueError):
+            record = {}
+        pid = int(name)
+        start = process_start(pid)
+        expired = time.time() - (record.get("renewed") or record.get("since") or 0) > HOLD_MAX_AGE
+        if expired or start is None or (record.get("start") and record["start"] != start):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        if pid in skip:
+            continue
+        found.append({"pid": pid, "what": record.get("what") or "", "since": record.get("since") or 0,
+                      "renewed": record.get("renewed") or record.get("since") or 0,
+                      **({"exclusive": True} if record.get("exclusive") else {})})
+    return sorted(found, key=lambda h: h["since"])
+
+
+def hold_text(held):
+    """"a UI check (mac:smoke, pid 123)" for the oldest hold."""
+    first = held[0]
+    what = f"{first['what']}, pid {first['pid']}" if first["what"] else f"pid {first['pid']}"
+    more = f", and {len(held) - 1} more" if len(held) > 1 else ""
+    return f"a UI check ({what}{more})"
+
+
+# ---------------------------------------------------------------- free cores, memory, simulators, slots
+
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                               ctypes.c_void_p, ctypes.c_size_t]
+_libc.mach_host_self.restype = ctypes.c_uint32
+_libc.host_statistics64.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+GB = float(1 << 30)
+
+
+def _sysctl_raw(name, size):
+    buf = ctypes.create_string_buffer(size)
+    n = ctypes.c_size_t(size)
+    if _libc.sysctlbyname(name.encode(), buf, ctypes.byref(n), None, 0) != 0:
+        return None
+    return buf.raw[:n.value]
+
+
+def _sysctl_int(name):
+    raw = _sysctl_raw(name, 8)
+    return int.from_bytes(raw, "little") if raw else None
+
+
+def cpu_ticks():
+    """(user, system, idle, nice) ticks summed over every core since boot, or None."""
+    info = (ctypes.c_uint32 * 4)()
+    count = ctypes.c_uint32(4)
+    if _libc.host_statistics(_libc.mach_host_self(), 3, info, ctypes.byref(count)) != 0:  # HOST_CPU_LOAD_INFO
+        return None
+    return list(info)
+
+
+def idle_share(sample=0.4, path=None):
+    """The share of CPU time spent idle lately, from 0 to 1, or None (cpu_sample)."""
+    return cpu_sample(sample, path)["idle"]
+
+
+def cpu_sample(sample=0.4, path=None, ticks_now=None):
+    """{"idle": the share of CPU time spent idle lately, from 0 to 1, or None; "saturated": whether the cores
+    count as saturated (still_saturated), or None}. It compares the kernel's tick counters with the last sample
+    in ~/.local/state/mac-load/cpu-ticks.json, which nice.py refreshes every 15 s, so a reader rarely waits, and
+    keeps "saturated" there for the next reading's hysteresis. With no sample from 2 to 120 s ago it samples for
+    `sample` seconds. A counter that went backwards (the 32-bit tick counters wrap about every 58 days) gives
+    no reading for that window."""
+    path = path or TICKS
+    ticks_now = ticks_now or cpu_ticks
+    now, ticks = time.time(), ticks_now()
+    if ticks is None:
+        return {"idle": None, "saturated": None}
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        age = now - saved["ts"]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        saved, age = None, None
+    if saved and age is not None and age < 2 and saved.get("idle") is not None:
+        return {"idle": saved["idle"], "saturated": saved.get("saturated")}
+    if saved and age is not None and 2 <= age <= 120 and len(saved.get("ticks") or ()) == 4:
+        before = saved["ticks"]
+    else:
+        before = ticks
+        time.sleep(sample)
+        now, ticks = time.time(), ticks_now() or ticks
+    delta = [b - a for a, b in zip(before, ticks)]
+    total = sum(delta)
+    wrapped = any(d < 0 for d in delta)
+    idle = round(delta[2] / total, 3) if total > 0 and not wrapped else None
+    before_saturated = saved.get("saturated") if saved and age is not None and age <= 120 else None
+    sat = still_saturated(1.0 - idle, before_saturated) if idle is not None else None
+    # Keep the older sample while it is under 10 s old, so the next reading has a window to compare.
+    keep = saved if saved and age is not None and 2 <= age < 10 and not wrapped else None
+    record = dict(keep, idle=idle, saturated=sat) if keep else {"ts": now, "ticks": ticks, "idle": idle,
+                                                               "saturated": sat}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return {"idle": idle, "saturated": sat}
+
+
+def vm_used():
+    """Activity Monitor's Memory Used in bytes: app memory (anonymous pages less purgeable ones), wired and
+    compressed, from HOST_VM_INFO64, or None when unread. collect.parse_vm_stat reads the same from vm_stat."""
+    info = (ctypes.c_uint32 * 38)()  # struct vm_statistics64, HOST_VM_INFO64_COUNT
+    count = ctypes.c_uint32(38)
+    if _libc.host_statistics64(_libc.mach_host_self(), 4, info, ctypes.byref(count)) != 0:  # HOST_VM_INFO64
+        return None
+    page = _sysctl_int("hw.pagesize") or 16384
+    wired, purgeable, compressor, internal = info[3], info[22], info[32], info[35]
+    return (max(0, internal - purgeable) + wired + compressor) * page
+
+
+def memory():
+    """{"ram_gb", "free_gb", "used_pct", "headroom_gb", "swap_gb", "pressure"}. free_gb is the RAM less
+    Activity Monitor's Memory Used (free pages plus file cache macOS can drop), less swap beyond half the
+    RAM: a Mac swapping that much pages a new job's memory out as fast as it fills it. pressure 4 (critical)
+    leaves nothing free. headroom_gb is the kernel's memorystatus_level of the RAM, how far the Mac is from
+    memory pressure; it reads near 90% until the Mac is close to trouble, so only memguard uses it."""
+    ram = _sysctl_int("hw.memsize") or 0
+    level = _sysctl_int("kern.memorystatus_level")
+    pressure = _sysctl_int("kern.memorystatus_vm_pressure_level") or 1
+    raw = _sysctl_raw("vm.swapusage", 32)
+    swap = int.from_bytes(raw[16:24], "little") if raw and len(raw) >= 24 else 0
+    used = vm_used()
+    free = free_bytes(ram, used, pressure, swap)
+    headroom = 0.0 if pressure >= 4 else max(0.0, (level or 0) / 100.0 * ram - max(0, swap - ram / 2))
+    return {"ram_gb": round(ram / GB, 1), "free_gb": round(free / GB, 1),
+            "used_pct": round(100.0 * used / ram, 1) if ram and used is not None else None,
+            "headroom_gb": round(headroom / GB, 1), "swap_gb": round(swap / GB, 1), "pressure": pressure}
+
+
+THERMAL = {0: "nominal", 1: "fair", 2: "serious", 3: "critical", 4: "critical"}  # OSThermalPressureLevel
+_libc.notify_register_check.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+_libc.notify_get_state.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+
+
+_thermal_token = None  # one notify registration per process, reused by every thermal_state() call
+
+
+def thermal_state():
+    """macOS's thermal pressure as ProcessInfo names it: nominal, fair, serious or critical; None when unread or
+    a value this code doesn't know. It registers for the notification once per process (notify_register_check
+    hands out a new handle on every call, and a heavy that waits an hour would pile them up).
+    collect.thermal_state is the same."""
+    global _thermal_token
+    if _thermal_token is None:
+        token = ctypes.c_int(0)
+        if _libc.notify_register_check(b"com.apple.system.thermalpressurelevel", ctypes.byref(token)) != 0:
+            return None
+        _thermal_token = token
+    state = ctypes.c_uint64(0)
+    if _libc.notify_get_state(_thermal_token, ctypes.byref(state)) != 0:
+        return None
+    return THERMAL.get(state.value)
+
+
+def power_hits(r):
+    """{"thermal": whether this instant's thermal state is HOT, "adapter": whether the Mac draws more than
+    ADAPTER_MARGIN_W beyond its adapter}, each None when unread."""
+    thermal, deficit = r.get("thermal"), r.get("adapter_deficit")
+    return {"thermal": None if thermal is None else thermal in HOT,
+            "adapter": None if deficit is None else deficit > ADAPTER_MARGIN_W}
+
+
+def _read_power(path):
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return saved if isinstance(saved, dict) and isinstance(saved.get("ts"), (int, float)) else None
+
+
+def power_tick(r, path=None, now=None):
+    """Writes power.json from r, nice.py's live power read every 15 s (collect.power_state's fields with
+    "thermal"), adding "ts", "adapter_hit" and "adapter_busy", and returns the record. adapter_busy turns on only
+    when two consecutive ticks hit (power_hits) and off only when two consecutive ticks miss, so one spike or one
+    dip doesn't flip routing. Ticks count as consecutive when POWER_GAP to POWER_MAX_AGE seconds apart; a tick
+    under POWER_GAP after the last one changes nothing, and after a longer gap the flag starts off. An unread
+    shortfall turns it off. The file is replaced atomically, and nothing else writes it."""
+    path = path or POWER
+    now = time.time() if now is None else now
+    last = _read_power(path)
+    age = now - last["ts"] if last else None
+    if age is not None and 0 <= age < POWER_GAP:
+        return last
+    before = last if age is not None and 0 <= age <= POWER_MAX_AGE else {}
+    hit, was, busy = power_hits(r)["adapter"], before.get("adapter_hit"), bool(before.get("adapter_busy"))
+    if hit is None:
+        busy = False
+    elif hit and was:
+        busy = True
+    elif not hit and was is False:
+        busy = False
+    record = dict(r, ts=now, adapter_hit=hit, adapter_busy=busy)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return record
+
+
+def power_reading(path=None, now=None):
+    """{"on_battery", "adapter_deficit", "adapter_busy"} from nice.py's power.json, each None when the file is
+    missing, unreadable or over POWER_MAX_AGE old. It never runs ioreg, so hooks and probes stay fast."""
+    saved = _read_power(path or POWER)
+    now = time.time() if now is None else now
+    fresh = saved is not None and -5 <= now - saved["ts"] <= POWER_MAX_AGE
+    return {k: (saved.get(k) if fresh else None) for k in ("on_battery", "adapter_deficit", "adapter_busy")}
+
+
+def power_busy(r):
+    """Why a reading's Mac counts as busy for its power or heat, as a phrase, or None: thermal state serious
+    or above (macOS is throttling it; its current level counts, since macOS already smooths it), drawing more
+    than ADAPTER_MARGIN_W beyond what its adapter gives, or on battery. The adapter uses the reading's
+    adapter_busy (power_tick's hysteresis) when it has one, else the instant value. A reading without any of these
+    fields, from a copy older than 2026-11-23, reads as fine."""
+    if not r:
+        return None
+    hits = power_hits(r)
+    if hits["thermal"]:
+        return f"throttling (thermal state {r.get('thermal') or 'unread'})"
+    over = r.get("adapter_busy") if r.get("adapter_busy") is not None else hits["adapter"]
+    if over:
+        deficit = r.get("adapter_deficit")
+        if deficit is not None and deficit > ADAPTER_MARGIN_W:
+            return f"drawing {deficit:.0f} W more than its adapter gives"
+        return "drawing more than its adapter gives"
+    if r.get("on_battery"):
+        return "on battery"
+    return None
+
+
+def free_bytes(ram, used, pressure, swap):
+    """memory()'s free memory in bytes: the RAM less Memory Used (vm_used), less swap beyond half the RAM,
+    none at critical pressure or when used is unread. collect.free_bytes is the same."""
+    if (pressure or 1) >= 4 or used is None:
+        return 0.0
+    return max(0.0, ram - used - max(0, swap - ram / 2))
+
+
+def etime_seconds(text):
+    """ps's etime, [[dd-]hh:]mm:ss, in seconds."""
+    days, _, rest = text.strip().rpartition("-")
+    parts = [int(p) for p in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+_SIM = re.compile(r"/CoreSimulator/Devices/([0-9A-F-]{36})/")
+
+
+def booted_simulators():
+    """[{"udid", "name", "hours", "pid"}] from each booted simulator's launchd_sim, oldest first."""
+    try:
+        out = subprocess.run(["/bin/ps", "-x", "-o", "pid=,etime=,command="], capture_output=True, text=True,
+                             timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+    except (subprocess.SubprocessError, OSError):
+        return []
+    found = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) < 3 or "launchd_sim" not in parts[2].split(" ", 1)[0]:
+            continue
+        m = _SIM.search(parts[2])
+        if not m or m.group(1) in found:
+            continue
+        try:
+            hours = round(etime_seconds(parts[1]) / 3600.0, 1)
+        except ValueError:
+            continue
+        found[m.group(1)] = {"udid": m.group(1), "name": sim_name(m.group(1)), "hours": hours, "pid": int(parts[0])}
+    return sorted(found.values(), key=lambda s: -s["hours"])
+
+
+def sim_name(udid):
+    import plistlib
+    try:
+        with open(os.path.expanduser(f"~/Library/Developer/CoreSimulator/Devices/{udid}/device.plist"), "rb") as f:
+            return plistlib.load(f).get("name") or udid[:8]
+    except (OSError, ValueError):
+        return udid[:8]
+
+
+def slots_in_use(folder=SLOT_DIR, recent=RECENT):
+    """(slots held, of those how many were taken in the last `recent` seconds). A slot is an flock that
+    heavy holds on slotN.lock; testing one takes and drops the lock in microseconds."""
+    used = fresh = 0
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return 0, 0
+    now = time.time()
+    for name in names:
+        if not (name.startswith("slot") and name.endswith(".lock")):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            used += 1
+            try:
+                if now - os.fstat(fd).st_mtime < recent:
+                    fresh += 1
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+    return used, fresh
+
+
+def slot_holders(folder=SLOT_DIR, recent=RECENT):
+    """[(pid, fresh)] for each held slot: the pid heavy wrote in the lock file (None when unreadable),
+    and whether it took the slot in the last `recent` seconds."""
+    out = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return out
+    now = time.time()
+    for name in names:
+        if not (name.startswith("slot") and name.endswith(".lock")):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            try:
+                text = os.read(fd, 32).decode(errors="replace").strip()
+                pid = int(text) if text.isdigit() else None
+                fresh = now - os.fstat(fd).st_mtime < recent
+            except OSError:
+                pid, fresh = None, False
+            out.append((pid, fresh))
+        finally:
+            os.close(fd)
+    return out
+
+
+def tree_cpu(rows, pid):
+    """% CPU summed over pid and everything under it, from process_rows()."""
+    kids = {}
+    for r in rows:
+        kids.setdefault(r["ppid"], []).append(r)
+    cpu, stack, seen = 0.0, [pid], set()
+    by_pid = {r["pid"]: r for r in rows}
+    while stack:
+        p = stack.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        if p in by_pid:
+            cpu += by_pid[p]["cpu"]
+        stack.extend(r["pid"] for r in kids.get(p, ()))
+    return cpu
+
+
+def job_weight(cpu, fresh=False):
+    """How much of a slot a running job fills: its tree's CPU in JOB_CORES-sized jobs, at least JOB_MIN.
+    A job that took its slot in the last RECENT seconds counts as one whole job, since its load
+    hasn't shown yet. On 2026-11-20 three of Notes's offloaded checks at about a core each filled
+    the worker's two slots while it sat at 1.0 per core with 6 cores free."""
+    if fresh:
+        return 1.0
+    return max(JOB_MIN, cpu / 100.0 / JOB_CORES)
+
+
+# Heavy work that holds no slot: a build or test run started some other way, such as Planner's release
+# suite running its steps on the worker over its own ssh (scripts/release-suite.py, SuiteHost), or an agent
+# running `npm run typecheck` without heavy. On 2026-11-20 the suite's Swift tests took the worker to a
+# load of 111 on 10 cores while heavy read "0 running" and kept the worker open to more. Each such tree
+# fills slots by the CPU it uses (untracked_slots). A tree counts only while it uses UNTRACKED_CPU, so an orchestrator that
+# waits on ssh or a watcher sitting idle takes no slot.
+UNTRACKED_CPU = 50.0  # % CPU summed over the tree
+_HEAVY_SCRIPTS = re.compile(
+    r"^(test(:\S*)?|typecheck|build(:\S*)?|check(:\S*)?|lint|ui:check\S*|mac:(suite|build|land|test)\S*|"
+    r"ios:(build|test|install)\S*)$")
+_HEAVY_TOOLS = {"vitest", "tsc", "playwright", "tsx", "jest"}
+_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
+
+
+def _words(command):
+    return [os.path.basename(w) if i == 0 or w.startswith("/") else w
+            for i, w in enumerate(command.split()[:6])]
+
+
+def is_heavy_process(command):
+    """Whether a command line is heavy itself (`heavy ...` or `python3 .../heavy ...`)."""
+    w = _words(command)
+    # macOS's /usr/bin/python3 shows as .../Python.app/Contents/MacOS/Python with the script after it.
+    return bool(w) and (w[0] == "heavy" or (w[0].lower().startswith("python") and len(w) > 1 and w[1] == "heavy"))
+
+
+def is_heavy_work(command):
+    """Whether a command line starts a build or test run, read from its first words only, so a prompt or
+    a shell's text that merely mentions one doesn't count."""
+    w = _words(command)
+    if not w:
+        return False
+    tool = w[0]
+    if tool in ("xcodebuild", "swift-build", "swift-test"):
+        return True
+    if tool == "swift":
+        return len(w) > 1 and w[1] in ("build", "test")
+    if tool in _RUNNERS:
+        if len(w) > 2 and w[1] == "run":
+            return bool(_HEAVY_SCRIPTS.match(w[2]))
+        return len(w) > 1 and w[1] in ("test", "t")
+    if tool == "npx":
+        return len(w) > 1 and os.path.basename(w[1]) in _HEAVY_TOOLS
+    if tool == "node":
+        for word in w[1:4]:
+            name = os.path.basename(word)
+            if name in _HEAVY_TOOLS or name.split(".")[0] in _HEAVY_TOOLS:
+                return True
+            if word == "--test" or word.startswith("--test-"):
+                return True
+    return False
+
+
+def untracked_jobs(rows, min_cpu=UNTRACKED_CPU):
+    """The heavy-class process trees on this Mac that no heavy process is above, busiest first.
+
+    rows: [{"pid", "ppid", "cpu", "secs", "command"}]. A tree is the topmost heavy-work process in a chain
+    and everything under it, so `npm run test:swift` and the Swift build and Convex backend under it are
+    one job. A tree under heavy (it holds the slot) is heavy's own and not counted again."""
+    by_pid = {r["pid"]: r for r in rows}
+    kids = {}
+    for r in rows:
+        kids.setdefault(r["ppid"], []).append(r["pid"])
+    roots = {}
+    for r in rows:
+        if not is_heavy_work(r["command"]):
+            continue
+        root, tracked, seen = r["pid"], False, set()
+        p = r
+        while p is not None and p["pid"] not in seen and p["pid"] > 1:
+            seen.add(p["pid"])
+            if is_heavy_process(p["command"]):
+                tracked = True
+                break
+            if p is not r and is_heavy_work(p["command"]):
+                root = p["pid"]
+            p = by_pid.get(p["ppid"])
+        if not tracked:
+            roots[root] = True
+    jobs = []
+    for root in roots:
+        cpu, stack, seen = 0.0, [root], set()
+        while stack:
+            pid = stack.pop()
+            if pid in seen:
+                continue
+            seen.add(pid)
+            cpu += by_pid[pid]["cpu"] if pid in by_pid else 0.0
+            stack.extend(kids.get(pid, []))
+        if cpu >= min_cpu:
+            r = by_pid[root]
+            text = " ".join(_words(r["command"]) + r["command"].split()[6:])
+            jobs.append({"pid": root, "cmd": text if len(text) <= 60 else text[:57] + "...",
+                         "cpu": round(cpu), "secs": r.get("secs")})
+    return sorted(jobs, key=lambda j: -j["cpu"])
+
+
+def untracked_slots(jobs):
+    """The slots untracked jobs fill: their CPU in JOB_CORES-sized jobs, rounded, and at least one while
+    any runs. A lone typecheck uses a core where a slot is sized for JOB_CORES, so eight agents' typechecks
+    at a core each fill two slots, not eight."""
+    if not jobs:
+        return 0
+    return max(1, int(sum(j["cpu"] for j in jobs) / 100.0 / JOB_CORES + 0.5))
+
+
+def process_rows():
+    """This Mac's processes for untracked_jobs, from one ps."""
+    out = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,ppid=,pcpu=,etime=,command="], capture_output=True,
+                         text=True, timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            rows.append({"pid": int(parts[0]), "ppid": int(parts[1]), "cpu": float(parts[2]),
+                         "secs": etime_seconds(parts[3]), "command": parts[4]})
+        except ValueError:
+            continue
+    return rows
+
+
+def min_slots(mac, cores):
+    """The floor: the fixed count heavy used before 2026-11-19 (Laptop 3, the worker 2, in hosts.json),
+    or cores // 6 for a Mac that names none."""
+    configured = (MACS.get(mac) or {}).get("min_slots")
+    if isinstance(configured, int) and configured > 0:
+        return configured
+    return max(1, int(cores // 6))
+
+
+def max_slots(mac, cores):
+    """The ceiling: max_slots in hosts.json (the worker 5), or cores // JOB_CORES."""
+    configured = (MACS.get(mac) or {}).get("max_slots")
+    if isinstance(configured, int) and configured > 0:
+        return max(configured, min_slots(mac, cores))
+    return max(min_slots(mac, cores), int(cores // JOB_CORES))
+
+
+def slot_math(r, mac=None):
+    """Adds "room" (how many more heavy jobs start now), "slots" (the jobs running plus room),
+    "jobs" (the jobs running), "slots_load" (what they fill, by the CPU they use), "min_slots", and
+    "max_slots" to a reading with cores, free_cores, free_gb, slots_used, and optionally slots_recent,
+    slots_untracked, untracked, slot_weights, and untracked_load.
+
+    Jobs fill slots by the CPU their trees use (job_weight): a job on one core fills a quarter of a slot,
+    a Swift build on eight fills two. A reading without slot_weights, from a copy older than 2026-11-20,
+    counts each heavy slot as one. The jobs running are heavy's slots in use plus the builds and test
+    runs heavy didn't start (untracked_jobs), so no Mac sends work into a Mac they fill.
+
+    The capacity, in slots, is the floor (min_slots) whatever the CPU reads: idle ticks sit near zero
+    whenever agents and reniced background work keep the cores busy, which on 2026-11-19 cut Laptop to
+    one slot at 2.6 per core and left jobs waiting 17 to 30 minutes. Free cores raise it above the floor,
+    one slot per JOB_CORES, up to max_slots. Room is the capacity the jobs leave, in whole jobs. Free
+    memory, which is what fails, can lower it below the floor: room is never more than one job per JOB_GB
+    free. A slot taken in the last RECENT seconds counts as a whole job, and its memory and cores as
+    spent, since its load hasn't shown yet. No Mac runs more than JOB_LIMIT times max_slots jobs, and a
+    Mac running none always has room for one, so work never stalls."""
+    floor, cap = min_slots(mac, r["cores"]), max_slots(mac, r["cores"])
+    used, fresh = r.get("slots_used", 0), r.get("slots_recent", 0)
+    weights = r.get("slot_weights")
+    tracked = sum(weights) if weights is not None else float(used)
+    if r.get("untracked_load") is not None:
+        untracked = r["untracked_load"]
+    else:
+        untracked = float(r.get("slots_untracked", 0))
+    count = used + (len(r["untracked"]) if r.get("untracked") is not None else r.get("slots_untracked", 0))
+    load = tracked + untracked
+    capacity = float(floor)
+    if r.get("free_cores") is not None:
+        spare = max(0.0, r["free_cores"] - fresh * JOB_CORES) / JOB_CORES
+        capacity = max(capacity, min(float(cap), load + spare))
+    room = int(capacity - load + 1e-9)
+    if r.get("free_gb") is not None:
+        room = min(room, int(max(0.0, r["free_gb"] - fresh * JOB_GB) // JOB_GB))
+    room = max(0, min(room, JOB_LIMIT * cap - count))
+    extra = (MACS.get(mac) or {}).get("extra_job_gb")
+    if extra:  # Ember: a job beside another only with this much memory free, and never more than max_slots
+        spare_gb = None if r.get("free_gb") is None else r["free_gb"] - fresh * JOB_GB
+        if count and (spare_gb is None or spare_gb < extra):
+            room = 0
+        room = max(0, min(room, 1, cap - count))
+    # An overloaded Mac (overloaded()) takes no new job while any runs, and one at most when none does. The
+    # CPU-weighted count reads a thrashing Mac as nearly empty, since jobs stalled on memory and disk use little
+    # CPU: on 2026-11-21 Laptop sat at 11 per core with 7 heavy jobs on 5 cores and still showed room for 1
+    # more. Load alone no longer counts below RUNAWAY: on 2026-11-22 the worker read 5 to 7 per core with a
+    # quarter of its CPU idle and ran one heavy job at a time.
+    over = r.get("per_core") is not None and overloaded(r)
+    if over:
+        room = 0 if count else min(room, 1)
+    r["overloaded"] = over
+    if count == 0:
+        room = max(room, 1)
+    r["room"] = room
+    r["jobs"] = count
+    r["slots"] = used + r.get("slots_untracked", 0) + room
+    r["slots_load"] = round(load, 2)
+    r["min_slots"], r["max_slots"] = floor, cap
+    return r
+
+
+def resources(mac=None, slot_dir=None, power=True):
+    """This Mac's free cores, memory, swap, booted simulators, and slots, with the slot math, and with power its
+    live thermal state and nice.py's last power tick (power_reading; a file read, no ioreg). heavy's slot count
+    passes power=False: it holds take.lock while it reads, and slot math never uses them."""
+    cores = os.cpu_count() or 1
+    cpu = cpu_sample()
+    idle = cpu["idle"]
+    holders = slot_holders(slot_dir or SLOT_DIR)
+    try:
+        rows = process_rows()
+    except (subprocess.SubprocessError, OSError):
+        rows = None
+    untracked = untracked_jobs(rows) if rows else []
+    out = {"free_cores": round(cores * idle, 1) if idle is not None else None,
+           "cpu_busy": round(1.0 - idle, 3) if idle is not None else None, "cpu_saturated": cpu["saturated"],
+           "slots_used": len(holders),
+           "slots_recent": sum(1 for _, fresh in holders if fresh),
+           "slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": booted_simulators()}
+    if rows is not None:
+        cpus = [tree_cpu(rows, pid) if pid else 0.0 for pid, _ in holders]
+        out["slot_weights"] = [round(job_weight(c, fresh), 2) for c, (_, fresh) in zip(cpus, holders)]
+        out["untracked_load"] = round(sum(job_weight(j["cpu"]) for j in untracked), 2)
+        out["heavy_cores"] = round((sum(cpus) + sum(j["cpu"] for j in untracked)) / 100.0, 1)
+    out.update(memory())
+    mac = mac or this_mac()
+    saving = None
+    if power:
+        out.update(power_reading())
+        out["thermal"] = thermal_state()
+        saving = saver_mode(mac)
+    out["cores"] = cores
+    one, five, _ = os.getloadavg()
+    out["per_core"] = round(per_core(one, five, cores), 2)
+    slot_math(out, mac)
+    del out["cores"]
+    if saving:
+        # The daily Mac in a battery saver mode runs no builds or tests (docs/plans/battery-saver.md, decision 5).
+        out["saver"], out["room"] = saving, 0
+    return out
+
+
+def local_load(skip=None, with_resources=True):
+    """This Mac's reading. held lists its live UI holds, leaving out those of skip, which defaults to
+    this process's own ancestors so a UI check's own builds aren't held up by its hold. With resources,
+    it also has free cores and memory, swap, simulators, and the slot math."""
+    one, five, _ = os.getloadavg()
+    result = reading(one, five, os.cpu_count() or 1, "local")
+    held = holds()
+    if held:  # ps -A only when something holds this Mac
+        skip = ancestors() if skip is None else skip
+        held = [h for h in held if h["pid"] not in skip]
+    result["held"] = held
+    result["health"] = health()
+    if with_resources:
+        try:
+            result.update(resources())
+        except Exception:  # noqa: BLE001 - a reading without them still routes by load
+            pass
+    return result
+
+
+HEALTH = os.path.expanduser("~/.local/state/fleet-health/status.json")
+HEALTH_FRESH = 20 * 60  # the check runs every 5 minutes; older than this, it isn't running
+
+
+def health(path=HEALTH, now=None):
+    """This Mac's last health check (the Fleet repo's scripts/fleet-health) as {"stops", "failing"}: the work
+    its failures stop ("sessions", "builds", "ui") and each failing check's name and detail. None when it
+    hasn't run in HEALTH_FRESH, so a Mac without the check routes as before. Added 2026-11-25."""
+    try:
+        with open(path) as f:
+            s = json.load(f)
+        if (now or time.time()) - float(s["time"]) > HEALTH_FRESH:
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    failing = [f"{c['name']} ({c['detail']})" if c.get("detail") else c["name"]
+               for c in s.get("checks", []) if c.get("ok") is False]
+    return {"stops": s.get("stops") or [], "failing": failing,
+            "stopping": dict((c["name"], c["stops"]) for c in s.get("checks", []) if c.get("stops"))}
+
+
+def health_stops(r, work):
+    """The failing checks' names that stop work ("builds", "sessions" or "ui") on a reading's Mac, or []."""
+    h = (r or {}).get("health") or {}
+    return [name for name, stops in (h.get("stopping") or {}).items() if work in stops]
+
+
+# Another Mac's load, its core count, its live UI holds, and its resources, in one round trip. A copy of this
+# file older than 2026-11-19 ignores --probe and prints only the holds.
+# mac-load's folder, relative to home: the source the sampler, heavy and the hooks run from.
+MACLOAD_REL = ".local/share/fleet/mac-load"
+REMOTE_COMMAND = ("sysctl -n vm.loadavg hw.ncpu; "
+                  "/usr/bin/python3 ~/%s/hostload.py --holds --probe 2>/dev/null" % MACLOAD_REL)
+
+
+def parse_remote(out):
+    """REMOTE_COMMAND's output: "{ 1.23 4.56 7.89 }", the core count, the holds as JSON, then the resources
+    as JSON. An older copy of this file prints no resources, and one older still no holds."""
+    lines = out.splitlines()
+    load = lines[0].split()
+    result = reading(float(load[1]), float(load[2]), int(lines[1].strip()), "ssh")
+    try:
+        held = json.loads(lines[2]) if len(lines) > 2 else []
+    except ValueError:
+        held = []
+    result["held"] = held if isinstance(held, list) else []
+    try:
+        extra = json.loads(lines[3]) if len(lines) > 3 else None
+    except ValueError:
+        extra = None
+    if isinstance(extra, dict):
+        result.update({k: v for k, v in extra.items() if k not in result})
+    return result
+
+
+def remote_load(mac, use_cache=True):
+    """The other Mac's reading, or None when it doesn't answer."""
+    alias = MACS[mac]["ssh"]
+    if use_cache:
+        try:
+            with open(CACHE) as f:
+                cached = json.load(f).get(mac)
+            if cached and time.time() - cached["ts"] < CACHE_TTL:
+                return dict(cached["reading"], source="cache")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    try:
+        out = subprocess.run(["ssh", *SSH_OPTS, alias, REMOTE_COMMAND], capture_output=True,
+                             text=True, timeout=SSH_TIMEOUT, stdin=subprocess.DEVNULL).stdout
+        result = parse_remote(out)
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return None
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        try:
+            with open(CACHE) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+        data[mac] = {"ts": time.time(), "reading": result}
+        tmp = CACHE + f".{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, CACHE)
+    except OSError:
+        pass
+    return result
+
+
+def choose(here_per_core, there_per_core, here_held=False, there_held=False):
+    """"here", "there", or "busy" (both overloaded: queue here, or narrow the run).
+    A Mac a UI check holds counts as busy whatever its load: work leaves it for the other Mac when that
+    one is under BUSY, and the other Mac never sends it any."""
+    if there_held:
+        there_per_core = None
+    if here_held:
+        return "there" if there_per_core is not None and there_per_core < BUSY else "busy"
+    if here_per_core < BUSY:
+        return "here"
+    if there_per_core is not None and there_per_core < BUSY and there_per_core <= here_per_core * CLEAR_RATIO:
+        return "there"
+    return "busy"
+
+
+def room(r):
+    """How many more heavy jobs a reading's Mac takes now. A reading from a copy of this file older than
+    2026-11-19 has no slot math; it counts as room for one while under BUSY."""
+    if not r:
+        return 0
+    if r.get("room") is not None:
+        return r["room"]
+    return 0 if overloaded(r) else 1
+
+
+def speed_rank(mac):
+    """A Mac's place among the Macs a run can go to, 0 the fastest: hosts.json lists the Macs most powerful first.
+    The daily Mac ranks last, so a worker never prefers your laptop, and a Mac not in hosts.json ranks with
+    it. Added 2026-11-25: picking by room alone sent runs to Ember, whose slots go to 5, over the faster Atlas."""
+    keys = [k for k in MACS if MACS[k].get("role") != "daily"]
+    return keys.index(mac) if mac in keys else len(keys)
+
+
+def takes_builds(mac):
+    """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. Ember is
+    false since 2026-11-30, when two offloaded builds took its 10 cores and 32 GB to load 210 while Atlas sat
+    at 2.6 per core; it keeps UI checks, its own services and runs started there (user: "Pro 32 should really
+    be more like just for the UI test")."""
+    return (MACS.get(mac) or {}).get("builds", True) is not False
+
+
+def choose_among(mine, theirs, daily=False):
+    """(choice, target Mac) for this Mac's reading and {mac: reading or None} for the others.
+
+    here   this Mac isn't held, isn't overloaded, and has room (or no other Mac has room).
+    there  the fastest other Mac (speed_rank), then the one with the most room, then the lowest load per
+           core, among those not held, not overloaded, with room. When this Mac is overloaded, that Mac must also have cores that aren't
+           saturated (saturated()) or be at most CLEAR_RATIO of this one's load per core, so a run doesn't
+           move between two loaded Macs.
+    busy   nowhere has room: heavy queues here and moves if another Mac clears first.
+    A Mac in a battery saver mode (its reading's "saver", resources()) counts as held: its work goes to any Mac
+    that takes it, else the choice is busy and heavy waits for one, and no Mac sends it work.
+    A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
+    and sends its own to any Mac that would take one before the rules above.
+    daily (this Mac is hosts.json's "daily" Mac, your laptop) keeps itself free: a run goes to another Mac
+    that would take it and is under SPARE_UNDER per core even while this Mac has room (user, 2026-11-25: "keeping
+    this computer more free and pushing more to Atlas").
+    Overloaded means a high load with the cores really busy (overloaded()), not a high load average alone."""
+    fits = [(mac, r) for mac, r in theirs.items()
+            if r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES and not power_busy(r)
+            and not health_stops(r, "builds") and not overloaded(r) and room(r) >= 1]
+
+    def best(found):
+        return max(found, key=lambda mr: (-speed_rank(mr[0]), room(mr[1]), -mr[1]["per_core"]))[0] if found else None
+
+    if reading_held(mine) or mine.get("saver") in SAVER_MODES:
+        target = best(fits)
+        return ("there", target) if target else ("busy", None)
+    if power_busy(mine):
+        # On battery, throttling, or over its adapter: send the job to any Mac that takes it, and with none,
+        # decide as if this Mac were fine, so work never stalls.
+        target = best(fits)
+        if target:
+            return "there", target
+    if not overloaded(mine):
+        if room(mine) < 1:
+            target = best(fits)
+        elif daily:
+            target = best([(mac, r) for mac, r in fits if r["per_core"] < SPARE_UNDER])
+        else:
+            target = None
+        return ("there", target) if target else ("here", None)
+    target = best([(mac, r) for mac, r in fits
+                   if not saturated(r) or r["per_core"] <= mine["per_core"] * CLEAR_RATIO])
+    return ("there", target) if target else ("busy", None)
+
+
+def age_text(seconds):
+    """"45 s", "12 min", "1 h 5 min"."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes = seconds // 60
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+
+
+def refusal(mine, r, now=None):
+    """Why choose_among wouldn't send a run from this Mac (reading mine) to another Mac (reading r), as a
+    phrase, or None when that Mac would take it. Checked in choose_among's order: no answer, a UI hold,
+    overloaded, no room (short memory named apart from full slots), then, with this Mac overloaded too,
+    cores saturated at over CLEAR_RATIO of this Mac's load. Added 2026-11-23: heavy printed only load per
+    core, and 85 of 88 runs stayed on Laptop with no word on why (Planner's factory-speed issue 09)."""
+    if not r:
+        return "didn't answer over SSH"
+    held = r.get("held")
+    if reading_held(r):
+        since = held[0].get("since")
+        age = f" for {age_text((now or time.time()) - since)}" if since else ""
+        known = r.get("jobs") is not None or r.get("slots_used") is not None
+        shared = "" if any(exclusive(h) for h in held) or not known else ", with the one heavy job it shares running"
+        return f"held by {hold_text(held)}{age}{shared}"
+    if r.get("saver") in SAVER_MODES:
+        return f"in battery saver ({r['saver']} mode)"
+    hot = power_busy(r)
+    if hot:
+        return hot
+    sick = health_stops(r, "builds")
+    if sick:
+        return "failing its health check: " + ", ".join(sick)
+    if overloaded(r):
+        cpu = f", {r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else ""
+        return f"overloaded ({r['per_core']:.1f} per core{cpu})"
+    if room(r) < 1:
+        free_gb = r.get("free_gb")
+        if free_gb is not None and free_gb < JOB_GB:
+            return f"only {free_gb:.0f} GB of memory free ({JOB_GB:g} GB per job)"
+        jobs = r.get("jobs")
+        if jobs is None:
+            jobs = r.get("slots_used", 0) + (r.get("slots_untracked") or 0)
+        slots = r.get("slots")
+        filled = f"0 of {slots} slots free" if slots else "no free slot"
+        return f"{filled} ({jobs} heavy job{'s' if jobs != 1 else ''} running)"
+    if overloaded(mine) and saturated(r) and r["per_core"] > mine["per_core"] * CLEAR_RATIO:
+        cpu = f"{r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else "its cores busy"
+        return (f"busy too ({r['per_core']:.1f} per core with {cpu}), over {CLEAR_RATIO:g} of this Mac's "
+                f"{mine['per_core']:.1f}")
+    return None
+
+
+def refusals(mine, theirs, choice, target, now=None, daily=False):
+    """{mac: phrase} for every other Mac a choice didn't send the run to: refusal()'s reason, "not needed"
+    when this Mac kept it with room to spare, or that another Mac had more room."""
+    out = {}
+    for mac, r in theirs.items():
+        if choice == "there" and mac == target:
+            continue
+        why = refusal(mine, r, now) if takes_builds(mac) else "takes no builds (hosts.json)"
+        if why is None and daily and choice == "here" and r["per_core"] >= SPARE_UNDER:
+            why = f"busy ({r['per_core']:.1f} per core, at or over {SPARE_UNDER:g})"
+        if why is None:
+            if choice == "here" and not reading_held(mine) and not mine.get("saver") and not power_busy(mine) \
+                    and room(mine) >= 1:
+                why = f"not needed: this Mac has room for {room(mine)} more"
+            elif target:
+                why = (f"{mac_name(target)} is faster" if speed_rank(target) < speed_rank(mac)
+                       else f"{mac_name(target)} had more room")
+            else:
+                why = "not chosen"
+        out[mac] = why
+    return out
+
+
+def refused_text(refused):
+    """"the worker refused: 0 of 5 slots free (5 heavy jobs running)", or "the worker not needed: this Mac has
+    room for 2 more", for each Mac in refusals(), joined by "; ". "" when there are none."""
+    parts = [f"{mac_name(mac)} {why}" if why.startswith("not needed") else f"{mac_name(mac)} refused: {why}"
+             for mac, why in (refused or {}).items()]
+    return "; ".join(parts)
+
+
+def snapshot(use_cache=True):
+    """This Mac's reading, every other Mac's, and the choice. "other" and "theirs" name the Mac a run
+    would move to (or, with nowhere to move, the least loaded other Mac that answered), as callers that
+    know two Macs read them. "macs" holds every other Mac's reading, None where one didn't answer, and
+    "refused" each other Mac the run didn't go to, with why (refusals())."""
+    here = this_mac()
+    found = {}
+
+    def read(mac):
+        found[mac] = remote_load(mac, use_cache)
+
+    # The other Macs' probes start before this Mac's own reading, whose pmset (saver_state) can take seconds, so
+    # the two waits overlap and the build hook answers inside its 5 s timeout.
+    threads = [threading.Thread(target=read, args=(mac,), daemon=True) for mac in others(here)]
+    for t in threads:
+        t.start()
+    mine = local_load()
+    for t in threads:
+        t.join(SSH_TIMEOUT + 1)
+    theirs = {mac: found.get(mac) for mac in others(here)}
+    daily = MACS.get(here, {}).get("role") == "daily"
+    choice, target = choose_among(mine, theirs, daily)
+    refused = refusals(mine, theirs, choice, target, daily=daily)
+    if target is None:
+        answered = [mac for mac, r in theirs.items() if r]
+        target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
+    return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
+            "macs": theirs, "refused": refused}
+
+
+def mac_line(mac, r):
+    """"Laptop is at 1.9 per core, 4 cores and 36 GB free, 2 heavy jobs on 3.1 cores, room for 1 more
+    (up to 4 slots), swap 4.0 GB" and any simulators booted over SIM_HOURS."""
+    name = mac_name(mac)
+    if r is None:
+        return f"{name} didn't answer over SSH"
+    line = f"{name} is at {r['per_core']:.1f} per core"
+    if r.get("cpu_busy") is not None:
+        line += f" with {r['cpu_busy'] * 100:.0f}% of its CPU in use"
+    if r.get("free_cores") is not None and r.get("free_gb") is not None:
+        line += f", {r['free_cores']:.0f} cores and {r['free_gb']:.0f} GB free"
+        if r.get("slots") is not None:
+            jobs = r.get("jobs")
+            if jobs is None:
+                jobs = r.get("slots_used", 0) + (r.get("slots_untracked") or 0)
+            untracked = len(r.get("untracked") or ()) or (r.get("slots_untracked") or 0)
+            line += f", {jobs} heavy job{'s' if jobs != 1 else ''}"
+            if r.get("heavy_cores") is not None and jobs:
+                line += f" on {r['heavy_cores']:.1f} cores"
+            if untracked:
+                line += f" ({untracked} not started by heavy)"
+            room_now = r.get("room")
+            if room_now is None:
+                room_now = max(0, r["slots"] - jobs)
+            line += f", room for {room_now} more" if room_now else \
+                (f", no room for more while {overload_text(r)}" if r.get("overloaded") else ", no room for more")
+            if r.get("max_slots"):
+                line += f" (up to {r['max_slots']} slots)"
+    if r.get("swap_gb") is not None:
+        line += f", swap {r['swap_gb']:.1f} GB"
+    hot = power_busy(r)
+    if hot:
+        line += f", {hot}"
+    if r.get("saver") in SAVER_MODES:
+        line += f", in battery saver ({r['saver']} mode), so it takes no heavy work"
+    old = [s for s in r.get("sims") or () if s["hours"] > SIM_HOURS]
+    if old:
+        names = ", ".join(f"{s['name']} {s['hours']:.0f} h" for s in old[:3])
+        line += f", {len(old)} simulator{'s' if len(old) > 1 else ''} booted over {SIM_HOURS:g} h ({names})"
+    return line
+
+
+def overload_text(r):
+    """Why a reading's Mac is overloaded, for its status line."""
+    if r.get("cpu_busy") is None or r["per_core"] >= RUNAWAY:
+        return f"over {BUSY:g} per core"
+    return f"over {BUSY:g} per core with its cores busy"
+
+
+def brief(snap):
+    here = snap["here"]
+    if here is None:
+        return "Not on a Mac in hosts.json."
+    macs = snap.get("macs")
+    if macs is None:  # a snapshot from before 2026-11-19, or a test's
+        macs = {snap["other"]: snap["theirs"]} if snap.get("other") else {}
+    line = "; ".join([mac_line(here, snap["mine"])] + [mac_line(mac, r) for mac, r in macs.items()]) + "."
+    line = line[:1].upper() + line[1:]
+    for mac, r in [(here, snap["mine"])] + list(macs.items()):
+        held = (r or {}).get("held")
+        if held:
+            text = hold_text(held)
+            line += f" {text[0].upper()}{text[1:]} holds {mac_name(mac)}, so it takes no new heavy work."
+    if snap.get("choice") == "there" and snap.get("other"):
+        line += f" Heavy work goes to {mac_name(snap['other'])}."
+    return line
+
+
+if __name__ == "__main__":
+    if "--holds" in sys.argv:
+        print(json.dumps(holds()))
+        if "--probe" in sys.argv:
+            try:
+                extra = resources()
+            except Exception:  # noqa: BLE001 - the holds line still counts
+                extra = {}
+            extra["health"] = health()
+            print(json.dumps(extra))
+        sys.exit(0)
+    snap = snapshot(use_cache="--fresh" not in sys.argv)
+    print(brief(snap) if "--brief" in sys.argv else json.dumps(snap, indent=2))

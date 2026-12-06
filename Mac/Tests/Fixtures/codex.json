@@ -1,0 +1,5 @@
+[{"provider": "codex", "usage": {"secondary": {"windowMinutes": 10080, "resetsAt": "2026-11-25T23:36:10Z", "usedPercent": 98},
+  "codexResetCredits": {"availableCount": 1, "credits": [{"status": "available", "expires_at": "2026-12-12T22:39:14Z"}]},
+  "providerCost": {"used": 0, "currencyCode": "Credits", "balance": 17785.03}},
+  "credits": {"remaining": 17785.029942},
+  "pace": {"secondary": {"expectedUsedPercent": 61}}}]

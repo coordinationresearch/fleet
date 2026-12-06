@@ -1,0 +1,5 @@
+{
+  "Laptop": {"name": "Laptop", "label": "Nova", "role": "daily", "hostnames": ["Nova", "MacBook-Pro"], "ssh": "daily-mac", "min_slots": 3, "symbol": "laptopcomputer", "color": "green"},
+  "Atlas": {"name": "Atlas", "label": "Atlas", "role": "worker", "hostnames": ["Atlas", "Laptop-MacBook-Pro"], "ssh": "atlas", "min_slots": 3, "max_slots": 6, "ui": true, "symbol": "server.rack", "color": "blue"},
+  "Server": {"name": "the worker", "label": "Ember", "role": "worker", "hostnames": ["Ember", "Server-MacBook-Pro"], "ssh": "ember", "min_slots": 1, "max_slots": 2, "extra_job_gb": 16, "symbol": "server.rack", "color": "teal"}
+}

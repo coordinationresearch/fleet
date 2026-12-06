@@ -1,0 +1,207 @@
+import Foundation
+
+/// Turns the JSON that `cswap list --json`, `codexbar usage --json`, and
+/// `codexbar cost --json` print into subs and days. Every field is optional:
+/// a field the tools drop leaves a blank, not a failed refresh.
+enum Parse {
+    static func date(_ s: String?) -> Date? {
+        guard var s else { return nil }
+        // Python writes microseconds, which ISO8601DateFormatter rejects; drop the fraction.
+        if let r = s.range(of: #"\.\d+"#, options: .regularExpression) { s.removeSubrange(r) }
+        return iso.date(from: s)
+    }
+    nonisolated(unsafe) private static let iso = ISO8601DateFormatter()
+
+    // MARK: cswap
+
+    private struct CswapList: Decodable { var accounts: [Account] }
+    private struct Account: Decodable {
+        var number: Int
+        var alias: String?
+        var email: String?
+        var active: Bool?
+        var usage: Usage?
+        var usageStatus: String?
+        /// cswap's last good reading, kept when the account's login has expired.
+        var lastGoodUsage: Usage?
+    }
+    private struct Usage: Decodable { var fiveHour: Window?; var sevenDay: Window? }
+    private struct Window: Decodable { var pct: Double?; var resetsAt: String?; var expectedPct: Double? }
+
+    static func claudeSubs(cswap data: Data, now: Date) throws -> [Sub] {
+        let list = try JSONDecoder().decode(CswapList.self, from: data)
+        return list.accounts.map { a in
+            // An account whose login expired has no current usage. Its last reading
+            // still holds until that week resets: it can't be used in the meantime.
+            let stale = a.usage == nil && a.lastGoodUsage != nil
+            var week = a.usage?.sevenDay ?? a.lastGoodUsage?.sevenDay
+            let session = a.usage?.fiveHour
+            if stale, let r = date(week?.resetsAt), r <= now { week = nil }
+            let reset = date(week?.resetsAt)
+            var extras: [String] = []
+            if a.usageStatus == "relogin_required" {
+                extras.append(stale ? "Login expired · last reading" : "Login expired")
+            }
+            return Sub(
+                name: a.alias ?? a.email?.components(separatedBy: "@").first ?? "account \(a.number)",
+                kind: .claude,
+                active: a.active ?? false,
+                weekUsed: week?.pct ?? 0,
+                weekReset: reset,
+                pace: week?.expectedPct ?? Sub.elapsedPace(reset: reset, now: now),
+                sessionUsed: session?.pct,
+                sessionReset: date(session?.resetsAt),
+                extras: extras,
+                needsLogin: a.usageStatus == "relogin_required",
+                slot: a.number,
+                email: a.email
+            )
+        }
+    }
+
+    // MARK: codexbar usage
+
+    private struct Provider: Decodable {
+        var provider: String
+        var error: ProviderError?
+        var usage: ProviderUsage?
+        var pace: [String: Pace]?
+        var credits: Credits?
+    }
+    private struct ProviderError: Decodable { var message: String? }
+    private struct ProviderUsage: Decodable {
+        var primary: RateWindow?
+        var secondary: RateWindow?
+        var providerCost: Cost?
+        var codexResetCredits: ResetCredits?
+    }
+    private struct RateWindow: Decodable { var usedPercent: Double?; var resetsAt: String?; var windowMinutes: Int? }
+    private struct Pace: Decodable { var expectedUsedPercent: Double? }
+    private struct Cost: Decodable { var used: Double?; var balance: Double?; var currencyCode: String?; var period: String? }
+    private struct ResetCredits: Decodable { var availableCount: Int?; var credits: [ResetCredit]? }
+    private struct ResetCredit: Decodable { var status: String?; var expires_at: String? }
+    private struct Credits: Decodable { var remaining: Double? }
+
+    private struct Service: Decodable { var provider: String; var enabled: Bool }
+
+    /// The services `codexbar config providers --json` says are on; all three when it printed something else.
+    static func servicesOn(_ data: Data) -> Set<Sub.Kind> {
+        guard let all = try? JSONDecoder().decode([Service].self, from: data) else { return Set(Sub.Kind.allCases) }
+        return Set(all.filter(\.enabled).compactMap { Sub.Kind(rawValue: $0.provider) })
+    }
+
+    /// One provider's sub from its `codexbar usage --json` output.
+    static func providerSub(_ data: Data, kind: Sub.Kind, now: Date) throws -> Sub? {
+        let all = try JSONDecoder().decode([Provider].self, from: data)
+        guard let p = all.first(where: { $0.provider == kind.rawValue }), p.error == nil, let u = p.usage else { return nil }
+        // Every provider reports the weekly window as secondary; fall back to primary, except Claude's, its 5-hour session.
+        let key = u.secondary != nil ? "secondary" : "primary"
+        guard let w = u.secondary ?? (kind == .claude ? nil : u.primary) else { return nil }
+        let reset = date(w.resetsAt)
+        var sub = Sub(
+            name: kind.rawValue,
+            kind: kind,
+            weekUsed: w.usedPercent ?? 0,
+            weekReset: reset,
+            pace: p.pace?[key]?.expectedUsedPercent ?? Sub.elapsedPace(reset: reset, now: now)
+        )
+        if kind == .claude, let session = u.primary {
+            sub.active = true
+            sub.sessionUsed = session.usedPercent
+            sub.sessionReset = date(session.resetsAt)
+        }
+        if let rc = u.codexResetCredits, let n = rc.availableCount, n > 0 {
+            let exp = rc.credits?.compactMap { $0.status == "available" ? date($0.expires_at) : nil }.min()
+            sub.extras.append("\(n) full reset\(n == 1 ? "" : "s")" + (exp.map { " · expires \(Format.day($0))" } ?? ""))
+        }
+        if let remaining = p.credits?.remaining ?? u.providerCost?.balance, remaining > 0 {
+            sub.extras.append("\(Format.count(remaining)) credits")
+            sub.balance = remaining
+        }
+        if let cost = u.providerCost, cost.currencyCode == "USD", let amount = cost.used, amount > 0 {
+            // CodexBar puts Devin's remaining extra-usage balance in `used`, under this period name.
+            let isBalance = cost.period?.localizedCaseInsensitiveContains("balance") == true
+            sub.extras.append("\(Format.money(amount)) extra usage \(isBalance ? "left" : "spent")")
+            if isBalance { sub.balance = amount }
+        }
+        return sub
+    }
+
+    // MARK: codexbar cost
+
+    private struct CostReport: Decodable { var provider: String; var daily: [CostDay]? }
+    private struct CostDay: Decodable { var date: String; var totalCost: Double? }
+
+    /// Spend per day, keyed by yyyy-MM-dd, for Claude and Codex.
+    static func spend(_ data: Data) throws -> [String: (claude: Double, codex: Double)] {
+        var out: [String: (claude: Double, codex: Double)] = [:]
+        for report in try JSONDecoder().decode([CostReport].self, from: data) {
+            for d in report.daily ?? [] {
+                var v = out[d.date] ?? (0, 0)
+                if report.provider == "claude" { v.claude += d.totalCost ?? 0 } else if report.provider == "codex" { v.codex += d.totalCost ?? 0 }
+                out[d.date] = v
+            }
+        }
+        return out
+    }
+
+    // MARK: CodexBar plan history
+
+    private struct PlanHistory: Decodable { var accounts: [String: [Series]]? }
+    private struct Series: Decodable { var name: String?; var entries: [Entry]? }
+    private struct Entry: Decodable { var capturedAt: String?; var resetsAt: String?; var usedPercent: Double? }
+
+    /// Every weekly series in CodexBar's history file, one per account key,
+    /// each sample carrying its window's reset. Decoding takes a while, so callers keep the result.
+    static func weeklySeries(_ data: Data) -> [[Need.Sample]] {
+        guard let h = try? JSONDecoder().decode(PlanHistory.self, from: data) else { return [] }
+        return (h.accounts ?? [:]).values.flatMap { $0 }.filter { $0.name == "weekly" }.map { series in
+            (series.entries ?? []).compactMap { e -> Need.Sample? in
+                guard let at = date(e.capturedAt), let r = date(e.resetsAt), let used = e.usedPercent else { return nil }
+                return Need.Sample(reset: r, point: UsagePoint(at: at, used: used))
+            }
+        }
+    }
+
+    /// The samples for the window that resets at `reset`. CodexBar keys accounts
+    /// by an opaque hash, so the window is matched by its reset time, from the
+    /// series with the most samples in it.
+    static func weeklyHistory(_ series: [[Need.Sample]], reset: Date) -> [UsagePoint] {
+        var best: [UsagePoint] = []
+        for samples in series {
+            let points = samples.filter { abs($0.reset.timeIntervalSince(reset)) < 3 * 3600 && $0.point.at > reset.addingTimeInterval(-Sub.week) }.map(\.point)
+            if points.count > best.count { best = points }
+        }
+        return best.sorted { $0.at < $1.at }
+    }
+
+    static func weeklyHistory(_ data: Data, reset: Date) -> [UsagePoint] {
+        weeklyHistory(weeklySeries(data), reset: reset)
+    }
+}
+
+enum Format {
+    static func money(_ v: Double) -> String {
+        v >= 1000 ? String(format: "$%.1fk", v / 1000) : String(format: "$%.0f", v)
+    }
+    static func count(_ v: Double) -> String { Int(v.rounded()).formatted() }
+
+    static func time(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.component(.minute, from: d) == 0 ? "ha" : "h:mma"
+        f.amSymbol = "am"; f.pmSymbol = "pm"
+        return f.string(from: d)
+    }
+    /// "10pm" within 20 hours, else "Wed 8:59pm".
+    static func when(_ d: Date, now: Date = .now) -> String {
+        if d.timeIntervalSince(now) < 20 * 3600 { return time(d) }
+        return weekday(d) + " " + time(d)
+    }
+    static func weekday(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated)) }
+    static func day(_ d: Date) -> String { d.formatted(.dateTime.month(.abbreviated).day()) }
+    /// "5h", "26h" or "3d": hours under 48, since "1d" could mean 25 hours or 47.
+    static func until(_ d: Date, now: Date = .now) -> String {
+        let h = d.timeIntervalSince(now) / 3600
+        return h < 47.5 ? "\(max(0, Int(h.rounded())))h" : "\(Int((h / 24).rounded()))d"
+    }
+}

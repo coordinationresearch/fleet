@@ -1,0 +1,10 @@
+{
+  "_comment": "Copy to projects.json, the repositories heavy may send to another Mac. origins is the owner/name on GitHub; folders matches a clone with no remote. main_clone is your own clone, at the same path on every Mac. local_files are files git ignores that a build needs, copied over SSH. npm_ci lists folders to run npm ci in.",
+  "my-app": {
+    "origins": ["you/my-app"],
+    "folders": ["my-app"],
+    "main_clone": "~/code/my-app",
+    "local_files": [".env.local"],
+    "npm_ci": ["."]
+  }
+}

@@ -1,0 +1,578 @@
+import Charts
+import SwiftUI
+
+/// The Battery popover: charge and time, draw against the adapter with 24 hours of power and
+/// charge, then health, the battery's and adapter's electrics, today's totals, and the
+/// processes using the most energy.
+struct BatteryView: View {
+    var store: BatteryStore
+    /// This Mac's power mode comes from mac-load's reading, which the Macs item keeps fresh.
+    var macs: MacsStore?
+
+    /// Minutes of history in both graphs: 2 hours by default, up to 90 days on demand. The 7-day graphs
+    /// are hourly and the longer ones daily, from the archive in Archive.history's battery/.
+    @AppStorage("batteryGraphMinutes") private var minutes = 120
+    private static let weekMinutes = TimeRange.d7.minutes
+    private var isWeek: Bool { minutes >= Self.weekMinutes }
+    private var range: TimeRange { TimeRange(rawValue: minutes) ?? .h2 }
+    /// The long graphs' rows: hours for 7 days, days past that.
+    private var longRows: [BatteryHour] { (minutes > Self.weekMinutes ? store.days : store.week).filter { $0.t >= weekDomain.lowerBound } }
+    private var longUnit: Calendar.Component { minutes > Self.weekMinutes ? .day : .hour }
+
+    /// Sections clicked closed; each starts open, and a flip holds for as long as Fleet runs.
+    @State private var closed: Set<String> = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SectionTitle.gap) {
+            if let r = store.reading {
+                header(r)
+                power(r)
+                charge
+                powerMode
+                details(r)
+                users
+                footer
+            } else {
+                Text("Reading the battery…").foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+        // The 7d tile's average needs the week, so it reads whenever the popover opens (at most every 5 minutes).
+        .onAppear { store.readWeek(); store.readDays() }
+        .rollsNumbers()
+        .focusEffectDisabled()
+    }
+
+    // MARK: header
+
+    private func header(_ r: BatteryReading) -> some View {
+        let left = store.minutesLeft, toFull = store.minutesToFull
+        let limit = store.limitState
+        let lvl = BatteryItemController.level(r, minutes: left?.minutes, limit: limit)
+        // The time is the headline's label; where the estimate comes from is in its tooltip.
+        let time: (String, String)? = switch r.state {
+        case _ where limit != .none: nil  // coming down to the limit stops there, so no time to empty
+        case .charging: toFull.map { ((r.toppingOff ? "done in " : "full in ") + BatteryMath.words($0.minutes), $0.averaged ? "5-min rate" : "macOS") }
+        case .battery: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "macOS") }
+        case .draining: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "now") }
+        case .ac: nil
+        }
+        // The battery drawing says plugged in or charging; words show only for what it can't.
+        let (word, wordColor): (String?, Color) = switch (limit, r.state) {
+        case (.settling(let l), _): ("down to \(l)%", Theme.green)
+        case (.notHolding, _): ("limit not holding", Theme.amber)
+        case (_, .draining): (time.map { "draining · " + $0.0 } ?? "draining", Theme.amber)
+        default: (time?.0, lvl > 0 ? color(lvl) : .primary)
+        }
+        let fill = lvl > 0 ? color(lvl) : r.state == .draining ? Theme.amber : r.state == .battery ? Color.primary.opacity(0.75) : Theme.green
+        let mark: String? = switch r.state {
+        case .charging: "bolt.fill"
+        case .ac, .draining: "powerplug.fill"
+        case .battery: nil
+        }
+        let state = switch r.state {
+        case .ac: r.full ? "Full, on the charger" : "On the charger, not charging"
+        case .charging: r.toppingOff ? "Topping off" : "Charging"
+        case .battery: "On battery"
+        case .draining: "Draining on the charger"
+        }
+        // The range tiles sit under the headline, outside any fold, as Pipeline's and Quotas' do.
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .center, spacing: 12) {
+                HeroLine(value: "\(r.pct)%", valueColor: lvl > 0 ? color(lvl) : .primary, label: word, labelColor: wordColor) { EmptyView() }
+                    .help(time.map { "Estimate from \($0.1)" } ?? "")
+                BatteryMeter(pct: Double(r.pct), color: fill, mark: mark, markColor: r.state == .draining ? Theme.amber : Theme.green)
+                    .frame(width: 92, height: 34)
+                    .help(state)
+            }
+            if store.saver?.mode == "out" { OutBanner(saver: store.saver, ending: store.saverRunning != nil) { Task { await store.endCheckIn() } } }
+            rangeTiles(r.adapter?.watts)
+        }
+    }
+
+    // MARK: graphs
+
+    private func power(_ r: BatteryReading) -> some View {
+        let adapterW = r.adapter?.watts
+        let over = adapterW.map { r.drawW > $0 } ?? false
+        // The draw now rides in the header; the chart's dashed line is the adapter, so no bar repeats it.
+        let now = "\(Int(r.drawW.rounded())) W" + (adapterW.map { " of \(Int($0)) W" + (over ? ", over" : "") } ?? " from the battery")
+        return fold("Power", summary: now, note: now, spacing: 10) {
+            Group { if isWeek { weekPowerChart(adapterW) } else { powerChart(adapterW) } }.frame(height: 84)
+        }
+    }
+
+    /// One tile per range with the average draw over it and a bar against the adapter's rating (or, on battery,
+    /// against the highest range's average). Clicking one picks both graphs' range.
+    private func rangeTiles(_ adapterW: Double?) -> some View {
+        let cutoff = now.timeIntervalSince1970
+        let samples = store.day + store.recent.suffix(1)
+        let first = store.days.first?.t
+        let avgs: [(TimeRange, Double?)] = TimeRange.picks.map { r in
+            if r >= .d7 {
+                let start = now.addingTimeInterval(-r.seconds)
+                // A range the archive doesn't reach back over, within a day, shows a dash until it fills in.
+                if r > .d7, first.map({ $0 > start.addingTimeInterval(86400) }) ?? true { return (r, nil) }
+                let h = (r == .d7 ? store.week : store.days).filter { $0.t >= start }
+                return (r, h.isEmpty ? nil : h.map(\.draw).reduce(0, +) / Double(h.count))
+            }
+            let d = samples.filter { $0.t >= cutoff - r.seconds }.map(\.draw)
+            return (r, d.isEmpty ? nil : d.reduce(0, +) / Double(d.count))
+        }
+        let top = adapterW ?? avgs.compactMap(\.1).max() ?? 1
+        return RangeTiles(tiles: avgs.map { r, w in
+            // Green at 40% of the adapter (or of the busiest range on battery), yellow at 60%, amber at 80%, red at full.
+            let share = (w ?? 0) / max(top, 1)
+            let color = Theme.heat((share - 0.4) / 0.6)
+            let short = r > .d7 && w == nil
+            return RangeTile(range: r, value: w.map { "\(Int($0.rounded())) W" } ?? (short ? "–" : "…"), valueColor: w == nil ? .primary : color,
+                             fill: share, color: color,
+                             help: short ? "The battery archive starts \(first.map { Format.day($0) } ?? "recently"), short of \(r.label); the graph shows the days it holds."
+                                 : w.flatMap { w in adapterW.map { String(format: "%.0f%% of the %.0f W adapter", w / $0 * 100, $0) } } ?? "")
+        }, picked: minutes) { minutes = $0 }
+    }
+
+    // MARK: 7-day graphs, one mark per hour
+
+    /// Ends at the close of the current hour or day, so the bar in progress sits inside the chart.
+    private var weekDomain: ClosedRange<Date> {
+        now.addingTimeInterval(-Double(max(minutes, Self.weekMinutes)) * 60)...(Calendar.current.dateInterval(of: longUnit, for: now)?.end ?? now)
+    }
+
+    /// Midnight of each day in the week, each week's for 30 days, each month's start past that, for the labels.
+    private var weekDays: [Date] {
+        let cal = Calendar.current
+        let ticks: [Date] = switch range {
+        case .d30: (0...4).compactMap { cal.date(byAdding: .day, value: -7 * $0, to: cal.startOfDay(for: now)) }
+        case .d90, .d182: (0...6).compactMap { cal.date(byAdding: .month, value: -$0, to: cal.date(from: cal.dateComponents([.year, .month], from: now))!) }
+        default: (0...7).compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }
+        }
+        return ticks.filter { weekDomain.contains($0) }
+    }
+
+    private var weekAxis: some AxisContent {
+        AxisMarks(values: weekDays) { _ in
+            AxisGridLine()
+            switch range {
+            case .d30: AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+            case .d90, .d182: AxisValueLabel(format: .dateTime.month(.abbreviated))
+            default: AxisValueLabel(format: .dateTime.weekday(.abbreviated), centered: true)
+            }
+        }
+    }
+
+    /// Each hour's average draw as a bar, its peak as a tick above it.
+    private func weekPowerChart(_ adapterW: Double?) -> some View {
+        let hours = longRows
+        let y = YScale(peak: max(adapterW ?? 0, hours.map(\.peak).max() ?? 0), floor: 20)
+        return Chart {
+            ForEach(hours) { h in
+                BarMark(x: .value("t", h.t, unit: longUnit), y: .value("W", h.draw)).foregroundStyle(Theme.claude.opacity(0.7)).cornerRadius(2)
+                RectangleMark(x: .value("t", h.t, unit: longUnit), y: .value("peak", h.peak), height: 1).foregroundStyle(Theme.claude.opacity(0.5))
+            }
+            if let adapterW {
+                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amber.opacity(0.7))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            }
+        }
+        .chartXScale(domain: weekDomain)
+        .chartYScale(domain: y.domain)
+        .chartYAxis { AxisMarks(position: .leading, values: y.ticks) { v in
+            AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
+        } }
+        .chartXAxis { weekAxis }
+        .overlay { if hours.isEmpty { Text("No battery history yet").font(.caption).foregroundStyle(.secondary) } }
+    }
+
+    /// Each hour's charge range as a band and its last reading as a line; amber marks hours spent off the charger.
+    private var weekChargeChart: some View {
+        let hours = longRows
+        return Chart {
+            ForEach(hours) { h in
+                RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", h.low), yEnd: .value("%", max(h.high, h.low + 1)))
+                    .foregroundStyle(Theme.green.opacity(0.25)).cornerRadius(2)
+                LineMark(x: .value("t", h.t.addingTimeInterval(longUnit == .day ? 43200 : 1800)), y: .value("%", h.last)).foregroundStyle(Theme.green)
+                    .lineStyle(StrokeStyle(lineWidth: 1))
+                if h.onBattery > 0 {
+                    RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.onBattery + 1))
+                        .foregroundStyle(Theme.amber).cornerRadius(1)
+                }
+            }
+        }
+        .chartXScale(domain: weekDomain)
+        .chartYScale(domain: 0...100)
+        .chartYAxis { AxisMarks(position: .leading, values: [0, 50, 100]) { v in
+            AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
+        } }
+        .chartXAxis { weekAxis }
+    }
+
+    private struct Point: Identifiable { var t: Date; var v: Double; var ac: Bool; var id: Double { t.timeIntervalSince1970 } }
+
+    private var points: [Point] {
+        (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: $0.draw, ac: $0.ac) }
+    }
+
+    private var now: Date { store.updatedAt ?? .now }
+
+    /// Where the charge is heading: to empty on battery or while draining, to full while charging.
+    /// The dashed line runs at most a third of the window ahead, ending part way when the target is further.
+    private var projection: (end: Date, pct: Double, full: Bool)? {
+        guard let r = store.reading, store.limitState == .none else { return nil }  // coming down to the limit stops there
+        let target: Double, minutes: Double
+        switch r.state {
+        case .battery, .draining:
+            guard let m = store.minutesLeft?.minutes, m > 0 else { return nil }
+            target = 0; minutes = m
+        case .charging:
+            guard let m = store.minutesToFull?.minutes, m > 0 else { return nil }
+            target = 100; minutes = m
+        default: return nil
+        }
+        let ahead = min(minutes, Double(self.minutes) / 3)
+        let pct = Double(r.pct) + (target - Double(r.pct)) * ahead / minutes
+        return (now.addingTimeInterval(ahead * 60), pct, ahead == minutes)
+    }
+
+    private var domain: ClosedRange<Date> {
+        let end = projection?.end ?? now
+        return now.addingTimeInterval(-Double(minutes) * 60)...max(end, now)
+    }
+
+    /// Time labels on round local times: every 10 minutes at 30m, every hour at 2h, every 3 at 12h, every 6 at 24h.
+    private var axisDates: [Date] {
+        let step = Double(minutes <= 30 ? 600 : (minutes <= 120 ? 1 : minutes <= 720 ? 3 : 6) * 3600)
+        let offset = Double(TimeZone.current.secondsFromGMT(for: now))
+        let first = ((domain.lowerBound.timeIntervalSince1970 + offset) / step).rounded(.up) * step - offset
+        return stride(from: first, through: domain.upperBound.timeIntervalSince1970, by: step).map { Date(timeIntervalSince1970: $0) }
+    }
+    private var axisFormat: Date.FormatStyle { minutes <= 30 ? .dateTime.hour().minute() : .dateTime.hour() }
+
+    private var visiblePoints: [Point] { points.filter { $0.t >= domain.lowerBound } }
+
+    /// The power graph's scale: up to the adapter's watts, the most this Mac can take in, or the highest
+    /// draw shown when it's above that (on battery, or drawing past the adapter).
+    private func powerScale(_ adapterW: Double?) -> YScale {
+        YScale(peak: max(adapterW ?? 0, visiblePoints.map(\.v).max() ?? 0), floor: 20)
+    }
+
+    private func powerChart(_ adapterW: Double?) -> some View {
+        Chart {
+            ForEach(visiblePoints) { p in
+                AreaMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(Theme.claude.opacity(0.18))
+                LineMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(Theme.claude).lineStyle(StrokeStyle(lineWidth: 1))
+            }
+            if let adapterW {
+                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amber.opacity(0.7))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            }
+        }
+        .chartXScale(domain: domain)
+        .chartYScale(domain: powerScale(adapterW).domain)
+        .chartYAxis { AxisMarks(position: .leading, values: powerScale(adapterW).ticks) { v in
+            AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
+        } }
+        .chartXAxis { AxisMarks(values: axisDates) { v in AxisGridLine(); CenteredDateLabel.mark(v, axisFormat) } }
+    }
+
+    @ViewBuilder
+    private var charge: some View {
+        if isWeek {
+            fold("Charge", summary: store.reading.map { "\($0.pct)%" } ?? "", spacing: 10) {
+                weekChargeChart.frame(height: 84)
+            }
+        } else {
+            dayCharge
+        }
+    }
+
+    private var dayCharge: some View {
+        let pts = (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: Double($0.pct), ac: $0.ac) }
+            .filter { $0.t >= domain.lowerBound }
+        let proj = projection
+        let pct = store.reading.map { Double($0.pct) }
+        let ends = proj.flatMap { p in p.full ? (p.pct >= 100 ? "full " : "empty ") + p.end.formatted(date: .omitted, time: .shortened) : nil }
+        return fold("Charge", summary: ([pct.map { "\(Int($0))%" }, ends].compactMap { $0 }).joined(separator: " · "),
+                    note: ends ?? "", spacing: 10) {
+            Chart {
+                ForEach(pts) { p in
+                    AreaMark(x: .value("t", p.t), y: .value("%", p.v)).foregroundStyle(Theme.green.opacity(0.12))
+                    LineMark(x: .value("t", p.t), y: .value("%", p.v), series: .value("s", "charge")).foregroundStyle(Theme.green).lineStyle(StrokeStyle(lineWidth: 1))
+                }
+                ForEach(pts.filter { !$0.ac }) { p in
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: 2).foregroundStyle(Theme.amber)
+                }
+                if let proj, let pct {
+                    LineMark(x: .value("t", now), y: .value("%", pct), series: .value("s", "projection"))
+                        .foregroundStyle(proj.pct < pct ? Theme.amber : Theme.green)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                    LineMark(x: .value("t", proj.end), y: .value("%", proj.pct), series: .value("s", "projection"))
+                        .foregroundStyle(proj.pct < pct ? Theme.amber : Theme.green)
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                    RuleMark(x: .value("now", now)).foregroundStyle(.secondary.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 0.5))
+                }
+            }
+            .chartXScale(domain: domain)
+            .chartYScale(domain: 0...100)
+            .chartYAxis { AxisMarks(position: .leading, values: [0, 50, 100]) { v in
+                AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
+            } }
+            .chartXAxis { AxisMarks(values: axisDates) { v in AxisGridLine(); CenteredDateLabel.mark(v, axisFormat) } }
+            .frame(height: 84)
+        }
+    }
+
+    // MARK: power mode
+
+    /// The power picker, then on the daily Mac the battery saver's mode row and the Lid row.
+    @ViewBuilder
+    private var powerMode: some View {
+        if let macs, let mac = macs.here {
+            let power = PowerMode.of(mac)
+            if power != nil || mac.role == "daily" {
+                fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
+                    if let power {
+                        HStack(spacing: 8) {
+                            PowerPicker(power: power, caption: false) { mode in Task { await macs.setPowerMode(mac, mode, source: power.source) } }
+                        }
+                    }
+                    if mac.role == "daily" {
+                    }
+                }
+            }
+        }
+    }
+
+
+    // MARK: details
+
+    private func details(_ r: BatteryReading) -> some View {
+        let today = store.today
+        let healthLvl = (r.health ?? 100) < 80 ? 1 : 0
+        return fold("Details", summary: [r.health.map { String(format: "%.0f%% health", $0) }, r.cycles.map { "\($0) cycles" }].compactMap { $0 }.joined(separator: " · "),
+                    level: healthLvl, spacing: 10) {
+            // Three numbers to read at a glance, then the electrics in aligned columns.
+            HStack(alignment: .top, spacing: 0) {
+                stat("Health", r.health.map { String(format: "%.0f%%", $0) } ?? "–", level: healthLvl,
+                     r.cycles.map { "\($0) cycles" } ?? "")
+                    .help([r.maxMAh.map { mah in r.designMAh.map { "\(Int(mah)) of \(Int($0)) mAh" } ?? "\(Int(mah)) mAh" },
+                           r.celsius.map { String(format: "%.1f °C", $0) }].compactMap { $0 }.joined(separator: " · "))
+                stat("Today", String(format: "%.0f Wh", today.wh), BatteryMath.words(today.onBattery / 60) + " on battery")
+                chargeLimit(r)
+            }
+            Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 5) {
+                electrics("Battery", volts: r.volts, amps: r.amps, watts: r.batteryW, signed: true)
+                if let a = r.adapter {
+                    electrics("Adapter", volts: a.volts, amps: a.amps, watts: a.watts, signed: false).help(a.name)
+                }
+            }
+            .padding(.top, 4)
+            if let hold = chargingNote(r) {
+                Text(hold).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .monospacedDigit()
+    }
+
+    /// A small label over a big number and a muted line, one of the Details section's three columns.
+    private func stat(_ name: String, _ value: String, level: Int = 0, _ sub: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.title3.weight(.semibold)).foregroundStyle(level > 0 ? Theme.amber : .primary)
+            Text(sub).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// One row of volts, amps and watts, each right-aligned in its column with its unit muted.
+    private func electrics(_ name: String, volts: Double?, amps: Double?, watts: Double, signed: Bool) -> some View {
+        GridRow {
+            Text(name).foregroundStyle(.secondary).gridColumnAlignment(.leading)
+            num(volts.map { String(format: "%.2f", $0) }, "V")
+            num(amps.map { String(format: signed ? "%+.2f" : "%.2f", $0) }, "A")
+            num(String(format: signed ? "%+.1f" : "%.0f", watts), "W")
+        }
+        .font(.caption)
+    }
+
+    private func num(_ value: String?, _ unit: String) -> some View {
+        (Text(value ?? "–").fontWeight(.semibold) + Text(" " + unit).foregroundStyle(.tertiary))
+    }
+
+    /// macOS's Charge Limit, with Top up (charge to full until unplugged) while plugged in.
+    @ViewBuilder
+    private func chargeLimit(_ r: BatteryReading) -> some View {
+        if let limit = store.limit {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Limit").font(.caption).foregroundStyle(.secondary)
+                Text(store.toppingUp || limit >= 100 ? "none" : "\(limit)%").font(.title3.weight(.semibold))
+                    .foregroundStyle(store.toppingUp || limit >= 100 ? .secondary : .primary)
+                Group {
+                    if store.toppingUp {
+                        Button("Cancel top-up") { store.endTopUp() }.buttonStyle(.link).help("Charging to 100% until unplugged")
+                    } else if limit < 100 {
+                        if r.external { Button("Top up to 100%") { store.startTopUp() }.buttonStyle(.link) }
+                    } else {
+                        Button("Limit to \(ChargeLimit.standard)%") { store.limitCharge() }.buttonStyle(.link)
+                    }
+                }
+                .font(.caption)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// macOS doesn't say plainly when optimized charging holds the battery, so this reports only what
+    /// IOKit shows: plugged in, not full, and not charging. At the charge limit, the Limit row says it.
+    private func chargingNote(_ r: BatteryReading) -> String? {
+        guard r.external, !r.charging, !r.full, r.state == .ac else { return nil }
+        if let limit = store.limit, limit < 100, r.pct >= limit - 1 { return nil }
+        return "on hold at \(r.pct)% (optimized charging, a charge limit, or heat)"
+    }
+
+    // MARK: energy users
+
+    private var users: some View {
+        let top = max(store.users.map(\.power).max() ?? 1, 1)
+        return fold("Energy", summary: store.users.first.map { "\($0.command) \(Int($0.power.rounded()))" } ?? "reading top…",
+                    note: store.users.isEmpty ? "reading top…" : "", spacing: 6) {
+            ForEach(store.users.prefix(6)) { u in
+                HStack(spacing: 8) {
+                    Text(String(format: "%.0f", u.power)).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 34, alignment: .trailing)
+                    ZStack(alignment: .leading) {
+                        GeometryReader { g in
+                            RoundedRectangle(cornerRadius: 3).fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
+                        }
+                        Text(u.command).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
+                    }
+                    .frame(height: 16)
+                    .help("pid \(u.pid)")
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            Spacer()
+            Text(store.updatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard))" } ?? "")
+                .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+        }
+    }
+
+    // MARK: pieces
+
+    private func color(_ level: Int) -> Color { level >= 2 ? Theme.red : Theme.amber }
+
+    /// A section that folds to its title and a one-line summary, open until clicked closed.
+    private func fold(_ name: String, summary: String, note: String = "", level: Int = 0, spacing: CGFloat,
+                      @ViewBuilder _ content: @escaping () -> some View) -> some View {
+        Fold(name: name, summary: summary, level: level, open: !closed.contains(name), note: note, toggle: {
+            if closed.contains(name) { closed.remove(name) } else { closed.insert(name) }
+        }) {
+            VStack(alignment: .leading, spacing: spacing) { content() }
+        }
+    }
+}
+
+private struct Bar: View {
+    var value: Double
+    var color: Color
+    var height: CGFloat
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Theme.track)
+                Capsule().fill(color).frame(width: g.size.width * min(max(value, 0), 100) / 100)
+            }
+        }
+        .frame(height: height)
+    }
+}
+
+/// Out mode's banner under the popover's headline, on the menu bar item's yellow (SaverFill), with End out: Out caps
+/// the Mac, so it's the first thing the popover says.
+struct OutBanner: View {
+    var saver: SaverState?
+    var ending: Bool
+    var end: () -> Void
+
+    static func detail(_ s: SaverState?) -> String {
+        if let left = s?.auto_end_in, s?.on_the_move == false {
+            let w = s?.adapter_w.map { "\(Int($0.rounded())) W " } ?? ""
+            let min = max(1, Int((left / 60).rounded(.up)))
+            return "On a \(w)charger, so it ends in \(min) min."
+        }
+        return "Builds and tests go to the worker until you end it."
+    }
+
+    var body: some View {
+        let ink = Color.black.opacity(0.88)
+        HStack(spacing: 8) {
+            Image(systemName: "leaf.fill").font(.system(size: 13, weight: .semibold))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Out mode: Low Power Mode is on").font(.callout.weight(.semibold))
+                Text(Self.detail(saver)).font(.caption).opacity(0.8)
+            }
+            Spacer(minLength: 4)
+            Button(action: end) {
+                Text("End out").font(.caption.weight(.semibold))
+                    .padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.12)))
+            }
+            .buttonStyle(.plain).disabled(ending)
+            .help("Runs saver off: the power mode goes back to High on battery and charger.")
+        }
+        .foregroundStyle(ink)
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .systemYellow)))
+    }
+}
+
+/// The mode row's label: Out in yellow with a leaf, Check-in in blue with a moon, the menu bar fill's colors, as
+/// colored words rather than a capsule. Nothing when off or unanswered: the detail says so.
+struct SaverBadge: View {
+    /// saver's mode, or nil when it didn't answer.
+    var mode: String?
+
+    var body: some View {
+        if mode != nil && mode != "off" {
+            let color = SaverMark.color(mode).map { Color(nsColor: $0) } ?? Color.secondary
+            HStack(spacing: 3) {
+                if let symbol = SaverMark.symbol(mode) { Image(systemName: symbol).font(.system(size: 10, weight: .semibold)) }
+                Text(SaverMark.word(mode) ?? "Saver off").font(.caption.weight(.semibold))
+            }
+            .lineLimit(1).fixedSize()
+            .foregroundStyle(color)
+        }
+    }
+}
+
+/// The popover's battery: an outline with a nub, filled to the charge, with a bolt while charging or a plug on the charger.
+struct BatteryMeter: View {
+    var pct: Double
+    var color: Color
+    var mark: String?
+    var markColor: Color = Theme.green
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.6), lineWidth: 2)
+                GeometryReader { g in
+                    RoundedRectangle(cornerRadius: 4).fill(color)
+                        .frame(width: max(0, (g.size.width - 8) * min(max(pct, 0), 100) / 100))
+                        .padding(4)
+                }
+                if let mark {
+                    Image(systemName: mark).font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.5), radius: 1)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            RoundedRectangle(cornerRadius: 1.5).fill(Color.secondary.opacity(0.6)).frame(width: 3.5, height: 12)
+        }
+    }
+}

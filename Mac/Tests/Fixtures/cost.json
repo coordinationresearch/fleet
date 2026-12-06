@@ -1,0 +1,2 @@
+[{"provider": "codex", "daily": [{"date": "2026-11-21", "totalCost": 68.2}, {"date": "2026-11-22", "totalCost": 37.0}]},
+ {"provider": "claude", "daily": [{"date": "2026-11-22", "totalCost": 3568.4}]}]

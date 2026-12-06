@@ -1,0 +1,5 @@
+{
+  "_comment": "Copy to hosts.json. Each key matches the start of a Mac's LocalHostName (scutil --get LocalHostName) unless hostnames lists the starts to match. ssh is the alias the other Macs reach it by; the Mac you use daily has role daily.",
+  "Laptop": {"label": "Laptop", "role": "daily", "ssh": "laptop", "hostnames": ["Laptop", "MacBook-Pro"], "symbol": "laptopcomputer", "color": "green"},
+  "Studio": {"label": "Studio", "role": "worker", "ssh": "studio", "symbol": "desktopcomputer", "color": "blue"}
+}

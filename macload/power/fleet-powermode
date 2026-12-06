@@ -1,0 +1,76 @@
+#!/bin/bash -p
+# fleet-powermode: set this Mac's power mode for one power source, the one thing Fleet's power picker needs root for.
+#
+#   fleet-powermode low|auto|high [battery|charger]          run as root (sudo -n, allowed by /etc/sudoers.d/fleet-powermode)
+#   fleet-powermode --print low|auto|high [battery|charger]  print the pmset command it would run, and run nothing
+#
+# low, auto and high are pmset's powermode 1, 0 and 2. A Mac without High Power Mode (the M1 Pro) has
+# lowpowermode 0 or 1 instead, and refuses high. With no source it sets the one the Mac draws from now.
+# Installed root-owned at /usr/local/sbin/fleet-powermode by install-power.sh; source in ~/.local/share/fleet/mac-load/power/.
+# It runs as root, so it trusts nothing from the environment: bash -p, a fixed PATH, absolute paths, and every
+# argument checked against a fixed list.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+IFS=$' \t\n'
+umask 022
+
+usage() {
+    echo "usage: fleet-powermode [--print] low|auto|high [battery|charger]" >&2
+    exit 2
+}
+
+print=0
+if [ "$#" -ge 1 ] && [ "$1" = "--print" ]; then
+    print=1
+    shift
+fi
+[ "$#" -ge 1 ] && [ "$#" -le 2 ] || usage
+
+case "$1" in
+    low) value=1 ;;
+    auto) value=0 ;;
+    high) value=2 ;;
+    *) usage ;;
+esac
+mode="$1"
+
+source="${2-}"
+case "$source" in
+    battery | charger | "") ;;
+    *) usage ;;
+esac
+
+custom="$(/usr/bin/pmset -g custom)"
+if [ -z "$source" ]; then
+    if /usr/bin/pmset -g ps | /usr/bin/head -n 1 | /usr/bin/grep -q "'Battery Power'"; then
+        source=battery
+    else
+        source=charger
+    fi
+fi
+case "$source" in
+    battery)
+        flag=-b
+        printf '%s\n' "$custom" | /usr/bin/grep -q '^Battery Power:' || { echo "fleet-powermode: this Mac has no battery" >&2; exit 3; }
+        ;;
+    charger) flag=-c ;;
+esac
+
+if printf '%s\n' "$custom" | /usr/bin/grep -Eq '^[[:space:]]+powermode[[:space:]]'; then
+    key=powermode
+elif printf '%s\n' "$custom" | /usr/bin/grep -Eq '^[[:space:]]+lowpowermode[[:space:]]'; then
+    key=lowpowermode
+    [ "$value" != 2 ] || { echo "fleet-powermode: this Mac has no High Power Mode" >&2; exit 3; }
+else
+    echo "fleet-powermode: pmset shows no power mode on this Mac" >&2
+    exit 3
+fi
+
+if [ "$print" = 1 ]; then
+    echo "/usr/bin/pmset $flag $key $value"
+    exit 0
+fi
+[ "$(/usr/bin/id -u)" = 0 ] || { echo "fleet-powermode: needs root (sudo -n)" >&2; exit 1; }
+/usr/bin/pmset "$flag" "$key" "$value"
+echo "power mode $mode ($key $value) for $source"

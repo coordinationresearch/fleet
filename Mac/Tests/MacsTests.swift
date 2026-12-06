@@ -1,0 +1,258 @@
+import AppKit
+import XCTest
+@testable import Quotas
+
+/// The Macs item and popover over S2's `menu.py json` (Fixtures/macs.json, a live run on 2026-11-23).
+@MainActor
+final class MacsTests: XCTestCase {
+    func testLoadHistorySummaryAveragesEachRange() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        // An hour at 20% busy, then the last 30 minutes at 80%.
+        let records = (0..<90).map { m in
+            LoadHistory.Record(ts: now.timeIntervalSince1970 - Double(89 - m) * 60, busy: m >= 60 ? 0.8 : 0.2, mem_used: 50, gpu: nil)
+        }
+        // Ten days of hourly rows at 50% for the ranges past 7 days.
+        let hourly = (0..<240).map { h in
+            LoadHistory.Record(ts: now.timeIntervalSince1970 - Double(240 - h) * 3600, busy: 0.5, mem_used: 50, gpu: nil)
+        }
+        let s = LoadHistory.summary(records, hourly: hourly, now: now)
+        XCTAssertEqual(s.cpu[30] ?? 0, 80, accuracy: 1e-9)
+        XCTAssertEqual(s.cpu[120] ?? 0, (60 * 20 + 30 * 80) / 90, accuracy: 1e-9)
+        XCTAssertEqual(s.buckets[30]?.count, 30)
+        XCTAssertEqual(s.cpu[TimeRange.d30.minutes] ?? 0, 50, accuracy: 1e-9)
+        XCTAssertEqual(Set(s.buckets.keys), Set(TimeRange.allCases.map(\.minutes)))
+        // A range saved before the picks narrowed lands on the nearest one.
+        XCTAssertEqual(TimeRange.pick(30), .h2)
+        XCTAssertEqual(TimeRange.pick(720), .d1)
+        XCTAssertEqual(TimeRange.pick(TimeRange.d182.minutes), .d90)
+    }
+
+    func testLoadHistoryAveragesRecordsIntoBuckets() throws {
+        let start = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 11, day: 24, hour: 9))).timeIntervalSince1970
+        let text = """
+        {"ts": \(start + 10), "busy": 0.2, "mem_used": 40, "gpu": 0}
+        {"ts": \(start + 70), "busy": 0.4, "mem_used": 50, "gpu": null}
+        not json
+        {"ts": \(start + 3700), "busy": null, "mem_used": 60}
+        """
+        let b = LoadHistory.buckets(LoadHistory.parse(text), size: 3600)
+        XCTAssertEqual(b.count, 2)
+        XCTAssertEqual(b[0].t.timeIntervalSince1970, start)
+        XCTAssertEqual(try XCTUnwrap(b[0].cpu), 30, accuracy: 0.001)
+        XCTAssertEqual(b[0].mem, 45)
+        XCTAssertEqual(b[0].gpu, 0)
+        XCTAssertNil(b[1].cpu)
+        XCTAssertEqual(b[1].mem, 60)
+    }
+
+
+    func testArchiveLineDropsHistoriesAndPutsTimeFirst() throws {
+        let json = Data(#"{"macs":[{"key":"Laptop"}],"histories":{"Laptop":[[1,2,3,4]]}}"#.utf8)
+        let line = try XCTUnwrap(Archive.line(json, dropping: ["histories"], at: Date(timeIntervalSince1970: 0)))
+        XCTAssertEqual(String(decoding: line, as: UTF8.self), #"{"at":"1970-01-01T00:00:00Z","macs":[{"key":"Laptop"}]}"#)
+        XCTAssertNil(Archive.line(Data("[]".utf8), at: .now))
+    }
+
+    private func reading() throws -> MacsReading {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "macs", withExtension: "json"))
+        return try JSONDecoder().decode(MacsReading.self, from: Data(contentsOf: url))
+    }
+
+    /// The fixture as plain JSON, so the tests check against whatever a fresh capture holds.
+    private func raw() throws -> [[String: Any]] {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "macs", withExtension: "json"))
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try XCTUnwrap(doc["macs"] as? [[String: Any]])
+    }
+
+    func testFixtureDecodesEveryMacInOrder() throws {
+        let r = try reading()
+        let json = try raw()
+        XCTAssertEqual(r.macs.map(\.key), ["Laptop", "Server"])
+        XCTAssertEqual(r.macs.map(\.name), ["Atlas", "Ember"])
+        XCTAssertEqual(r.macs.map(\.color), ["green", "teal"])
+        let p = r.macs[0]
+        XCTAssertEqual(p.role, "daily")
+        XCTAssertEqual(p.here, true)
+        XCTAssertEqual(r.macs.map(\.per_core), json.map { $0["per_core"] as? Double })
+        XCTAssertEqual(r.macs.map(\.free_gb), json.map { $0["free_gb"] as? Double })
+        XCTAssertTrue(p.reachable)
+        XCTAssertEqual(p.readings?.cpu?.clusters?.map(\.label), ["P", "S"])
+        XCTAssertEqual(p.readings?.cpu?.cores?.count, 18)
+        XCTAssertNotNil(p.readings?.memory?.pressure)
+        XCTAssertEqual(p.readings?.power?.adapter_w, 140)
+        XCTAssertEqual(p.readings?.sensors?.thermal, "nominal")
+        XCTAssertNotNil(p.readings?.network?.down_bps)
+        XCTAssertNotNil(p.readings?.disk?.read_mbps)
+        XCTAssertFalse(p.placements == nil || p.mem_groups == nil || p.pressure == nil)
+        XCTAssertEqual(r.histories?.keys.sorted(), ["Laptop", "Server"])
+        XCTAssertEqual(r.series("Laptop", 1).count, r.histories?["Laptop"]?.count)
+    }
+
+    func testAnUnreachableMacDecodesWithItsIdentityOnly() throws {
+        let json = #"""
+        {"macs": [{"key": "Server", "name": "Ember", "role": "worker", "color": "teal", "symbol": "server.rack", "here": false,
+                   "status": "unreachable", "level": 1, "per_core": null, "load_level": null, "free_gb": null, "free_level": null,
+                   "trend": null, "badge": null, "error": "timed out after 4.5 s", "readings": null}],
+         "histories": {}, "only": "Server", "menu": "/x/menu.py", "python": "/usr/bin/python3", "elapsed": 4.6}
+        """#
+        let r = try JSONDecoder().decode(MacsReading.self, from: Data(json.utf8))
+        XCTAssertFalse(r.macs[0].reachable)
+        XCTAssertEqual(MacsItemController.tooltip(r), "Ember: doesn't answer (timed out after 4.5 s)")
+        XCTAssertTrue(MacsReading.alertNames(r).isEmpty)
+    }
+
+    func testOnlyReadingReplacesItsMac() throws {
+        let r = try reading()
+        var server = r.macs[1]
+        server.per_core = 0.4
+        let merged = r.merging(MacsReading(macs: [server]))
+        XCTAssertEqual(merged.macs.map(\.per_core), [r.macs[0].per_core, 0.4])
+        XCTAssertEqual(merged.histories, r.histories)
+    }
+
+    func testNumberLevels() throws {
+        XCTAssertEqual([0.5, 1.99, 2, 3.99, 4, 9].map { MacsReading.level($0, 2, 4) }, [0, 0, 1, 1, 2, 2])
+        XCTAssertEqual([40, 16, 15.9, 8, 7.9].map(MacsReading.freeLevel), [0, 0, 1, 1, 2])
+        XCTAssertEqual([nil, "nominal", "fair", "serious", "critical"].map(MacsReading.thermalLevel), [0, 0, 0, 1, 2])
+        let tall = NSImage(size: NSSize(width: 4, height: 8))
+        XCTAssertEqual(MacsItemController.fit(tall, in: NSRect(x: 0, y: 0, width: 8, height: 8)), NSRect(x: 2, y: 0, width: 4, height: 8), "keeps the icon's shape")
+        let r = try reading()
+        let json = try raw()
+        XCTAssertEqual(r.macs.map(\.loadLevel), json.map { $0["load_level"] as? Int })
+        XCTAssertEqual(r.macs.map(\.freeLevel), json.map { $0["free_level"] as? Int })
+        // menu.py's levels agree with the marks.
+        XCTAssertEqual(r.macs.map(\.loadLevel), r.macs.map { MacsReading.level($0.per_core!, 2, 4) })
+        XCTAssertEqual(r.macs.map(\.freeLevel), r.macs.map { MacsReading.freeLevel($0.free_gb!) })
+        // Without menu.py's levels, the numbers decide.
+        var m = r.macs[1]
+        m.load_level = nil
+        m.free_level = nil
+        m.per_core = 4.2
+        m.free_gb = 7
+        XCTAssertEqual(m.loadLevel, 2)
+        XCTAssertEqual(m.freeLevel, 2)
+        XCTAssertEqual(MacsItemController.levelColor(0), .labelColor)
+        XCTAssertEqual(MacsItemController.levelColor(1), .barAmber)
+        XCTAssertEqual(MacsItemController.levelColor(2), .systemRed)
+        XCTAssertEqual(MacsItemController.loadText(4.3), "4.3")
+        XCTAssertEqual(MacsItemController.loadText(12.4), "12")
+        XCTAssertEqual(MacsItemController.freeText(18.4), "18")
+        XCTAssertEqual(MacsItemController.hostColor("teal"), .systemTeal)
+        XCTAssertEqual(MacsItemController.hostColor("nope"), .systemGray)
+    }
+
+
+
+    func testUsingTabsCarryStopToTheGroupTheyName() throws {
+        let p = try reading().macs[0]
+        let cpu = MacsView.useRows(p, tab: "CPU")
+        XCTAssertEqual(cpu.map(\.label), p.groups?.map(\.label))
+        let mem = MacsView.useRows(p, tab: "Memory")
+        XCTAssertEqual(mem.map(\.label), p.mem_groups?.map(\.label))
+        // A footprint group named "X" stops the same trees as the CPU tab's "X: Swift build".
+        let stopped = try XCTUnwrap(p.groups?.first { $0.label.contains(":") && !($0.stop ?? []).isEmpty })
+        let base = String(stopped.label.split(separator: ":")[0])
+        var mac = p
+        mac.mem_groups = [.init(label: base, mb: 2048, procs: 3)]
+        XCTAssertEqual(MacsView.useRows(mac, tab: "Memory").first?.stop.map(\.pid), stopped.stop?.map(\.pid))
+        XCTAssertEqual(MacsView.useRows(mac, tab: "Memory").first?.text, "2.0 G")
+        let energy = MacsView.useRows(p, tab: "Energy")
+        XCTAssertEqual(energy.map(\.value), energy.map(\.value).sorted(by: >))
+        XCTAssertEqual(energy.first?.text, String(format: "%.1f W", p.energy_groups?.map(\.watts).max() ?? 0))
+    }
+
+    func testEntriesCarrySshPowerModeAndInstallCommands() throws {
+        let r = try reading()
+        let (p, w) = (r.macs[0], r.macs[1])
+        XCTAssertNil(p.ssh)
+        XCTAssertEqual(w.ssh, "ember")
+        XCTAssertEqual(p.fan_install, "sudo ~/.local/share/fleet/mac-load/fans/install-fans.sh")
+        XCTAssertEqual(w.fan_install, "ssh -t ember 'sudo ~/.local/share/fleet/mac-load/fans/install-fans.sh'")
+        XCTAssertEqual(p.power_install, "sudo ~/.local/share/fleet/mac-load/power/install-power.sh")
+        XCTAssertEqual(w.power_install, "ssh -t ember 'sudo ~/.local/share/fleet/mac-load/power/install-power.sh'")
+        XCTAssertEqual(p.powermode, .init(battery: "auto", charger: "auto"))
+        XCTAssertEqual(w.powermode, .init(battery: "auto", charger: "auto"))
+        XCTAssertEqual(p.power_modes, ["low", "auto", "high"])
+        XCTAssertEqual(w.power_modes, ["low", "auto"], "the M1 Pro has no High Power Mode")
+        XCTAssertEqual(r.macs.map(\.power_tool), [false, false])
+        XCTAssertEqual(MacsStore(reading: r).actionHost(w), "ember")
+        XCTAssertEqual(MacsStore(reading: r).actionHost(p), "local")
+        XCTAssertEqual(MacsStore(reading: r).here?.key, "Laptop")
+    }
+
+
+    func testAnOlderReadingWithoutPowerFieldsStillDecodes() throws {
+        let json = #"""
+        {"macs": [{"key": "Server", "name": "Ember", "status": "calm", "level": 0, "per_core": 0.5}], "histories": {}}
+        """#
+        let r = try JSONDecoder().decode(MacsReading.self, from: Data(json.utf8))
+        XCTAssertNil(r.macs[0].powermode)
+        XCTAssertNil(PowerMode.of(r.macs[0]))
+    }
+}
+
+@MainActor
+final class LowPowerAlertTests: XCTestCase {
+    func testOnlyTheThirtyMinuteMarkCarriesLowPower() {
+        XCTAssertEqual(Alerts.batteryCategory(mark: 30, installed: true), Alerts.lowPowerCategory)
+        for mark in [10, 5, 2] { XCTAssertNil(Alerts.batteryCategory(mark: mark, installed: true), "\(mark)") }
+        XCTAssertNil(Alerts.batteryCategory(mark: 30, installed: false), "no button that can't work")
+    }
+
+    func testTheCategoryHasOneLowPowerButton() throws {
+        let category = try XCTUnwrap(Alerts.categories.first { $0.identifier == Alerts.lowPowerCategory })
+        XCTAssertEqual(category.actions.map(\.identifier), [Alerts.lowPowerAction])
+        XCTAssertEqual(category.actions.map(\.title), ["Low Power"])
+        XCTAssertFalse(category.actions[0].options.contains(.foreground), "it acts without opening Fleet")
+    }
+
+    func testLowPowerSetsLowForTheBatteryOnThisMac() {
+        XCTAssertEqual(Alerts.lowPowerArgs, ["act", "local", "powermode", "low", "battery"])
+        XCTAssertEqual(Alerts.powerTool, "/usr/local/sbin/fleet-powermode")
+    }
+}
+
+final class HealthAlertTests: XCTestCase {
+    private func mac(_ health: String) throws -> MacsReading.Mac {
+        let json = #"{"key":"Atlas","name":"Atlas","status":"calm","level":0,"per_core":0.4,"health":\#(health)}"#
+        return try JSONDecoder().decode(MacsReading.Mac.self, from: Data(json.utf8))
+    }
+
+    func testAFailureThatStopsWorkMarksTheCorner() throws {
+        let m = try mac(#"{"time":1000,"checks":[{"name":"Claude login","ok":false,"detail":"logged out","stops":["sessions"]},{"name":"Codex login","ok":false,"stops":[]}],"versions":{"codex":"0.165.0","node":null}}"#)
+        XCTAssertTrue(HealthAlert.corner(m, now: 1100))
+        XCTAssertEqual(HealthAlert.failing(m, now: 1100).map(\.name), ["Claude login", "Codex login"])
+        XCTAssertEqual(HealthAlert.text(m.health!.checks![0], name: "Atlas").body, "Logged out. Stops new sessions there until it passes.")
+    }
+
+    func testAStaleCheckCountsAsAFailureButNotTheCorner() throws {
+        let m = try mac(#"{"time":1000,"checks":[{"name":"Claude login","ok":false,"stops":["sessions"]}]}"#)
+        XCTAssertFalse(HealthAlert.corner(m, now: 1000 + 3600))
+        XCTAssertEqual(HealthAlert.failing(m, now: 1000 + 3600).first?.name, "Health check")
+    }
+
+    func testOnlyAFailureWithoutStopsLeavesTheCornerClear() throws {
+        let m = try mac(#"{"time":1000,"checks":[{"name":"Codex login","ok":false,"stops":[]}]}"#)
+        XCTAssertFalse(HealthAlert.corner(m, now: 1100))
+    }
+
+    func testBehindComparesVersionsNumerically() throws {
+        let a = try mac(#"{"time":1,"versions":{"codex":"0.165.0","gh":"2.96.0","node":null}}"#)
+        var b = try mac(#"{"time":1,"versions":{"codex":"0.172.0","gh":"2.96.0","node":"26.8.2"}}"#)
+        b.key = "Server"
+        XCTAssertEqual(HealthAlert.behind(a, among: [a, b]), ["codex 0.165.0 (0.172.0 elsewhere)"])
+        XCTAssertTrue(HealthAlert.newer("1.10.0", than: "1.9.3"))
+        XCTAssertEqual(HealthAlert.behind(b, among: [a, b]), [])
+    }
+
+    func testPythonIsReadyOnlyWithDeveloperTools() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertFalse(Readers.pythonReady(in: [dir.path]))
+        let bin = dir.appendingPathComponent("usr/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: bin.appendingPathComponent("python3").path, contents: Data(), attributes: [.posixPermissions: 0o755])
+        XCTAssertTrue(Readers.pythonReady(in: ["/nonexistent", dir.path]))
+    }
+}

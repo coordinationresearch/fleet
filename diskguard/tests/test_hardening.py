@@ -1,0 +1,1141 @@
+"""What disk guard must keep: one test or more per guard, each failing without it. Temp folders and fakes only."""
+import contextlib, glob, importlib.util, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+spec = importlib.util.spec_from_file_location("disk_guard_hard", os.path.join(HERE, "disk-guard.py"))
+dg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dg)
+REAL_RUN = subprocess.run
+
+
+def slurp(path, mode="r"):
+    with open(path, mode) as f:
+        return f.read()
+
+
+def spew(path, mode, text):
+    with open(path, mode) as f:
+        f.write(text)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.events, self.open = [], ["/nothing"]
+        self.mounts = {"/"}
+        self.patch(HOME=self.d, DRY=False, log=lambda event, **kw: self.events.append((event, kw)),
+                   mount_points=lambda: self.mounts, open_paths=lambda: self.open,
+                   _listing=[0.0, None])
+
+    def patch(self, **kw):
+        for k, v in kw.items():
+            p = mock.patch.object(dg, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def file(self, *parts, text="x"):
+        path = os.path.join(self.d, *parts)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    def dir(self, *parts):
+        path = os.path.join(self.d, *parts)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def age(self, path, days):
+        t = time.time() - days * 86400
+        for root, dirs, files in os.walk(path):
+            for n in dirs + files:
+                os.utime(os.path.join(root, n), (t, t), follow_symlinks=False)
+        os.utime(path, (t, t), follow_symlinks=False)
+
+    def reasons(self, event="skip_unsafe"):
+        return [kw.get("reason") for e, kw in self.events if e == event]
+
+
+def fake_run(answers):
+    """subprocess.run where a command whose first word's basename is in answers gets that result."""
+    def run(cmd, *a, **k):
+        r = answers.get(os.path.basename(cmd[0]), KeyError)
+        if r is KeyError:
+            return REAL_RUN(cmd, *a, **k)
+        if isinstance(r, type) and issubclass(r, BaseException):
+            raise r(cmd[0], 1) if r is subprocess.TimeoutExpired else r()
+        return r(cmd) if callable(r) else SimpleNamespace(returncode=r[0], stdout=r[1], stderr="")
+    return mock.patch.object(dg.subprocess, "run", run)
+
+
+class Walls(Base):
+    """The mount and symlink guards, and the ones nothing tested before."""
+
+    def test_other_device_at_the_root_or_its_parent(self):
+        f = self.file("c", "f")
+        real = dg.lstat
+        for where in (os.path.dirname(f), self.d):
+            ino = os.lstat(where).st_ino
+            seen = []
+
+            def fake(name, dir_fd=None):
+                st = real(name, dir_fd)
+                if dir_fd is None and st.st_ino == ino:
+                    seen.append(name)
+                    return SimpleNamespace(st_dev=st.st_dev + 1, st_ino=st.st_ino, st_mode=st.st_mode)
+                return st
+            with mock.patch.object(dg, "lstat", fake):
+                self.assertFalse(dg.remove_tree(os.path.dirname(f)))
+            self.assertTrue(seen and os.path.exists(f), where)
+
+    def test_opened_folder_on_another_device(self):
+        f = self.file("c", "f")
+        real = os.fstat
+        for target in (self.d, os.path.dirname(f)):
+            ino = os.lstat(target).st_ino
+
+            def fake(fd):
+                st = real(fd)
+                return SimpleNamespace(st_dev=st.st_dev + (st.st_ino == ino), st_ino=st.st_ino)
+            with mock.patch.object(dg.os, "fstat", fake):
+                self.assertFalse(dg.remove_tree(os.path.dirname(f)))
+            self.assertTrue(os.path.exists(f), target)
+
+    def test_empty_dir_refuses_another_device_itself(self):
+        c = self.dir("c")  # empty, so only its own check can refuse
+        fd = os.open(c, os.O_RDONLY)
+        try:
+            with self.assertRaises(dg.Refused):
+                dg.empty_dir(fd, c, os.fstat(fd).st_dev + 1)
+        finally:
+            os.close(fd)
+
+    def test_folders_are_opened_without_following_links(self):
+        f = self.file("c", "a", "f")
+        flags, real = [], os.open
+
+        def spy(name, fl, *a, **k):
+            flags.append(fl)
+            return real(name, fl, *a, **k)
+        with mock.patch.object(dg.os, "open", spy):
+            self.assertTrue(dg.remove_tree(os.path.join(self.d, "c")))
+        self.assertEqual(len(flags), 3)
+        self.assertTrue(all(fl & os.O_NOFOLLOW and fl & os.O_DIRECTORY for fl in flags))
+        self.assertFalse(os.path.exists(f))
+
+    def test_child_swapped_for_a_link_after_the_stat(self):
+        f, out = self.file("c", "a", "f"), self.file("out", "keep")
+        real = os.open
+
+        def swap(name, fl, *a, **k):
+            if name == "a":
+                shutil.move(os.path.join(self.d, "c", "a"), os.path.join(self.d, "moved"))
+                os.symlink(os.path.dirname(out), os.path.join(self.d, "c", "a"))
+            return real(name, fl, *a, **k)
+        with mock.patch.object(dg.os, "open", swap):
+            self.assertFalse(dg.remove_tree(os.path.join(self.d, "c")))
+        self.assertTrue(os.path.exists(out))
+        self.assertFalse(os.path.exists(f) and not os.path.exists(os.path.join(self.d, "moved", "f")))
+
+    def test_folder_swapped_before_its_rmdir(self):
+        self.dir("c", "a")
+        real, n = dg.lstat, []
+
+        def fake(name, dir_fd=None):
+            st = real(name, dir_fd)
+            if name == "a" and dir_fd is not None:
+                n.append(1)
+                if len(n) == 2:
+                    return SimpleNamespace(st_dev=st.st_dev, st_ino=st.st_ino + 1, st_mode=st.st_mode)
+            return st
+        with mock.patch.object(dg, "lstat", fake):
+            self.assertFalse(dg.remove_tree(os.path.join(self.d, "c")))
+        self.assertTrue(os.path.isdir(os.path.join(self.d, "c", "a")))
+
+    def test_kind_must_match(self):
+        f, c = self.file("f"), self.dir("c")
+        self.assertFalse(dg.remove_tree(f))
+        self.assertFalse(dg.remove_file(c))
+        self.assertTrue(os.path.exists(f) and os.path.isdir(c))
+
+    def test_an_entry_that_cannot_go_keeps_every_parent(self):
+        self.file("c", "a", "stay")
+        real, rmdirs = dg.os.unlink, []
+
+        def unlink(name, dir_fd=None):
+            if name == "stay":
+                raise PermissionError(1, "no")
+            return real(name, dir_fd=dir_fd)
+        with mock.patch.object(dg.os, "unlink", unlink), \
+                mock.patch.object(dg.os, "rmdir", lambda n, dir_fd=None: rmdirs.append(n)):
+            self.assertFalse(dg.remove_tree(os.path.join(self.d, "c")))
+        self.assertEqual(rmdirs, [])  # not even tried
+
+    def test_symlinked_parent_is_refused(self):
+        f = self.file("real", "c", "f")
+        os.symlink(os.path.join(self.d, "real"), os.path.join(self.d, "link"))
+        self.assertFalse(dg.remove_tree(os.path.join(self.d, "link", "c")))
+        self.assertEqual(dg.scan_safe(os.path.join(self.d, "link", "c")), [])
+        self.assertTrue(os.path.exists(f))
+
+    def test_scan_safe_refuses_mounts_links_and_files(self):
+        c = self.dir("c")
+        self.file("c", "f")
+        with mock.patch.object(dg.os.path, "ismount", lambda p: p == c):
+            self.assertEqual(dg.scan_safe(c), [])
+        self.assertEqual(len(dg.scan_safe(c)), 1)
+        self.assertEqual(dg.scan_safe(os.path.join(c, "f")), [])
+
+    def test_canonical(self):
+        self.assertEqual(dg.canonical(dg.DATA + self.d + "/x"), self.d + "/x")
+        for bad in ("relative", self.d + "/a/../b", self.d + "/a/", ""):
+            with self.assertRaises(dg.Refused):
+                dg.canonical(bad)
+        real = os.path.realpath
+        with mock.patch.object(dg.os.path, "realpath", lambda p: dg.DATA + real(p)):
+            self.assertEqual(dg.canonical(self.d + "/x"), self.d + "/x")
+
+    def test_check_hook_keeps_an_entry(self):
+        keep, go = self.file("c", "a", "keep"), self.file("c", "go")
+
+        def check(path, st):
+            if path.endswith("keep"):
+                raise dg.Refused("keep")
+        self.assertFalse(dg.remove_tree(os.path.join(self.d, "c"), check=check))
+        self.assertTrue(os.path.exists(keep))
+
+    def test_recursion_and_odd_names_are_not_deleted(self):
+        self.assertFalse(dg.remove_tree(self.d + "/a\0b"))
+
+
+class MountTable(unittest.TestCase):
+    def test_every_failure_is_refused(self):
+        good = "/dev/disk1 on / (apfs)\n"
+        for r in ((1, good), OSError, subprocess.TimeoutExpired, ValueError):
+            with fake_run({"mount": r}):
+                with self.assertRaises(dg.Refused):
+                    dg.mount_points()
+        with fake_run({"mount": (0, good)}):
+            self.assertEqual(dg.mount_points(), {"/"})
+
+    def test_a_line_it_cannot_read(self):
+        with self.assertRaises(dg.Refused):
+            dg.parse_mounts("/dev/disk1 on / (apfs)\nsomething strange\n")
+
+    def test_the_data_volume_prefix_goes(self):
+        self.assertIn("/Users/x/DeviceFS",
+                      dg.parse_mounts("/dev/disk1 on / (apfs)\nd on /System/Volumes/Data/Users/x/DeviceFS (devicefs)\n"))
+
+
+class Checks(Base):
+    def test_lsof_failures_count_as_busy(self):
+        for p in mock._patch._active_patches[:]:
+            if getattr(p, "attribute", "") == "open_paths":
+                p.stop()
+        for r in ((1, "n/x\n"), (0, ""), (0, "p1\n"), OSError, subprocess.TimeoutExpired):
+            with fake_run({"lsof": r}):
+                self.assertIsNone(dg.open_paths(), r)
+                self.assertTrue(dg.busy("/x"), r)
+        with fake_run({"lsof": (0, "p1\nn/x/y\nn->socket\n")}):
+            self.assertEqual(dg.open_paths(), ["/x/y"])
+            self.assertTrue(dg.busy("/x"))
+            self.assertFalse(dg.busy("/x/yy"))
+            self.assertFalse(dg.busy("/z"))
+
+    def test_busy_sees_the_resolved_and_data_names(self):
+        real = self.dir("real")
+        os.symlink(real, os.path.join(self.d, "link"))
+        for seen in (real + "/f", dg.DATA + real + "/f", real):
+            self.open = [seen]
+            self.assertTrue(dg.busy(os.path.join(self.d, "link")), seen)
+            self.assertTrue(dg.busy(real), seen)
+
+    def test_a_listing_is_reused_only_when_asked_and_only_briefly(self):
+        clock, asked = [100.0], []
+        self.patch(open_paths=lambda: asked.append(1) or ["/nothing"], _listing=[0.0, None])
+        with mock.patch.object(dg.time, "monotonic", lambda: clock[0]):
+            dg.busy("/a")
+            dg.busy("/a")
+            self.assertEqual(len(asked), 2)  # always fresh
+            dg.busy("/a", 5)
+            self.assertEqual(len(asked), 2)
+            clock[0] += 6
+            dg.busy("/a", 5)
+            self.assertEqual(len(asked), 3)
+            self.patch(open_paths=lambda: asked.append(1))
+            self.assertTrue(dg.busy("/a"))
+            self.assertTrue(dg.busy("/a", 5))  # a failed listing is asked again, and counts as busy
+            self.assertEqual(len(asked), 5)
+
+    def test_every_other_delete_asks_afresh(self):
+        src = slurp(os.path.join(HERE, "disk-guard.py"))
+        self.assertEqual(src.count("OPEN_REUSE_SECONDS)"), 2)  # the temp and cache sweeps only
+
+    def test_newest(self):
+        f = self.file("c", "a", "f")
+        self.assertAlmostEqual(dg.newest(os.path.join(self.d, "c")), os.lstat(f).st_ctime, delta=5)
+        old = time.time() - 9 * 86400
+        self.age(os.path.join(self.d, "c"), 9)
+        self.assertGreater(dg.newest(os.path.join(self.d, "c")), old + 86400)  # ctime can't be set back
+        self.assertIsNone(dg.newest(os.path.join(self.d, "none")))
+        real = os.scandir
+        with mock.patch.object(dg.os, "scandir", lambda p: (_ for _ in ()).throw(PermissionError())):
+            self.assertIsNone(dg.newest(os.path.join(self.d, "c")))
+        del real
+
+    def test_newest_stops_at_another_device(self):
+        self.file("c", "a", "f")
+        real = dg.lstat
+
+        def fake(name, dir_fd=None):
+            st = real(name, dir_fd)
+            return SimpleNamespace(st_dev=st.st_dev + 1, st_mode=st.st_mode, st_mtime=0, st_ctime=0)
+        with mock.patch.object(dg, "lstat", fake):
+            self.assertIsNone(dg.newest(os.path.join(self.d, "c")))
+
+    def test_newest_reads_below_the_top(self):
+        self.file("c", "a", "b", "f")
+        self.age(os.path.join(self.d, "c"), 9)  # mtimes old; ctimes stay new
+        top = SimpleNamespace(st_dev=os.lstat(self.d).st_dev, st_mode=stat.S_IFDIR, st_mtime=1, st_ctime=1)
+        seen, real = [], os.scandir
+        with mock.patch.object(dg, "lstat", lambda n, dir_fd=None: top), \
+                mock.patch.object(dg.os, "scandir", lambda p: seen.append(p) or real(p)):
+            self.assertGreater(dg.newest(os.path.join(self.d, "c")), time.time() - 60)
+        self.assertIn(os.path.join(self.d, "c", "a", "b"), seen)
+
+    def test_remove_old(self):
+        c = self.dir("c")
+        f = self.file("c", "f")
+        future = time.time() + 5
+        self.assertFalse(dg.remove_old(c, time.time() - 100))  # changed since the cutoff
+        self.open = [f]
+        self.assertFalse(dg.remove_old(c, future))
+        self.open = ["/nothing"]
+        with mock.patch.object(dg, "newest", lambda p: None):
+            self.assertFalse(dg.remove_old(c, future))
+        self.assertTrue(os.path.exists(f))
+        self.assertTrue(dg.remove_old(c, future))
+
+    def test_remove_old_keeps_a_new_empty_folder(self):
+        c = self.dir("c", "empty")
+        self.assertFalse(dg.remove_old(os.path.dirname(c), time.time() - 100))
+        self.assertTrue(os.path.isdir(c))
+
+    def test_remove_old_checks_each_file_again(self):
+        f = self.file("c", "f")
+        with mock.patch.object(dg, "newest", lambda p: 0):  # it was old when it was looked at
+            self.assertFalse(dg.remove_old(os.path.dirname(f), time.time() - 100))
+        self.assertTrue(os.path.exists(f))
+
+    def test_last_touched_is_none_when_it_cannot_tell(self):
+        repo = self.dir("r")
+        self.assertIsNone(dg.last_touched(repo))  # not a repo
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        self.assertIsNotNone(dg.last_touched(repo))
+        self.assertIsNone(dg.last_touched(os.path.join(self.d, "none")))
+        with mock.patch.object(dg, "git", mock.Mock(side_effect=subprocess.TimeoutExpired("git", 1))):
+            self.assertIsNone(dg.last_touched(repo))
+        with mock.patch.object(dg, "git", lambda *a, **k: SimpleNamespace(returncode=0, stdout="\n")):
+            self.assertIsNone(dg.last_touched(repo))
+        with mock.patch.object(dg, "git", lambda *a, **k: SimpleNamespace(returncode=128, stdout=repo + "/.git\n")):
+            self.assertIsNone(dg.last_touched(repo))
+
+    def test_last_touched_reads_git_files(self):
+        repo = self.dir("r")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        self.age(repo, 10)
+        head = os.path.join(repo, ".git", "HEAD")
+        now = time.time()
+        os.utime(head, (now, now))
+        self.assertAlmostEqual(dg.last_touched(repo), now, delta=5)
+
+    def test_recently_changed_fails_closed(self):
+        c = self.dir("c")
+        self.age(c, 2)
+        self.assertFalse(dg.recently_changed(c, 5))
+        for r in ((1, ""), OSError, subprocess.TimeoutExpired):
+            with fake_run({"find": r}):
+                self.assertTrue(dg.recently_changed(c, 5), r)
+        with fake_run({"find": (0, "x\n")}):
+            self.assertTrue(dg.recently_changed(c, 5))
+
+
+
+    def test_idle_builds_need_the_age_and_lsof(self):
+        wt = self.dir("repo", ".claude", "worktrees", "agent-a")
+        self.file("repo", ".claude", "worktrees", "agent-a", "node_modules", "f")
+        self.patch(REPO_GLOBS=[os.path.join(self.d, "repo")], recently_changed=lambda w, m: False,
+                   last_touched=lambda p: None)
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
+        self.patch(last_touched=lambda p: time.time())
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
+        self.patch(last_touched=lambda p: 1, recently_changed=lambda w, m: True)
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
+        self.patch(recently_changed=lambda w, m: False)
+        self.open = None
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
+        self.open = [wt]
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
+        self.open = ["/nothing"]
+        dg.drop_idle_worktree_builds()
+        self.assertFalse(os.path.exists(os.path.join(wt, "node_modules")))
+
+
+class Caches(Base):
+    def setUp(self):
+        super().setUp()
+        self.patch(CACHE_PATHS=[], user_temp=lambda: None, remove_old=mock.Mock())
+        p = mock.patch.object(dg.os.path, "expanduser", lambda p: p.replace("~", self.d))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_trash_is_not_in_the_list(self):
+        src = slurp(os.path.join(HERE, "disk-guard.py"))
+        self.assertNotIn(".Trash", src)
+
+    def test_temp_is_the_systems_whatever_tmpdir_says(self):
+        mine = self.file("mine", "f")
+        self.patch(user_temp=REAL_USER_TEMP)
+        with mock.patch.dict(os.environ, {"TMPDIR": os.path.dirname(mine)}):
+            for r in ((1, "/var/folders/a/b/T/\n"), (0, os.path.dirname(mine)), (0, ""), (0, "/var/folders/a/b/C/\n"),
+                      (0, "/var/folders/a/b/T/x/../../\n"), OSError, subprocess.TimeoutExpired):
+                with fake_run({"getconf": r}):
+                    self.assertIsNone(dg.user_temp(), r)
+            with fake_run({"getconf": (0, "/var/folders/a/b/T/\n")}):
+                self.assertEqual(dg.user_temp(), "/private/var/folders/a/b/T")
+
+    def test_temp_and_derived_data_go_through_remove_old(self):
+        self.file("tmp", "a")
+        self.dir("Library", "Developer", "Xcode", "DerivedData", "P")
+        self.patch(user_temp=lambda: os.path.join(self.d, "tmp"))
+        dg.clear_caches()
+        now = time.time()
+        cut = {c.args[0]: now - c.args[1] for c in dg.remove_old.call_args_list}
+        self.assertAlmostEqual(cut[os.path.join(self.d, "tmp", "a")], dg.TEMP_KEEP_DAYS * 86400, delta=5)
+        self.assertAlmostEqual(cut[os.path.join(self.d, "Library/Developer/Xcode/DerivedData/P")], 3 * 86400, delta=5)
+        self.assertEqual(len(cut), 2)
+
+    def test_the_temp_pass_stops_in_time(self):
+        for n in "abc":
+            self.file("tmp", n)
+        self.patch(user_temp=lambda: os.path.join(self.d, "tmp"), TEMP_SECONDS=-1)
+        dg.clear_caches()
+        dg.remove_old.assert_not_called()
+
+    def test_derived_data_behind_a_link_is_left(self):
+        self.dir("elsewhere", "DerivedData", "P")
+        self.dir("Library", "Developer")
+        os.symlink(os.path.join(self.d, "elsewhere"), os.path.join(self.d, "Library", "Developer", "Xcode"))
+        dg.clear_caches()
+        dg.remove_old.assert_not_called()
+
+    def test_simctl_needs_a_safe_folder_and_every_runtime(self):
+        calls = []
+
+        def xcrun(cmd):
+            calls.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        ready = mock.Mock(return_value=True)
+        self.patch(runtimes_ready=ready)
+        with fake_run({"xcrun": xcrun}):
+            dg.clear_caches()  # no Devices folder
+            self.assertEqual(calls, [])
+            devices = self.dir("Library", "Developer", "CoreSimulator", "Devices")
+            self.mounts = {"/", devices}
+            dg.clear_caches()
+            self.assertEqual(calls, [])
+            self.mounts = {"/"}
+            ready.return_value = False
+            dg.clear_caches()
+            self.assertEqual(calls, [])
+            ready.return_value = True
+            with mock.patch.object(dg, "DRY", True):
+                dg.clear_caches()
+            self.assertEqual(calls, [])
+            dg.clear_caches()
+            self.assertEqual(len(calls), 1)
+
+    def test_simctl_that_hangs_is_given_up_on(self):
+        self.dir("Library", "Developer", "CoreSimulator", "Devices")
+        self.patch(runtimes_ready=lambda: True)
+        with fake_run({"xcrun": subprocess.TimeoutExpired}):
+            dg.clear_caches()
+        seen = []
+        with mock.patch.object(dg.subprocess, "run", lambda *a, **k: seen.append(k.get("timeout"))):
+            dg.clear_caches()
+        self.assertEqual(seen, [300])
+
+    def runtimes(self, images, listed, code=0):
+        import json
+
+        def xcrun(cmd):
+            out = images if "runtime" in cmd else {"runtimes": listed}
+            return SimpleNamespace(returncode=code, stdout=json.dumps(out), stderr="")
+        with fake_run({"xcrun": xcrun}):
+            return dg.runtimes_ready()
+
+    def test_runtimes_ready(self):
+        bundle = self.dir("rt")
+        i = {"state": "Ready", "runtimeBundlePath": bundle, "runtimeIdentifier": "ios"}
+        r = {"identifier": "ios", "isAvailable": True}
+        self.assertTrue(self.runtimes({"a": i}, [r]))
+        self.assertFalse(self.runtimes({"a": i}, [r], code=1))
+        self.assertFalse(self.runtimes({}, [r]))
+        self.assertFalse(self.runtimes({"a": i}, []))
+        self.assertFalse(self.runtimes({"a": i}, [dict(r, isAvailable=False)]))
+        self.assertFalse(self.runtimes({"a": dict(i, state="Unmounted")}, [r]))
+        self.assertFalse(self.runtimes({"a": dict(i, runtimeBundlePath=bundle + "x")}, [r]))
+        self.assertFalse(self.runtimes({"a": dict(i, runtimeIdentifier="tv")}, [r]))
+        self.assertFalse(self.runtimes({"a": {}}, [r]))
+        for bad in (OSError, subprocess.TimeoutExpired, (0, "not json"), (0, "[]")):
+            with fake_run({"xcrun": bad}):
+                self.assertFalse(dg.runtimes_ready())
+
+
+REAL_USER_TEMP = dg.user_temp
+
+
+class Worktrees(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.d, "r")
+        subprocess.run(["git", "init", "-q", "-b", "main", self.repo], check=True)
+        for k, v in (("user.name", "t"), ("user.email", "t@t"), ("commit.gpgsign", "false")):
+            self.g("config", k, v)
+        self.file("r", "a.txt", text="base\n")
+        self.file("r", ".gitignore", text="*.log\nnode_modules/\n.build/\n*.local\n")
+        self.file("r", ".build2", text="x")
+        self.g("add", "-A")
+        self.g("commit", "-qm", "base")
+        self.n = 0
+        self.patch(REPO_GLOBS=[self.repo], last_touched=lambda p: 0)
+        self.wt = self.add("agent-x")
+
+    def g(self, *a, cwd=None):
+        return subprocess.run(["git", "-C", cwd or self.repo, *a], check=True, capture_output=True, text=True).stdout
+
+    def add(self, name, *extra):
+        wt = os.path.join(self.repo, ".claude", "worktrees", name)
+        self.g("worktree", "add", "-q", "--detach", *extra, wt)
+        return wt
+
+    def put(self, rel, text="x"):
+        return self.file("r", ".claude", "worktrees", "agent-x", *rel.split("/"), text=text)
+
+    def prune(self):
+        return dg.prune_agent_worktrees(1)
+
+    def kept(self, why=None):
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isdir(self.wt))
+        self.assertIn("agent-x", self.g("worktree", "list"))
+        if why:
+            self.assertTrue(any(why in (r or "") for r in self.reasons()), self.events)
+
+    def refs(self):
+        return dict(l.split(" ") for l in
+                    self.g("for-each-ref", "--format=%(refname) %(objectname)", "refs/disk-guard").splitlines())
+
+    def test_plain_worktree_goes_and_its_work_is_kept(self):
+        self.put("a.txt", "changed\n")
+        self.put("new.txt", "new\n")
+        self.put("node_modules/p/index.js")
+        os.symlink("a.txt", os.path.join(self.wt, "ln"))
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.exists(self.wt))
+        self.assertNotIn("agent-x", self.g("worktree", "list"))
+        self.assertEqual(self.g("show", "refs/disk-guard/agent-x:a.txt"), "changed\n")
+        self.assertEqual(self.g("show", "refs/disk-guard/agent-x:new.txt"), "new\n")
+        self.assertEqual(self.g("cat-file", "-p", "refs/disk-guard/agent-x:ln"), "a.txt")
+
+    def test_local_commit_is_kept(self):
+        self.put("new.txt")
+        self.g("add", "-A", cwd=self.wt)
+        self.g("commit", "-qm", "work", cwd=self.wt)
+        sha = self.g("rev-parse", "HEAD", cwd=self.wt).strip()
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(self.refs()["refs/disk-guard/agent-x"], sha)
+
+    def test_commits_only_the_reflog_has_get_refs(self):
+        self.put("new.txt")
+        self.g("add", "-A", cwd=self.wt)
+        self.g("commit", "-qm", "work", cwd=self.wt)
+        sha = self.g("rev-parse", "HEAD", cwd=self.wt).strip()
+        self.g("reset", "-q", "--hard", "HEAD~1", cwd=self.wt)
+        self.assertEqual(self.prune(), 1)
+        self.assertIn(sha, self.refs().values())
+
+    def test_ignored_files_stay(self):
+        f = self.put("notes.log", "only here")
+        self.kept("notes.log")
+        self.assertTrue(os.path.exists(f))
+
+    def test_ignored_folder_not_on_the_list_stays(self):
+        self.put("secret.local/x")
+        self.kept("doesn't hold")
+
+    def test_listed_name_that_git_tracks_or_does_not_ignore_stays(self):
+        tracked = self.put("sub/.next/page.js", "src")
+        self.g("add", "-f", "sub/.next/page.js", cwd=self.wt)
+        self.g("commit", "-qm", "tracked", cwd=self.wt)
+        self.assertFalse(dg.regenerable(self.wt, os.path.dirname(tracked), {"sub/.next/page.js": 1}))
+        self.assertFalse(dg.regenerable(self.wt, os.path.dirname(tracked), {}))  # not ignored
+        self.put(".build/out.o")
+        self.assertTrue(dg.regenerable(self.wt, os.path.join(self.wt, ".build"), {}))
+        self.assertFalse(dg.regenerable(self.wt, os.path.join(self.wt, ".build"), {".build": 1}))
+        self.assertFalse(dg.regenerable(self.wt, os.path.join(self.wt, ".build2"), {}))
+
+    def test_tracked_file_in_a_listed_folder_is_checked_like_any_other(self):
+        f = self.put("node_modules/mine.js", "v1")
+        self.g("add", "-f", "node_modules/mine.js", cwd=self.wt)
+        self.g("commit", "-qm", "t", cwd=self.wt)
+        self.put("node_modules/extra.log")
+        self.kept("extra.log")
+        self.assertTrue(os.path.exists(f))
+
+    def test_nested_repos_stay(self):
+        for where in ("nested", "node_modules/nested", ".build/nested"):
+            with self.subTest(where):
+                path = os.path.join(self.wt, *where.split("/"))
+                os.makedirs(path)
+                subprocess.run(["git", "init", "-q", path], check=True)
+                self.kept()
+                shutil.rmtree(path)
+
+    def test_bare_repo_inside_build_output_stays(self):
+        path = self.dir("r", ".claude", "worktrees", "agent-x", ".build", "mine.git")
+        subprocess.run(["git", "init", "-q", "--bare", path], check=True)
+        self.kept()
+
+    def test_swiftpm_clones_are_build_output(self):
+        for where in (".build/checkouts/pkg", ".build/repositories/pkg-1"):
+            path = os.path.join(self.wt, where)
+            os.makedirs(path)
+            subprocess.run(["git", "init", "-q"] + (["--bare"] if "repositories" in where else []) + [path], check=True)
+        self.assertEqual(self.prune(), 1)
+
+    def test_a_git_file_counts_as_a_repo(self):
+        path = self.dir("plain", "linked")
+        with open(os.path.join(path, ".git"), "w") as f:
+            f.write("gitdir: /elsewhere\n")
+        self.assertTrue(dg.holds_repo(os.path.join(self.d, "plain")))
+
+    def test_unreadable_folder_counts_as_holding_a_repo(self):
+        with mock.patch.object(dg.os, "walk", lambda p, onerror=None: onerror(PermissionError())):
+            self.assertTrue(dg.holds_repo(self.wt))
+
+    def test_submodule_stays(self):
+        sha = self.g("rev-parse", "HEAD").strip()
+        self.g("update-index", "--add", "--cacheinfo", f"160000,{sha},sub", cwd=self.wt)
+        os.makedirs(os.path.join(self.wt, "sub"))
+        self.kept("submodule")
+
+    def test_hidden_flags_stay(self):
+        for flag in ("--skip-worktree", "--assume-unchanged"):
+            with self.subTest(flag):
+                self.g("update-index", flag, "a.txt", cwd=self.wt)
+                self.put("a.txt", "hidden edit\n")
+                self.kept("skip-worktree")
+                self.g("update-index", flag.replace("--", "--no-"), "a.txt", cwd=self.wt)
+
+    def test_locked_stays(self):
+        self.g("worktree", "lock", self.wt)
+        self.kept("locked")
+
+    def test_operations_in_progress_stay(self):
+        gd = self.g("rev-parse", "--absolute-git-dir", cwd=self.wt).strip()
+        for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+                       "modules", "index.lock"):
+            with self.subTest(marker):
+                os.mkdir(os.path.join(gd, marker))
+                self.kept(marker)
+                os.rmdir(os.path.join(gd, marker))
+
+    def test_worktree_only_refs_stay(self):
+        self.g("update-ref", "refs/worktree/mine", "HEAD", cwd=self.wt)
+        self.kept("refs only")
+
+    def test_staged_version_that_differs_stays(self):
+        self.put("a.txt", "staged\n")
+        self.g("add", "a.txt", cwd=self.wt)
+        self.put("a.txt", "later\n")
+        self.kept("staged version")
+
+    def test_fifo_stays(self):
+        os.mkfifo(os.path.join(self.wt, "pipe"))
+        self.kept()
+
+    def test_folder_that_is_no_worktree_stays(self):
+        self.dir("r", ".claude", "worktrees", "agent-plain")
+        f = self.file("r", ".claude", "worktrees", "agent-plain", "f")
+        self.prune()
+        self.assertTrue(os.path.exists(f))
+        clone = os.path.join(self.repo, ".claude", "worktrees", "agent-clone")
+        subprocess.run(["git", "clone", "-q", self.repo, clone], check=True)
+        self.prune()
+        self.assertTrue(os.path.isdir(os.path.join(clone, ".git")))
+
+    def test_git_file_pointing_at_a_main_repo_stays(self):
+        path = self.dir("r", ".claude", "worktrees", "agent-odd")
+        with open(os.path.join(path, ".git"), "w") as f:
+            f.write("gitdir: " + os.path.join(self.repo, ".git") + "\n")
+        self.prune()
+        self.assertIn("no git folder of its own", self.reasons())
+        self.assertTrue(os.path.isdir(path))
+
+    def test_big_untracked_stays(self):
+        self.put("big.bin", "x" * 2000)
+        self.patch(MAX_UNTRACKED_BYTES=1000)
+        self.kept("untracked")
+
+    def test_named_worktrees_are_never_touched(self):
+        wt = self.add("landing")
+        self.prune()
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_age_and_open_files(self):
+        self.patch(last_touched=lambda p: time.time())
+        self.kept()
+        self.patch(last_touched=lambda p: None)
+        self.kept()
+        self.patch(last_touched=lambda p: 0)
+        self.open = [os.path.join(self.wt, "a.txt")]
+        self.kept()
+        self.open = None
+        self.kept()
+
+    def test_opened_or_touched_during_the_run(self):
+        answers = iter([0, time.time()])
+        self.patch(last_touched=lambda p: next(answers))
+        self.kept("touched since")
+        self.patch(last_touched=lambda p: 0)
+        answers = iter([0, None])
+        self.patch(last_touched=lambda p: next(answers))
+        self.kept("touched since")
+        self.patch(last_touched=lambda p: 0)
+        busy = iter([False, True])
+        self.patch(busy=lambda p: next(busy))
+        self.kept("in use")
+
+    def test_written_after_the_snapshot(self):
+        real = dg.snapshot
+
+        def late(path, name):
+            out = real(path, name)
+            self.put("late.txt", "late")
+            return out
+        self.patch(snapshot=late)
+        self.kept("late.txt")
+
+    def test_changed_after_the_snapshot(self):
+        real = dg.snapshot
+
+        def late(path, name):
+            out = real(path, name)
+            self.put("a.txt", "late")
+            return out
+        self.patch(snapshot=late)
+        self.kept("a.txt")
+        self.assertEqual(slurp(os.path.join(self.wt, "a.txt")), "late")
+
+    def test_changed_between_the_check_and_the_delete(self):
+        real = dg.held
+        for what in ("a.txt", "new.txt"):
+            with self.subTest(what):
+                def late(wt, sha, what=what):
+                    out = real(wt, sha)
+                    self.put(what, "late")
+                    return out
+                with mock.patch.object(dg, "held", late):
+                    self.assertEqual(self.prune(), 0)
+                self.assertEqual(slurp(os.path.join(self.wt, what)), "late")
+                self.g("checkout", "-q", "-f", "HEAD", cwd=self.wt)
+
+    def test_locked_between_the_check_and_the_delete(self):
+        real = dg.held
+
+        def late(wt, sha):
+            out = real(wt, sha)
+            self.g("worktree", "lock", self.wt)
+            return out
+        self.patch(held=late)
+        self.kept("locked")
+
+    def test_changing_while_it_is_read(self):
+        real = dg.blob_id
+
+        def slow(path, st):
+            out = real(path, st)
+            if path.endswith("a.txt"):
+                os.utime(path, (1, 1))
+            return out
+        self.patch(blob_id=slow)
+        self.kept("is changing")
+
+    def test_links_and_files_must_match_in_kind(self):
+        sha, ref, why = dg.snapshot(self.wt, "agent-x")
+        self.assertIsNone(why)
+        os.unlink(os.path.join(self.wt, "a.txt"))
+        os.symlink("base\n", os.path.join(self.wt, "a.txt"))  # same bytes, other kind
+        with self.assertRaises(dg.Keep):
+            dg.held(self.wt, sha)
+
+    def test_git_folder_is_refused(self):
+        sha, _, _ = dg.snapshot(self.wt, "agent-x")
+        dg.held(self.wt, sha)  # clean: held
+        os.rename(os.path.join(self.wt, ".git"), os.path.join(self.d, "gitfile"))
+        os.mkdir(os.path.join(self.wt, ".git"))
+        with self.assertRaises(dg.Keep):
+            dg.held(self.wt, sha)
+
+    def test_git_file_that_is_a_link_stays(self):
+        os.rename(os.path.join(self.wt, ".git"), os.path.join(self.d, "gitfile"))
+        os.symlink(os.path.join(self.d, "gitfile"), os.path.join(self.wt, ".git"))
+        self.kept("not a linked git worktree")
+
+    def test_a_ref_made_by_someone_else_meanwhile_is_not_moved(self):
+        other = self.g("commit-tree", "HEAD^{tree}", "-m", "theirs").strip()
+        self.g("update-ref", "refs/disk-guard/agent-x", other)
+        mine = self.g("commit-tree", "HEAD^{tree}", "-m", "mine").strip()
+        real = dg.git
+
+        def blind(cwd, *a, **k):  # rev-parse misses the ref, as if it was made just after
+            if a[:3] == ("rev-parse", "-q", "--verify"):
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return real(cwd, *a, **k)
+        with mock.patch.object(dg, "git", blind):
+            ref = dg.keep_ref(self.wt, "agent-x", mine)
+        self.assertEqual(self.refs()["refs/disk-guard/agent-x"], other)
+        self.assertEqual(self.refs()[ref], mine)
+
+    def test_snapshot_and_removal_report_errors(self):
+        with mock.patch.object(dg, "git", mock.Mock(side_effect=subprocess.TimeoutExpired("git", 1))):
+            self.assertEqual(dg.snapshot(self.wt, "agent-x")[:2], (None, None))
+            self.assertTrue(dg.snapshot(self.wt, "agent-x")[2])
+        with mock.patch.object(dg, "held", mock.Mock(side_effect=PermissionError())):
+            self.assertIn("couldn't be checked", dg.remove_worktree(self.wt, "x", "refs/x"))
+
+    def test_recent_worktree_stays_when_nothing_moves(self):
+        now = time.time()
+        self.patch(last_touched=lambda p: now)
+        self.kept()
+
+    def test_dry_run_leaves_a_clean_worktree_and_its_record(self):
+        self.patch(DRY=True)
+        self.prune()
+        self.assertTrue(os.path.isdir(self.wt))
+        self.assertIn("agent-x", self.g("worktree", "list"))
+
+    def test_record_locked_at_the_last_moment_stays(self):
+        real = dg.remove_worktree
+
+        def then_lock(path, sha, ref):
+            out = real(path, sha, ref)
+            self.g("worktree", "lock", path)
+            return out
+        self.patch(remove_worktree=then_lock)
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.exists(self.wt))
+        self.assertIn("agent-x", self.g("worktree", "list"))
+
+    def test_moved_ref_keeps_it(self):
+        real = dg.snapshot
+
+        def moved(path, name):
+            sha, ref, why = real(path, name)
+            self.g("update-ref", "-d", ref)
+            return sha, ref, why
+        self.patch(snapshot=moved)
+        self.kept()
+
+    def test_moved_to_another_commit_keeps_it(self):
+        real = dg.snapshot
+
+        def moved(path, name):
+            sha, ref, why = real(path, name)
+            tree = self.g("rev-parse", "HEAD^{tree}").strip()
+            other = self.g("commit-tree", tree, "-m", "other").strip()
+            self.g("update-ref", ref, other)
+            return sha, ref, why
+        self.patch(snapshot=moved)
+        self.kept("ref moved")
+
+    def test_an_existing_ref_is_never_overwritten(self):
+        first = self.g("commit-tree", "HEAD^{tree}", "-m", "someone's old snapshot").strip()
+        self.g("update-ref", "refs/disk-guard/agent-x", first)
+        self.put("new.txt")
+        self.assertEqual(self.prune(), 1)
+        refs = self.refs()
+        self.assertEqual(refs["refs/disk-guard/agent-x"], first)
+        self.assertEqual(len(refs), 2)
+
+    def test_same_snapshot_reuses_its_ref(self):
+        sha, ref, _ = dg.snapshot(self.wt, "agent-x")
+        self.assertEqual(dg.snapshot(self.wt, "agent-x")[:2], (sha, ref))
+
+    def test_a_ref_that_cannot_be_made_keeps_the_worktree(self):
+        self.patch(keep_ref=mock.Mock(side_effect=dg.Keep("no ref")))
+        self.kept("no ref")
+
+    def test_every_git_failure_keeps_the_worktree(self):
+        real = dg.git
+        for verb in ("rev-parse", "ls-files", "ls-tree", "read-tree", "add", "write-tree", "status", "for-each-ref",
+                     "update-ref", "commit-tree"):
+            with self.subTest(verb):
+                self.put("new.txt", verb)  # its own content: an equal snapshot would reuse the last one's ref
+
+                def fail(cwd, *a, **k):
+                    if a[0] == verb:
+                        return SimpleNamespace(returncode=1, stdout="", stderr="")
+                    return real(cwd, *a, **k)
+                with mock.patch.object(dg, "git", fail):
+                    self.assertEqual(self.prune(), 0)
+                self.assertTrue(os.path.exists(os.path.join(self.wt, "new.txt")))
+
+    def test_git_that_hangs_keeps_the_worktree(self):
+        self.patch(git=mock.Mock(side_effect=subprocess.TimeoutExpired("git", 1)))
+        self.kept("couldn't be checked")
+
+    def test_commit_hooks_do_not_run(self):
+        hooks = self.dir("r", ".git", "hooks")
+        for h in ("post-commit", "pre-commit", "post-checkout", "reference-transaction", "post-index-change"):
+            path = os.path.join(hooks, h)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\ntouch '{self.d}/ran-{h}'\n")
+            os.chmod(path, 0o755)
+        self.put("new.txt")
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(glob.glob(self.d + "/ran-*"), [])
+
+    def test_the_index_and_head_are_not_touched(self):
+        self.put("new.txt")
+        gd = self.g("rev-parse", "--absolute-git-dir", cwd=self.wt).strip()
+        os.utime(os.path.join(self.wt, "a.txt"), (1, 1))
+        before = [slurp(os.path.join(gd, n), "rb") for n in ("index", "HEAD")]
+        dg.snapshot(self.wt, "agent-x")
+        self.assertEqual([slurp(os.path.join(gd, n), "rb") for n in ("index", "HEAD")], before)
+
+    def test_other_records_are_not_pruned(self):
+        gone = self.add("agent-gone")
+        os.rename(gone, os.path.join(self.d, "unmounted"))  # as when a drive with a worktree is unplugged
+        self.assertEqual(self.prune(), 1)
+        self.assertIn("agent-gone", self.g("worktree", "list"))
+
+    def test_dry_run_makes_no_ref(self):
+        self.patch(DRY=True)
+        self.put("new.txt")
+        self.prune()
+        self.assertEqual(self.refs(), {})
+        self.assertTrue(os.path.isdir(self.wt))
+
+    def test_mount_inside_keeps_the_folder_and_the_record(self):
+        self.put("new.txt")
+        self.mounts = {"/", os.path.join(self.wt, "mnt")}
+        self.kept()
+        self.assertTrue(self.reasons("refused_delete"))
+
+    def test_folder_that_stays_keeps_its_record(self):
+        self.patch(remove_tree=lambda *a, **k: False)
+        self.kept("not everything")
+        self.patch(remove_tree=lambda *a, **k: True)  # says gone, but isn't
+        self.kept("not everything")
+
+    def test_staleness_is_read_from_the_parent_link_target_only_once(self):
+        os.symlink(self.repo, os.path.join(self.d, "link"))
+        self.patch(REPO_GLOBS=[os.path.join(self.d, "link")])
+        self.assertEqual(self.prune(), 0)  # reached through a link: refused
+        self.assertTrue(os.path.isdir(self.wt))
+
+
+class BuildOutput(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = os.path.join(self.d, "r")
+        subprocess.run(["git", "init", "-q", self.repo], check=True)
+        self.file("r", ".gitignore", text=".build/\nnode_modules/\n")
+
+    def drop(self):
+        dg.drop_build_output(self.repo)
+
+    def test_ignored_output_goes(self):
+        f = self.file("r", "x", ".build", "o")
+        self.drop()
+        self.assertFalse(os.path.exists(f))
+
+    def test_tracked_files_stay(self):
+        f = self.file("r", "node_modules", "mine.js")
+        subprocess.run(["git", "-C", self.repo, "add", "-f", f], check=True)
+        self.drop()
+        self.assertTrue(os.path.exists(f))
+
+    def test_untracked_and_not_ignored_stays(self):
+        f = self.file("r", "Pods", "Podfile.lock")
+        self.drop()
+        self.assertTrue(os.path.exists(f))
+
+    def test_home_that_is_a_repo_needs_only_nothing_tracked(self):
+        home = self.dir("home")
+        subprocess.run(["git", "init", "-q", home], check=True)
+        gone = self.file("home", "Library", "Caches", "t", "node_modules", "f")
+        kept = self.file("home", "Library", "Caches", "u", "node_modules", "f")
+        subprocess.run(["git", "-C", home, "add", "-f", kept], check=True)
+        self.patch(HOME=home)
+        dg.drop_build_output(os.path.join(home, "Library", "Caches"))
+        self.assertFalse(os.path.exists(gone))
+        self.assertTrue(os.path.exists(kept))
+
+    def test_nested_repo_stays(self):
+        path = self.dir("r", ".build", "nested")
+        subprocess.run(["git", "init", "-q", path], check=True)
+        self.drop()
+        self.assertTrue(os.path.isdir(path))
+
+    def test_git_failures_keep_it(self):
+        f = self.file("r", ".build", "o")
+        real = dg.git
+        for verb in ("ls-files", "check-ignore"):
+            def fail(cwd, *a, **k):
+                return SimpleNamespace(returncode=128, stdout="") if a[0] == verb else real(cwd, *a, **k)
+            with mock.patch.object(dg, "git", fail):
+                self.drop()
+            self.assertTrue(os.path.exists(f), verb)
+        with mock.patch.object(dg, "git", mock.Mock(side_effect=subprocess.TimeoutExpired("git", 1))):
+            self.drop()
+        with mock.patch.object(dg, "repo_of", mock.Mock(side_effect=PermissionError())):
+            self.drop()
+        self.assertTrue(os.path.exists(f))
+
+    def test_open_output_and_links_stay(self):
+        f = self.file("r", ".build", "o")
+        self.open = [f]
+        self.drop()
+        self.assertTrue(os.path.exists(f))
+        self.open = ["/nothing"]
+        with mock.patch.object(dg, "DRY", True):
+            self.drop()
+        self.assertTrue(os.path.exists(f))
+
+    def test_outside_a_repo_a_repo_inside_stays(self):
+        path = self.dir("plain", "DerivedData", "nested")
+        subprocess.run(["git", "init", "-q", path], check=True)
+        gone = self.file("plain", "node_modules", "f")
+        dg.drop_build_output(os.path.join(self.d, "plain"))
+        self.assertTrue(os.path.isdir(path))
+        self.assertFalse(os.path.exists(gone))
+
+
+
+
+class DeviceSupport(Base):
+    def test_behind_a_link_or_unreadable_nothing_goes(self):
+        with mock.patch.object(dg.os.path, "expanduser", lambda p: p.replace("~", self.d)):
+            a = self.file("Library", "Developer", "Xcode", "iOS DeviceSupport", "iPhone1 (1)", "f")
+            b = self.file("Library", "Developer", "Xcode", "iOS DeviceSupport", "iPhone1 (2)", "f")
+            os.utime(os.path.dirname(a), (1, 1))
+            os.rename(os.path.join(self.d, "Library"), os.path.join(self.d, "Other"))
+            os.symlink(os.path.join(self.d, "Other"), os.path.join(self.d, "Library"))
+            dg.prune_device_support()
+            self.assertTrue(os.path.exists(a) and os.path.exists(b))
+            os.unlink(os.path.join(self.d, "Library"))
+            os.rename(os.path.join(self.d, "Other"), os.path.join(self.d, "Library"))
+            dg.prune_device_support()
+            self.assertFalse(os.path.exists(a))
+            self.assertTrue(os.path.exists(b))
+
+
+class Review2(Base):
+    """Findings N1 to N6 of the second review."""
+
+    def git_tree(self, *parts):
+        path = self.dir(*parts)
+        subprocess.run(["git", "init", "-q", path], check=True)
+        self.file(*parts, "work.txt", text="uncommitted")
+        return path
+
+    def test_n1_temp_entry_holding_a_repo_stays(self):
+        entry = self.git_tree("tmp", "review")
+        self.assertFalse(dg.remove_old(entry, time.time() + 5))
+        self.assertTrue(os.path.exists(os.path.join(entry, "work.txt")))
+        deeper = self.git_tree("tmp", "outer", "checkout")
+        self.assertFalse(dg.remove_old(os.path.dirname(deeper), time.time() + 5))
+        linked = self.dir("tmp", "wt")
+        spew(os.path.join(linked, ".git"), "w", "gitdir: /elsewhere\n")
+        self.assertFalse(dg.remove_old(linked, time.time() + 5))
+        self.assertTrue(os.path.exists(os.path.join(linked, ".git")))
+
+    def test_n2_a_deep_edit_makes_a_worktree_fresh(self):
+        repo = self.git_tree("r")
+        self.file("r", "src", "deep", "er", "f.txt")
+        self.age(repo, 30 / 24)  # mtimes back 30 hours; the edit's ctime stays now
+        self.assertGreater(dg.last_touched(repo), time.time() - 3600)
+        with mock.patch.object(dg, "newest", lambda p: None):
+            self.assertIsNone(dg.last_touched(repo))
+
+
+    def test_n4_a_failed_removal_logs_its_snapshot(self):
+        repo = os.path.join(self.d, "r")
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        for k, v in (("user.name", "t"), ("user.email", "t@t")):
+            subprocess.run(["git", "-C", repo, "config", k, v], check=True)
+        self.file("r", "a.txt")
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", "x"], check=True)
+        wt = os.path.join(repo, ".claude", "worktrees", "agent-x")
+        subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", wt], check=True)
+        self.patch(REPO_GLOBS=[repo], last_touched=lambda p: 0, remove_worktree=lambda *a: "not everything could be removed")
+        dg.prune_agent_worktrees(1)
+        skip = [kw for e, kw in self.events if e == "skip_unsafe"]
+        self.assertTrue(skip and skip[0].get("ref", "").startswith("refs/disk-guard/") and skip[0].get("sha"))
+
+    def test_n5_every_deletion_is_logged_with_its_size(self):
+        self.file("c", "a", "f", text="x" * 5000)
+        self.assertTrue(dg.remove_tree(os.path.join(self.d, "c")))
+        gone = [kw for e, kw in self.events if e == "deleted"]
+        self.assertEqual(gone[0]["path"], os.path.join(self.d, "c"))
+        self.assertGreaterEqual(gone[0]["bytes"], 5000)
+        self.assertTrue(gone[0]["complete"])
+        self.events.clear()
+        self.file("p", "go", text="x" * 5000)
+        self.file("p", "stay")
+        real = dg.os.unlink
+
+        def unlink(name, dir_fd=None):
+            if name == "stay":
+                raise PermissionError(1, "no")
+            return real(name, dir_fd=dir_fd)
+        with mock.patch.object(dg.os, "unlink", unlink):
+            self.assertFalse(dg.remove_tree(os.path.join(self.d, "p")))
+        gone = [kw for e, kw in self.events if e == "deleted"]
+        self.assertTrue(gone and gone[0]["complete"] is False and gone[0]["bytes"] >= 5000)
+
+    def test_n5_idle_build_drop_is_logged_however_small(self):
+        src = slurp(os.path.join(HERE, "disk-guard.py"))
+        self.assertNotIn("freed > 0.05", src)
+
+    def test_n6a_an_open_cache_entry_stays(self):
+        cache = self.dir("cache")
+        f = self.file("cache", "store", "pkg")
+        g = self.file("cache", "other", "pkg")
+        self.patch(CACHE_PATHS=[cache], user_temp=lambda: None, runtimes_ready=lambda: False)
+        self.open = [f]
+        with mock.patch.object(dg.os.path, "expanduser", lambda p: p.replace("~", self.d)):
+            dg.clear_caches()
+        self.assertTrue(os.path.exists(f))
+        self.assertFalse(os.path.exists(g))
+
+    def test_n6b_swiftpm_is_not_build_output(self):
+        self.assertNotIn(".swiftpm", dg.BUILD_DIRS)
+        self.assertNotIn(".swiftpm", dg.REGENERABLE)
+
+
+
+if __name__ == "__main__":
+    unittest.main()

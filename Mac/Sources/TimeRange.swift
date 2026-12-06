@@ -1,0 +1,112 @@
+import SwiftUI
+
+/// The time ranges every graph in Fleet picks from, with one set of labels in one order: 30m, 2h, 12h, 24h,
+/// 7d, 30d, 90d, 6mo. Every picker offers `picks`.
+enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
+    case m30 = 30, h2 = 120, h12 = 720, d1 = 1440, d7 = 10080, d30 = 43200, d90 = 129_600, d182 = 262_080
+
+    static func < (a: TimeRange, b: TimeRange) -> Bool { a.rawValue < b.rawValue }
+
+    var id: Int { rawValue }
+    var minutes: Int { rawValue }
+    var seconds: TimeInterval { Double(rawValue) * 60 }
+    var hours: Double { Double(rawValue) / 60 }
+    /// Whole days, 1 for 24 hours and less.
+    var days: Int { max(1, rawValue / 1440) }
+
+    var label: String {
+        switch self {
+        case .m30: "30m"
+        case .h2: "2h"
+        case .h12: "12h"
+        case .d1: "24h"
+        case .d7: "7d"
+        case .d30: "30d"
+        case .d90: "90d"
+        case .d182: "6mo"
+        }
+    }
+
+    /// The ranges every picker offers: 2h, 24h, 7d, 30d, 90d (the user, 2026-12-01: 30m and 12h drew about what
+    /// 2h and 24h do, and 6mo outran most of the data). The other cases stay for what they still key, such as
+    /// live.py's buckets.
+    static let picks: [TimeRange] = [.h2, .d1, .d7, .d30, .d90]
+
+    /// The pick nearest `minutes`, so a range saved before 2026-12-01 (30m, 12h, 6mo) lands on one still offered.
+    static func pick(_ minutes: Int) -> TimeRange {
+        picks.min { abs(log(Double($0.minutes) / Double(max(minutes, 1)))) < abs(log(Double($1.minutes) / Double(max(minutes, 1)))) }!
+    }
+
+    /// Moves each saved range that's no longer offered to the nearest pick, once at launch.
+    static func migrateSaved(_ defaults: UserDefaults = .standard) {
+        for key in ["runwayMinutes", "macsGraphMinutes", "batteryGraphMinutes", "pipelineRange"] {
+            guard let v = defaults.object(forKey: key) as? Int, !picks.contains(where: { $0.minutes == v }) else { continue }
+            defaults.set(pick(v).minutes, forKey: key)
+        }
+    }
+}
+
+/// One tile in a RangeTiles row: the range's own number, a bar filled to `fill` (0 to 1) in `color`, or split
+/// into `parts` by their shares when they add up to more than 0, and an optional tick at `mark` (0 to 1), such as
+/// Usage's 100% line.
+struct RangeTile: Identifiable {
+    var range: TimeRange
+    var value: String
+    var valueColor: Color = .primary
+    var fill: Double
+    var color: Color
+    var mark: Double? = nil
+    var parts: [(Double, Color)] = []
+    var help: String
+    var id: Int { range.minutes }
+}
+
+/// The range picker with a graphic: a row of tiles, each a range's label over its number and a bar. Clicking
+/// one picks that range. Pipeline, Usage, Macs and Battery all pick their range this way.
+struct RangeTiles: View {
+    var tiles: [RangeTile]
+    var picked: Int?
+    var pick: (Int) -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(tiles) { t in
+                // Eight tiles fit 420 pt only with the range over its number.
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(t.range.label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Text(t.value).font(.caption.weight(.semibold)).foregroundStyle(t.valueColor).monospacedDigit().lineLimit(1)
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Theme.track)
+                            let w = g.size.width * min(max(t.fill, 0), 1), sum = t.parts.reduce(0) { $0 + $1.0 }
+                            if sum > 0 {
+                                HStack(spacing: 0) {
+                                    ForEach(t.parts.indices, id: \.self) { i in
+                                        Rectangle().fill(t.parts[i].1).frame(width: w * t.parts[i].0 / sum)
+                                    }
+                                }
+                                .frame(width: w, alignment: .leading).clipShape(Capsule())
+                            } else {
+                                Capsule().fill(t.color).frame(width: w)
+                            }
+                            if let m = t.mark {
+                                Rectangle().fill(Color.primary.opacity(0.8)).frame(width: 1.5, height: 8).offset(x: g.size.width * m - 0.75)
+                            }
+                        }
+                        .frame(height: 6)
+                    }
+                    .frame(height: 6)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 4).padding(.vertical, 4)
+                .background(picked == t.range.minutes ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                .contentShape(Rectangle())
+                .onTapGesture { rolling { pick(t.range.minutes) } }
+                .help(t.help)
+            }
+        }
+        // The tiles' inset is for the picked one's background; pull the row out by it so the labels line up
+        // with the section title and the rows above and below.
+        .padding(.horizontal, -4)
+    }
+}

@@ -1,0 +1,71 @@
+# XcodeGen spec for Fleet. Run `xcodegen generate` here, then open Fleet.xcodeproj or use scripts/build.sh.
+name: Fleet
+options:
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    ARCHS: arm64
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # Ad-hoc signing builds anywhere. Set DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY to sign with your own team.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+  configs:
+    # Set per configuration: in base it would replace Xcode's DEBUG, and a Debug build would act as the installed app.
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG FLEET_PUBLIC
+    Release:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: FLEET_PUBLIC
+targets:
+  Fleet:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+      - Resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet
+        PRODUCT_NAME: Fleet
+        PRODUCT_MODULE_NAME: Quotas
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs:
+        Debug:
+          PRODUCT_NAME: Fleet Dev
+          PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.dev
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: $(PRODUCT_NAME)
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true
+  FleetTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+        excludes: [Fixtures]
+      - path: Tests/Fixtures
+        buildPhase: resources
+    dependencies:
+      - target: Fleet
+    settings:
+      base:
+        BUNDLE_LOADER: $(TEST_HOST)
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Fleet Dev.app/Contents/MacOS/Fleet Dev
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Fleet:
+    build:
+      targets:
+        Fleet: all
+        FleetTests: [test]
+    test:
+      targets: [FleetTests]

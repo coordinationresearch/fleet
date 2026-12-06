@@ -1,0 +1,5 @@
+{"schemaVersion": 1, "activeAccountNumber": 2, "accounts": [
+ {"number": 1, "alias": "personal", "active": false, "usage": {"sevenDay": {"pct": 100.0, "resetsAt": "2026-11-23T18:00:00.367063+00:00", "expectedPct": 92.6}}},
+ {"number": 2, "alias": "work", "active": true, "usage": {"fiveHour": {"pct": 88.0, "resetsAt": "2026-11-23T06:09:59.949459+00:00"}, "sevenDay": {"pct": 22.0, "resetsAt": "2026-11-28T11:59:59.949481+00:00", "expectedPct": 24.6}}},
+ {"number": 3, "email": "someone@example.com", "usage": null}
+]}

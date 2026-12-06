@@ -1,0 +1,49 @@
+import Foundation
+import IOKit.ps
+
+/// The battery saver's state from `saver.py --json` (macload/saver.py), and the `saver check-in` command. The wake
+/// nudge (plan slice 9) and the Battery item's mode row (slice 1) both use it; `AwayStore.checkIn` runs the command
+/// and shows its lines in the Macs popover's Away section.
+struct SaverState: Decodable, Equatable, Sendable {
+    var mode: String
+    var why: String
+    /// On battery or a small adapter (a power bank reads as a 65 W charger); nil while saver's power reading is stale.
+    var on_the_move: Bool?
+    /// The Check-in move's outcome, which saver records: "moving", "done" (every session moved and no agent is left
+    /// on this Mac), "partial", or nil before any move. Only "done" lets Fleet say the lid can close.
+    var move: String? = nil
+    /// The battery source's power mode is Low while the Mac is on a charger, so Out starts when it's unplugged
+    /// (`saver out` on a charger). Nil from an older saver.py, or off the daily Mac.
+    var out_armed: Bool? = nil
+    /// The adapter's watts, nil on battery or from an older saver.py.
+    var adapter_w: Double? = nil
+    /// Seconds until Out ends by itself, while it sits on a real charger (saver.py's auto_end_tick); else nil.
+    var auto_end_in: Double? = nil
+    /// When auto_end_tick last ended Out ("2026-12-05T07:20:00", local time), or nil.
+    var auto_ended: String? = nil
+
+    static let script = Readers.macLoad.appendingPathComponent("saver.py")
+
+    static func read() async -> SaverState? {
+        guard let data = await Readers.run("/usr/bin/python3", ["-I", script.path, "--json"], timeout: 15) else { return nil }
+        return try? JSONDecoder().decode(SaverState.self, from: data)
+    }
+
+    /// `saver check-in`: turns Check-in mode on, then runs `away --move` under the lock Fleet's Away button takes
+    /// (slice 7), so Fleet runs it without lockf of its own.
+    static func checkInCommand(script: URL = script) -> (URL, [String]) {
+        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "check-in"])
+    }
+
+    /// `saver out` and `saver off`, which the mode row's Go out and End out run.
+    static func command(_ verb: String, script: URL = script) -> (URL, [String]) {
+        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, verb])
+    }
+
+    /// macOS's own answer when saver's power reading is stale: true on battery.
+    static func onBattery() -> Bool? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return nil }
+        return type == kIOPSBatteryPowerValue
+    }
+}

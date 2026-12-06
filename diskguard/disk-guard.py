@@ -1,0 +1,955 @@
+#!/usr/bin/python3
+"""Keep this Mac's disk from filling up.
+
+Preview what it would remove, changing nothing:  disk-guard.py
+Remove it:                                       disk-guard.py --delete
+
+diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each run:
+  0. Moves tsx's transform cache ($TMPDIR/tsx-<uid>) aside once it passes TSX_CAP entries and deletes the moved
+     copy, at any free space: past about 65,000 entries every tsx run on the Mac stalls.
+  1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/agent-*), at any free space. Each is a
+     full checkout plus build output (1-3 GB). Before removing one it commits any uncommitted work to
+     refs/disk-guard/<name> in that repo (git log refs/disk-guard/<name>). A worktree is stale when nothing has
+     touched it for STALE_HOURS and no process has anything in it open.
+  2. Under FLOOR_GIB free: empties CACHE_PATHS, removes old temp folders and DerivedData, and deletes simulators whose
+     runtime is gone.
+  3. Still under FLOOR_GIB: removes old iOS device support, and build output in idle Claude Code worktrees.
+  4. Writes ~/.local/state/disk-guard/status.json. It notifies no one: Fleet's collector reads the status on every
+     Mac, and Fleet shows it and posts one notification while a problem lasts.
+
+A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the step it was stuck on.
+~/.config/fleet/disk-guard.json can set "floor_gib" (a number) and "repos" (a list of globs for your repos).
+
+Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
+Log: ~/.local/state/disk-guard/disk-guard.jsonl
+"""
+import glob, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import argparse
+
+HOME = os.path.expanduser("~")
+STATE = os.path.join(HOME, ".local", "state", "disk-guard")
+LOG = os.path.join(STATE, "disk-guard.jsonl")
+STATUS = os.path.join(STATE, "status.json")
+CONFIG = os.path.join(HOME, ".config", "fleet", "disk-guard.json")  # optional: settings()
+DATA = "/System/Volumes/Data"
+
+STALE_HOURS = 24           # agent worktree untouched this long is removed
+URGENT_STALE_HOURS = 2      # ...when the disk is under URGENT_BELOW_GIB
+URGENT_BELOW_GIB = 20
+FLOOR_GIB = 50              # cleanup beyond stale worktrees starts under this; floor_gib in CONFIG changes it
+CACHE_BELOW_GIB = FLOOR_GIB
+ALERT_BELOW_GIB = FLOOR_GIB
+# tsx never prunes its transform cache ($TMPDIR/tsx-<uid>), and past about 65,000 entries every tsx run on the Mac
+# sits at 0% CPU.
+TSX_CAP = 50000
+TSX_ASIDE = ".aside-"       # a cache moved aside is named tsx-<uid>.aside-<epoch> until it's deleted
+MAX_RUN_HOURS = 3           # the watchdog ends a run this long
+
+# Where your repos are: each one's .claude/worktrees is swept. "repos" in CONFIG replaces the list. Desktop and
+# Documents aren't in it, since macOS asks before a background job may read them.
+REPO_GLOBS = [
+    "~/.paradev/worktrees/*/*",
+    "~/Developer/*", "~/Developer/*/*", "~/Projects/*", "~/Projects/*/*", "~/Repos/*", "~/Repos/*/*",
+    "~/Code/*", "~/Code/*/*", "~/src/*", "~/src/*/*", "~/dev/*", "~/dev/*/*",
+    "~",
+]
+
+# Every entry is emptied, so list only folders of plain regenerable files. Never ~/Library/Developer/CoreDevice/DeviceFS:
+# it is a live read-write mount of the connected iPhone's app data.
+CACHE_PATHS = [
+    "~/Library/Caches/Homebrew", "~/Library/Caches/pip", "~/Library/Caches/Yarn",
+    "~/Library/Caches/bun", "~/Library/Caches/SwiftLint", "~/Library/Caches/claude-cli-nodejs",
+    "~/.npm/_cacache", "~/.cache/uv", "~/.cache/pip", "~/.bun/install/cache", "~/Library/pnpm/store",
+    "~/Library/Developer/CoreSimulator/Caches", "~/Library/Developer/Xcode/DocumentationCache",
+    "~/Library/Application Support/Claude/Cache",
+]
+
+# Without --delete it only says what it would remove.
+DRY = "--delete" not in sys.argv or "--dry-run" in sys.argv
+TEMP_KEEP_DAYS = 3
+
+
+def gib_free():
+    return shutil.disk_usage(DATA).free / (1 << 30)
+
+
+def log(event, **kw):
+    rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "event": event, "dry": DRY, **kw}
+    if DRY:
+        print(json.dumps(rec), flush=True)
+        return
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    with open(LOG, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(json.dumps(rec), flush=True)
+
+
+# Every deletion below goes through remove_tree or remove_file. Both stay on the filesystem they were given and refuse
+# mounts, symlinked roots, and anything they can't stat.
+class Refused(Exception):
+    """The path is, holds, or reaches another filesystem, or can't be checked."""
+
+
+def canonical(path):
+    """path with the data volume's firmlink prefix dropped. Refused when it isn't absolute and plain, or when any
+    parent is a symlink: the resolved path must equal the written one. The last component is kept as it is."""
+    if path.startswith(DATA + "/"):
+        path = path[len(DATA):]
+    if not os.path.isabs(path) or path != os.path.normpath(path):
+        raise Refused("not a plain absolute path")
+    parent = os.path.dirname(path)
+    real = os.path.realpath(parent)
+    if real.startswith(DATA + "/"):
+        real = real[len(DATA):]
+    if real != parent:
+        raise Refused(f"its parent is a link to {real}")
+    return path
+
+
+def parse_mounts(text):
+    """Mount points in mount(8)'s output. A name containing " on " is ambiguous, so every reading of it counts."""
+    points = set()
+    for line in text.splitlines():
+        body = line.rsplit(" (", 1)[0]
+        found = [body[m.end() - 1:] for m in re.finditer(r" on /", body)]
+        if not found:
+            raise Refused(f"can't read the mount table line {line!r}")
+        points.update(p[len(DATA):] if p.startswith(DATA + "/") else p for p in found)
+    if "/" not in points:
+        raise Refused("the mount table has no root")
+    return points
+
+
+def mount_points():
+    try:
+        r = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        raise Refused(f"mount failed: {e}")
+    if r.returncode != 0:
+        raise Refused("mount failed")
+    return parse_mounts(r.stdout)
+
+
+def lstat(name, dir_fd=None):
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def check_root(path, home):
+    """(path, device) when path is a plain file or folder on home's filesystem with no mount at or under it."""
+    path = canonical(path)
+    for m in mount_points():
+        if m == path or m.startswith(path + "/"):
+            raise Refused(f"{m} is a mount")
+        if m != "/" and path.startswith(m + "/") and not canonical(home).startswith(m + "/") and m != canonical(home):
+            raise Refused(f"it is inside the mount {m}")
+    dev = os.stat(home).st_dev
+    st, parent = lstat(path), lstat(os.path.dirname(path))
+    if st.st_dev != dev or parent.st_dev != dev:
+        raise Refused("on another filesystem")
+    return path, dev
+
+
+def empty_dir(fd, path, dev, check=None):
+    """Delete what is under the open folder fd. False when something had to stay."""
+    if os.fstat(fd).st_dev != dev or os.path.ismount(path):
+        raise Refused(f"{path} is on another filesystem")
+    clean = True
+    for name in os.listdir(fd):
+        child = os.path.join(path, name)
+        try:
+            clean &= remove_entry(name, fd, child, dev, check)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            clean = False
+    return clean
+
+
+def remove_entry(name, parent_fd, path, dev, check=None):
+    """check(path, stat) runs on each entry just before it goes, and raises Refused to keep it."""
+    st = lstat(name, parent_fd)
+    if st.st_dev != dev:
+        raise Refused(f"{path} is on another filesystem")
+    if check:
+        check(path, st)
+    if not stat.S_ISDIR(st.st_mode):  # a symlink is unlinked, never followed
+        os.unlink(name, dir_fd=parent_fd)
+        _deleted[0] += getattr(st, "st_blocks", 0) * 512
+        return True
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        now = os.fstat(fd)
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise Refused(f"{path} changed under the scan")
+        clean = empty_dir(fd, path, dev, check)
+    finally:
+        os.close(fd)
+    if not clean:
+        return False
+    last = lstat(name, parent_fd)
+    if (last.st_dev, last.st_ino) != (st.st_dev, st.st_ino):
+        raise Refused(f"{path} changed under the scan")
+    os.rmdir(name, dir_fd=parent_fd)
+    return True
+
+
+_deleted = [0]  # bytes of files remove() unlinked in its current call
+
+
+def remove(path, home=None, want_dir=None, check=None):
+    """Delete path if it is on home's filesystem (the home folder's by default). True when it is gone.
+    Logs each path it deleted anything from, with the bytes freed, so a run's losses can be read back."""
+    if DRY:
+        log("would_delete", path=path)
+        return False
+    _deleted[0] = 0
+    gone = False
+    try:
+        gone = _remove(path, home, want_dir, check)
+    finally:
+        if gone or _deleted[0]:
+            log("deleted", path=path, bytes=_deleted[0], complete=gone)
+    return gone
+
+
+def _remove(path, home, want_dir, check):
+    try:
+        path, dev = check_root(path, home or HOME)
+        parent_fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(parent_fd).st_dev != dev:
+                raise Refused("on another filesystem")
+            name = os.path.basename(path)
+            mode = lstat(name, parent_fd).st_mode
+            if stat.S_ISLNK(mode) or (want_dir is not None and stat.S_ISDIR(mode) != want_dir):
+                raise Refused("a symlink, or not the kind of file expected")
+            return remove_entry(name, parent_fd, path, dev, check)
+        finally:
+            os.close(parent_fd)
+    except Refused as e:
+        log("refused_delete", path=path, reason=str(e))
+    except (OSError, RecursionError, ValueError):
+        pass
+    return False
+
+
+def remove_tree(path, home=None, check=None):
+    return remove(path, home, want_dir=True, check=check)
+
+
+def remove_file(path, home=None):
+    return remove(path, home, want_dir=False)
+
+
+def scan_safe(path):
+    """Entries of a folder disk guard may empty; none when it is a symlink, a mount, or holds one."""
+    try:
+        path, _ = check_root(path, HOME)
+        if not stat.S_ISDIR(lstat(path).st_mode) or os.path.ismount(path):
+            raise Refused("a symlink, a mount, or not a folder")
+        return list(os.scandir(path))
+    except FileNotFoundError:
+        return []
+    except (Refused, OSError, ValueError) as e:
+        log("refused_delete", path=path, reason=str(e))
+        return []
+
+
+def git(cwd, *args, check=False, env=None):
+    """git with the repo's hooks and fsmonitor off: a hook can do anything."""
+    return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", cwd, *args],
+                          capture_output=True, text=True, errors="surrogateescape", check=check, timeout=600,
+                          env=dict(env or os.environ, GIT_OPTIONAL_LOCKS="0"))
+
+
+def open_paths():
+    """Every path a running process has open, or works in. None when lsof can't say, which counts as all busy."""
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-w", "-Fn"], capture_output=True, text=True,
+                           errors="surrogateescape", timeout=120)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    found = [l[1:] for l in r.stdout.splitlines() if l.startswith("n/")]
+    return found if r.returncode == 0 and found else None
+
+
+OPEN_REUSE_SECONDS = 5  # how old an lsof listing may be for a temp entry: a busy Mac's temp folder can hold 95,000
+TEMP_SECONDS = 600      # and the temp pass stops after this long; the next run goes on with the rest
+_listing = [0.0, None]
+
+
+def busy(path, reuse=0):
+    """True when anything at or under path is open, or when that can't be told. Asked fresh each time, unless a
+    listing at most `reuse` seconds old will do."""
+    now = time.monotonic()
+    if not reuse or _listing[1] is None or now - _listing[0] > reuse:
+        _listing[:] = [now, open_paths()]
+    found = _listing[1]
+    if found is None:
+        return True
+    names = {path, os.path.realpath(path)}
+    names |= {DATA + n for n in names}
+    return any(f == n or f.startswith(n + "/") for f in found for n in names)
+
+
+def newest(path):
+    """The newest change (mtime or ctime) of path or anything in it. None when some of it can't be read."""
+    try:
+        st = lstat(path)
+        latest, dev, todo = max(st.st_mtime, st.st_ctime), st.st_dev, []
+        if stat.S_ISDIR(st.st_mode):
+            todo.append(path)
+        while todo:
+            with os.scandir(todo.pop()) as entries:
+                for e in entries:
+                    st = e.stat(follow_symlinks=False)
+                    if st.st_dev != dev:
+                        return None
+                    latest = max(latest, st.st_mtime, st.st_ctime)
+                    if stat.S_ISDIR(st.st_mode):
+                        todo.append(e.path)
+        return latest
+    except (OSError, ValueError):
+        return None
+
+
+def remove_old(path, cutoff, reuse=0):
+    """Remove path when nothing in it changed since cutoff and nothing has it open; each entry is checked again
+    as it goes."""
+    latest = newest(path)
+    if latest is None or latest >= cutoff or busy(path, reuse) or holds_repo(path):
+        return False  # a repo or worktree in temp can hold uncommitted work
+
+    def check(entry, st):
+        # A folder's own times move as its entries go, so only what isn't a folder is aged here.
+        if not stat.S_ISDIR(st.st_mode) and max(st.st_mtime, st.st_ctime) >= cutoff:
+            raise Refused(f"{entry} changed")
+    return remove(path, check=check)
+
+
+def last_touched(path):
+    """Newest mtime among the worktree's top level and its git admin files (index, HEAD, logs). None when it can't
+    be read, which callers treat as just touched."""
+    try:
+        times = [os.stat(path).st_mtime]
+        with os.scandir(path) as entries:
+            times += [e.stat(follow_symlinks=False).st_mtime for e in entries]
+        r = git(path, "rev-parse", "--absolute-git-dir")
+        gd = r.stdout.rstrip("\n")
+        if r.returncode != 0 or not gd:
+            return None
+        for f in ("index", "HEAD", "logs/HEAD"):
+            try:
+                times.append(os.stat(os.path.join(gd, f)).st_mtime)
+            except FileNotFoundError:
+                pass
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    # A deep edit changes none of the above, and a subagent working in the folder has nothing open there.
+    deep = newest(path)
+    return None if deep is None else max(times + [deep])
+
+
+MAX_UNTRACKED_BYTES = 500 << 20  # bigger untracked payloads are left alone, not committed
+
+
+# Git-ignored folders whose contents a build or install makes again. A worktree with any other ignored file is kept.
+REGENERABLE = {".build", "DerivedData", "DerivedData.noindex", "node_modules", ".next", "Index.noindex",
+               "ModuleCache.noindex", "SourcePackages", "Pods", ".gradle", ".turbo", ".parcel-cache",
+               "__pycache__"}
+SWIFTPM_CLONES = re.compile(r"/(?:\.build|SourcePackages)/(?:checkouts|repositories)/[^/]+(?:/|$)")
+
+
+class Keep(Exception):
+    """The worktree has something the snapshot wouldn't hold, so it stays."""
+
+
+def ask(path, *args):
+    """git's output, or Keep when it fails."""
+    r = git(path, *args)
+    if r.returncode != 0:
+        raise Keep(f"git {args[0]} failed")
+    return r.stdout
+
+
+def regenerable(wt, path, tracked):
+    """True for a folder named as build output that git ignores, with nothing tracked and no repo of its own inside,
+    other than SwiftPM's clones."""
+    rel = os.path.relpath(path, wt)
+    if os.path.basename(path) not in REGENERABLE or any(t == rel or t.startswith(rel + "/") for t in tracked):
+        return False
+    if git(wt, "check-ignore", "-q", "--", rel + "/").returncode != 0:
+        return False
+    return not holds_repo(path)
+
+
+def holds_repo(path):
+    """True when a repo of someone's sits under path, or when that can't be told."""
+    def fail(e):
+        raise e
+    try:
+        for dirpath, dirs, files in os.walk(path, onerror=fail):
+            names = set(dirs) | set(files)
+            if ".git" in names or {"HEAD", "objects", "refs"} <= names:
+                if not SWIFTPM_CLONES.search(dirpath + "/"):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def blob_id(path, st):
+    data = os.fsencode(os.readlink(path)) if stat.S_ISLNK(st.st_mode) else None
+    h = hashlib.sha1()
+    if data is not None:
+        h.update(b"blob %d\0" % len(data) + data)
+        return h.hexdigest()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        h.update(b"blob %d\0" % st.st_size)
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def identity(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def tree_of(path, sha):
+    """{path: (mode, blob)} of a commit."""
+    out = {}
+    for rec in filter(None, ask(path, "ls-tree", "-r", "-z", "--full-tree", sha).split("\0")):
+        meta, name = rec.split("\t", 1)
+        mode, _, blob = meta.split()
+        out[name] = (mode, blob)
+    return out
+
+
+def held(wt, sha):
+    """Every file in the worktree checked byte for byte against the snapshot. Returns ({file: identity}, regenerable
+    folders); Keep when the snapshot lacks one, or holds other bytes."""
+    tree, files, regen = tree_of(wt, sha), {}, set()
+
+    def walk(folder):
+        with os.scandir(folder) as entries:
+            found = list(entries)
+        for e in found:
+            rel, st = os.path.relpath(e.path, wt), e.stat(follow_symlinks=False)
+            if rel == ".git":
+                if not stat.S_ISREG(st.st_mode):
+                    raise Keep(".git isn't a file")
+                files[e.path] = identity(st)
+            elif stat.S_ISDIR(st.st_mode):
+                if regenerable(wt, e.path, tree):
+                    regen.add(e.path)
+                else:
+                    walk(e.path)
+            elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                mode, blob = tree.get(rel, ("", ""))
+                if stat.S_ISLNK(st.st_mode) != (mode == "120000") or blob != blob_id(e.path, st):
+                    raise Keep(f"the snapshot doesn't hold {rel}")
+                if identity(lstat(e.path)) != identity(st):
+                    raise Keep(f"{rel} is changing")
+                files[e.path] = identity(st)
+            else:
+                raise Keep(f"{rel} isn't a plain file")
+    walk(wt)
+    return files, regen
+
+
+def keep_ref(path, name, sha):
+    """Point a new ref at sha, never moving one that exists. Returns the ref's name."""
+    for i in range(1000):
+        ref = f"refs/disk-guard/{name}" + (f"-{time.strftime('%Y%m%d%H%M%S')}-{i}" if i else "")
+        have = git(path, "rev-parse", "-q", "--verify", ref)
+        if have.returncode == 0:
+            if have.stdout.strip() == sha:
+                return ref
+            continue
+        if git(path, "update-ref", "--no-deref", ref, sha, "0" * 40).returncode == 0:
+            return ref
+    raise Keep("couldn't make a ref for the snapshot")
+
+
+def check_worktree(path):
+    """Keep for a worktree in a state no snapshot commit can hold. Returns its git folder."""
+    if not os.path.isfile(os.path.join(path, ".git")) or os.path.islink(os.path.join(path, ".git")):
+        raise Keep("not a linked git worktree")
+    gd = ask(path, "rev-parse", "--absolute-git-dir").rstrip("\n")
+    if not os.path.isabs(gd) or not os.path.isdir(gd) or os.path.basename(os.path.dirname(gd)) != "worktrees":
+        raise Keep("no git folder of its own")
+    for marker in ("locked", "MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+                   "modules", "index.lock"):
+        if os.path.lexists(os.path.join(gd, marker)):
+            raise Keep("locked" if marker == "locked" else f"operation in progress or not its own ({marker})")
+    if any(l.split()[0] == "160000" for l in ask(path, "ls-files", "-s").splitlines()):
+        raise Keep("it has a submodule or a nested repo")
+    if any(l[:1] == "S" or l[:1].islower() for l in ask(path, "ls-files", "-v").splitlines()):
+        raise Keep("files marked skip-worktree or assume-unchanged")
+    if ask(path, "for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", "refs/rewritten").strip():
+        raise Keep("refs only this worktree has")
+    for rec in filter(None, ask(path, "status", "--porcelain", "-z", "--untracked-files=no", "--no-renames").split("\0")):
+        if rec[0] not in " ?" and rec[1] not in " ?":
+            raise Keep("a staged version that differs from the file")
+    return gd
+
+
+def snapshot(path, name):
+    """Commit what's in the worktree, without touching it or its index, under a new refs/disk-guard/ ref.
+
+    Returns (sha, ref, None), or (None, None, reason) when the worktree must be kept.
+    """
+    try:
+        gd = check_worktree(path)
+        head = ask(path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        size = 0
+        for f in filter(None, ask(path, "ls-files", "-o", "--exclude-standard", "-z").split("\0")):
+            size += lstat(os.path.join(path, f)).st_size
+        if size > MAX_UNTRACKED_BYTES:
+            raise Keep(f"{size >> 20} MB of untracked files")
+        if DRY:
+            return head, "", None
+        sha = head
+        with tempfile.TemporaryDirectory(prefix="disk-guard-") as d:
+            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(d, "index"), GIT_AUTHOR_NAME="disk-guard",
+                       GIT_AUTHOR_EMAIL="disk-guard@localhost", GIT_COMMITTER_NAME="disk-guard",
+                       GIT_COMMITTER_EMAIL="disk-guard@localhost")
+
+            def step(*args):
+                r = git(path, *args, env=env)
+                if r.returncode != 0:
+                    raise Keep(f"git {args[0]} failed")
+                return r.stdout.strip()
+            step("read-tree", head)
+            step("add", "-A")
+            tree = step("write-tree")
+            if tree != ask(path, "rev-parse", head + "^{tree}").strip():
+                sha = step("commit-tree", "--no-gpg-sign", tree, "-p", head, "-m",
+                           f"disk-guard: snapshot of {name} before removal")
+        ref = keep_ref(path, name, sha)
+        # Commits only this worktree's reflog reaches go with its record, so they get refs too.
+        log_file = os.path.join(gd, "logs", "HEAD")
+        seen = set()
+        if os.path.exists(log_file):
+            with open(log_file, errors="surrogateescape") as f:
+                for line in f:
+                    seen.update(x for x in line.split(" ", 2)[:2] if set(x) != {"0"})
+        for x in sorted(seen):
+            if git(path, "cat-file", "-e", x + "^{commit}").returncode != 0:
+                continue  # already gone
+            if ask(path, "rev-list", "-n", "1", x, "--not", "--glob=refs/*").strip():
+                keep_ref(path, f"{name}-reflog-{x[:12]}", x)
+        return sha, ref, None
+    except Keep as e:
+        return None, None, str(e)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError, RecursionError) as e:
+        return None, None, f"couldn't be checked ({type(e).__name__})"
+
+
+def remove_worktree(path, sha, ref):
+    """Delete a worktree whose every file the snapshot holds. Returns why it stayed, or None."""
+    try:
+        files, regen = held(path, sha)
+        check_worktree(path)
+        if busy(path):
+            raise Keep("in use")
+        if ask(path, "rev-parse", "--verify", ref).strip() != sha:
+            raise Keep("its ref moved")
+    except Keep as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as e:
+        return f"couldn't be checked ({type(e).__name__})"
+
+    def check(entry, st):
+        if any(entry == r or entry.startswith(r + "/") for r in regen) or stat.S_ISDIR(st.st_mode):
+            return
+        if files.get(entry) != identity(st):
+            raise Refused(f"{entry} isn't in the snapshot as it is now")
+    if not remove_tree(path, check=check) or os.path.lexists(path):
+        return "not everything could be removed"
+    return None
+
+
+def prune_agent_worktrees(stale_hours):
+    now = time.time()
+    seen = set()
+    removed = 0
+    for pat in REPO_GLOBS:
+        for repo in glob.glob(os.path.expanduser(pat)):
+            wt_root = os.path.join(repo, ".claude", "worktrees")
+            if not os.path.isdir(wt_root) or os.path.realpath(wt_root) in seen:
+                continue
+            seen.add(os.path.realpath(wt_root))
+            for e in scan_safe(wt_root):
+                # Only Claude Code subagent worktrees; named ones (landing, build waves) are deliberate.
+                if not e.name.startswith("agent-") or not e.is_dir(follow_symlinks=False):
+                    continue
+                path = e.path
+                touched = last_touched(path)
+                if touched is None or (now - touched) / 3600 < stale_hours:
+                    continue
+                if busy(path):
+                    log("skip_busy", path=path)
+                    continue
+                before = gib_free()
+                sha, ref, why = snapshot(path, e.name)
+                # Taking the snapshot reads the index, so the age is read again, not assumed.
+                if not why and not DRY:
+                    again = last_touched(path)
+                    why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref)
+                if why:
+                    log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
+                    continue
+                if not DRY:
+                    # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.
+                    git(repo, "worktree", "remove", path)
+                log("removed_worktree", path=path, age_h=round((now - touched) / 3600, 1), ref=ref,
+                    sha=sha, freed_gib=round(gib_free() - before, 2))
+                removed += 1
+    return removed
+
+
+def user_temp():
+    """This user's temp folder as the system names it, whatever $TMPDIR says."""
+    try:
+        r = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if r.returncode != 0 or not re.fullmatch(r"/var/folders/[^/]+/[^/]+/T/?", r.stdout.strip()):
+        return None
+    return "/private" + r.stdout.strip().rstrip("/")  # /var is a system link to /private/var
+
+
+def cap_tsx_cache(tmp=None):
+    """Moves tsx's transform cache aside once it holds over TSX_CAP entries, so the next tsx run starts an empty
+    one, then deletes every copy moved aside. A tsx run mid-write loses nothing: it recreates the folder and
+    ignores a failed cache write. Runs every tick, whatever the free space. Returns the entries counted, up to
+    TSX_CAP + 1, or None when there is no cache."""
+    tmp = tmp or user_temp()
+    if not tmp:
+        return None
+    name = f"tsx-{os.getuid()}"
+    path, count = os.path.join(tmp, name), None
+    try:
+        with os.scandir(path) as entries:
+            count = 0
+            for _ in entries:
+                count += 1
+                if count > TSX_CAP:
+                    break
+    except OSError:
+        pass
+    if count is not None and count > TSX_CAP and not DRY:
+        aside = f"{path}{TSX_ASIDE}{int(time.time())}"
+        try:
+            os.rename(path, aside)
+            log("tsx_cache_aside", path=aside, over=TSX_CAP)
+        except OSError as e:
+            log("tsx_cache_aside_failed", path=path, error=str(e))
+    for e in scan_safe(tmp):
+        if e.name.startswith(name + TSX_ASIDE) and e.is_dir(follow_symlinks=False):
+            remove_tree(e.path)
+    return count
+
+
+def runtimes_ready():
+    """True when simctl knows every simulator runtime as available and mounted: only then is an "unavailable"
+    simulator one whose runtime is really gone."""
+    def ask_json(*args):
+        r = subprocess.run(["/usr/bin/xcrun", "simctl", *args, "-j"], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise ValueError("simctl failed")
+        return json.loads(r.stdout)
+    try:
+        images = list(ask_json("runtime", "list").values())
+        runtimes = ask_json("list", "runtimes")["runtimes"]
+        known = {r["identifier"] for r in runtimes}
+        return (bool(images) and bool(runtimes) and all(r["isAvailable"] is True for r in runtimes)
+                and all(i["state"] == "Ready" and os.path.isdir(i["runtimeBundlePath"])
+                        and i["runtimeIdentifier"] in known for i in images))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def clear_caches():
+    for p in CACHE_PATHS:
+        for e in scan_safe(os.path.expanduser(p)):
+            if not busy(e.path, OPEN_REUSE_SECONDS):  # a package manager can be mid-install
+                remove(e.path)
+    # Temp entries with nothing newer than TEMP_KEEP_DAYS inside (test runs leave thousands of fixtures)
+    tmp = user_temp()
+    if tmp:
+        # A mount inside it is refused entry by entry, so one doesn't stop the rest.
+        try:
+            entries = list(os.scandir(tmp))
+        except OSError:
+            entries = []
+        stop = time.monotonic() + TEMP_SECONDS
+        for e in entries:
+            if time.monotonic() > stop:
+                break
+            remove_old(e.path, time.time() - TEMP_KEEP_DAYS * 86400, OPEN_REUSE_SECONDS)
+    # DerivedData untouched for 3 days
+    for e in scan_safe(os.path.expanduser("~/Library/Developer/Xcode/DerivedData")):
+        if e.is_dir(follow_symlinks=False):
+            remove_old(e.path, time.time() - 3 * 86400)
+    # simctl deletes simulators itself, so it runs only when nothing is mounted in their folder and every runtime is.
+    try:
+        sims = check_root(os.path.expanduser("~/Library/Developer/CoreSimulator/Devices"), HOME)
+    except (Refused, OSError, ValueError):
+        sims = None
+    if sims and not DRY and runtimes_ready():
+        try:
+            subprocess.run(["/usr/bin/xcrun", "simctl", "delete", "unavailable"], capture_output=True, timeout=300)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+BUILD_DIRS = {".build", "DerivedData", "node_modules", ".next", "Index.noindex", "ModuleCache.noindex",
+              "SourcePackages", "Pods", ".gradle", ".turbo", ".parcel-cache"}
+
+
+def repo_of(path):
+    """The checkout path is in, "" when no folder above it is one. Raises OSError when that can't be told."""
+    while True:
+        try:
+            os.lstat(os.path.join(path, ".git"))
+            return path
+        except FileNotFoundError:
+            pass
+        if path == os.path.dirname(path):
+            return ""
+        path = os.path.dirname(path)
+
+
+def rebuildable(path):
+    """True when path can go as build output: in a checkout git must ignore it and track nothing in it, and no repo of
+    anyone's sits inside. A repo that is the home folder itself needn't ignore it."""
+    try:
+        repo = repo_of(os.path.dirname(path))
+        if not repo:
+            return not holds_repo(path)
+        r = git(repo, "ls-files", "-z", "--", os.path.relpath(path, repo))
+        if r.returncode != 0 or r.stdout:
+            return False
+        if repo == HOME:  # a home folder that is itself a repo ignores almost nothing
+            return not holds_repo(path)
+        ignored = git(repo, "check-ignore", "-q", "--", os.path.relpath(path, repo) + "/")
+        return ignored.returncode == 0 and not holds_repo(path)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def drop_build_output(path):
+    """Delete rebuildable build output inside an idle folder. The next build or install makes it again."""
+    for dirpath, dirnames, _ in os.walk(path):
+        for d in [d for d in dirnames if d in BUILD_DIRS]:
+            full = os.path.join(dirpath, d)
+            if not os.path.islink(full) and rebuildable(full) and not busy(full):  # a preview's remove only says so
+                remove_tree(full)
+            dirnames.remove(d)
+
+
+
+
+AGENT_BUILD_IDLE_HOURS = 2  # under the floor, for worktrees too young to remove
+NAMED_BUILD_IDLE_DAYS = 3   # named worktrees (landing, build waves) can sit idle between steps
+
+
+def build_idle_hours(name):
+    """How long a worktree must sit untouched before its build output goes."""
+    return AGENT_BUILD_IDLE_HOURS if name.startswith("agent-") else NAMED_BUILD_IDLE_DAYS * 24
+
+
+def recently_changed(wt, minutes):
+    """True when anything in the worktree's top three levels changed within `minutes`.
+
+    Build output is pruned from the search: it is what goes, and node_modules is too big to walk.
+    """
+    try:
+        r = subprocess.run(["find", wt, "-maxdepth", "3",
+                            "(", "-name", "node_modules", "-o", "-name", ".build", "-o", "-name", "DerivedData", ")",
+                            "-prune", "-o", "-mmin", f"-{minutes}", "-print", "-quit"],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return r.returncode != 0 or bool(r.stdout.strip())
+
+
+def drop_idle_worktree_builds():
+    """Worktrees stay until prune_agent_worktrees removes them, but their build output is rebuildable
+    once they sit idle: a session that comes back reinstalls."""
+    now = time.time()
+    seen = set()
+    dropped = 0
+    for pat in REPO_GLOBS:
+        for repo in glob.glob(os.path.expanduser(pat)):
+            for wt in glob.glob(os.path.join(repo, ".claude", "worktrees", "*")):
+                real = os.path.realpath(wt)
+                if real in seen or not os.path.isdir(wt) or os.path.islink(wt):
+                    continue
+                seen.add(real)
+                hours = build_idle_hours(os.path.basename(wt))
+                touched = last_touched(wt)
+                if touched is None or (now - touched) / 3600 < hours or busy(wt):
+                    continue
+                if recently_changed(wt, int(hours * 60)):
+                    continue
+                before = gib_free()
+                drop_build_output(wt)
+                log("dropped_worktree_build", path=wt, freed_gib=round(gib_free() - before, 2))
+                dropped += 1
+    return dropped
+
+
+def prune_device_support():
+    """Keep only the newest iOS version's debug symbols per device; Xcode refetches on connect."""
+    root = os.path.expanduser("~/Library/Developer/Xcode/iOS DeviceSupport")
+    by_device = {}
+    for e in scan_safe(root):
+        if e.is_dir(follow_symlinks=False):
+            by_device.setdefault(e.name.split(" ")[0], []).append(e)
+    for entries in by_device.values():
+        try:
+            entries.sort(key=lambda e: e.stat(follow_symlinks=False).st_mtime)
+        except OSError:
+            continue
+        for e in entries[:-1]:
+            if DRY or remove_tree(e.path):
+                log("pruned_device_support", path=e.path)
+
+
+
+
+PHASE = ["starting"]
+
+
+def watchdog(start, hours=MAX_RUN_HOURS):
+    """Ends the run after `hours`, with a status that says where it stopped, so the next run can start."""
+    import threading
+
+    def fire():
+        problem = f"disk guard stopped itself after {hours:g} h, stuck {PHASE[0]}"
+        status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(gib_free(), 1),
+                  "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "low": gib_free() < ALERT_BELOW_GIB,
+                  "problems": [problem], "dry": DRY}
+        try:
+            log("watchdog", phase=PHASE[0], hours=hours)
+            if not DRY:
+                write_status(status)
+        finally:
+            os._exit(3)
+
+    t = threading.Timer(hours * 3600, fire)
+    t.daemon = True
+    t.start()
+    return t
+
+
+def problem_list(free_gib):
+    """What Fleet's notification says, one phrase per problem; empty when the disk is fine."""
+    return [f"only {free_gib:.0f} GiB free after cleanup"] if free_gib < ALERT_BELOW_GIB else []
+
+
+def write_status(status, path=STATUS):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(status, f)
+    os.replace(tmp, path)
+
+
+def settings(path=None):
+    """(floor_gib, repos) from CONFIG, each None where it isn't set. ValueError when the file can't be used, so a
+    typo in it stops the run instead of deleting by the defaults."""
+    try:
+        with open(path or CONFIG) as f:
+            found = json.load(f)
+    except FileNotFoundError:
+        return None, None
+    except OSError as e:
+        raise ValueError(str(e))
+    if not isinstance(found, dict) or set(found) - {"floor_gib", "repos"}:
+        raise ValueError('it takes only "floor_gib" and "repos"')
+    floor, repos = found.get("floor_gib"), found.get("repos")
+    if floor is not None and (isinstance(floor, bool) or not isinstance(floor, (int, float)) or not floor >= 0):
+        raise ValueError('"floor_gib" must be a number, 0 or more')
+    if repos is not None and not (isinstance(repos, list) and all(isinstance(r, str) and r[:1] in ("~", "/") for r in repos)):
+        raise ValueError('"repos" must be a list of paths that start with ~ or /')
+    return floor, repos
+
+
+def apply_settings():
+    global FLOOR_GIB, CACHE_BELOW_GIB, ALERT_BELOW_GIB, URGENT_BELOW_GIB, REPO_GLOBS
+    floor, repos = settings()
+    if floor is not None:
+        FLOOR_GIB = CACHE_BELOW_GIB = ALERT_BELOW_GIB = floor
+        URGENT_BELOW_GIB = min(URGENT_BELOW_GIB, floor)
+    if repos is not None:
+        REPO_GLOBS = repos
+
+
+def take_lock():
+    """The open lock file, or None when another run holds it."""
+    import fcntl
+    if DRY:
+        return open(os.devnull, "w")  # a preview changes nothing, so it needs no lock
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # one run at a time
+    except OSError:
+        return None
+    return lock
+
+
+def main():
+    stale = STALE_HOURS
+    parser = argparse.ArgumentParser(description="Keep this Mac's disk from filling up.", allow_abbrev=False)
+    parser.add_argument("--delete", action="store_true", help="remove things; without it, only say what would go")
+    parser.add_argument("--dry-run", action="store_true", help="only say what would go, even with --delete")
+    parser.add_argument("--stale-hours", type=float, default=stale, help="how long a worktree sits untouched first")
+    stale = parser.parse_args().stale_hours
+    if not stale >= 1:
+        parser.error("--stale-hours must be 1 or more")
+    try:
+        apply_settings()
+    except ValueError as e:
+        sys.exit(f"disk guard did nothing: can't use {CONFIG}: {e}")
+    lock = take_lock()
+    if lock is None:
+        print("another run holds the lock", flush=True)
+        return
+    start = gib_free()
+    watchdog(start)
+    if start < URGENT_BELOW_GIB:
+        stale = min(stale, URGENT_STALE_HOURS)
+    PHASE[0] = "capping tsx's cache"
+    tsx_entries = cap_tsx_cache()
+    PHASE[0] = "removing stale agent worktrees"
+    removed = prune_agent_worktrees(stale)
+    builds_dropped = 0
+    if gib_free() < CACHE_BELOW_GIB:
+        PHASE[0] = "clearing caches"
+        b = gib_free()
+        clear_caches()
+        log("cleared_caches", freed_gib=round(gib_free() - b, 2))
+    if gib_free() < FLOOR_GIB:
+        PHASE[0] = "dropping idle worktree builds"
+        prune_device_support()
+        builds_dropped = drop_idle_worktree_builds()
+    PHASE[0] = "writing the status"
+    end = gib_free()
+    problems = problem_list(end)
+    status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(end, 1),
+              "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "worktrees_removed": removed,
+              "builds_dropped": builds_dropped, "tsx_cache_entries": tsx_entries,
+              "low": end < ALERT_BELOW_GIB, "problems": problems, "dry": DRY}
+    if not DRY:
+        write_status(status)
+    log("run", **status)
+
+
+if __name__ == "__main__":
+    main()

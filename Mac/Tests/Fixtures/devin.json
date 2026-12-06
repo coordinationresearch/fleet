@@ -1,0 +1,2 @@
+[{"provider": "devin", "usage": {"secondary": {"windowMinutes": 10080, "resetsAt": "2026-11-29T08:00:00Z", "usedPercent": 59},
+  "providerCost": {"used": 1070.73, "currencyCode": "USD", "period": "Extra usage balance", "limit": 0}}}]

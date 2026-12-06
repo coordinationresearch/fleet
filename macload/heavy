@@ -1,0 +1,1289 @@
+#!/usr/bin/python3
+"""Run a heavy command (a build or a test run) on whichever Mac in hosts.json has room.
+
+    heavy [--here | --there] [--] <command...>
+
+Run it from inside a git worktree. It reads every Mac's load through hostload.py, which holds
+the thresholds and the choice rule:
+
+    here   wait for one of this Mac's slots and run the command at nice 10.
+    there  send this worktree, uncommitted and untracked files included, to the Mac with the
+           most room and run it there, in a mirror kept per branch so later builds are warm.
+           Build products stay on that Mac.
+    busy   wait for a slot here, and move if another Mac clears first.
+
+Only a repository listed in projects.json moves; any other runs here. Files git ignores never
+move, except the ones the project lists as local_files. --here never moves the command.
+--there moves it or fails with exit 3.
+
+Commands that open windows or drive a simulator (UI_PATTERNS) and raw xcodebuild run here.
+
+The command runs in the same folder of the mirror as the caller's in its worktree. Mirrors live
+in ~/Library/Caches/mac-load/offload on the receiving Mac, which prunes those unused for 3 days
+or beyond the newest 8 per project, and takes no work with under 30 GiB free.
+
+A Mac's room is hostload.slot_math: its slots grow with free cores and shrink with free memory,
+between min_slots and max_slots in hosts.json. HEAVY_SLOTS fixes this Mac's count.
+
+Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
+link to the other Mac dropped mid-run.
+"""
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+# /usr/bin/python3 is the Command Line Tools shim, and it adds SDKROOT, CPATH, LIBRARY_PATH and
+# MANPATH for the Command Line Tools SDK. That SDK lacks Xcode's macro plugins, so a swiftc run under
+# heavy can't build a FoundationModels @Generable type. Drop what the shim added when the Mac's chosen
+# developer folder is Xcode, so a command sees the environment its shell gave heavy.
+def drop_shim_sdk(env, developer_dir):
+    clt = "/Library/Developer/CommandLineTools"
+    if not env.get("SDKROOT", "").startswith(clt) or developer_dir.startswith(clt):
+        return
+    for name in ("SDKROOT", "CPATH", "LIBRARY_PATH", "MANPATH"):
+        env.pop(name, None)
+
+
+def chosen_developer_dir():
+    try:
+        return subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import hostload  # noqa: E402
+import projects  # noqa: E402
+
+PROTOCOL = 2
+# Commands that open windows, drive a simulator, or capture the screen stay on this Mac.
+UI_PATTERNS = (r"\belectron\b", r"\bsimctl\b", r"\bscreencapture\b", r"\bosascript\b")
+LOCAL_COMMANDS = ()
+# Raw xcodebuild needs the generated .xcodeproj, which git ignores, so a mirror has none or a stale one.
+XCODEBUILD = r"\bxcodebuild\b"
+SLOTS_SETTING = "HEAVY_SLOTS"  # the old gate's override, which orchestrator merge checks set to 3
+REFUSED = ()
+SLOT_DIR = hostload.SLOT_DIR
+DEFAULT_SLOTS = 2
+POLL = 7.0          # seconds between tries while waiting
+SAY_EVERY = 60.0    # seconds between waiting lines
+JITTER = (0.5, 6.0)  # seconds, after a wait, so waiters don't all start on the same dip
+CACHE_ROOT = "Library/Caches/mac-load/offload"  # under the other Mac's home folder
+# The receiving Mac's mirrors: each holds node_modules and build folders (DerivedData is about 1.3 GB),
+# and the receiving Mac's disk is shared with other work.
+MIRROR_MAX_AGE = 3 * 86400  # seconds unused before a mirror goes
+MIRRORS_KEPT = 8            # per project, newest first
+MIN_FREE = 30 << 30         # bytes free the receiving Mac needs to take an offload
+REMOTE_HEAVY = '"$HOME"/.local/share/fleet/mac-load/heavy'
+HEARTBEAT = 15.0
+# One line per run this Mac's heavy placed (log_placement): where it ran, its project, whether it was a cloud lane
+# Linux check, its exit and length, and its peak memory when it ran here. collect.py sums the last hour for Fleet.
+# MAC_LOAD_PLACEMENTS moves both, for tests that run a real heavy.
+PLACEMENT_LOG = os.path.join(os.environ["MAC_LOAD_PLACEMENTS"], "placements.jsonl") if os.environ.get("MAC_LOAD_PLACEMENTS") \
+    else os.path.expanduser("~/.local/state/mac-load/placements.jsonl")
+PLACEMENT_LINES = 5000
+# Every placement ever, one day file each, never pruned. placements.jsonl stays trimmed
+# for collect.py, which reads it every 10 seconds.
+PLACEMENT_ARCHIVE = os.path.join(os.environ.get("MAC_LOAD_PLACEMENTS") or os.path.join(
+    os.path.dirname(os.path.realpath(__file__)), "logs"), "placements")
+PLACED = {}  # where the run went: "here", "there" (the other Mac, a UI check's move included) or "cloud"
+SILENCE = 120.0     # the other Mac stops the command after this long without a heartbeat
+LOST = 255
+MARKER = b"heavy: started on "
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+       "-o", "ServerAliveCountMax=4"]
+# Setup calls share one connection. The run gets its own, so its life is exactly the command's.
+SSH_SHARED = ["-o", "ControlMaster=auto", "-o", "ControlPath=" + os.path.expanduser("~/.ssh/cm-heavy-%r@%h"),
+              "-o", "ControlPersist=60"]
+SSH_OWN = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+IDENTITY = {"GIT_AUTHOR_NAME": "heavy", "GIT_AUTHOR_EMAIL": "heavy@localhost",
+            "GIT_COMMITTER_NAME": "heavy", "GIT_COMMITTER_EMAIL": "heavy@localhost"}
+
+
+def say(text):
+    sys.stderr.write(f"heavy: {text}\n")
+    sys.stderr.flush()
+
+
+class OffloadError(Exception):
+    pass
+
+
+class NotARepo(OffloadError):
+    """cwd isn't inside a git worktree (git rev-parse --show-toplevel said so, rather than failing)."""
+
+
+class StayHere(Exception):
+    """The command can't move, for the reason given; it runs here, or --there exits 3."""
+
+
+# ---------------------------------------------------------------- arguments
+
+USAGE = "usage: heavy [--here | --there] [--] <command...>"
+
+
+def parse_args(argv):
+    """(mode, serve, command). mode is auto, here, or there; serve is the other Mac's side of an offload."""
+    mode, serve, i = "auto", None, 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("--here", "--there"):
+            mode = arg[2:]
+        elif arg == "--serve" and i + 1 < len(argv):
+            serve = json.loads(argv[i + 1])
+            i += 1
+        elif arg in ("-h", "--help"):
+            raise SystemExit(__doc__)
+        elif arg.startswith("-"):
+            raise ValueError(f"unknown option {arg}")
+        else:
+            break
+        i += 1
+    return mode, serve, argv[i:]
+
+
+def as_text(command):
+    """A command as one string, from a list of arguments or a string already."""
+    return command if isinstance(command, str) else " ".join(command)
+
+
+
+
+def refused(command):
+    """The refused name the command contains, or None."""
+    text = as_text(command)
+    for name in REFUSED:
+        if name in text:
+            return name
+    return None
+
+
+def drives_ui(command):
+    """The UI part the command (a list or a string) contains, or None."""
+    text = as_text(command)
+    for pattern in UI_PATTERNS:
+        match = re.search(pattern, text, re.I)
+        if match:
+            return match.group(0)
+    return None
+
+
+def local_reason(command):
+    """One line saying why the command (a list or a string) runs on this Mac at any load, or None.
+    The build hook imports this, so it stays a function of the command alone."""
+    text = as_text(command)
+    local = next((name for name in LOCAL_COMMANDS if name in text), None)
+    if local:
+        return f"{local} acts on this Mac (its app, Dev copy, iPhone, or suite), so it runs here."
+    ui = drives_ui(text)
+    if ui:
+        return f"{ui} opens windows or drives this Mac's screen, so it runs here."
+    if re.search(XCODEBUILD, text):
+        return ("raw xcodebuild runs here: the generated .xcodeproj is gitignored, so the other Mac's copy is "
+                "missing or stale. A script that generates it first can move.")
+    return None
+
+
+
+
+# ---------------------------------------------------------------- slots
+
+class FileLock:
+    """An flock on a file that holds the holder's pid for people to read. The kernel frees it when
+    the holder exits, however it exits, so there is no stale lock to clear and no race clearing one.
+    The file stays: unlinking a lock file lets two holders lock different inodes. Its descriptor
+    isn't inherited, so a command heavy starts never holds the lock."""
+
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
+
+    def take(self):
+        if self.fd is not None:
+            return True
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)  # never truncate a link's target
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self.fd = fd
+        return True
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    @property
+    def held(self):
+        return self.fd is not None
+
+
+def is_locked(path):
+    """Whether another process holds the FileLock at path."""
+    lock = FileLock(path)
+    if not os.path.exists(path):
+        return False
+    if lock.take():
+        lock.release()
+        return False
+    return True
+
+
+def held_elsewhere(path):
+    """Whether another process holds the FileLock at path. Unlike is_locked, it never writes the file, so a
+    free slot's file keeps its last holder's pid and time."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def hold_age(seconds):
+    """"45 s", "12 min", "1 h 5 min", as ui-hold status prints a hold's age."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes = seconds // 60
+    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+
+
+class Slots:
+    """This Mac's slots. While a UI check holds the Mac (hostload's UI hold), every slot counts as
+    taken, unless the holder is this process or above it: a UI check's own builds still run. offscreen,
+    the script projects.passes_hold returned for the command, lets it take a slot through a hold, since
+    that script draws only offscreen windows.
+
+    count is a number, or a function that returns one at each try: hostload's slot math, which grows and
+    shrinks with this Mac's free cores and memory. Tries take a lock in the slot folder in turn, so two
+    heavies starting together see each other's slot."""
+
+    def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None):
+        self.counter = count if callable(count) else (lambda: count)
+        self.count = None if callable(count) else count
+        self.folder = folder
+        self.mine, self.number = None, None
+        self.held = held if held is not None else (lambda: hostload.local_load(with_resources=False)["held"])
+        self.here = None
+        self.why, self.saving = None, None
+        self.offscreen, self.out, self.told = offscreen, out, False
+
+    def take(self):
+        """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
+        whatever the command), or a UI check holds this Mac (unless the command is an offscreen check)."""
+        held = self.held()
+        shared = False
+        if held:
+            since = held[0].get("since")
+            age = f", for {hold_age(time.time() - since)} so far" if since else ""
+            hold_why = f"{hostload.hold_text(held)} holds this Mac{age}"
+            if not self.offscreen and any(hostload.exclusive(h) for h in held):
+                self.why = hold_why
+                return None
+            shared = not self.offscreen
+            if not shared and not self.told:
+                self.told = True
+                self.out(f"{hostload.hold_text(held)} holds this Mac{age}, but {self.offscreen} renders offscreen, "
+                         "so it takes a slot when there is room.")
+        self.why = None
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        turn = FileLock(os.path.join(self.folder, "take.lock"))
+        while not turn.take():
+            time.sleep(0.05)
+        try:
+            self.count = self.counter()
+            files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
+            top = max([self.count] + [int(n[4:-5]) for n in files])
+            busy = [i for i in range(1, top + 1) if held_elsewhere(os.path.join(self.folder, f"slot{i}.lock"))]
+            if shared and hostload.hold_blocks(held, len(busy)):
+                self.why = f"{hold_why}, and {len(busy)} heavy job{'s' if len(busy) != 1 else ''} already share it"
+                return None
+            if len(busy) >= self.count:
+                return None
+            if shared and not self.told:
+                self.told = True
+                self.out(f"{hold_why}; this run shares it at nice 10, the one heavy job a UI hold takes.")
+            for i in range(1, top + 2):
+                if i in busy:
+                    continue
+                lock = FileLock(os.path.join(self.folder, f"slot{i}.lock"))
+                if lock.take():
+                    self.mine, self.number = lock, i
+                    return i
+            return None
+        finally:
+            turn.release()
+
+
+    def release(self):
+        if self.mine:
+            self.mine.release()
+        self.mine, self.number = None, None
+
+
+
+
+def slot_count(mac, env=None):
+    """This Mac's slots: HEAVY_SLOTS when set to a positive number, else a function that reads
+    hostload's slot math (free cores and memory) at each try, or DEFAULT_SLOTS when that fails.
+
+    Its locks are the ones held plus the room the slot math leaves, which counts each job by the CPU its
+    tree uses and the builds and test runs heavy didn't start (hostload.untracked_jobs). At least one, so a run here never waits forever on a tree misread as a build:
+    the routing (hostload.room) still counts them in full, so no other Mac sends work into them."""
+    value = (os.environ if env is None else env).get(SLOTS_SETTING, "").strip()
+    if value.isdigit() and int(value) > 0:
+        return int(value)
+
+    def computed():
+        try:
+            r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
+            if r.get("room") is not None:
+                return max(1, r.get("slots_used", 0) + r["room"])
+            return max(1, r["slots"] - r.get("slots_untracked", 0))
+        except Exception:  # noqa: BLE001
+            return DEFAULT_SLOTS
+    return computed
+
+
+def mac_name(mac):
+    return hostload.mac_name(mac)
+
+
+def capital(text):
+    return text[:1].upper() + text[1:]
+
+
+# ---------------------------------------------------------------- where it runs
+
+def loads(snap):
+    theirs = snap["theirs"]
+    there = f"{mac_name(snap['other'])} is at {theirs['per_core']:.1f}" if theirs else \
+        f"{mac_name(snap['other'])} didn't answer"
+    return f"{mac_name(snap['here'])} is at {snap['mine']['per_core']:.1f} per core and {there}"
+
+
+def refused_part(snap):
+    """"the worker refused: 0 of 5 slots free (5 heavy jobs running)" from the snapshot's refusals, or "" when
+    it has none (a local snapshot, an older hostload, or another Mac that simply wasn't needed)."""
+    try:
+        return hostload.refused_text(snap.get("refused"))
+    except Exception:  # noqa: BLE001 - a status line never fails the run
+        return ""
+
+
+def power_part(snap):
+    """hostload.power_busy's phrase for this Mac ("on battery", "throttling (thermal state serious)", ...), or None,
+    so a job that moved for power doesn't read as a misroute."""
+    try:
+        return hostload.power_busy(snap.get("mine"))
+    except Exception:  # noqa: BLE001 - a status line never fails the run
+        return None
+
+
+def first_line(mode, snap):
+    if mode == "here":
+        return f"--here, so this runs on {mac_name(snap['here'])} ({snap['mine']['per_core']:.1f} per core)."
+    if mode == "there":
+        return f"--there, so this runs on {mac_name(snap['other'])}."
+    if snap["here"] is None or snap["other"] is None:
+        return f"running here ({snap['mine']['per_core']:.1f} per core); this Mac isn't in hosts.json."
+    choice = snap["choice"]
+    if choice == "here":
+        theirs = snap["theirs"]
+        there = f"{mac_name(snap['other'])} is at {theirs['per_core']:.1f}" if theirs else \
+            f"{mac_name(snap['other'])} didn't answer"
+        why = refused_part(snap)
+        return f"running here on {mac_name(snap['here'])} ({snap['mine']['per_core']:.1f} per core; {there})" + \
+            (f"; {why}." if why else ".")
+    if choice == "there":
+        hot = power_part(snap)
+        why = f", and {mac_name(snap['here'])} is {hot}" if hot else ""
+        return f"{loads(snap)}{why}, so this worktree runs on {mac_name(snap['other'])}."
+    why = refused_part(snap)
+    return f"{loads(snap)}" + (f"; {why}" if why else "") + \
+        f". Both are busy, so this waits for a slot here and moves if {mac_name(snap['other'])} clears."
+
+
+
+
+def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=None, out=say, announce=True,
+          check=None, give_up=None):
+    """Where the command goes: ("here", slot number) once a slot is held, or ("there", snapshot).
+    In auto mode every try re-reads the load and moves there when the choice becomes there. check, given the
+    first snapshot, may return True to stop before any slot is taken: ("refused", snapshot). give_up, given each
+    snapshot and the seconds waited so far, may return why the wait ends: ("gave up", why)."""
+    jitter = jitter or (lambda: random.uniform(*JITTER))
+    snap = snapshot(True)
+    if announce:
+        out(first_line(mode, snap))
+    if check is not None and check(snap):
+        return "refused", snap
+    if mode == "there":
+        return "there", snap
+    can_move = mode == "auto" and snap["here"] is not None and snap["other"] is not None
+    if can_move and snap["choice"] == "there":
+        return "there", snap
+    started = last = clock()
+    waited = False
+    while True:
+        slot = slots.take()
+        if slot is not None:
+            if waited:
+                sleep(jitter())
+            return "here", slot
+        if not waited and not (getattr(slots, "saving", None) and announce):
+            why = getattr(slots, "why", None)
+            out(f"{why}; waiting." if why else f"all {slots.count} of {mac_name(snap['here'])}'s slots are held; waiting.")
+        waited = True
+        sleep(POLL)
+        if can_move:
+            snap = snapshot(True)
+            if snap["choice"] == "there":
+                sleep(jitter())
+                snap = snapshot(True)
+                if snap["choice"] == "there":
+                    out(f"{loads(snap)}, so this moves to {mac_name(snap['other'])}.")
+                    return "there", snap
+        why_not = give_up(snap, clock() - started) if give_up else None
+        if why_not:
+            return "gave up", why_not
+        if clock() - last >= SAY_EVERY:
+            last = clock()
+            # The hold again, with its age, since a caller reading only the latest line names
+            # what it waits behind, and the holder can change while this waits.
+            why = getattr(slots, "why", None)
+            refused_now = refused_part(snap) if can_move else ""
+            waiting_for = "another Mac" if getattr(slots, "saving", None) else "a slot"
+            parts = [f"still waiting for {waiting_for} after {int(last - started)} s"] + ([why] if why else []) + \
+                ([loads(snap)] if can_move else []) + ([refused_now] if refused_now else [])
+            out("; ".join(parts) + ".")
+
+
+
+
+def local_snapshot(_cache=True):
+    here = hostload.this_mac()
+    mine = hostload.local_load(with_resources=False)
+    return {"here": here, "other": hostload.other_mac(here) if here else None, "mine": mine, "theirs": None,
+            "choice": "here"}
+
+
+
+
+# ---------------------------------------------------------------- running a child
+
+def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None):
+    """Runs argv in a process group of its own to the end, and returns its exit code, 128 + the
+    signal when a signal ended it. TERM, HUP, and INT sent to heavy go to the whole group, and once
+    the child exits after one, whatever it left in the group gets SIGKILL. A SIGKILLed heavy can't
+    pass anything on, so then the group outlives it."""
+    signalled = []
+
+    def forward(signum, _frame):
+        signalled.append(signum)
+        try:
+            os.killpg(child.pid, signum)
+        except OSError:
+            pass
+
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            previous[sig] = signal.signal(sig, forward)
+    try:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdout=stdout, stdin=stdin)
+        if on_start:
+            on_start(child)
+        if signalled:  # a signal that came before the child existed
+            os.killpg(child.pid, signalled[0])
+        code = child.wait()
+        if signalled:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 128 - code if code < 0 else code
+
+
+def run_here(command, slot, slots, here_mac):
+    PLACED["where"] = "here"
+    say(f"slot {slot} of {slots.count} on {mac_name(here_mac)}, at nice 10.")
+    started = time.monotonic()
+    try:
+        code = run_child(["nice", "-n", "10", *command])
+    except OSError:
+        code = 127
+    finally:
+        slots.release()
+    say(f"exit {code} on {mac_name(here_mac)}, after {duration(time.monotonic() - started)}.")
+    return code
+
+
+def duration(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+# ---------------------------------------------------------------- this worktree
+
+def git(top, *args, env=None, check=True, timeout=120):
+    result = subprocess.run(["git", "-C", top, *args], capture_output=True, text=True, env=env,
+                            timeout=timeout, stdin=subprocess.DEVNULL)
+    if check and result.returncode != 0:
+        last = (result.stderr.strip().splitlines() or [f"exit {result.returncode}"])[-1]
+        raise OffloadError(f"git {args[0]} failed: {last}")
+    return result.stdout.strip()
+
+
+def slugify(text, limit=80):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.")[:limit] or "head"
+
+
+def repo_info(cwd):
+    """What an offload needs to know about the worktree cwd is in."""
+    try:
+        top = git(cwd, "rev-parse", "--show-toplevel")
+    except OffloadError as error:
+        # Only git's own answer for a folder outside every repository. Any other failure (a broken worktree's .git
+        # pointer, a permission error) raises, and in a battery saver mode the command doesn't run.
+        if "not a git repository (or any" in str(error):
+            raise NotARepo("this isn't inside a git worktree")
+        raise
+    common = os.path.realpath(os.path.join(top, git(top, "rev-parse", "--git-common-dir")))
+    main_folder = os.path.basename(os.path.dirname(common)) if os.path.basename(common) == ".git" else \
+        os.path.basename(common).removesuffix(".git")
+    origin = git(top, "remote", "get-url", "origin", check=False)
+    name, config = projects.find(origin, main_folder)
+    branch = git(top, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+    if not branch or branch == "HEAD":
+        head = git(top, "rev-parse", "--short=10", "HEAD", check=False)
+        branch = f"detached-{head or 'empty'}"
+    nvmrc = os.path.join(top, ".nvmrc")
+    node = ""
+    if os.path.isfile(nvmrc):
+        with open(nvmrc) as f:
+            node = f.read().strip().lstrip("v").split(".")[0]
+    return {"top": top, "project": name, "config": config, "origin": origin, "branch": branch,
+            "slug": mirror_slug(branch, top), "node": node if node.isdigit() else "",
+            "local_files": projects.local_files(config, top), "cwd": folder_in(cwd, top)}
+
+
+def safe_repo_info(cwd, read=None):
+    """repo_info, or None on any failure, a git timeout included: a caller then treats the command as
+    one that waits for a UI hold."""
+    try:
+        return (read or repo_info)(cwd)
+    except Exception:  # noqa: BLE001 - any failure means "not known", never a crash
+        return None
+
+
+
+
+def mirror_slug(branch, top):
+    """The mirror's name: the branch's, or for a detached HEAD one per worktree, so each new commit
+    reuses the same warm mirror instead of making another."""
+    if branch.startswith("detached-"):
+        digest = hashlib.sha1(os.path.realpath(top).encode()).hexdigest()[:8]
+        return f"wt-{slugify(os.path.basename(top), 40)}-{digest}"
+    return slugify(branch)
+
+
+def folder_in(cwd, top):
+    """cwd relative to the worktree's top, "." at the top."""
+    rel = os.path.relpath(os.path.realpath(cwd), os.path.realpath(top))
+    return "." if rel.startswith("..") else rel
+
+
+def snapshot_commit(top, message="heavy snapshot"):
+    """A commit of the worktree as it is, uncommitted and untracked-not-ignored files included, made
+    through a temporary index so the real index, HEAD, and stash stay as they were.
+    Returns (commit, whether it differs from HEAD)."""
+    with tempfile.TemporaryDirectory(prefix="heavy-index-") as folder:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(IDENTITY, GIT_INDEX_FILE=os.path.join(folder, "index"))
+        head = git(top, "rev-parse", "--verify", "-q", "HEAD", env=env, check=False)
+        if head:
+            git(top, "read-tree", "HEAD", env=env)
+        git(top, "add", "-A", env=env)
+        tree = git(top, "write-tree", env=env)
+        parents = ["-p", head] if head else []
+        # HEAD's date, so the same worktree gives the same commit and a second push sends nothing.
+        date = git(top, "log", "-1", "--format=%ct +0000", "HEAD", env=env, check=False) if head else ""
+        env.update(GIT_AUTHOR_DATE=date or "0 +0000", GIT_COMMITTER_DATE=date or "0 +0000")
+        commit = git(top, "commit-tree", tree, *parents, "-m", message, env=env)
+        changed = not head or git(top, "rev-parse", f"{head}^{{tree}}", env=env) != tree
+        return commit, changed
+
+
+# ---------------------------------------------------------------- the offload
+
+def node_prefix(major):
+    """zsh that puts the Node .nvmrc names first on PATH, from release-suite.py's SuiteHost. Each
+    candidate's version is checked, since on the worker Homebrew's node@24 link led to Node 25."""
+    if not major:
+        return ""
+    return (f'for d in "${{$(command -v node):h}}" /opt/homebrew/opt/node@{major}/bin '
+            f'"$HOME"/.nvm/versions/node/v{major}.*/bin(N); do '
+            f'if [[ "$("$d/node" --version 2>/dev/null)" == v{major}.* ]]; then PATH=$d:$PATH; break; fi; done\n')
+
+
+def remote_script(command, serve, node="", heavy=REMOTE_HEAVY):
+    """The zsh the other Mac runs: its own heavy, --here, under MAC_LOAD_OFFLOADED=1."""
+    parts = ["--here", "--serve", json.dumps(serve, separators=(",", ":")), "--", *command]
+    return (node_prefix(node) + "export MAC_LOAD_OFFLOADED=1\nexec /usr/bin/python3 " + heavy + " "
+            + " ".join(shlex.quote(p) for p in parts))
+
+
+def ssh_command(alias, script, shared=True):
+    return [*SSH, *(SSH_SHARED if shared else SSH_OWN), alias, "zsh -lc " + shlex.quote(script)]
+
+
+def offload(info, there_mac, command):
+    """Runs command on the other Mac. Returns its exit code. Raises OffloadError when the command
+    never started there, so the caller can run it here instead."""
+    alias = hostload.MACS[there_mac]["ssh"]
+    name = mac_name(there_mac)
+    project, slug = info["project"], info["slug"]
+    PLACED["where"] = "there"
+    if not info["config"]:
+        # With no prepare step, an offloaded npm test fails with 127 after the started line, which
+        # would read as the command's own result.
+        raise StayHere(f"{project} isn't in projects.json, so the other Mac can't prepare it")
+    commit, changed = snapshot_commit(info["top"], f"heavy snapshot of {info['branch']}")
+    say(f"sending {info['branch']} at {commit[:10]}" + (" (with uncommitted changes)" if changed else "")
+        + f" to {name}.")
+    cache = f"{CACHE_ROOT}/{project}.git"
+    mirror = f"{CACHE_ROOT}/{project}/{slug}"
+    main_clone = info["config"].get("main_clone", "")
+    ask = {"proto": PROTOCOL, "cache": cache, "main_clone": main_clone,
+           "origin": projects.clone_url(info["origin"]), "local_files": info["local_files"]}
+    try:
+        probe = subprocess.run(ssh_command(alias, "exec /usr/bin/python3 " + REMOTE_HEAVY + " --cache "
+                                           + shlex.quote(json.dumps(ask)), shared=True),
+                               capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        raise OffloadError(f"{name} took over 10 minutes to set up its cache")
+    if probe.returncode != 0:
+        last = (probe.stderr.strip().splitlines() or [f"ssh exit {probe.returncode}"])[-1]
+        raise OffloadError(f"{name} couldn't set up its cache: {last}")
+    try:
+        found = json.loads(probe.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise OffloadError(f"{name} answered the cache setup with something heavy can't read")
+    if found.get("proto") != PROTOCOL:
+        raise OffloadError(f"{name}'s heavy speaks version {found.get('proto')}, this one {PROTOCOL}; copy it over")
+    env = dict(os.environ, GIT_SSH_COMMAND=" ".join(shlex.quote(p) for p in [*SSH, *SSH_SHARED]))
+    push = subprocess.run(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}",
+                           f"{commit}:refs/offload/{slug}"], capture_output=True, text=True, env=env,
+                          timeout=600, stdin=subprocess.DEVNULL)
+    if push.returncode != 0:
+        last = (push.stderr.strip().splitlines() or [f"exit {push.returncode}"])[-1]
+        raise OffloadError(f"pushing to {name} failed: {last}")
+    # Local files the other Mac's main clone lacks go over the link on stdin, never on a command line.
+    has = set(found.get("has", []))
+    sent = {}
+    for file in info["local_files"]:
+        path = os.path.join(info["top"], file)
+        if file not in has and os.path.isfile(path):
+            with open(path, "rb") as f:
+                sent[file] = base64.b64encode(f.read()).decode()
+    serve = {"proto": PROTOCOL, "cache": cache, "mirror": mirror, "commit": commit, "main_clone": main_clone,
+             "local_files": info["local_files"], "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
+             "node_setup": info["config"].get("node_setup", ""),
+             "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline")}
+    return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
+                  json.dumps({"files": sent}).encode() + b"\n", name, mirror)
+
+
+def stream(argv, first, name, mirror):
+    """Runs the ssh command with live output and a heartbeat on its stdin. Closing that stdin, as
+    when heavy is stopped, is what stops the command on the other Mac."""
+    started = time.monotonic()
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    seen = {"started": False}
+    done = threading.Event()
+
+    def pump():
+        tail = b""
+        out = sys.stderr.buffer
+        while True:
+            chunk = os.read(process.stderr.fileno(), 65536)
+            if not chunk:
+                return
+            out.write(chunk)
+            out.flush()
+            if not seen["started"]:
+                tail = (tail + chunk)[-4096:]
+                if MARKER in tail:
+                    seen["started"] = True
+
+    def beat():
+        while not done.wait(HEARTBEAT):
+            try:
+                process.stdin.write(b".")
+                process.stdin.flush()
+            except (OSError, ValueError):
+                return
+
+    def stop(signum, _frame):
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            process.terminate()
+        except OSError:
+            pass
+        say(f"stopped; {name} stops the command when the link closes.")
+        os._exit(128 + signum)
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    try:
+        try:
+            process.stdin.write(first)
+            process.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        threading.Thread(target=beat, daemon=True).start()
+        code = process.wait()
+    finally:
+        done.set()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+    reader.join(timeout=5)
+    if not seen["started"]:
+        raise OffloadError(f"{name} didn't start the command (exit {code})")
+    if code == LOST:
+        say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
+            f"{duration(time.monotonic() - started)}.")
+    else:
+        say(f"exit {code} on {name}, after {duration(time.monotonic() - started)}. Build products stay on "
+            f"{name}, in ~/{mirror}.")
+    return code
+
+
+# ---------------------------------------------------------------- the other Mac's side
+
+def serve_cache(ask):
+    """Makes the offload cache, a bare repository, from this Mac's main clone (else origin) the first
+    time, brings its main up to date from the main clone, and says which local files the main clone has."""
+    home = os.path.expanduser("~")
+    cache = os.path.join(home, ask["cache"])
+    main = os.path.expanduser(ask["main_clone"]) if ask.get("main_clone") else ""
+    has_main = bool(main) and os.path.isdir(os.path.join(main, ".git"))
+    if not os.path.isdir(cache):
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        tmp = f"{cache}.tmp-{os.getpid()}"
+        source = main if has_main else ask.get("origin")
+        if not source:
+            sys.exit("no main clone here and no origin to clone from")
+        made = subprocess.run(["git", "clone", "--bare", "--quiet", source, tmp], stdin=subprocess.DEVNULL)
+        if made.returncode != 0:
+            shutil.rmtree(tmp, ignore_errors=True)
+            sys.exit(f"git clone --bare from {'the main clone' if has_main else 'origin'} failed")
+        try:
+            os.rename(tmp, cache)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)  # another run made it first
+    elif has_main:
+        # So a push sends only what this Mac's main lacks. Either ref may be missing; that's fine.
+        for refspec in ("+refs/heads/main:refs/heads/main", "+refs/remotes/origin/main:refs/heads/origin-main"):
+            subprocess.run(["git", "-C", cache, "fetch", "--quiet", "--no-tags", main, refspec],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+    has = [n for n in ask.get("local_files", []) if has_main and projects.safe_name(n)
+           and os.path.isfile(os.path.join(main, n))]
+    print(json.dumps({"proto": PROTOCOL, "has": has}))
+
+
+def read_line(fd, timeout=60.0, limit=16 << 20):
+    data = b""
+    deadline = time.monotonic() + timeout
+    while b"\n" not in data:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise OffloadError("no word from the other Mac")
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            raise OffloadError("the link closed")
+        data += chunk
+        if len(data) > limit:
+            raise OffloadError("too much on stdin")
+    return data.split(b"\n", 1)[0]
+
+
+class Watch:
+    """Watches stdin. When it closes, or no heartbeat came for SILENCE, it stops the running child's
+    process group, TERM and then KILL after a grace, so nothing outlives the heavy that asked for it.
+    A child adopted after the link was lost gets KILL at once."""
+
+    def __init__(self, fd=0, silence=SILENCE, grace=5.0):
+        self.fd, self.silence, self.grace = fd, silence, grace
+        self.lost = threading.Event()
+        self.child = None
+        self.guard = threading.Lock()
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while True:
+            if not select.select([self.fd], [], [], self.silence)[0] or not os.read(self.fd, 512):
+                self.lost.set()
+                self.stop(signal.SIGTERM)
+                time.sleep(self.grace)
+                self.stop(signal.SIGKILL)
+                return
+
+    def stop(self, signum):
+        with self.guard:
+            child = self.child
+        if child is not None:
+            try:
+                os.killpg(child.pid, signum)
+            except OSError:
+                pass
+
+    def adopt(self, child):
+        with self.guard:
+            self.child = child
+        # lost is set before the first TERM, so a child adopted after it missed the TERM, and
+        # perhaps the KILL too.
+        if self.lost.is_set():
+            self.stop(signal.SIGKILL)
+
+    def check(self):
+        """Ends this side when the link is gone, so nothing new starts after it."""
+        if self.lost.is_set():
+            raise SystemExit(LOST)
+
+
+def wait_for(lock_take, what, watch, deadline=None):
+    """Waits for lock_take() to succeed. deadline, the sender's DEADLINE in a battery saver mode, ends the wait
+    with OffloadError, so the sender stops waiting too."""
+    started = last = time.monotonic()
+    while not lock_take():
+        if deadline and time.time() >= deadline:
+            raise OffloadError(f"the sender's battery saver wait for {what} ran out")
+        if watch.lost.wait(POLL):
+            raise SystemExit(LOST)
+        if time.monotonic() - last >= SAY_EVERY:
+            last = time.monotonic()
+            say(f"still waiting for {what} after {int(last - started)} s.")
+    if time.monotonic() - started > POLL:
+        time.sleep(random.uniform(*JITTER))
+
+
+def last_used(path):
+    try:
+        return os.stat(path + ".used").st_mtime
+    except OSError:
+        try:
+            return os.stat(path).st_mtime
+        except OSError:
+            return 0.0
+
+
+def prune_mirrors(folder, cache, keep, now=None, max_age=MIRROR_MAX_AGE, most=MIRRORS_KEPT):
+    """Removes the project's mirrors unused for max_age, and the oldest beyond the newest `most`,
+    with their refs/offload refs. keep, this run's mirror, counts as the newest and stays, and so
+    does any mirror whose lock another run holds. Returns the names removed."""
+    now = time.time() if now is None else now
+    found = []
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        if name != keep and os.path.isdir(path) and not name.endswith((".lock", ".flock", ".used")):
+            found.append((last_used(path), name))
+    found.sort(reverse=True)
+    removed, kept = [], 1
+    for used, name in found:
+        path = os.path.join(folder, name)
+        if now - used <= max_age and kept < most:
+            kept += 1
+            continue
+        lock = FileLock(path + ".flock")
+        if not lock.take():
+            kept += 1  # in use, so it stays
+            continue
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(path + ".lock", ignore_errors=True)  # heavy 1's lock folder
+            if os.path.exists(path + ".used"):
+                os.unlink(path + ".used")
+            subprocess.run(["git", "-C", cache, "update-ref", "-d", f"refs/offload/{name}"],
+                           capture_output=True, stdin=subprocess.DEVNULL)
+            removed.append(name)
+        finally:
+            lock.release()
+    if removed:
+        subprocess.run(["git", "-C", cache, "worktree", "prune"], capture_output=True, stdin=subprocess.DEVNULL)
+    return removed
+
+
+def space_problem(path, minimum=MIN_FREE, usage=shutil.disk_usage):
+    """Why this Mac's disk is too full to take an offload, or None."""
+    free = usage(path).free
+    if free < minimum:
+        return f"its disk has {free / (1 << 30):.0f} GiB free, under the {minimum >> 30} GiB an offload needs"
+    return None
+
+
+def work_folder(mirror, rel):
+    """The folder in the mirror the command runs in, matching the sender's cwd in its worktree."""
+    if rel in ("", "."):
+        return mirror
+    if not projects.safe_name(rel):
+        raise OffloadError(f"the working folder {rel} isn't inside the worktree")
+    path = os.path.join(mirror, rel)
+    if not os.path.isdir(path):
+        raise OffloadError(f"the working folder {rel} isn't in the mirror, since git tracks nothing in it")
+    return path
+
+
+def check_out(serve, mirror):
+    cache = os.path.join(os.path.expanduser("~"), serve["cache"])
+    commit = serve["commit"]
+    quiet = {"capture_output": True, "text": True, "stdin": subprocess.DEVNULL}
+    def run(steps):
+        for step in steps:
+            done = subprocess.run(step, **quiet)
+            if done.returncode != 0:
+                return f"git {step[3]} failed: {(done.stderr.strip().splitlines() or [''])[-1]}"
+        return None
+
+    if os.path.exists(os.path.join(mirror, ".git")):
+        problem = run([["git", "-C", mirror, "checkout", "--force", "--detach", "--quiet", commit],
+                       # Never -x: ignored node_modules and build folders stay, so the next build is warm.
+                       ["git", "-C", mirror, "clean", "-fdq"]])
+        if problem is None:
+            return
+        say(f"the mirror wouldn't move ({problem}); making it again, so this build starts cold.")
+    shutil.rmtree(mirror, ignore_errors=True)
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    subprocess.run(["git", "-C", cache, "worktree", "prune"], **quiet)
+    problem = run([["git", "-C", cache, "worktree", "add", "--detach", "--force", "--quiet", mirror, commit]])
+    if problem:
+        raise OffloadError(problem)
+
+
+def place_local_files(serve, mirror, sent):
+    """Each local file: this Mac's main clone copy, else the one sent, else none (git clean keeps ignored
+    files, so one deleted on the sender would keep its old copy here). Never printed."""
+    main = os.path.expanduser(serve["main_clone"]) if serve.get("main_clone") else ""
+    for name in serve.get("local_files", []):
+        if not projects.safe_name(name):
+            continue
+        dest = os.path.join(mirror, name)
+        if name in serve.get("has", []):
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy2(os.path.join(main, name), dest)
+        elif name in sent:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(sent[name]))
+        elif os.path.lexists(dest):
+            os.unlink(dest)
+
+
+def node_setup(serve, mirror, watch):
+    """Runs the repository's own setup script (projects.py's node_setup) when this checkout has it.
+    True when it ran. It prints only when it fails or takes a few seconds, since a ready copy costs
+    it a fraction of one."""
+    script = serve.get("node_setup") or ""
+    if not projects.safe_name(script) or not os.path.isfile(os.path.join(mirror, script)):
+        return False
+    watch.check()
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as out:
+        try:
+            code = run_child(["nice", "-n", "10", "node", script], cwd=mirror, stdout=out.fileno(),
+                             stdin=subprocess.DEVNULL, on_start=watch.adopt)
+        except FileNotFoundError:
+            code = 127
+        watch.child = None
+        if watch.lost.is_set():
+            raise SystemExit(LOST)
+        took = time.monotonic() - started
+        if code != 0 or took >= 3:
+            out.seek(0)
+            sys.stderr.write(out.read().decode(errors="replace"))
+            sys.stderr.flush()
+    if code != 0:
+        raise OffloadError(f"{script} failed (exit {code})")
+    if took >= 3:
+        say(f"readied node_modules with {script} in {took:.0f} s.")
+    return True
+
+
+def prepare(serve, mirror, watch):
+    """Readies node_modules: the repository's own setup script when the checkout has one, else
+    npm ci in each folder whose package-lock.json or Node version changed since the last one."""
+    if node_setup(serve, mirror, watch):
+        return
+    for folder in serve.get("npm_ci", []):
+        lock = os.path.join(mirror, folder, "package-lock.json")
+        if not os.path.isfile(lock):
+            continue
+        node = subprocess.run(["node", "--version"], capture_output=True, text=True).stdout.strip()
+        with open(lock, "rb") as f:
+            stamp = hashlib.sha256(f.read()).hexdigest() + " " + node
+        marker = os.path.join(mirror, folder, "node_modules", ".heavy-installed")
+        try:
+            with open(marker) as f:
+                if f.read().strip() == stamp:
+                    continue
+        except OSError:
+            pass
+        say(f"installing npm packages in {folder} (Node {node or 'missing'}).")
+        watch.check()
+        code = run_child(["nice", "-n", "10", "npm", "ci", "--no-audit", "--no-fund", "--prefix",
+                          os.path.join(mirror, folder)], stdout=sys.stderr.fileno(),
+                         stdin=subprocess.DEVNULL, on_start=watch.adopt)
+        watch.child = None
+        if watch.lost.is_set():
+            raise SystemExit(LOST)
+        if code != 0:
+            raise OffloadError(f"npm ci in {folder} failed (exit {code})")
+        with open(marker, "w") as f:
+            f.write(stamp)
+
+
+def took_slot(slots):
+    return slots.take() is not None
+
+
+def serve_run(serve, command):
+    """The other Mac's side of an offload: the mirror, its local files, a slot, then the command."""
+    if serve.get("proto") != PROTOCOL:
+        say(f"this Mac's heavy speaks version {PROTOCOL}, the sender's {serve.get('proto')}.")
+        return 4
+    here = hostload.this_mac()
+    try:
+        sent = json.loads(read_line(0)).get("files", {})
+    except (OffloadError, ValueError) as error:
+        say(f"couldn't read what the sender sent: {error}.")
+        return LOST
+    watch = Watch()
+    mirror = os.path.join(os.path.expanduser("~"), serve["mirror"])
+    cache = os.path.join(os.path.expanduser("~"), serve["cache"])
+    mirror_lock = FileLock(mirror + ".flock")
+    slots = Slots(slot_count(here))
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    try:
+        if not mirror_lock.take():
+            say(f"another run holds ~/{serve['mirror']}; waiting for it.")
+            wait_for(mirror_lock.take, "the mirror", watch, serve.get("deadline"))
+        with open(mirror + ".used", "w"):
+            pass
+        try:
+            removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
+            if removed:
+                say(f"removed {len(removed)} unused mirror{'s' if len(removed) > 1 else ''}: {', '.join(removed)}.")
+        except OSError as error:
+            say(f"couldn't prune old mirrors: {error}.")
+        problem = space_problem(os.path.expanduser("~"))
+        if problem:
+            raise OffloadError(problem)
+        check_out(serve, mirror)
+        place_local_files(serve, mirror, sent)
+        folder = work_folder(mirror, serve.get("cwd", "."))
+        if slots.take() is None:
+            say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
+            wait_for(lambda: took_slot(slots), "a slot", watch, serve.get("deadline"))
+        prepare(serve, mirror, watch)
+        watch.check()
+        # The sender reads this line as "the command started": a failure before it runs the command there.
+        shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
+        say(f"started on {mac_name(here)} in ~/{shown}, slot {slots.number} of {slots.count}, "
+            f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core).")
+        env = dict(os.environ, MAC_LOAD_OFFLOADED="1")
+        try:
+            code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
+                             on_start=watch.adopt)
+        except FileNotFoundError:
+            code = 127
+        if watch.lost.is_set():
+            watch.stop(signal.SIGKILL)
+            return LOST
+        return code if code != LOST else 1
+    except (OffloadError, OSError, subprocess.SubprocessError) as error:
+        say(f"{mac_name(here)} couldn't run it: {error}.")
+        return 4
+    finally:
+        slots.release()
+        mirror_lock.release()
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv):
+    if argv[:1] == ["--cache"] and len(argv) == 2:
+        serve_cache(json.loads(argv[1]))
+        return 0
+    try:
+        mode, serve, command = parse_args(argv)
+    except ValueError as error:
+        print(f"heavy: {error}\n{USAGE}", file=sys.stderr)
+        return 2
+    if not command:
+        print(USAGE, file=sys.stderr)
+        return 2
+    name = refused(command)
+    if name:
+        say(f"run {name} directly; it waits on its own lock, and a slot held through that wait blocks "
+            "other sessions' builds and suites.")
+        return 2
+    offloaded = os.environ.get("MAC_LOAD_OFFLOADED") == "1"
+    if serve is not None:
+        return serve_run(serve, command)
+    here_mac = hostload.this_mac()
+    if mode == "there" and (here_mac is None or offloaded):
+        say("--there needs a Mac in hosts.json, outside an offload.")
+        return 3
+    if offloaded:
+        mode = "here"  # an offloaded command never moves again
+    reason = local_reason(command)
+    announce = True
+    if reason and mode != "here":
+        if mode == "there":
+            say(reason.replace(", so it runs here", ", so it can't move", 1).replace(" runs here", " can't move", 1)
+                + " (--there exits 3)")
+            return 3
+        say(reason)
+        mode, announce = "here", False
+    slots = Slots(slot_count(here_mac))
+    snapshot = hostload.snapshot if mode == "auto" else local_snapshot
+    saver_on = None
+
+    def run_here_after_wait():
+        where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on)
+        return run_here(command, slot, slots, here_mac)
+    try:
+        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on)
+    except KeyboardInterrupt:
+        return 130
+    if where == "refused":
+        return 2
+    if where == "here":
+        return run_here(command, found, slots, here_mac)
+    # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
+    targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]] if mode == "there" else [])
+    for target in targets:
+        try:
+            return offload(repo_info(os.getcwd()), target, command)
+        except StayHere as stay:
+            say(f"{stay}; --there exits 3." if mode == "there" else f"{stay}, so it runs here.")
+            if mode == "there":
+                return 3
+            return run_here_after_wait()
+        except (OffloadError, OSError, subprocess.SubprocessError) as error:
+            if mode == "there":
+                say(f"couldn't run it on {mac_name(target)}: {error}.")
+                continue
+            say(f"couldn't run it on {mac_name(target)} ({error}), so it runs here instead.")
+            return run_here_after_wait()
+    say("no other Mac could take it; --there exits 3.")
+    return 3
+
+
+
+
+def placement(argv, code, seconds, peak_bytes, here_mac, info):
+    """The log line for one run main() placed, or None when it placed nothing (a refusal or a usage error), or
+    when it is the other Mac's side of an offload, which the sending Mac logs."""
+    where = PLACED.get("where")
+    if where is None or os.environ.get("MAC_LOAD_OFFLOADED") == "1":
+        return None
+    try:
+        _mode, serve, command = parse_args(argv)
+    except ValueError:
+        return None
+    if serve is not None or not command:
+        return None
+    return {"t": round(time.time()), "mac": here_mac, "where": where, "project": (info or {}).get("project"),
+            "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
+            "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None}
+
+
+def log_placement(entry, path=None, archive=None):
+    """Appends entry to placements.jsonl, keeping its last PLACEMENT_LINES lines, and to today's file in
+    the archive folder (PLACEMENT_ARCHIVE when path is the default). A failure only loses the line."""
+    if path is None:
+        path, archive = PLACEMENT_LOG, archive or PLACEMENT_ARCHIVE
+    line = json.dumps(entry, separators=(",", ":")) + "\n"
+    if archive:
+        try:
+            os.makedirs(archive, exist_ok=True)
+            with open(os.path.join(archive, time.strftime("%Y-%m-%d") + ".jsonl"), "a") as f:
+                f.write(line)
+        except OSError:
+            pass
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(line)
+        if os.path.getsize(path) > PLACEMENT_LINES * 300:
+            with open(path) as f:
+                lines = f.readlines()[-PLACEMENT_LINES:]
+            with open(path + ".tmp", "w") as f:
+                f.writelines(lines)
+            os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
+def run_main(argv):
+    import resource
+    started = time.monotonic()
+    code = main(argv)
+    try:
+        if PLACED.get("where"):
+            peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS
+            entry = placement(argv, code, time.monotonic() - started, peak, hostload.this_mac(),
+                              safe_repo_info(os.getcwd()))
+            if entry:
+                log_placement(entry)
+    except Exception:  # noqa: BLE001 - the log never changes the run's exit
+        pass
+    return code
+
+
+if __name__ == "__main__":
+    drop_shim_sdk(os.environ, chosen_developer_dir())
+    sys.exit(run_main(sys.argv[1:]))

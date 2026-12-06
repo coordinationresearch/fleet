@@ -1,0 +1,257 @@
+import SwiftUI
+import Foundation
+
+/// Who started a session, as the Sessions chart splits them: the user at a terminal, a subagent a session
+/// spawned, a headless run (`claude -p`, the Agent SDK, `codex exec`) an agent or a script started (on
+/// November 23 one agent polling cloud logs started 148 in an hour), or a Claude Code cloud session.
+/// The raw values are starts.py's.
+enum SessionKind: Int, CaseIterable, Sendable {
+    case yours = 0, headless = 1, subagent = 2, cloud = 3
+
+    /// Bottom up, as the chart stacks them.
+    static let stack: [SessionKind] = [.yours, .subagent, .headless, .cloud]
+
+    var label: String {
+        switch self {
+        case .yours: "Yours"
+        case .subagent: "Subagents"
+        case .headless: "Headless"
+        case .cloud: "Cloud"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .yours: Theme.claude
+        case .subagent: Theme.subagent
+        case .headless: Color(nsColor: .systemGray)
+        case .cloud: Color(nsColor: .cloudYellow)
+        }
+    }
+
+    /// Yours shows your sessions and the cloud's; All adds subagents and headless runs.
+    static func shown(all: Bool) -> [SessionKind] { all ? stack : [.yours, .cloud] }
+}
+
+/// A session started on one of the Macs, or in the cloud.
+struct SessionStart: Equatable, Sendable {
+    var at: Date
+    var kind: SessionKind
+    /// The Mac's hosts.json label, or the name it reported when none matched.
+    var mac: String = ""
+}
+
+/// One Mac's `starts.py` output: a start hour, kind, short session id and size per session.
+struct SessionReading: Decodable, Sendable {
+    var host: String
+    var at: [Int]
+    var kind: [Int]
+    var id: [String]
+    var kb: [Int]
+
+    static var script: String? { Bundle.main.path(forResource: "starts", ofType: "py") }
+
+    /// Every Mac's sessions, a session on two Macs counted once. A Mac set up from another holds copies of
+    /// its transcripts with their birth times, so the larger copy, where the session went on, gets it;
+    /// on a tie, the earlier reading (this Mac first).
+    static func merge(_ readings: [SessionReading], hosts: [Host]) -> [SessionStart] {
+        var best: [String: (kb: Int, start: SessionStart)] = [:]
+        var order: [String] = []
+        for r in readings {
+            let mac = Host.this(hosts, names: [r.host])?.name ?? r.host
+            for i in r.at.indices where i < r.kind.count && i < r.id.count && i < r.kb.count {
+                if let b = best[r.id[i]], b.kb >= r.kb[i] { continue }
+                if best[r.id[i]] == nil { order.append(r.id[i]) }
+                best[r.id[i]] = (r.kb[i], SessionStart(at: Date(timeIntervalSince1970: Double(r.at[i]) * 3600),
+                                                       kind: SessionKind(rawValue: r.kind[i]) ?? .yours, mac: mac))
+            }
+        }
+        return order.compactMap { best[$0]?.start }
+    }
+
+    static func read(since: Date) async -> [SessionStart] {
+        guard let script else { return [] }
+        let readings = await Readers.onEveryMac(script, args: [String(Int(since.timeIntervalSince1970))])
+            .compactMap { try? JSONDecoder().decode(SessionReading.self, from: $0) }
+        return merge(readings, hosts: Host.all())
+    }
+}
+
+/// Sessions started in each hour of the last 7 days, by kind.
+struct SessionHours: Equatable, Sendable {
+    var days: [Date]
+    /// Each kind's grid, a row per day and a column per hour.
+    var counts: [SessionKind: [[Int]]]
+
+    var mine: [[Int]] { counts[.yours] ?? [] }
+
+    /// The kinds in `kinds` added together, hour by hour.
+    func sum(_ kinds: [SessionKind]) -> [[Int]] {
+        days.indices.map { d in (0..<24).map { h in kinds.reduce(0) { $0 + (counts[$1]?[d][h] ?? 0) } } }
+    }
+
+    static func from(_ starts: [SessionStart], now: Date, calendar cal: Calendar = .current) -> SessionHours {
+        let today = cal.startOfDay(for: now)
+        let days = (0..<7).map { cal.date(byAdding: .day, value: $0 - 6, to: today)! }
+        var counts = Dictionary(uniqueKeysWithValues: SessionKind.allCases.map { ($0, Array(repeating: Array(repeating: 0, count: 24), count: 7)) })
+        for s in starts {
+            guard let d = days.firstIndex(where: { cal.isDate(s.at, inSameDayAs: $0) }) else { continue }
+            counts[s.kind]![d][cal.component(.hour, from: s.at)] += 1
+        }
+        return SessionHours(days: days, counts: counts)
+    }
+}
+
+/// Sessions started each day, by kind, in whole weeks from the week of the first transcript through this
+/// one, at most `weeks` of them: the columns of the heat map.
+struct SessionDays: Equatable, Sendable {
+    /// The first day of the first week.
+    var first: Date
+    /// Today's index; the days after it in this week are left blank.
+    var today: Int
+    var counts: [SessionKind: [Int]]
+
+    var weeks: Int { (counts[.yours]?.count ?? 0) / 7 }
+
+    /// The kinds in `kinds` added together, day by day.
+    func sum(_ kinds: [SessionKind]) -> [Int] {
+        let n = counts[.yours]?.count ?? 0
+        return (0..<n).map { i in kinds.reduce(0) { $0 + (counts[$1]?[i] ?? 0) } }
+    }
+
+    /// Starts of `kind` over the last `days` days through today.
+    func total(_ kind: SessionKind, days: Int) -> Int {
+        guard let c = counts[kind], today >= 0 else { return 0 }
+        return c[max(0, today - days + 1)...today].reduce(0, +)
+    }
+
+    static func from(_ starts: [SessionStart], now: Date, weeks: Int = 26, calendar cal: Calendar = .current) -> SessionDays {
+        let day = cal.startOfDay(for: now)
+        let thisWeek = cal.dateInterval(of: .weekOfYear, for: day)?.start ?? day
+        var first = cal.date(byAdding: .weekOfYear, value: 1 - weeks, to: thisWeek)!
+        if let earliest = starts.map(\.at).min(), let w = cal.dateInterval(of: .weekOfYear, for: earliest)?.start, w > first { first = w }
+        let index = { (d: Date) in cal.dateComponents([.day], from: first, to: cal.startOfDay(for: d)).day ?? -1 }
+        let count = (index(day) / 7 + 1) * 7
+        var counts = Dictionary(uniqueKeysWithValues: SessionKind.allCases.map { ($0, Array(repeating: 0, count: count)) })
+        for s in starts {
+            let i = index(s.at)
+            guard i >= 0, i < count else { continue }
+            counts[s.kind]![i] += 1
+        }
+        return SessionDays(first: first, today: index(day), counts: counts)
+    }
+
+    func date(_ i: Int, calendar cal: Calendar = .current) -> Date { cal.date(byAdding: .day, value: i, to: first)! }
+}
+
+/// Sessions started in each hour of the last 7 days, of the kinds Yours or All shows. Hovering a cell opens
+/// that day by hour.
+struct SessionHourGrid: View {
+    var hours: SessionHours
+    var all: Bool
+    var starts: [SessionStart]
+    @State private var hover: (day: Int, hour: Int)?
+
+    var body: some View {
+        let counts = hours.sum(SessionKind.shown(all: all))
+        let peak = max(1, counts.joined().max() ?? 1)
+        let tint = Theme.claude
+        Grid(horizontalSpacing: 2, verticalSpacing: 2) {
+            ForEach(Array(hours.days.enumerated()), id: \.offset) { i, day in
+                GridRow {
+                    Text(String(Format.weekday(day).prefix(1))).font(.caption2).foregroundStyle(.secondary)
+                        .frame(width: 10, alignment: .leading)
+                    ForEach(0..<24, id: \.self) { h in
+                        let v = counts[i][h]
+                        let on = hover.map { $0.day == i && $0.hour == h } ?? false
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(v == 0 ? Theme.track : tint.opacity(0.22 + Double(v) / Double(peak) * 0.78))
+                            .frame(width: 13, height: 13)
+                            .overlay {
+                                if v > 0 {
+                                    Text("\(v)").font(.system(size: 8, weight: .semibold)).monospacedDigit()
+                                        .foregroundStyle(.white.opacity(0.9)).minimumScaleFactor(0.5).lineLimit(1)
+                                }
+                            }
+                            .overlay { if on { RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.7), lineWidth: 1) } }
+                            .onHover { inside in
+                                if inside { hover = (i, h) } else if on { hover = nil }
+                            }
+                    }
+                }
+            }
+            GridRow {
+                Text("")
+                ForEach(0..<24, id: \.self) { h in
+                    Text(h % 6 == 0 ? SessionDayDetail.hourName(h) : "")
+                        .font(.caption2).foregroundStyle(.secondary).fixedSize().frame(width: 13, alignment: .leading)
+                }
+            }
+        }
+        .popover(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+            if let hv = hover, hours.days.indices.contains(hv.day) {
+                SessionDayDetail(day: hours.days[hv.day], starts: starts, all: all, hour: hv.hour).frame(width: 300).padding(12)
+            }
+        }
+    }
+}
+
+/// Sessions started each day in a GitHub-style heat map, a column per week, Sunday on top.
+/// Hovering a day opens it by hour.
+struct SessionHeatMap: View {
+    var days: SessionDays
+    var all: Bool
+    var starts: [SessionStart]
+    @State private var hover: Int?
+
+    var body: some View {
+        let d = days
+        let cal = Calendar.current
+        let counts = d.sum(SessionKind.shown(all: all))
+        let peak = max(1, counts.max() ?? 1)
+        let tint = Theme.claude
+        let symbols = cal.shortWeekdaySymbols
+        HStack(alignment: .top, spacing: 2) {
+            VStack(alignment: .leading, spacing: 2) {
+                Color.clear.frame(width: 22, height: 10)
+                ForEach(0..<7, id: \.self) { row in
+                    Text(row % 2 == 1 ? symbols[(cal.firstWeekday - 1 + row) % 7] : "")
+                        .font(.system(size: 8)).foregroundStyle(.secondary).frame(width: 22, height: 12, alignment: .leading)
+                }
+            }
+            ForEach(0..<d.weeks, id: \.self) { w in
+                VStack(spacing: 2) {
+                    // The month's name over the first week that starts in it; the first column's only when the
+                    // next month's name is more than two columns away, so they don't overlap.
+                    let start = d.date(w * 7)
+                    let turns = { (w: Int) in w > 0 && w < d.weeks && cal.component(.month, from: d.date(w * 7)) != cal.component(.month, from: d.date(w * 7 - 7)) }
+                    let month = w == 0 ? !turns(1) && !turns(2) : turns(w)
+                    Color.clear.frame(width: 12, height: 10).overlay(alignment: .leading) {
+                        if month {
+                            Text(start.formatted(.dateTime.month(.abbreviated))).font(.system(size: 8))
+                                .foregroundStyle(.secondary).fixedSize()
+                        }
+                    }
+                    ForEach(0..<7, id: \.self) { row in
+                        let i = w * 7 + row
+                        if i <= d.today {
+                            let v = counts[i]
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(v == 0 ? Theme.track : tint.opacity(0.22 + Double(v) / Double(peak) * 0.78))
+                                .frame(width: 12, height: 12)
+                                .overlay { if hover == i { RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.7), lineWidth: 1) } }
+                                .onHover { inside in
+                                    if inside { hover = i } else if hover == i { hover = nil }
+                                }
+                        } else {
+                            Color.clear.frame(width: 12, height: 12)
+                        }
+                    }
+                }
+            }
+        }
+        .popover(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+            if let i = hover { SessionDayDetail(day: d.date(i), starts: starts, all: all).frame(width: 300).padding(12) }
+        }
+    }
+}
