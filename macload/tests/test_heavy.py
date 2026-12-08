@@ -14,6 +14,12 @@ import unittest
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# A run through heavy on another Mac sets MAC_LOAD_OFFLOADED for the whole suite, which turns off the cloud lane and
+# every move in main(); the tests that want it set it themselves. Since 2026-12-08 Laptop sends this suite to Atlas.
+os.environ.pop("MAC_LOAD_OFFLOADED", None)
+# heavy's UI route log goes to a scratch file, here and in every heavy these tests start, never the live
+# ~/.local/state/mac-load/ui-route.jsonl.
+os.environ["MAC_LOAD_UI_LOG"] = os.path.join(tempfile.mkdtemp(), "ui-route.jsonl")
 loader = importlib.machinery.SourceFileLoader("heavy", os.path.join(ROOT, "heavy"))
 spec = importlib.util.spec_from_loader("heavy", loader)
 heavy = importlib.util.module_from_spec(spec)
@@ -164,6 +170,41 @@ class Placing(unittest.TestCase):
         unknown = {"here": None, "other": None, "choice": "there", "mine": {"per_core": 9.0}, "theirs": None}
         where, _, _, _, _ = run_place("auto", [unknown], FakeSlots())
         self.assertEqual(where, "here")
+
+    def daily(self, choice="wait", theirs=0.8):
+        return snap(choice, mine=0.5, theirs=theirs, here="Laptop")
+
+    def test_wait_takes_no_slot_here_and_moves_once_a_worker_has_room(self):
+        # user, 2026-12-08: Laptop doesn't build while a worker answers.
+        slots = FakeSlots()
+        snaps = [self.daily(), self.daily(), self.daily("there"), self.daily("there")]
+        where, found, said, _, _ = run_place("auto", snaps, slots)
+        self.assertEqual((where, found["choice"], slots.tries), ("there", "there", 0))
+        self.assertIn("Laptop builds only when no worker answers, so this waits up to 10 minutes for a worker slot, "
+                      "then runs here at nice 10.", said[0])
+
+    def test_wait_runs_here_after_ten_minutes(self):
+        slots = FakeSlots()
+        where, found, said, clock, _ = run_place("auto", [self.daily()], slots)
+        self.assertEqual((where, found), ("here", 1))
+        self.assertGreaterEqual(clock.now, heavy.hostload.DAILY_WAIT)
+        self.assertLess(clock.now, heavy.hostload.DAILY_WAIT + 3 * heavy.POLL)
+        self.assertIn("no worker had room for 10 minutes, so this runs on Laptop at nice 10 once a slot is free.", said)
+        self.assertTrue(any(line.startswith("still waiting for a worker after") for line in said), said)
+
+    def test_wait_ends_when_no_worker_is_worth_waiting_for(self):
+        slots = FakeSlots()
+        where, found, said, clock, _ = run_place("auto", [self.daily(), self.daily("here", theirs=None)], slots)
+        self.assertEqual((where, found), ("here", 1))
+        self.assertLess(clock.now, 60)
+        self.assertTrue(any(line.startswith("no worker is worth waiting for now") for line in said), said)
+
+    def test_a_command_that_cant_move_doesnt_wait(self):
+        clock, said = Clock(), []
+        where, found = heavy.place("auto", lambda _c: self.daily(), FakeSlots(), sleep=clock.sleep, clock=clock,
+                                   jitter=lambda: 2.0, out=said.append, movable=lambda: False)
+        self.assertEqual((where, found, clock.now), ("here", 1, 0.0))
+        self.assertIn("this can't move to another Mac, so it runs on Laptop.", said)
 
     def test_offloaded_there_is_refused(self):
         os.environ["MAC_LOAD_OFFLOADED"] = "1"
@@ -1000,13 +1041,16 @@ class WhyRefused(unittest.TestCase):
         mine = self.mac(5.0, 0, cpu_busy=0.97, cpu_saturated=True)
         self.assertEqual(why(mine, None), "didn't answer over SSH")
         held = self.mac(held=[{"pid": 42, "what": "mac:smoke", "since": 1000.0}])
-        self.assertEqual(why(mine, held, now=1000.0 + 12 * 60),
-                         "held by a UI check (mac:smoke, pid 42) for 12 min")
-        self.assertIsNone(why(mine, dict(held, jobs=0)), "a hold shares its Mac with one heavy job")
-        self.assertEqual(why(mine, dict(held, jobs=1), now=1000.0 + 12 * 60),
-                         "held by a UI check (mac:smoke, pid 42) for 12 min, with the one heavy job it shares running")
-        bench = self.mac(jobs=0, held=[{"pid": 42, "what": "quick-add-bench", "since": 1000.0}])
-        self.assertEqual(why(mine, bench, now=1000.0 + 60), "held by a UI check (quick-add-bench, pid 42) for 1 min")
+        self.assertIsNone(why(mine, held), "builds run beside a plain hold (user, 2026-12-08)")
+        self.assertIsNone(why(mine, dict(held, jobs=3)), "however many jobs run there")
+        marked = self.mac(held=[{"pid": 42, "what": "mac:smoke", "since": 1000.0, "exclusive": True}])
+        self.assertEqual(why(mine, marked, now=1000.0 + 12 * 60),
+                         "held by a UI check (mac:smoke, pid 42) for 12 min, an exclusive hold")
+        bench = self.mac(jobs=0, held=[{"pid": 7, "what": "phone-shot", "since": 900.0},
+                                       {"pid": 42, "what": "quick-add-bench", "since": 1000.0}])
+        self.assertEqual(why(mine, bench, now=1000.0 + 60),
+                         "held by a UI check (quick-add-bench, pid 42) for 1 min, an exclusive hold",
+                         "the exclusive hold is the one named")
         self.assertEqual(why(mine, self.mac(6.0, 0, cpu_busy=0.95, cpu_saturated=True)),
                          "overloaded (6.0 per core, 95% of its CPU in use)")
         self.assertEqual(why(mine, self.mac(1.0, 0, free_gb=5.0, slots=5, jobs=5)),

@@ -48,6 +48,9 @@ DEFAULT = (4.0, 20.0, 0.20)
 
 TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d)')
 ENTRY = re.compile(rb'"(?:entrypoint|originator)":"([^"]+)"')
+# A headless run that only reads a cloud session's log for `npm run cloud -- result` or the cloud board, as starts.py
+# tells it apart: its spend counts, but it isn't a session at work.
+LOG_READ = re.compile(rb'"(?:content|text)":"(?:Use|Call) (?:the )?RemoteTrigger[^"]{0,40}get_run_log')
 
 
 def price(model):
@@ -192,6 +195,8 @@ def main():
             if e:
                 v = e.group(1)
                 rec["head"] = v.startswith(b"sdk-") or v == b"codex_exec"
+                if rec["head"] and LOG_READ.search(data, 0, end):
+                    rec["read"] = True
         # A file under a minute old may not have reached its entrypoint yet; read it again next run.
         if "head" not in rec and kind != "sub" and time.time() - getattr(st, "st_birthtime", 0) < 60:
             continue
@@ -208,7 +213,7 @@ def main():
             k = rec["kind"]
             if k in ("top", "codex") and rec.get("head"):
                 k = "headless"
-            if m >= act_floor:
+            if m >= act_floor and not rec.get("read"):
                 ids = act.setdefault(m, {}).setdefault(k, [])
                 if fid not in ids:
                     ids.append(fid)

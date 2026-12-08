@@ -73,6 +73,15 @@ class IdleWorktreeBuilds(unittest.TestCase):
         dg.drop_idle_worktree_builds()
         self.assertFalse(os.path.exists(os.path.join(old, "node_modules")))
 
+    def test_landed_named_worktree_waits_like_a_subagent(self):
+        wt = self.worktree("lane-e", 3)
+        real, dg.landed = dg.landed, lambda p: p == wt
+        try:
+            dg.drop_idle_worktree_builds()
+        finally:
+            dg.landed = real
+        self.assertFalse(os.path.exists(os.path.join(wt, "node_modules")))
+
     def test_busy_worktree_is_kept(self):
         wt = self.worktree("agent-a3", 3)
         dg.open_paths = lambda: [os.path.join(wt, "src")]

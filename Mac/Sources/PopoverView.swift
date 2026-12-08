@@ -125,7 +125,7 @@ struct PopoverView: View {
                 // One account has no "how many subs" to answer, so the headline is what's left on it.
                 LeftLine(sub: fleet.subs[0])
                 if let burn = store.burn {
-                    BurnRow(burn: burn, subs: 1, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
+                    BurnRow(burn: burn, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             } else {
                 // The headline says what to do; each sub's room is in the rows at the bottom, so no per-sub bar here.
@@ -136,7 +136,7 @@ struct PopoverView: View {
                 AdviceLine(weeks: store.weeks, advice: store.advice, have: fleet.subs.count,
                            buy: Runway.buyNow(subs: fleet.subs, rates: store.runwayRates(minutes: TimeRange.d1.minutes, now: .now), now: .now), left: left)
                 if let burn = store.burn {
-                    BurnRow(burn: burn, subs: fleet.subs.count, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
+                    BurnRow(burn: burn, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             }
         }
@@ -164,6 +164,21 @@ struct PopoverView: View {
 
     // MARK: rows
 
+    /// An account section's header summary, in the rows' own words: the accounts' average weekly room left and how many are spent or need a
+    /// login, so a closed section still says what's in it. Amber while a login has expired.
+    static func summary(_ subs: [Sub]) -> String {
+        // Codex and Devin each say their own week: an average across different limits means nothing.
+        if !subs.contains(where: { $0.kind == .claude }) {
+            return subs.map { "\($0.label) \($0.needsLogin ? "login" : "\(Int((100 - $0.weekUsed).rounded()))% left")" }
+                .joined(separator: " · ")
+        }
+        let readable = subs.filter { !$0.needsLogin }
+        let avg = readable.isEmpty ? 0 : readable.reduce(0) { $0 + $1.weekUsed } / Double(readable.count)
+        let spent = readable.filter { $0.weekUsed >= 99 }.count, login = subs.count - readable.count
+        return ["\(Int((100 - avg).rounded()))% left avg", spent > 0 ? "\(spent) spent" : nil, login > 0 ? "\(login) login" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
+
     private func section(_ title: String, _ subs: [Sub]) -> some View {
         let key = String(title.prefix { $0 != " " }), open = !closed.contains(key)
         return VStack(alignment: .leading, spacing: 0) {
@@ -171,7 +186,15 @@ struct PopoverView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     SectionTitle(title)
                     FoldChevron(open: open)
-                    Spacer()
+                    Spacer(minLength: 8)
+                    // Open, the rows show each account, so the header shows nothing more.
+                    if !open {
+                        // One bar per account, its height the room left, colored as the row's dot.
+                        MiniBars(values: subs.map { $0.needsLogin ? 0 : max(0, 100 - $0.weekUsed) },
+                                 colors: subs.map { $0.needsLogin ? Theme.amber : Theme.color($0.status) }, peak: 100)
+                        Text(Self.summary(subs)).font(.caption).monospacedDigit().lineLimit(1)
+                            .foregroundStyle(subs.contains(where: \.needsLogin) ? Theme.amber : .secondary)
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -266,7 +289,6 @@ struct NeedsLine: View {
                 Text(word).font(Theme.heroLabel.weight(.semibold)).foregroundStyle(tint)
             }
         }
-        .help("Last 24h used \(Int(fleet.lastDay.rounded())) points. One sub gives 100 a week, about 14 a day, so this needs \(String(format: "%.1f", fleet.subsNeeded)) subs.")
     }
 }
 
@@ -286,7 +308,6 @@ struct LeftLine: View {
 /// the spend and runway cards below show.
 struct BurnRow: View {
     var burn: Burn
-    var subs: Int
     var picked: Int? = nil
     var pick: (Int) -> Void = { _ in }
 
@@ -297,16 +318,12 @@ struct BurnRow: View {
     var body: some View {
         RangeTiles(tiles: Burn.windows.compactMap { m in
             guard let range = TimeRange(rawValue: m) else { return nil }
-            let r = burn.ratio(m), perHour = burn.perHour[m] ?? 0
+            let r = burn.ratio(m)
             // A window cswap's log doesn't reach back over shows a dash until it fills in.
             guard burn.covers(m) else {
-                let start = burn.since.map { Format.day($0) } ?? "recently"
-                return RangeTile(range: range, value: "–", fill: 0, color: Theme.unused, mark: 0.5,
-                                 help: "cswap's log starts \(start), short of \(range.label). Its \(Int((r * 100).rounded()))% so far averages the days it holds; the dash goes once the log covers the range.")
+                return RangeTile(range: range, value: "–", fill: 0, color: Theme.unused, mark: 0.5)
             }
-            return RangeTile(range: range, value: "\(Int((r * 100).rounded()))%", valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5,
-                             help: "Last \(range.label): \(String(format: "%.1f", perHour)) points an hour, \(Int((r * 100).rounded()))% of the \(String(format: "%.2f", burn.capacity)) an hour \(subs) subs sustain. "
-                                + "Kept up for a week, that's \(String(format: "%.1f", perHour * 168 / 100)) subs' worth. A point is one percentage point of one sub's weekly limit.")
+            return RangeTile(range: range, value: "\(Int((r * 100).rounded()))%", valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5)
         }, picked: picked, pick: pick)
     }
 }
@@ -323,10 +340,14 @@ struct PaceSection: View {
     private func rate(_ v: Double) -> String { String(format: "%.1f", v) }
 
     var body: some View {
-        Card(title: "Pace", trailing: {
-            (Text(rate(now)).fontWeight(.semibold).foregroundStyle(color) + Text(" pts/h last 4h · ") + Text(word).foregroundStyle(color))
-                .foregroundStyle(.secondary).monospacedDigit()
-        }) {
+        // Closed by default: the menu bar's color already says where the pace sits.
+        let line = (Text(rate(now)).fontWeight(.semibold).foregroundStyle(color) + Text(" pts/h last 4h · ") + Text(word).foregroundStyle(color))
+            .foregroundStyle(.secondary).monospacedDigit()
+        // Open, the big meter replaces the small one, but neither shows the rate, so the line stays.
+        Card(title: "Pace", opens: false, summary: {
+            MiniMeter(value: now, floor: band.floor, ceiling: band.ceiling)
+            line
+        }, note: { line }) {
             VStack(alignment: .leading, spacing: 8) {
                 meter.frame(height: 32)
                 deadlines
@@ -337,9 +358,6 @@ struct PaceSection: View {
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
         }
-        .help("Floor \(rate(band.floor)): the steady pace that spends every account before it resets (cswap spends the soonest reset first). "
-              + "Ceiling \(rate(band.ceiling)): the steady pace that just reaches the leanest reset with nothing left. The marker is the last 4 hours. "
-              + "The forecast repeats the same hours of the last two weeks: \(rate(band.forecast15)) an hour over the next 15 hours.")
     }
 
     /// One row per reset, soonest first: points due by then (this account and every one before it), the pace
@@ -421,27 +439,21 @@ struct AdviceLine: View {
             (Text("Buy \(buy > 5 ? "5+" : "\(buy)") now").fontWeight(.semibold).foregroundStyle(Theme.red) +
              Text(" · today's pace runs dry; a new sub gives ≤\(Int(Runway.capPerHour))/h for ~\(Runway.capDays) days"))
                 .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-                .help("A new sub's first 9 to 12 days come with a 5-hour window worth about \(Int(Runway.capPoints)) weekly points, so it fills at most about \(Int(Runway.capPerHour)) points an hour. "
-                      + "This counts the subs to buy now, each capped that way, so no hour this week is empty at the last 24 hours' rate.")
         }
         if !weeks.isEmpty {
             // The call itself sits in the headline; this line gives the weeks behind it and the room left.
             HStack(alignment: .firstTextBaseline) {
-                left.lineLimit(1).help(Self.pointHelp)
+                left.lineLimit(1)
                 Spacer(minLength: 8)
                 (Text("weeks needed ") +
                  Text(weeks.map { String(format: "%.1f", $0.subs) }.joined(separator: "  ")).fontWeight(.semibold).foregroundStyle(.primary))
                     .lineLimit(1).minimumScaleFactor(0.8)
             }
                 .font(.callout).foregroundStyle(.secondary).monospacedDigit()
-                .help("Newest week first. Each is the points used over the hours some account had room, stretched to a full week, in subs of 100 points.\n"
-                      + weeks.map { "Week to \(Format.day($0.end)): \(Int($0.used.rounded())) pts, \($0.dryHours)h all full" }.joined(separator: "\n"))
         } else {
-            left.font(.callout).foregroundStyle(.secondary).monospacedDigit().help(Self.pointHelp)
+            left.font(.callout).foregroundStyle(.secondary).monospacedDigit()
         }
     }
-
-    static let pointHelp = "A point is one percentage point of one sub's weekly limit. One sub gives 100 a week, so 7 give 700, about 4.2 an hour."
 }
 
 struct SubRow: View {
@@ -460,7 +472,7 @@ struct SubRow: View {
                     .help(sub.needsLogin ? "Login expired" : sub.loginExpiredOn.isEmpty ? "" : "Login expired on " + sub.loginExpiredOn.joined(separator: ", "))
                 HStack(spacing: 4) {
                     Text(sub.label).fontWeight(.medium).lineLimit(1)
-                    if sub.active { Circle().fill(Theme.claude).frame(width: 6, height: 6).help("Active") }
+                    if sub.active { Circle().fill(Theme.claude).frame(width: 6, height: 6) }
                 }
                 .frame(width: widths.name, alignment: .leading)
                 UsageBar(sub: sub)

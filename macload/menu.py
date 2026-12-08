@@ -33,6 +33,7 @@ Source: the mac-load folder (MACLOAD_REL). install.sh copies it beside collect.p
 no Desktop folder permission.
 """
 import datetime
+import fcntl
 import json
 import os
 import shlex
@@ -53,8 +54,7 @@ LOG_FOLDER = os.path.join(os.path.expanduser("~"), MACLOAD_REL, "logs")
 WORKER = "ember"   # worker Mac on Tailscale
 WORKER_FAN_INSTALL = "ssh -t %s '%s'" % (WORKER, collect.FAN_INSTALL)
 PY = "/usr/bin/python3"
-SSH = ["/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "ControlMaster=auto",
-       "-o", "ControlPath=~/.ssh/cm-swiftbar-%r@%h", "-o", "ControlPersist=120", WORKER]
+SSH = ["/usr/bin/ssh"] + hostload.SHARED_SSH + ["-o", "ConnectTimeout=3", WORKER]
 WORKER_TIMEOUT = 4.5             # seconds; macmon alone samples for 0.8 s
 LOAD_AMBER, LOAD_RED = 2.0, 4.0  # load per core
 
@@ -260,8 +260,8 @@ def trend(load):
 
 
 def per_core(data):
-    """min(1-minute, 5-minute) load per core, as hostload.py reads a Mac."""
-    return min(data["load"][0], data["load"][1]) / data["cores"]
+    """max(1-minute, 5-minute) load per core, as hostload.py reads a Mac."""
+    return max(data["load"][0], data["load"][1]) / data["cores"]
 
 
 def load_row(data):
@@ -535,8 +535,11 @@ def mac_json(data, mm=None):
 HISTORIES = os.path.join(STATE_DIR, "histories.json")
 REMOTE_TIMEOUT = 7.0                 # seconds for a remote Mac's whole round trip (4.5 until 2026-12-01: a
                                      # relayed ssh handshake to a Mac at load 30 took up to 4.4 s)
-REMOTE_LAST = os.path.join(STATE_DIR, "remote-last.json")  # {key: {"ts", "data", "misses"}}: hold_last's memory
-HOLD_SECS = 30.0                     # a missed reading shows the last good one when it's at most this old
+REMOTE_LAST = os.path.join(STATE_DIR, "remote-last.json")  # {key: {"ts", "data"}}: each Mac's last good reading
+HOLD_SECS = 60.0                     # a missed reading shows the last good one when it's at most this old
+PATIENT_SECS = 75.0                  # how long a patient read waits (patient_main)
+REACH = os.path.join(STATE_DIR, "remote-reach.json")  # {key: [[time, answered, asked]]}, REACH_BUCKET apart
+REACH_BUCKET, REACH_SECS = 600, 86400
 PALETTE = ("green", "teal", "orange", "purple", "pink", "indigo")
 FREE_AMBER_GB, FREE_RED_GB = 16, 8   # the menu bar's free-memory number turns amber (two heavy jobs), then red (one)
 SWAP_GROWTH_AMBER = 0.5 * GIB         # ... and amber when swap grew this much in 5 minutes
@@ -565,13 +568,13 @@ def legacy_worker(macs):
     return (ui or others or [None])[0]
 
 
-def ssh_for(alias):
-    return SSH[:-1] + [alias]
+def ssh_for(alias, connect=3):
+    return ["/usr/bin/ssh"] + hostload.SHARED_SSH + ["-o", "ConnectTimeout=%d" % connect, alias]
 
 
-def remote_collect(alias):
+def remote_collect(alias, connect=3):
     with open(COLLECT, "rb") as f:
-        return subprocess.Popen(ssh_for(alias) + [PY, "-", "--macmon"], stdin=f, stdout=subprocess.PIPE,
+        return subprocess.Popen(ssh_for(alias, connect) + [PY, "-", "--macmon"], stdin=f, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
 
 
@@ -639,39 +642,169 @@ def read_macs(macs, local_collect=None, start=remote_collect, timeout=REMOTE_TIM
     return found
 
 
-def hold_last(found, path=REMOTE_LAST, now=None):
-    """found with one missed remote reading replaced by that Mac's last good one, marked "stale_s" (its age)
-    and "stale_error" (why this one missed), so a single slow round trip doesn't read as a Mac that's off.
-    A second miss in a row, or a last reading over HOLD_SECS old, leaves the miss as it is. Remembers each
-    remote Mac's last good reading and its misses in path; this Mac's own reading never misses this way."""
-    now = time.time() if now is None else now
+def read_json(path):
+    """The dict in path, or {}."""
     try:
         with open(path) as f:
-            last = json.load(f)
-        last = last if isinstance(last, dict) else {}
+            data = json.load(f)
     except (OSError, ValueError):
-        last = {}
-    out = dict(found)
-    for key, (data, err) in found.items():
-        seen = last.get(key) if isinstance(last.get(key), dict) else {}
-        if data is not None:
-            last[key] = {"ts": now, "data": data, "misses": 0}
-            continue
-        misses = int(seen.get("misses") or 0) + 1
-        age = now - float(seen.get("ts") or 0)
-        if misses == 1 and isinstance(seen.get("data"), dict) and 0 <= age <= HOLD_SECS:
-            held = dict(seen["data"])
-            held["stale_s"], held["stale_error"] = round(age), err
-            out[key] = (held, None)
-        last[key] = dict(seen, misses=misses)
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def edit_json(path, change):
+    """change(the dict in path), saved and returned. One process at a time, since a full read, the popover's read
+    and a patient read write these files at once."""
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = "%s.%d" % (path, os.getpid())
-        with open(tmp, "w") as f:
-            json.dump(last, f)
-        os.replace(tmp, path)
+        with open(path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = read_json(path)
+            change(data)
+            tmp = "%s.%d" % (path, os.getpid())
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, path)
+            return data
     except OSError:
-        pass
+        data = read_json(path)
+        change(data)
+        return data
+
+
+def last_good(last, key):
+    """(time, data) of a Mac's last good reading in REMOTE_LAST's dict, or (None, None)."""
+    seen = last.get(key)
+    if isinstance(seen, dict) and isinstance(seen.get("data"), dict) and seen.get("ts"):
+        return float(seen["ts"]), seen["data"]
+    return None, None
+
+
+def hold_last(found, path=REMOTE_LAST, now=None):
+    """found with each missed remote reading replaced by that Mac's last good one, marked "stale_s" (its age) and
+    "stale_error" (why this one missed), so a slow round trip doesn't read as a Mac that's gone. A last reading
+    over HOLD_SECS old leaves the miss as it is. Remembers each remote Mac's last good reading in path; this Mac's
+    own reading never misses this way."""
+    now = time.time() if now is None else now
+
+    def remember(last):
+        for key, (data, _) in found.items():
+            if data is not None:
+                last[key] = {"ts": now, "data": data}
+    last = edit_json(path, remember)
+    out = dict(found)
+    for key, (data, err) in found.items():
+        ts, seen = last_good(last, key)
+        if data is None and ts is not None and 0 <= now - ts <= HOLD_SECS:
+            out[key] = (dict(seen, stale_s=round(now - ts), stale_error=err), None)
+    return out
+
+
+def patient_main(key, path=REMOTE_LAST):
+    """`patient KEY`: one read of a Mac that missed, given a minute where the usual read gets 3 s to connect and 7 s
+    in all. On 2026-12-06 a relayed Ember took 8 s on average to answer a ping, so every connection was killed
+    before it opened. The one this opens stays open (hostload.SHARED_SSH), and the usual reads use it. One runs at
+    a time per Mac."""
+    mac = next((m for m in mac_list(here=hostload.this_mac()) if m["key"] == key), None)
+    if mac is None or mac["here"] or not mac.get("ssh"):
+        return
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, "patient-%s.lock" % key), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        data, _ = worker_result(remote_collect(mac["ssh"], connect=60), time.time() + PATIENT_SECS, PATIENT_SECS)
+        if data is not None:
+            edit_json(path, lambda last: last.update({key: {"ts": time.time(), "data": data}}))
+
+
+def chase(found, macs):
+    """Starts a patient read of each remote Mac that missed, apart from this process, which doesn't wait for it."""
+    for m in macs:
+        if not m["here"] and m.get("ssh") and found.get(m["key"], (True, None))[0] is None:
+            try:
+                subprocess.Popen([PY, "-I", os.path.realpath(__file__), "patient", m["key"]], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+
+
+def count_reach(found, path=REACH, now=None):
+    """Adds this read of each remote Mac in found to its 10-minute bucket, for the popover's 24-hour strip."""
+    now = time.time() if now is None else now
+    start = int(now // REACH_BUCKET * REACH_BUCKET)
+
+    def add(reach):
+        for key, (data, _) in found.items():
+            rows = [r for r in reach.get(key, []) if r[0] > now - REACH_SECS - REACH_BUCKET]
+            if not rows or rows[-1][0] != start:
+                rows.append([start, 0, 0])
+            rows[-1][1] += data is not None
+            rows[-1][2] += 1
+            reach[key] = rows
+    edit_json(path, add)
+
+
+TAILSCALE = ("/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale",
+             "/usr/local/bin/tailscale")
+
+
+def tailnet():
+    """`tailscale status --json`, or None."""
+    exe = next((p for p in TAILSCALE if os.path.exists(p)), None)
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run([exe, "status", "--json"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2,
+                             check=False, env=dict(os.environ, TAILSCALE_BE_CLI="1")).stdout
+        data = json.loads(out.decode())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+SSH_WHY = (("could not resolve", "this Mac can't find its address"), ("refused", "it refuses SSH"),
+           ("permission denied", "SSH turned down this Mac's key"), ("host key", "its SSH key changed"),
+           ("no route", "there's no route to it"), ("unreachable", "there's no route to it"),
+           ("timed out", "SSH times out"), ("timeout", "SSH times out"))
+
+
+def why_quiet(mac, err, net):
+    """One sentence on why a Mac didn't answer, saying only what was checked: Tailscale's view of it (net, from
+    tailnet) and the SSH error. Never "off": a Mac off Tailscale may be asleep, off or without internet."""
+    low = (err or "").lower()
+    ssh = next((words for part, words in SSH_WHY if part in low), err or "it gave no reading")
+    plain = ssh[:1].upper() + ssh[1:].rstrip(".") + "."
+    name = ((hostload.MACS.get(mac["key"]) or {}).get("tailscale") or "").lower()
+    if not name or not net:
+        return plain
+    if net.get("BackendState") != "Running" or (net.get("Self") or {}).get("Online") is False:
+        return "This Mac isn't connected to Tailscale."
+    peer = next((p for p in (net.get("Peer") or {}).values()
+                 if str(p.get("DNSName") or "").lower().split(".")[0] == name), None)
+    if peer is None:
+        return plain
+    if not peer.get("Online"):
+        return "Off Tailscale: asleep, shut down or without internet."
+    return "Online on Tailscale, but %s." % ssh.rstrip(".")
+
+
+def quiet(found, macs, now=None):
+    """{key: {"ts", "entry", "why", "reach"}} for each remote Mac with no reading: when it last answered, what it
+    said then as mac_entry reads it, why it's quiet, and its last 24 hours. Both of the first two are None for a Mac
+    that never answered."""
+    now = time.time() if now is None else now
+    missed = [m for m in macs if not m["here"] and found.get(m["key"], (True, None))[0] is None]
+    if not missed:
+        return {}
+    last, reach, net = read_json(REMOTE_LAST), read_json(REACH), tailnet()
+    out = {}
+    for m in missed:
+        ts, data = last_good(last, m["key"])
+        out[m["key"]] = {"ts": ts, "entry": mac_entry(m, data, None, live=False) if data else None,
+                         "why": why_quiet(m, found[m["key"]][1], net),
+                         "reach": [r for r in reach.get(m["key"], []) if r[0] > now - REACH_SECS]}
     return out
 
 
@@ -719,10 +852,11 @@ def power_high(key, watts, path=None):
     return hit and was
 
 
-def mac_entry(mac, data, err):
+def mac_entry(mac, data, err, live=True):
     """One entry of "macs": the Mac's identity, its status, load per core and free GB as hostload reads them,
     the structured readings, and collect.py's groups, jobs, locks, sims, fans and watchdog. A reading this
-    can't read marks only this Mac's entry, with status "error"."""
+    can't read marks only this Mac's entry, with status "error". live is False for a reading from before the Mac
+    went quiet, which power_high doesn't count."""
     out = {k: mac[k] for k in ("key", "name", "role", "color", "symbol", "here")}
     out.update(install_commands(mac))
     if data is None:
@@ -731,7 +865,7 @@ def mac_entry(mac, data, err):
                     "readings": None, "powermode": None, "power_modes": None, "power_tool": None})
         return out
     try:
-        return _mac_entry(out, data, err)
+        return _mac_entry(out, data, err, live)
     except Exception as e:  # noqa: BLE001 - one Mac's bad reading doesn't empty the others
         out.update({"status": "error", "level": 1, "per_core": None, "load_level": None, "free_gb": None,
                     "free_level": None, "trend": None, "badge": None, "readings": None,
@@ -765,7 +899,7 @@ def free_level(free_gb, pressure, swap_5m):
     return 1 if free_gb < FREE_AMBER_GB or (swap_5m or 0) >= SWAP_GROWTH_AMBER else 0
 
 
-def _mac_entry(out, data, err):
+def _mac_entry(out, data, err, live=True):
     body = mac_json(data, data.get("macmon"))
     body.pop("readings", None)
     body["readings"] = data.get("readings")
@@ -784,7 +918,7 @@ def _mac_entry(out, data, err):
         out["status"] = "throttling" if out["badge"] == "throttling" else "busy"
         out["level"] = max(out.get("level") or 0, 1)
     watts = ((data.get("readings") or {}).get("power") or {}).get("sys_w")
-    if power_high(out["key"], watts) and out.get("status") == "calm":
+    if live and power_high(out["key"], watts) and out.get("status") == "calm":
         out["status"], out["level"] = "busy", 1
     out["error"] = err
     for key in ("powermode", "power_modes", "power_tool"):
@@ -832,7 +966,8 @@ def print_macs_json(found, macs, hists, t0, only=None):
             watchdog = json.load(f)
     except (OSError, ValueError):
         watchdog = None
-    doc = {"macs": [mac_entry(m, *found[m["key"]]) for m in macs if m["key"] in found], "histories": hists}
+    doc = {"macs": [mac_entry(m, *found[m["key"]]) for m in macs if m["key"] in found], "histories": hists,
+           "quiet": quiet(found, macs)}
     if only is None:
         doc["watchdog"] = watchdog
     else:
@@ -859,10 +994,15 @@ def json_main(argv, t0):
         if not pick:
             print(json.dumps({"error": "no Mac %r in hosts.json" % key, "macs": [], "only": key}))
             sys.exit(2)
-        found = remote_held(read_macs(pick, local_collect=lambda: local_read(only=True)), pick)
+        found = read_macs(pick, local_collect=lambda: local_read(only=True))
+        chase(found, pick)
+        found = remote_held(found, pick)
         print_macs_json(found, pick, load_histories(), t0, only=key)
         return
-    found = remote_held(read_macs(macs), macs)
+    found = read_macs(macs)
+    chase(found, macs)
+    count_reach(dict((m["key"], found[m["key"]]) for m in macs if not m["here"]))
+    found = remote_held(found, macs)
     now = time.time()
     hists = update_histories(load_histories(), found, now)
     save_history(hists, HISTORIES)
@@ -876,6 +1016,9 @@ def main():
         return
     if len(sys.argv) > 1 and sys.argv[1] == "copy-fan-install":
         subprocess.run(["/usr/bin/pbcopy"], input=WORKER_FAN_INSTALL.encode(), check=False)
+        return
+    if len(sys.argv) > 2 and sys.argv[1] == "patient":
+        patient_main(sys.argv[2])
         return
     t0 = time.time()
     if len(sys.argv) > 1 and sys.argv[1] == "json":

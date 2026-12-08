@@ -10,8 +10,6 @@ enum Theme {
     static let claude = Color(nsColor: .systemBlue)
     /// Codex, and wired memory beside the app's blue: teal, since Fleet draws no purple.
     static let codex = Color(nsColor: .systemTeal)
-    /// Subagents and other spawned runs: your blue, dimmed, as the Agents rows dim a Mac's color for them.
-    static let subagent = Color(nsColor: .systemBlue).opacity(0.5)
     /// Quota that expired unused on Spend by day: light grey that reads on the dark popover.
     static let unused = Color(nsColor: .systemGray).opacity(0.9)
     static let track = Color.primary.opacity(0.12)

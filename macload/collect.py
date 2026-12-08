@@ -58,6 +58,7 @@ TOP_GROUPS = 8
 PROJECTS = []
 # Machine-wide: (label, path) never reniced or stopped, and grouped under label.
 NEVER_PATHS = []
+SHARED_RUNTIMES = re.compile(r"(?!)")
 # ParaDev moved ~/.superset to ~/.paradev on 2026-11-05 (a symlink keeps the
 # old name), so processes show either path.
 WORKTREE_DIRS = ["/.superset/worktrees/", "/.paradev/worktrees/", "/.claude/worktrees/"]
@@ -518,8 +519,10 @@ def is_claude(p):
 
 def never_label(p):
     """The NEVER_PATHS label a process falls under, or None."""
+    exe = SHARED_RUNTIMES.sub("", p.exe)
+    args = SHARED_RUNTIMES.sub("", p.args)
     for label, marker in NEVER_PATHS:
-        if marker in p.exe or (p.uid == ME and (marker in p.args or (p.cwd + "/").find(marker) >= 0)):
+        if marker in exe or (p.uid == ME and (marker in args or (p.cwd + "/").find(marker) >= 0)):
             return label
     return None
 

@@ -4,7 +4,7 @@ import Observation
 /// The Battery menu bar item, for the Mac Fleet runs on. On the charger and not charging it's a
 /// battery icon. Charging adds a bolt, the percent, and time to full. On battery it's the percent
 /// over time left. Draining on the charger adds an orange bolt, with the numbers in the label color. Against the charge
-/// limit (ChargeLimit): coming down to it on the charger is the plain icon, with the limit in the tooltip
+/// limit (ChargeLimit): holding at it or coming down to it on the charger is the plain icon with a tick at the limit
 ///, and a limit that isn't holding (LimitState.notHolding)
 /// is the percent in amber with "lim" and an orange bolt. In a battery saver mode (Saver.swift) the item sits on a
 /// rounded fill (SaverFill): yellow for Out, Apple's Low Power color, and blue for Check-in. The fill takes the
@@ -52,6 +52,7 @@ final class BatteryItemController {
         guard let r else { button.toolTip = "Reading the battery"; return }
         let draw = "drawing \(Int(r.drawW.rounded())) W" + (r.adapter.map { " of the \(Int($0.watts)) W adapter" } ?? "")
         switch (limit, r.state) {
+        case (.holding(let l), _): button.toolTip = "Held at the \(l)% charge limit, \(r.pct)% now, \(draw)."
         case (.settling(let l), _): button.toolTip = "\(l)% limit, \(r.pct)% now, coming down on the charger, \(draw)."
         case (.notHolding(let l), .charging): button.toolTip = "Charge limit not holding: charging at \(r.pct)% past the \(l)% limit, \(draw)."
         case (.notHolding(let l), _): button.toolTip = "Charge limit not holding: \(r.pct)% for an hour on the charger, over the \(l)% limit, \(draw)."
@@ -71,7 +72,7 @@ final class BatteryItemController {
     /// Draining on the charger isn't amber: its orange bolt says it.
     static func level(_ r: BatteryReading, minutes: Double?, limit: LimitState = .none) -> Int {
         if case .notHolding = limit { return 1 }
-        if case .settling = limit { return 0 }
+        if limit.keeping != nil { return 0 }
         guard r.discharging else { return 0 }
         if (minutes.map { $0 < 10 } ?? false) || r.pct <= 10 { return 2 }
         if (minutes.map { $0 < 30 } ?? false) || r.pct <= 20 { return 1 }
@@ -111,7 +112,7 @@ final class BatteryItemController {
     /// The image without a saver fill. `over` is the one ink for everything when it sits on a fill.
     static func base(_ r: BatteryReading?, minutes: Double?, limit: LimitState = .none, over: NSColor? = nil) -> NSImage {
         let h: CGFloat = 22
-        if case .settling = limit { return icon(pct: r?.pct, height: h, over: over) }
+        if let l = limit.keeping { return icon(pct: r?.pct, height: h, over: over, limit: l) }
         let held = { if case .notHolding = limit { return true } else { return false } }()
         guard let r, held || (r.state != .ac && !r.toppingOff) else { return icon(pct: r?.pct, height: h, over: over) }
         let lvl = level(r, minutes: minutes, limit: limit)
@@ -137,8 +138,9 @@ final class BatteryItemController {
 
     /// A battery outline filled to the charge, with a bolt for the charger: what's left while it's
     /// plugged in and not charging. The bolt is cut out of the fill with a thin gap around it, so
-    /// it reads on a full battery and on a half-full one alike.
-    static func icon(pct: Int?, height h: CGFloat, over: NSColor? = nil) -> NSImage {
+    /// it reads on a full battery and on a half-full one alike. `limit` adds a tick through the outline at that
+    /// charge, sticking out above and below it, while macOS keeps the battery to the limit.
+    static func icon(pct: Int?, height h: CGFloat, over: NSColor? = nil, limit: Int? = nil) -> NSImage {
         let bodyW: CGFloat = 17, bodyH: CGFloat = 10, nubW: CGFloat = 1.5
         return NSImage.bar(NSSize(width: bodyW + nubW + 1, height: h)) { _ in
             let body = NSRect(x: 0.5, y: (h - bodyH) / 2, width: bodyW, height: bodyH)
@@ -163,6 +165,10 @@ final class BatteryItemController {
             NSGraphicsContext.current?.compositingOperation = .sourceOver
             (over ?? .labelColor).setFill()
             boltPath(in: NSRect(x: body.midX - 2.4, y: body.minY + 1.4, width: 4.8, height: bodyH - 2.8)).fill()
+            if let limit {
+                let x = inner.minX + inner.width * CGFloat(min(100, limit)) / 100
+                NSBezierPath(roundedRect: NSRect(x: x - 0.6, y: body.minY - 2.5, width: 1.2, height: bodyH + 5), xRadius: 0.6, yRadius: 0.6).fill()
+            }
             return true
         }
     }

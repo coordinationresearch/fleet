@@ -152,6 +152,9 @@ final class HistoryStore {
         return (spent, first.0)
     }
 
+    /// Whether any reading recorded a balance for this sub.
+    func hadBalance(_ sub: Sub) -> Bool { lines.reversed().contains { $0.balances?[sub.id] != nil } }
+
     func record(_ subs: [Sub], at now: Date) {
         if let last = lines.last, now.timeIntervalSince(last.at) < 600 { return }
         let line = Line(at: now, used: Dictionary(subs.map { ($0.id, $0.weekUsed) }, uniquingKeysWith: { a, _ in a }),

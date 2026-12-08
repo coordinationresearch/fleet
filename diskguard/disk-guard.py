@@ -7,10 +7,11 @@ Remove it:                                       disk-guard.py --delete
 diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each run:
   0. Moves tsx's transform cache ($TMPDIR/tsx-<uid>) aside once it passes TSX_CAP entries and deletes the moved
      copy, at any free space: past about 65,000 entries every tsx run on the Mac stalls.
-  1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/agent-*), at any free space. Each is a
+  1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/*), at any free space. Each is a
      full checkout plus build output (1-3 GB). Before removing one it commits any uncommitted work to
      refs/disk-guard/<name> in that repo (git log refs/disk-guard/<name>). A worktree is stale when nothing has
-     touched it for STALE_HOURS and no process has anything in it open.
+     touched it for STALE_HOURS and no process has anything in it open. One not named agent-* goes only when its
+     HEAD is on main or master; any whose HEAD is there loses what git ignores in it too.
   2. Under FLOOR_GIB free: empties CACHE_PATHS, removes old temp folders and DerivedData, and deletes simulators whose
      runtime is gone.
   3. Still under FLOOR_GIB: removes old iOS device support, and build output in idle Claude Code worktrees.
@@ -426,9 +427,18 @@ def tree_of(path, sha):
     return out
 
 
-def held(wt, sha):
-    """Every file in the worktree checked byte for byte against the snapshot. Returns ({file: identity}, regenerable
-    folders); Keep when the snapshot lacks one, or holds other bytes."""
+def ignored(wt, path, tracked, is_dir):
+    """True when git ignores path and tracks nothing at or under it."""
+    rel = os.path.relpath(path, wt)
+    if any(t == rel or t.startswith(rel + "/") for t in tracked):
+        return False
+    return git(wt, "check-ignore", "-q", "--", rel + ("/" if is_dir else "")).returncode == 0
+
+
+def held(wt, sha, drop_ignored=False):
+    """Every file in the worktree checked byte for byte against the snapshot. Returns ({file: identity}, folders and
+    files that may go unchecked); Keep when the snapshot lacks one, or holds other bytes. With drop_ignored, what git
+    ignores goes too: a landed worktree's .scratch captures and logs."""
     tree, files, regen = tree_of(wt, sha), {}, set()
 
     def walk(folder):
@@ -443,9 +453,16 @@ def held(wt, sha):
             elif stat.S_ISDIR(st.st_mode):
                 if regenerable(wt, e.path, tree):
                     regen.add(e.path)
+                elif drop_ignored and ignored(wt, e.path, tree, True):
+                    if holds_repo(e.path):
+                        raise Keep(f"a repo sits in {rel}")
+                    regen.add(e.path)
                 else:
                     walk(e.path)
             elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                if drop_ignored and rel not in tree and ignored(wt, e.path, tree, False):
+                    regen.add(e.path)
+                    continue
                 mode, blob = tree.get(rel, ("", ""))
                 if stat.S_ISLNK(st.st_mode) != (mode == "120000") or blob != blob_id(e.path, st):
                     raise Keep(f"the snapshot doesn't hold {rel}")
@@ -547,10 +564,10 @@ def snapshot(path, name):
         return None, None, f"couldn't be checked ({type(e).__name__})"
 
 
-def remove_worktree(path, sha, ref):
+def remove_worktree(path, sha, ref, drop_ignored=False):
     """Delete a worktree whose every file the snapshot holds. Returns why it stayed, or None."""
     try:
-        files, regen = held(path, sha)
+        files, regen = held(path, sha, drop_ignored)
         check_worktree(path)
         if busy(path):
             raise Keep("in use")
@@ -571,6 +588,21 @@ def remove_worktree(path, sha, ref):
     return None
 
 
+MAIN_LINES = ("main", "master")
+
+
+def landed(wt):
+    """True when the worktree's HEAD is on a main line: this repo's main or master branch, or any remote's. False when
+    that can't be told."""
+    try:
+        head = ask(wt, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        refs = ask(wt, "for-each-ref", "--format=%(refname)", *[f"refs/heads/{b}" for b in MAIN_LINES],
+                   *[f"refs/remotes/*/{b}" for b in MAIN_LINES]).split()
+        return any(git(wt, "merge-base", "--is-ancestor", head, r).returncode == 0 for r in refs)
+    except (Keep, OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def prune_agent_worktrees(stale_hours):
     now = time.time()
     seen = set()
@@ -582,12 +614,16 @@ def prune_agent_worktrees(stale_hours):
                 continue
             seen.add(os.path.realpath(wt_root))
             for e in scan_safe(wt_root):
-                # Only Claude Code subagent worktrees; named ones (landing, build waves) are deliberate.
-                if not e.name.startswith("agent-") or not e.is_dir(follow_symlinks=False):
+                if not e.is_dir(follow_symlinks=False):
                     continue
                 path = e.path
                 touched = last_touched(path)
                 if touched is None or (now - touched) / 3600 < stale_hours:
+                    continue
+                # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
+                # then its ignored files go with it.
+                on_main = landed(path)
+                if not e.name.startswith("agent-") and not on_main:
                     continue
                 if busy(path):
                     log("skip_busy", path=path)
@@ -597,7 +633,7 @@ def prune_agent_worktrees(stale_hours):
                 # Taking the snapshot reads the index, so the age is read again, not assumed.
                 if not why and not DRY:
                     again = last_touched(path)
-                    why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref)
+                    why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main)
                 if why:
                     log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
                     continue
@@ -710,6 +746,12 @@ BUILD_DIRS = {".build", "DerivedData", "node_modules", ".next", "Index.noindex",
               "SourcePackages", "Pods", ".gradle", ".turbo", ".parcel-cache"}
 
 
+def derived_data(path):
+    """True when path is a folder `xcodebuild -derivedDataPath` made, whatever it's named."""
+    return (os.path.isfile(os.path.join(path, "info.plist")) and os.path.isdir(os.path.join(path, "Build"))
+            and os.path.isdir(os.path.join(path, "Logs")))
+
+
 def repo_of(path):
     """The checkout path is in, "" when no folder above it is one. Raises OSError when that can't be told."""
     while True:
@@ -744,7 +786,7 @@ def rebuildable(path):
 def drop_build_output(path):
     """Delete rebuildable build output inside an idle folder. The next build or install makes it again."""
     for dirpath, dirnames, _ in os.walk(path):
-        for d in [d for d in dirnames if d in BUILD_DIRS]:
+        for d in [d for d in dirnames if d in BUILD_DIRS or derived_data(os.path.join(dirpath, d))]:
             full = os.path.join(dirpath, d)
             if not os.path.islink(full) and rebuildable(full) and not busy(full):  # a preview's remove only says so
                 remove_tree(full)
@@ -757,9 +799,12 @@ AGENT_BUILD_IDLE_HOURS = 2  # under the floor, for worktrees too young to remove
 NAMED_BUILD_IDLE_DAYS = 3   # named worktrees (landing, build waves) can sit idle between steps
 
 
-def build_idle_hours(name):
-    """How long a worktree must sit untouched before its build output goes."""
-    return AGENT_BUILD_IDLE_HOURS if name.startswith("agent-") else NAMED_BUILD_IDLE_DAYS * 24
+def build_idle_hours(wt):
+    """How long a worktree must sit untouched before its build output goes. A named one whose work has landed waits
+    no longer than a subagent's."""
+    if os.path.basename(wt).startswith("agent-") or landed(wt):
+        return AGENT_BUILD_IDLE_HOURS
+    return NAMED_BUILD_IDLE_DAYS * 24
 
 
 def recently_changed(wt, minutes):
@@ -790,7 +835,7 @@ def drop_idle_worktree_builds():
                 if real in seen or not os.path.isdir(wt) or os.path.islink(wt):
                     continue
                 seen.add(real)
-                hours = build_idle_hours(os.path.basename(wt))
+                hours = build_idle_hours(wt)
                 touched = last_touched(wt)
                 if touched is None or (now - touched) / 3600 < hours or busy(wt):
                     continue

@@ -57,7 +57,6 @@ struct RangeTile: Identifiable {
     var color: Color
     var mark: Double? = nil
     var parts: [(Double, Color)] = []
-    var help: String
     var id: Int { range.minutes }
 }
 
@@ -102,7 +101,6 @@ struct RangeTiles: View {
                 .background(picked == t.range.minutes ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
                 .onTapGesture { rolling { pick(t.range.minutes) } }
-                .help(t.help)
             }
         }
         // The tiles' inset is for the picked one's background; pull the row out by it so the labels line up

@@ -40,12 +40,17 @@ struct LiveSpend: View {
         let rateLabel: String = daily ? "\(Self.dollars(total / Double(max(1, n))))/day" : "\(Self.dollars(total * 60 / spanMinutes))/h"
         let paceLabel: String = pace.map { String(format: " · %.1f pts/h", $0.pointsPerHour(total, minutes: spanMinutes)) } ?? ""
         let summary: String = "\(Self.dollars(total)) \(spanLabel) · \(rateLabel)\(paceLabel)"
-        let help: String = daily ? dailyHelp(n: n, range: range) : barsHelp(l, pace: pace, size: size, range: range)
-        return Card(title: "Spend · last \(range.label)", trailing: {
-            if let ratio {
-                Text(String(format: "%.1f× pace", ratio)).fontWeight(.semibold)
-                    .foregroundStyle(Self.color(ratio))
-            }
+        // The header's bars cover the card's whole span, in at most 24.
+        let recent = MiniBars.binned(buckets)
+        let paceText = ratio.map { Text(String(format: "%.1f× pace", $0)).fontWeight(.semibold).foregroundStyle(Self.color($0)) }
+        return Card(title: "Spend · last \(range.label)", summary: {
+            MiniBars(values: recent, color: Theme.amber,
+                     colors: recent.count == buckets.count ? line.map { l in recent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
+            // No pace read yet: the span's dollars, so the closed header still says something.
+            paceText ?? Text("\(Self.dollars(total)) \(spanLabel)").foregroundStyle(.secondary).monospacedDigit()
+        }, note: {
+            // Open, the chart and its line below say the dollars; only the pace ratio adds to them.
+            if let paceText { paceText }
         }) {
             Chart {
                 ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
@@ -88,24 +93,10 @@ struct LiveSpend: View {
                 Text("\(Self.dollars(l.lastFive)) last 5 min").foregroundStyle(.tertiary)
             }
             .font(.caption).monospacedDigit()
-            .help(help)
         }
     }
 
-    private func dailyHelp(n: Int, range: TimeRange) -> String {
-        let back: String = n < range.days ? ", which go back \(n) days so far" : ""
-        return "Claude's spend a day at API prices, from CodexBar's 30 days and the readings kept in fleet-spend.jsonl\(back). The dashed line is what the subs sustain a day."
-    }
 
-    private func barsHelp(_ l: LiveSeries, pace: LivePace?, size: Int, range: TimeRange) -> String {
-        let macs: String = l.hosts.count == 1 ? "1 Mac" : "\(l.hosts.count) Macs"
-        let covered: String = l.coveredHours < range.hours ? "; the ledger covers \(Int(l.coveredHours))h so far" : ""
-        let bars: String = "\(size)-minute bars across \(macs) at API prices\(covered). "
-        guard let pace else { return bars + "The pace needs an hour of transcripts and cswap readings." }
-        let points = String(format: "%.2f", pace.pointsPerDollar)
-        let subs = Int((pace.capacity * 168 / 100).rounded())
-        return bars + "A point is 1% of one sub's week. Over the last \(Int(pace.hours))h, $1 at API prices used \(points) points (cswap's log against transcripts). The dashed line is what \(subs) subs sustain per bar."
-    }
 
     /// A bucket edge `offset` minutes back: a time within 12 hours, a weekday and time beyond.
     static func label(_ offset: Int, minutes: Int) -> String {

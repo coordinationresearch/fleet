@@ -97,8 +97,9 @@ class Thresholds(unittest.TestCase):
         self.assertEqual(menu.status(1.8, 60, 97), ("busy", 1), "every core busy reads busy at low load")
         self.assertEqual(menu.status(1.8, 60, 50), ("calm", 0))
 
-    def test_per_core_takes_lower_of_1_and_5_minute(self):
-        self.assertAlmostEqual(menu.per_core({"load": [60, 40, 30], "cores": 10}), 4.0)
+    def test_per_core_takes_higher_of_1_and_5_minute(self):
+        self.assertAlmostEqual(menu.per_core({"load": [60, 40, 30], "cores": 10}), 6.0)
+        self.assertAlmostEqual(menu.per_core({"load": [25, 70, 69], "cores": 18}), 70 / 18)
 
 
 class Collect(unittest.TestCase):

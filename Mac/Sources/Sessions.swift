@@ -21,12 +21,28 @@ enum SessionKind: Int, CaseIterable, Sendable {
     }
 
     var color: Color {
-        switch self {
-        case .yours: Theme.claude
-        case .subagent: Theme.subagent
-        case .headless: Color(nsColor: .systemGray)
-        case .cloud: Color(nsColor: .cloudYellow)
+        if let c = Self.overrides[self] { return c }
+        // Brightest for what matters most: Yours, then Subagents, Cloud, Headless (user, 2026-12-07: "the ones that
+        // are yours are by far the most important"; 100%, 80% and 60%). Headless was grey, then mint, that day.
+        return switch self {
+        case .yours: Color(nsColor: .cloudYellow)
+        case .subagent: Color(nsColor: .systemMint).opacity(0.8)
+        case .cloud: Color(nsColor: .systemBlue)
+        case .headless: Color(nsColor: .systemBlue).opacity(0.6)
         }
+    }
+
+    /// `defaults write <bundle id> sessionColors "yours=yellow,headless=blue@0.5"` overrides a kind's color by
+    /// hosts.json color name, with an opacity after @, for trying a palette in snapshots.
+    static var overrides: [SessionKind: Color] {
+        var out: [SessionKind: Color] = [:]
+        for pair in (UserDefaults.standard.string(forKey: "sessionColors") ?? "").split(separator: ",") {
+            let kv = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard kv.count == 2, let k = allCases.first(where: { $0.label.lowercased().hasPrefix(kv[0].lowercased()) }) else { continue }
+            let spec = kv[1].split(separator: "@", maxSplits: 1).map(String.init)
+            out[k] = Color(nsColor: MacsItemController.hostColor(spec[0])).opacity(spec.count > 1 ? Double(spec[1]) ?? 1 : 1)
+        }
+        return out
     }
 
     /// Yours shows your sessions and the cloud's; All adds subagents and headless runs.

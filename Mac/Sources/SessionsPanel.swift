@@ -52,7 +52,8 @@ struct SessionBand: Equatable {
     static let macs = Host.all().sorted { ($0.role == "daily" ? 0 : 1, $0.name) < ($1.role == "daily" ? 0 : 1, $1.name) }
     /// Sessions on a Mac hosts.json doesn't list, and archive minutes from before 2026-11-30 that don't say which Mac.
     static let other = SessionBand(label: "Other", color: Color(nsColor: .systemGray).opacity(0.55))
-    static let cloud = SessionBand(label: SessionKind.cloud.label, color: SessionKind.cloud.color)
+    /// Yellow, as the Agents rows draw cloud sessions: By Mac has no Yours band, and Atlas is blue.
+    static let cloud = SessionBand(label: SessionKind.cloud.label, color: Color(nsColor: .cloudYellow))
     static let byMac = macs.map { SessionBand(label: $0.name, color: Color(nsColor: $0.nsColor)) } + [other, cloud]
     static let byKind = SessionKind.stack.map { SessionBand(label: $0.label, color: $0.color) }
 
@@ -105,13 +106,11 @@ struct SessionsPanel: View {
     private var switches: some View {
         HStack(spacing: 0) {
             toggle("By Mac", on: byMac, tint: Theme.claude) { byMac.toggle() }
-                .help("Stack the chart by the Mac each session runs on, the cloud on top. 7d and 6mo stay one color.")
             Text("·").font(.caption).foregroundStyle(.tertiary).padding(.horizontal, 6)
             HStack(spacing: 8) {
                 toggle("Yours", on: !all, tint: Theme.claude) { all = false }
                 toggle("All", on: all, tint: Theme.claude) { all = true }
             }
-            .help("Yours counts the sessions you started and cloud sessions; All adds subagents and headless runs (claude -p, the Agent SDK, codex exec). 30m to 24h count sessions at work; 7d and longer count sessions started, cloud ones as npm run cloud recorded them.")
         }
         .fixedSize()
     }
@@ -359,7 +358,6 @@ struct SessionsPanel: View {
             }
         }
         .lineLimit(1)
-        .help(short ? "At work now on each Mac" : "Sessions started on each Mac over the range")
     }
 
     private var kindLegend: some View {
@@ -371,13 +369,6 @@ struct SessionsPanel: View {
                 dot("\(k.label) \(Self.count(n))", k.color)
             }
         }
-        .help(short ? (range <= .h2 ? "At work now, minute by minute across \(hostsText)" : "At work now; the chart shows 10-minute averages")
-                    : "Sessions started, \(Self.count((days?.total(.yours, days: range.days) ?? 0) / max(1, min(range.days, (days?.today ?? 0) + 1)))) a day of yours")
-    }
-
-    private var hostsText: String {
-        let n = live?.hosts.count ?? 0
-        return n == 1 ? "1 Mac" : "\(n) Macs"
     }
 
     static func count(_ n: Int) -> String { n >= 1000 ? String(format: "%.1fk", Double(n) / 1000) : "\(n)" }

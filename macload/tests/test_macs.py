@@ -280,18 +280,32 @@ class HoldLast(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(tempfile.mkdtemp(), "remote-last.json")
 
-    def test_one_miss_shows_the_last_reading_then_a_second_goes_off(self):
+    def test_misses_show_the_last_reading_until_its_too_old(self):
         menu.hold_last({"B": ({"cores": 18}, None)}, self.path, now=100)
         held = menu.hold_last({"B": (None, "timed out after 7.0 s")}, self.path, now=110)
         self.assertEqual(held["B"], ({"cores": 18, "stale_s": 10, "stale_error": "timed out after 7.0 s"}, None))
-        self.assertEqual(menu.hold_last({"B": (None, "timed out after 7.0 s")}, self.path, now=112)["B"],
-                         (None, "timed out after 7.0 s"))
-        menu.hold_last({"B": ({"cores": 18}, None)}, self.path, now=120)
-        self.assertIsNotNone(menu.hold_last({"B": (None, "x")}, self.path, now=125)["B"][0], "a good reading resets")
+        again = menu.hold_last({"B": (None, "x")}, self.path, now=100 + menu.HOLD_SECS)["B"][0]
+        self.assertEqual(again["stale_s"], menu.HOLD_SECS, "a held reading doesn't restart its own clock")
+        self.assertEqual(menu.hold_last({"B": (None, "x")}, self.path, now=101 + menu.HOLD_SECS)["B"], (None, "x"))
 
-    def test_an_old_reading_isnt_held(self):
-        menu.hold_last({"B": ({"cores": 18}, None)}, self.path, now=100)
-        self.assertEqual(menu.hold_last({"B": (None, "x")}, self.path, now=100 + menu.HOLD_SECS + 1)["B"], (None, "x"))
+    def test_a_patient_reads_answer_is_held(self):
+        macs = [dict(MAC, key="B", ssh="b")]
+        with mock.patch.object(menu, "mac_list", return_value=macs), mock.patch.object(menu, "STATE_DIR", os.path.dirname(self.path)), \
+                mock.patch.object(menu, "remote_collect") as start, \
+                mock.patch.object(menu, "worker_result", return_value=({"cores": 18}, None)):
+            menu.patient_main("B", self.path)
+            self.assertEqual(start.call_args, mock.call("b", connect=60))
+            with open(os.path.join(os.path.dirname(self.path), "patient-B.lock"), "w") as f:
+                menu.fcntl.flock(f, menu.fcntl.LOCK_EX)
+                menu.patient_main("B", self.path)
+            self.assertEqual(start.call_count, 1, "one at a time")
+        self.assertEqual(menu.hold_last({"B": (None, "x")}, self.path)["B"][0]["cores"], 18)
+
+    def test_only_remote_misses_are_chased(self):
+        macs = [dict(MAC, key=k, ssh=k, here=k == "A") for k in "ABC"]
+        with mock.patch.object(menu.subprocess, "Popen") as p:
+            menu.chase({"A": (None, "x"), "B": (None, "x"), "C": ({}, None)}, macs)
+        self.assertEqual([c[0][0][-2:] for c in p.call_args_list], [["patient", "B"]])
 
     def test_a_held_reading_adds_no_history_point(self):
         self.assertIsNone(menu.history_point({"macmon": {"x": 1}, "stale_s": 5}))
@@ -308,6 +322,45 @@ MAC = {"key": "Server", "name": "Ember", "role": "worker", "color": "teal", "sym
 ENTRY_KEYS = {"key", "name", "role", "color", "symbol", "here", "status", "level", "per_core", "free_gb", "trend",
               "error", "readings", "load_level", "free_level", "badge", "ssh", "fan_install", "power_install",
               "powermode", "power_modes", "power_tool"}
+
+
+class Quiet(unittest.TestCase):
+    NET = {"BackendState": "Running", "Self": {"Online": True},
+           "Peer": {"k": {"DNSName": "server.tail.ts.net.", "Online": True}}}
+
+    def why(self, err, net):
+        with mock.patch.object(hostload, "MACS", {"Server": {"tailscale": "server"}}):
+            return menu.why_quiet(MAC, err, net)
+
+    def test_why(self):
+        self.assertEqual(self.why("timed out after 7.0 s", self.NET), "Online on Tailscale, but SSH times out.")
+        self.assertEqual(self.why("ssh: connect to host x port 22: Connection refused", self.NET), "Online on Tailscale, but it refuses SSH.")
+        self.assertEqual(self.why("timed out after 7.0 s", None), "SSH times out.")
+        self.assertEqual(self.why("bad output", None), "Bad output.")
+        off = dict(self.NET, Peer={"k": {"DNSName": "server.tail.ts.net.", "Online": False}})
+        self.assertEqual(self.why("x", off), "Off Tailscale: asleep, shut down or without internet.")
+        self.assertEqual(self.why("x", dict(self.NET, BackendState="Stopped")), "This Mac isn't connected to Tailscale.")
+
+    def test_reach_counts_by_ten_minutes_and_keeps_a_day(self):
+        path = os.path.join(tempfile.mkdtemp(), "reach.json")
+        for now, data in ((600, {}), (610, None), (1300, {})):
+            menu.count_reach({"B": (data, None)}, path, now=now)
+        self.assertEqual(menu.read_json(path), {"B": [[600, 1, 2], [1200, 1, 1]]})
+        menu.count_reach({"B": (None, "x")}, path, now=1200 + menu.REACH_SECS)
+        self.assertEqual([r[0] for r in menu.read_json(path)["B"]], [1200, 1200 + menu.REACH_SECS])
+
+    def test_the_last_reading(self):
+        d = tempfile.mkdtemp()
+        last, reach = os.path.join(d, "last.json"), os.path.join(d, "reach.json")
+        menu.hold_last({"Server": (reading_data(12.5), None)}, last, now=100)
+        with mock.patch.object(menu, "REMOTE_LAST", last), mock.patch.object(menu, "REACH", reach), \
+                mock.patch.object(menu, "tailnet", return_value=None), mock.patch.object(menu, "power_high") as high:
+            q = menu.quiet({"Server": (None, "timed out")}, [MAC], now=1000)["Server"]
+            self.assertEqual((q["ts"], q["entry"]["per_core"], q["why"], q["reach"]), (100, 12.5, "SSH times out.", []))
+            high.assert_not_called()
+            never = menu.quiet({"X": (None, "timed out")}, [dict(MAC, key="X")])["X"]
+            self.assertEqual((never["ts"], never["entry"]), (None, None))
+            self.assertEqual(menu.quiet({"Server": (reading_data(1), None)}, [MAC]), {})
 
 
 class MacEntry(unittest.TestCase):
@@ -431,14 +484,15 @@ class MacsJson(unittest.TestCase):
         hostload.MACS = {"Laptop": {}, "Server": {"ui": True}}
         try:
             with contextlib.redirect_stdout(buf):
-                menu.print_macs_json(found, self.MACS, {"Server": [[1, 2, 3, 4]]}, 0, only=only)
+                with mock.patch.object(menu, "tailnet", return_value=None):
+                    menu.print_macs_json(found, self.MACS, {"Server": [[1, 2, 3, 4]]}, 0, only=only)
         finally:
             hostload.MACS = saved
         return json.loads(buf.getvalue())
 
     def test_full_has_no_legacy_fields(self):
         d = self.run_json({"Laptop": (reading_data(1.0), None), "Server": (reading_data(3.0), None)})
-        self.assertEqual(sorted(d), ["elapsed", "histories", "macs", "menu", "python", "watchdog"])
+        self.assertEqual(sorted(d), ["elapsed", "histories", "macs", "menu", "python", "quiet", "watchdog"])
         self.assertEqual([m["key"] for m in d["macs"]], ["Laptop", "Server"])
 
     def test_worker_down(self):
@@ -526,20 +580,45 @@ class PowerRouting(unittest.TestCase):
         mine = mac(0.5, room=3, thermal="critical")
         self.assertEqual(hostload.choose_among(mine, {"B": mac(1.0, room=1)}), ("there", "B"))
 
-    def test_daily_mac_keeps_itself_free(self):
+    def test_daily_mac_builds_only_when_no_worker_answers(self):
+        # user, 2026-12-08: Atlas stays on AC power, so Laptop sends every run to a worker that has room, at any
+        # load, waits for one that answers (choice "wait", hostload.DAILY_WAIT), and builds only when none does.
+        choose = hostload.choose_among
         mine = mac(0.6, room=2)
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.2, room=3)}), ("here", None), "a worker keeps it")
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.2, room=3)}, daily=True), ("there", "Atlas"))
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(1.9, room=1)}, daily=True), ("there", "Atlas"))
-        self.assertEqual(hostload.choose_among(mine, {"Ember": mac(2.0, room=3)}, daily=True), ("here", None),
-                         "a busy worker doesn't take it")
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.2, room=0)}, daily=True), ("here", None))
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.2, room=3, held=[{"what": "ui"}])}, daily=True),
-                         ("here", None))
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.3, room=4), "Ember": mac(1.5, room=1)}, daily=True),
-                         ("there", "Atlas"))
-        refused = hostload.refusals(mine, {"Ember": mac(2.4, room=3)}, "here", None, daily=True)
-        self.assertEqual(refused["Ember"], "busy (2.4 per core, at or over 2)")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3)}), ("here", None), "a worker keeps it")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3)}, daily=True), ("there", "Atlas"))
+        self.assertEqual(choose(mine, {"Atlas": mac(3.5, room=1)}, daily=True), ("there", "Atlas"),
+                         "no SPARE_UNDER cutoff")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=0)}, daily=True), ("wait", None), "full: wait for it")
+        self.assertEqual(choose(mine, {"Atlas": mac(5.0, room=0, cpu_busy=0.97, cpu_saturated=True)}, daily=True),
+                         ("wait", None), "overloaded: wait for it")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3, held=[{"what": "phone-shot"}])}, daily=True),
+                         ("there", "Atlas"), "a plain hold takes builds")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3, held=[{"what": "x", "exclusive": True}])},
+                                daily=True), ("wait", None), "an exclusive hold ends in minutes")
+        self.assertEqual(choose(mine, {"Atlas": None}, daily=True), ("here", None), "no worker answers: build here")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3, on_battery=True)}, daily=True), ("here", None),
+                         "a worker on battery isn't worth waiting for")
+        sick = {"stopping": {"disk": ["builds"]}, "stops": ["builds"], "failing": ["disk"]}
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3, health=sick)}, daily=True), ("here", None),
+                         "nor one failing its health check")
+        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3, saver="out")}, daily=True), ("here", None))
+        with mock.patch.dict(hostload.MACS, {"Server": dict(hostload.MACS["Server"], builds=False)}):
+            self.assertEqual(choose(mine, {"Server": mac(0.2, room=3)}, daily=True), ("here", None),
+                             "a Mac that takes no builds (hosts.json) isn't waited for")
+            self.assertEqual(choose(mine, {"Atlas": mac(0.3, room=4), "Server": mac(1.5, room=1)}, daily=True),
+                             ("there", "Atlas"))
+            self.assertEqual(hostload.refusals(mine, {"Server": mac(0.2, room=3)}, "here", None, daily=True)["Server"],
+                             "takes no builds (hosts.json)")
+        loaded = mac(6.0, room=0, cpu_busy=0.97, cpu_saturated=True)
+        self.assertEqual(choose(loaded, {"Atlas": mac(3.5, room=1, cpu_busy=0.95, cpu_saturated=True)}, daily=True),
+                         ("there", "Atlas"), "no CLEAR_RATIO for the daily Mac")
+        self.assertEqual(choose(loaded, {"Atlas": mac(3.5, room=1, cpu_busy=0.95, cpu_saturated=True)}),
+                         ("busy", None), "a worker still keeps CLEAR_RATIO")
+        refused = hostload.refusals(mine, {"Atlas": mac(0.2, room=0, slots=6, jobs=6, free_gb=40.0)}, "wait", None,
+                                    daily=True)
+        self.assertEqual(refused["Atlas"], "0 of 6 slots free (6 heavy jobs running)")
+
 
     @mock.patch.object(hostload, "takes_builds", lambda mac: True)  # "Server" stands in for any worker here
     def test_faster_mac_first(self):
@@ -562,11 +641,14 @@ class PowerRouting(unittest.TestCase):
         self.assertEqual(hostload.choose_among(mine, {"Server": mac(0.2, room=4), "Atlas": mac(1.0, room=1)}), ("there", "Atlas"))
         self.assertEqual(hostload.refusals(mine, {"Server": mac(0.2, room=4)}, "here", None)["Server"], "takes no builds (hosts.json)")
 
-    def test_a_held_mac_takes_one_shared_job(self):
+    def test_a_plain_hold_takes_builds_and_an_exclusive_one_none(self):
         mine = mac(1.0, room=0)
         phone = [{"pid": 9, "what": "phone-shot", "since": 1.0}]
         self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=phone, jobs=0)}), ("there", "Atlas"))
-        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=phone, jobs=1)}), ("here", None))
+        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=phone, jobs=3)}), ("there", "Atlas"),
+                         "since 2026-12-08 a plain hold no longer stops the second job")
+        self.assertFalse(hostload.reading_held(mac(held=phone)))
+        self.assertTrue(hostload.ui_held(mac(held=phone)), "a UI check moving there still waits for it")
         bench = [{"pid": 9, "what": "quick-add-bench", "since": 1.0}]
         self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=bench, jobs=0)}), ("here", None))
         marked = [{"pid": 9, "what": "phone-shot", "since": 1.0, "exclusive": True}]
@@ -597,6 +679,13 @@ class PowerRouting(unittest.TestCase):
         refused = hostload.refusals(mac(0.5, room=3, on_battery=True), {"A": mac(0.2, room=4), "B": mac(0.2, room=1)},
                                     "there", "A")
         self.assertNotIn("not needed", refused["B"], "a Mac on battery doesn't keep the job for room to spare")
+
+    def test_per_core_reads_the_higher_of_1_and_5_minute(self):
+        # Atlas on 2026-12-08: the burst had just ended (1-minute 25) but the 5-minute load was still 70 on 18 cores.
+        self.assertAlmostEqual(hostload.per_core(25, 70, 18), 70 / 18)
+        # A burst starting: the 1-minute load leads.
+        self.assertAlmostEqual(hostload.per_core(60, 20, 10), 6.0)
+        self.assertEqual(hostload.reading(25, 70, 18, "local")["per_core"], round(70 / 18, 2))
 
     def test_mac_line_names_power(self):
         line = hostload.mac_line("Server", {"per_core": 1.0, "on_battery": True})

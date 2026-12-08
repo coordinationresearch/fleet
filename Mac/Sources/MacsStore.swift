@@ -124,7 +124,7 @@ struct MacsReading: Decodable, Equatable {
         /// calm, busy, overloaded, or unreachable.
         var status: String
         var level: Int
-        /// hostload's number: the lower of the 1- and 5-minute load, over cores. Nil when unreachable.
+        /// hostload's number: the higher of the 1- and 5-minute load, over cores. Nil when unreachable.
         var per_core: Double?
         var load_level: Int?
         var free_gb: Double?
@@ -177,7 +177,39 @@ struct MacsReading: Decodable, Equatable {
         var freeLevel: Int { free_level ?? free_gb.map(MacsReading.freeLevel) ?? 0 }
     }
 
+    /// What's known about a Mac that doesn't answer (menu.py's quiet).
+    struct Quiet: Decodable, Equatable {
+        /// When it last answered and what it said then; nil when it never has.
+        var ts: Double?
+        var entry: Mac?
+        /// One sentence on why it's quiet: Tailscale's view of it and the SSH error.
+        var why: String?
+        /// Its last 24 hours, oldest first: [time, reads answered, reads tried], one per 10 minutes.
+        var reach: [[Double]]?
+
+        /// The share of reads it answered in the last 24 hours, 0 to 1.
+        var answered: Double? {
+            let rows = (reach ?? []).filter { $0.count == 3 }
+            let asked = rows.reduce(0) { $0 + $1[2] }
+            return asked > 0 ? rows.reduce(0) { $0 + $1[1] } / asked : nil
+        }
+
+        /// The load it was under when it went quiet, when that was enough to be the reason.
+        var overloaded: String? {
+            guard let entry, entry.loadLevel >= 2, let pc = entry.per_core else { return nil }
+            return "It was overloaded when it went quiet: \(MacsItemController.loadText(pc)) per core."
+        }
+
+        static func clock(_ ts: Double, now: Date = .now) -> String {
+            let d = Date(timeIntervalSince1970: ts)
+            return Calendar.current.isDate(d, inSameDayAs: now) ? d.formatted(date: .omitted, time: .shortened)
+                : d.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        }
+    }
+
     var macs: [Mac]
+    /// By key, each Mac that doesn't answer.
+    var quiet: [String: Quiet]?
     /// Per Mac key, [time, cpu %, gpu %, memory %] oldest first, one point per full read (10 s).
     var histories: [String: [[Double?]]]?
     var menu: String?
@@ -209,6 +241,12 @@ struct MacsReading: Decodable, Equatable {
     /// macOS's thermal pressure, not a temperature: "serious" means macOS is slowing the CPU to cool it, which a
     /// busy Mac at 80 to 90 °C reaches often, so it's amber; "critical" is red. "fair" stays plain.
     static func thermalLevel(_ state: String?) -> Int { state == "critical" ? 2 : state == "serious" ? 1 : 0 }
+    /// The closed Sensors header's battery note: the percent while on battery. It turns the header red only under 20%,
+    /// since the header tints all its numbers and being on battery alone isn't a warning.
+    static func batteryNote(_ p: Readings.Power?) -> (text: String, level: Int)? {
+        guard let p, p.has_battery == true, p.on_battery == true, let pct = p.battery_pct else { return nil }
+        return ("\(Int(pct))% battery", pct < 20 ? 2 : 0)
+    }
 
     /// The Macs a memory notification can speak for, each named by its hosts.json label.
     static func alertNames(_ r: MacsReading) -> [(mac: Mac, name: String)] {
@@ -219,7 +257,11 @@ struct MacsReading: Decodable, Equatable {
     func merging(_ only: MacsReading) -> MacsReading {
         var out = self
         for m in only.macs {
-            if let i = out.macs.firstIndex(where: { $0.key == m.key }) { out.macs[i] = m }
+            if let i = out.macs.firstIndex(where: { $0.key == m.key }) {
+                out.macs[i] = m
+                out.quiet = out.quiet ?? [:]
+                out.quiet?[m.key] = only.quiet?[m.key]
+            }
         }
         return out
     }
@@ -259,7 +301,7 @@ final class MacsStore {
     private var fastTimer: Timer?
     @ObservationIgnored private lazy var alerts = Alerts()
     /// Every Mac's full reading once a minute, forever, in the archive's fleet-history/macs/.
-    @ObservationIgnored private let log: ReadingLog? = Archive.records ? ReadingLog(Archive.macs, dropping: ["histories"]) : nil
+    @ObservationIgnored private let log: ReadingLog? = Archive.records ? ReadingLog(Archive.macs, dropping: ["histories", "quiet"]) : nil
     @ObservationIgnored private lazy var hosts: [Host] = Host.near(menu: Self.menu)
     /// Called with this Mac's Energy tab groups after each full read, for the battery log.
     @ObservationIgnored var onHereEnergy: (([(label: String, watts: Double)]) -> Void)?
@@ -398,7 +440,12 @@ final class MacsStore {
     var here: MacsReading.Mac? { reading?.macs.first { $0.here == true } }
 
     /// Where `away` moves sessions to: the first other Mac whose hosts.json role is worker.
-    var awayTarget: String { reading?.macs.first { $0.here != true && $0.role == "worker" }?.name ?? "the worker" }
+    var awayTarget: String { awayTargetMac?.name ?? "the worker" }
+
+    private var awayTargetMac: MacsReading.Mac? { reading?.macs.first { $0.here != true && $0.role == "worker" } }
+
+    /// The target doesn't answer, so nothing can move there: the Away and Check in buttons step aside.
+    var awayTargetDown: Bool { awayTargetMac.map { !$0.reachable } ?? false }
 
     /// The power picker: `menu.py act powermode KEY MODE SOURCE`, on that Mac over ssh when it isn't this one.
     func setPowerMode(_ mac: MacsReading.Mac, _ mode: String, source: String) async {

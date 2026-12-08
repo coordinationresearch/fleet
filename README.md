@@ -10,7 +10,7 @@ A macOS menu bar app for people who run AI coding agents across one or more Macs
 
 | Macs | Quotas | Battery |
 | --- | --- | --- |
-| <img src="docs/images/macs.png" width="260" alt="The Macs popover: load, CPU and memory for two Macs"> | <img src="docs/images/quotas.png" width="260" alt="The Quotas popover: pace, runway, what each account has left, and spend by day"> | <img src="docs/images/battery.png" width="260" alt="The Battery popover: power, charge, power mode and energy use"> |
+| <img src="docs/images/macs.png" width="260" alt="The Macs popover: two Macs' load, and each section's numbers in its header"> | <img src="docs/images/quotas.png" width="260" alt="The Quotas popover: pace, runway, what each account has left, and spend by day"> | <img src="docs/images/battery.png" width="260" alt="The Battery popover: power, charge, power mode and energy use"> |
 
 The numbers in these pictures are made up. `scripts/test.sh`, then `scripts/screenshots.py`, draws them again.
 

@@ -60,29 +60,33 @@ struct BatteryView: View {
         }
         // The battery drawing says plugged in or charging; words show only for what it can't.
         let (word, wordColor): (String?, Color) = switch (limit, r.state) {
+        case (.holding, _): ("held at limit", Theme.green)
         case (.settling(let l), _): ("down to \(l)%", Theme.green)
         case (.notHolding, _): ("limit not holding", Theme.amber)
         case (_, .draining): (time.map { "draining · " + $0.0 } ?? "draining", Theme.amber)
         default: (time?.0, lvl > 0 ? color(lvl) : .primary)
         }
-        let fill = lvl > 0 ? color(lvl) : r.state == .draining ? Theme.amber : r.state == .battery ? Color.primary.opacity(0.75) : Theme.green
+        let draining = r.state == .draining && limit == .none
+        let fill = lvl > 0 ? color(lvl) : draining ? Theme.amber : r.state == .battery ? Color.primary.opacity(0.75) : Theme.green
         let mark: String? = switch r.state {
         case .charging: "bolt.fill"
         case .ac, .draining: "powerplug.fill"
         case .battery: nil
         }
-        let state = switch r.state {
-        case .ac: r.full ? "Full, on the charger" : "On the charger, not charging"
-        case .charging: r.toppingOff ? "Topping off" : "Charging"
-        case .battery: "On battery"
-        case .draining: "Draining on the charger"
+        let state = if let l = limit.keeping { "Kept to the \(l)% charge limit on the charger" } else {
+            switch r.state {
+            case .ac: r.full ? "Full, on the charger" : "On the charger, not charging"
+            case .charging: r.toppingOff ? "Topping off" : "Charging"
+            case .battery: "On battery"
+            case .draining: "Draining on the charger"
+            }
         }
         // The range tiles sit under the headline, outside any fold, as Pipeline's and Quotas' do.
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
                 HeroLine(value: "\(r.pct)%", valueColor: lvl > 0 ? color(lvl) : .primary, label: word, labelColor: wordColor) { EmptyView() }
                     .help(time.map { "Estimate from \($0.1)" } ?? "")
-                BatteryMeter(pct: Double(r.pct), color: fill, mark: mark, markColor: r.state == .draining ? Theme.amber : Theme.green)
+                BatteryMeter(pct: Double(r.pct), color: fill, mark: mark, markColor: draining ? Theme.amber : Theme.green)
                     .frame(width: 92, height: 34)
                     .help(state)
             }
@@ -127,9 +131,7 @@ struct BatteryView: View {
             let color = Theme.heat((share - 0.4) / 0.6)
             let short = r > .d7 && w == nil
             return RangeTile(range: r, value: w.map { "\(Int($0.rounded())) W" } ?? (short ? "–" : "…"), valueColor: w == nil ? .primary : color,
-                             fill: share, color: color,
-                             help: short ? "The battery archive starts \(first.map { Format.day($0) } ?? "recently"), short of \(r.label); the graph shows the days it holds."
-                                 : w.flatMap { w in adapterW.map { String(format: "%.0f%% of the %.0f W adapter", w / $0 * 100, $0) } } ?? "")
+                             fill: share, color: color)
         }, picked: minutes) { minutes = $0 }
     }
 
@@ -410,7 +412,7 @@ struct BatteryView: View {
                     .foregroundStyle(store.toppingUp || limit >= 100 ? .secondary : .primary)
                 Group {
                     if store.toppingUp {
-                        Button("Cancel top-up") { store.endTopUp() }.buttonStyle(.link).help("Charging to 100% until unplugged")
+                        Button("Cancel top-up") { store.endTopUp() }.buttonStyle(.link)
                     } else if limit < 100 {
                         if r.external { Button("Top up to 100%") { store.startTopUp() }.buttonStyle(.link) }
                     } else {
@@ -427,7 +429,7 @@ struct BatteryView: View {
     /// IOKit shows: plugged in, not full, and not charging. At the charge limit, the Limit row says it.
     private func chargingNote(_ r: BatteryReading) -> String? {
         guard r.external, !r.charging, !r.full, r.state == .ac else { return nil }
-        if let limit = store.limit, limit < 100, r.pct >= limit - 1 { return nil }
+        if store.limitState != .none { return nil }
         return "on hold at \(r.pct)% (optimized charging, a charge limit, or heat)"
     }
 
@@ -522,7 +524,6 @@ struct OutBanner: View {
                     .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.12)))
             }
             .buttonStyle(.plain).disabled(ending)
-            .help("Runs saver off: the power mode goes back to High on battery and charger.")
         }
         .foregroundStyle(ink)
         .padding(.horizontal, 10).padding(.vertical, 7)

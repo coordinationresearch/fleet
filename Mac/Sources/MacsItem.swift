@@ -3,9 +3,9 @@ import Observation
 
 /// The Macs menu bar item: one small graph per hosts.json Mac, this Mac leftmost, then the others in `macs` order. Each
 /// graph is the last 3 minutes' CPU as a fill, with GPU and memory as lines. Beside it, load per core over available memory in GB. The graph's background turns amber or red with load, and
-/// the whole graph goes grey when the Mac doesn't answer. Badges follow the numbers only while they're true:
-/// throttling or drawing more than the adapter gives. A drive sits in the graph's bottom left corner while disk
-/// guard can't get back to its floor, and a red top-left corner while a health check fails in a way that stops work there.
+/// the whole graph goes grey when the Mac doesn't answer. Every warning shows as one rounded top-left corner on the graph,
+/// at the worst level of the Mac's warnings, so the item keeps its width: amber or red as the
+/// popover's health mark, disk guard under its floor (red under 40 GB), throttling, or drawing more than the adapter gives.
 @MainActor
 final class MacsItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -101,7 +101,6 @@ final class MacsItemController {
     }()
     /// The number column fits "8.8" and "88" in every Mac, so the item doesn't shift as numbers change.
     nonisolated static let numberW: CGFloat = ["8.8", "88"].map { ceil(NSAttributedString(string: $0, attributes: [.font: font]).size().width) }.max()!
-    nonisolated static let badgeW: CGFloat = 9
 
     /// The load per core as the top number: one decimal under 10.
     nonisolated static func loadText(_ pc: Double?) -> String {
@@ -119,18 +118,18 @@ final class MacsItemController {
         var numW: CGFloat
         var graphW: CGFloat = MacsItemController.graphW
         var x: Range<CGFloat>
-        var badges: [NSImage] = []
-        /// The drive's level while disk guard is under its floor after cleanup.
-        var drive: Int?
-        /// A red corner while a health check fails in a way that stops work on that Mac.
-        var sick = false
+        /// The corner's level: 0 for none, 1 amber, 2 red.
+        var flag = 0
     }
 
-    /// The badge after a Mac's numbers: throttling or adapter.
-    nonisolated static func badges(_ m: MacsReading.Mac) -> [NSImage] {
-        guard m.reachable else { return [] }
-        let critical = MacsReading.thermalLevel(m.readings?.sensors?.thermal) >= 2
-        return [m.badge.flatMap { badgeImage($0, critical: critical) }].compactMap { $0 }
+    /// The worst of a Mac's warnings: its health mark, low disk, throttling (red at critical thermal pressure), and
+    /// drawing more than the adapter gives.
+    nonisolated static func flag(_ m: MacsReading.Mac, now: Double) -> Int {
+        guard m.reachable else { return 0 }
+        let health = HealthAlert.corner(m, now: now) ? 2 : HealthAlert.failing(m, now: now).isEmpty ? 0 : 1
+        let thermal = m.badge == "throttling" ? (MacsReading.thermalLevel(m.readings?.sensors?.thermal) >= 2 ? 2 : 1) : 0
+        let adapter = m.badge == "over adapter" ? 1 : 0
+        return max(health, DiskAlert.badge(m, now: now) ?? 0, thermal, adapter)
     }
 
     /// Each Mac's place in the item, left to right: this one first, then the others in `macs` order, the same order as
@@ -146,15 +145,12 @@ final class MacsItemController {
             let top = text(loadText(m.per_core), m.loadLevel)
             let bottom = text(freeText(m.free_gb), m.freeLevel)
             let numW = max(numberW, ceil(max(top.size().width, bottom.size().width)))
-            // The other Macs' bars fill their whole height, so the low-disk drive goes after the numbers there instead.
-            let here = m.here == true, drive = m.reachable ? DiskAlert.badge(m, now: now) : nil
-            let icons = badges(m) + (here ? [] : [drive.flatMap(driveImage)].compactMap { $0 })
-            let gw = here ? graphW : otherGraphW
-            let w = gw + gap + numW + (icons.isEmpty ? 0 : badgeW)
+            let gw = m.here == true ? graphW : otherGraphW
+            let w = gw + gap + numW
             let start = x
             x += w + (i == macs.count - 1 ? 0 : spacing)
-            return Column(key: m.key, mac: m, top: top, bottom: bottom, numW: numW, graphW: gw, x: start..<(start + w), badges: icons,
-                          drive: here ? drive : nil, sick: HealthAlert.corner(m, now: now))
+            return Column(key: m.key, mac: m, top: top, bottom: bottom, numW: numW, graphW: gw, x: start..<(start + w),
+                          flag: flag(m, now: now))
         }
     }
 
@@ -215,55 +211,22 @@ final class MacsItemController {
                     p.lineWidth = 1.5
                     p.stroke()
                 }
-                if let level = c.drive, let icon = driveImage(level) {
-                    let plate = NSRect(x: x0 + 1, y: gy + 1, width: 9, height: 8)
-                    NSColor.textBackgroundColor.withAlphaComponent(0.85).setFill()
-                    NSBezierPath(roundedRect: plate, xRadius: 1.5, yRadius: 1.5).fill()
-                    icon.draw(in: fit(icon, in: plate.insetBy(dx: 1, dy: 1)))
-                }
-                if c.sick {
+                if c.flag > 0 {
+                    // Clipped to the graph's own rounded rect, so the corner keeps its rounding.
+                    NSGraphicsContext.saveGraphicsState()
+                    NSBezierPath(roundedRect: NSRect(x: x0, y: gy, width: graphW, height: gh), xRadius: 2, yRadius: 2).addClip()
                     let p = NSBezierPath()
                     p.move(to: NSPoint(x: x0, y: gy + gh)); p.line(to: NSPoint(x: x0 + 7, y: gy + gh)); p.line(to: NSPoint(x: x0, y: gy + gh - 7)); p.close()
-                    NSColor.systemRed.setFill()
+                    levelColor(c.flag).setFill()
                     p.fill()
+                    NSGraphicsContext.restoreGraphicsState()
                 }
                 let nx = x0 + graphW + gap
                 c.top.draw(at: NSPoint(x: nx + c.numW - c.top.size().width, y: h / 2 - 0.5))
                 c.bottom.draw(at: NSPoint(x: nx + c.numW - c.bottom.size().width, y: h / 2 - c.bottom.size().height + 0.5))
-                // One badge sits centered; two stack, one beside each number, in a single column.
-                let bx = nx + c.numW + 1
-                let slots = c.badges.count == 1 ? [NSRect(x: bx, y: (h - 9) / 2, width: 8, height: 9)]
-                    : [NSRect(x: bx, y: h / 2 + 0.5, width: 8, height: 8), NSRect(x: bx, y: h / 2 - 8.5, width: 8, height: 8)]
-                for (icon, slot) in zip(c.badges, slots) { icon.draw(in: fit(icon, in: slot)) }
             }
             return true
         }
-    }
-
-    /// The largest rect with the icon's own aspect ratio, centered in `box`, so a narrow symbol isn't stretched to fill it.
-    nonisolated static func fit(_ icon: NSImage, in box: NSRect) -> NSRect {
-        let sz = icon.size
-        guard sz.width > 0, sz.height > 0 else { return box }
-        let k = min(box.width / sz.width, box.height / sz.height)
-        let w = sz.width * k, hh = sz.height * k
-        return NSRect(x: box.midX - w / 2, y: box.midY - hh / 2, width: w, height: hh)
-    }
-
-    /// A thermometer while throttling, amber at macOS's serious thermal pressure and red at critical, and a bolt in
-    /// amber while drawing more than the adapter gives.
-    nonisolated static func badgeImage(_ badge: String, critical: Bool = false) -> NSImage? {
-        let throttling = badge == "throttling"
-        let config = NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
-            .applying(.init(paletteColors: [throttling && critical ? .systemRed : .systemOrange]))
-        return NSImage(systemSymbolName: throttling ? "thermometer.high" : "bolt.fill", accessibilityDescription: badge)?
-            .withSymbolConfiguration(config)
-    }
-
-    /// A drive in amber while disk guard is still under its floor after cleanup, red under 40 GiB free.
-    nonisolated static func driveImage(_ level: Int) -> NSImage? {
-        let config = NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
-            .applying(.init(paletteColors: [level >= 2 ? .systemRed : .systemOrange]))
-        return NSImage(systemSymbolName: "internaldrive.fill", accessibilityDescription: "disk low")?.withSymbolConfiguration(config)
     }
 }
 

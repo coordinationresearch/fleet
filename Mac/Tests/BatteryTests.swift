@@ -471,8 +471,28 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(LimitState.of(still, limit: 80, toppingUp: true, day: held(97), now: now), .none, "a top-up")
         XCTAssertEqual(LimitState.of(still, limit: 100, toppingUp: false, day: held(97), now: now), .none, "no limit")
         XCTAssertEqual(LimitState.of(reading(pct: 97, amps: -3), limit: 80, toppingUp: false, day: [], now: now), .none, "off the charger")
-        XCTAssertEqual(LimitState.of(reading(pct: 80, external: true, amps: 0), limit: 80, toppingUp: false, day: [], now: now), .none, "at the limit")
+        XCTAssertEqual(LimitState.of(reading(pct: 80, external: true, amps: 0), limit: 80, toppingUp: false, day: [], now: now), .holding(80), "at the limit")
         let settling = BatteryItemController.image(draining, minutes: 90, limit: .settling(80))
         XCTAssertEqual(settling.size.width, BatteryItemController.icon(pct: 92, height: 22).size.width, "the plain icon, no wider")
+    }
+
+    /// The user, 2026-12-07: at the limit, the battery covering a load spike is macOS holding it there, not draining.
+    @MainActor
+    func testHoldingAtTheLimitIsNotDraining() {
+        func state(_ r: BatteryReading, toppingUp: Bool = false) -> LimitState {
+            LimitState.of(r, limit: 80, toppingUp: toppingUp, day: [], now: 0)
+        }
+        let spike = reading(pct: 80, external: true, amps: -0.6)
+        XCTAssertEqual(spike.state, .draining)
+        XCTAssertEqual(state(spike), .holding(80))
+        XCTAssertEqual(state(reading(pct: 75, external: true, amps: -0.6)), .holding(80), "within the 5% slack")
+        XCTAssertEqual(state(reading(pct: 74, external: true, amps: -0.6)), .none, "past the slack it's draining")
+        XCTAssertEqual(state(reading(pct: 78, external: true, charging: true, amps: 2)), .none, "charging up to the limit")
+        XCTAssertEqual(state(spike, toppingUp: true), .none, "a top-up")
+        XCTAssertEqual(state(reading(pct: 80, amps: -5)), .none, "off the charger")
+        XCTAssertEqual(BatteryItemController.level(spike, minutes: 20, limit: .holding(80)), 0, "never amber")
+        let held = BatteryItemController.image(spike, minutes: 4000, limit: .holding(80))
+        XCTAssertEqual(held.size.width, BatteryItemController.icon(pct: 80, height: 22).size.width, "the icon with its limit tick, no wider")
+        XCTAssertLessThan(held.size.width, BatteryItemController.image(spike, minutes: 4000).size.width, "not the draining percent and time")
     }
 }

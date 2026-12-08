@@ -91,6 +91,17 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(sub.extras[1], "17,785 credits")
     }
 
+    func testSpentBalanceStaysAtZero() throws {
+        var sub = try XCTUnwrap(Parse.providerSub(fixture("devin"), kind: .devin, now: now))
+        sub.extras = []
+        sub.balance = nil
+        let empty = sub.withEmptyBalance()
+        XCTAssertEqual(empty.balance, 0)
+        XCTAssertEqual(empty.extras, ["$0 extra usage left"])
+        let codex = try XCTUnwrap(Parse.providerSub(fixture("codex"), kind: .codex, now: now))
+        XCTAssertEqual(codex.withEmptyBalance(), codex)
+    }
+
     func testDevinShowsExtraSpendAndElapsedPace() throws {
         let sub = try XCTUnwrap(Parse.providerSub(fixture("devin"), kind: .devin, now: now))
         XCTAssertEqual(sub.extras, ["$1.1k extra usage left"])
@@ -261,6 +272,32 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(out[1].extras, ["Not on Ember"])
         XCTAssertEqual(open.label, "OpenAI")
         XCTAssertEqual(cr.label, "CR")
+    }
+
+    /// cswap rotates its log at 1 MB; the backups still count.
+    @MainActor
+    func testBurnLogReadsRotatedBackupsOldestFirst() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let log = dir.appendingPathComponent("claude-swap.log")
+        try "2026-12-01 10:00:00,000 - INFO - usage a@x: 7d 10%\n".write(to: dir.appendingPathComponent("claude-swap.log.2"), atomically: true, encoding: .utf8)
+        try "2026-12-06 19:00:00,000 - INFO - usage a@x: 7d 30%\n".write(to: dir.appendingPathComponent("claude-swap.log.1"), atomically: true, encoding: .utf8)
+        try "2026-12-06 20:00:00,000 - INFO - usage a@x: 7d 35%\n".write(to: log, atomically: true, encoding: .utf8)
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        let kept = dir.appendingPathComponent("kept")
+        let reader = BurnLog(url: log, archive: kept)
+        XCTAssertEqual(reader.read(now: f.date(from: "2026-12-06 21:00")!).map(\.points), [20, 5])
+        XCTAssertEqual(reader.first, f.date(from: "2026-12-01 10:00"))
+        // A rotation (a new file under the same name) reads the backups again rather than starting over.
+        for (from, to) in [("claude-swap.log.2", "claude-swap.log.3"), ("claude-swap.log.1", "claude-swap.log.2"), ("claude-swap.log", "claude-swap.log.1")] {
+            try FileManager.default.moveItem(at: dir.appendingPathComponent(from), to: dir.appendingPathComponent(to))
+        }
+        try "2026-12-06 21:00:00,000 - INFO - usage a@x: 7d 37%\n".write(to: log, atomically: true, encoding: .utf8)
+        XCTAssertEqual(reader.read(now: f.date(from: "2026-12-06 22:00")!).map(\.points).reduce(0, +), 27)
+        // Each backup is kept once under its first time, however cswap renumbers it.
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: kept.path).sorted(), [
+            "claude-swap-2026-12-01_10-00-00.log", "claude-swap-2026-12-06_19-00-00.log", "claude-swap-2026-12-06_20-00-00.log"])
     }
 
     func testBurnCountsEachRiseInCswapsLog() {
@@ -496,17 +533,15 @@ final class QuotasTests: XCTestCase {
         var m = try guarded(free: 93, problems: ["x"]), calm = try guarded(free: 130, problems: [])
         m.here = true
         calm.here = true
-        // On this Mac the drive sits inside the graph, so it doesn't widen the item.
-        XCTAssertEqual(MacsItemController.columns([m], now: now)[0].drive, 1)
-        XCTAssertEqual(MacsItemController.columns([m], now: now)[0].x.upperBound,
-                       MacsItemController.columns([calm], now: now)[0].x.upperBound, accuracy: 0.5)
-        // Another Mac's bars fill their height, so its drive follows the numbers as a badge.
-        m.here = false
-        calm.here = false
-        let other = MacsItemController.columns([m], now: now)[0]
-        XCTAssertNil(other.drive)
-        XCTAssertEqual(other.badges.count, 1)
-        XCTAssertEqual(other.x.upperBound - MacsItemController.columns([calm], now: now)[0].x.upperBound, MacsItemController.badgeW, accuracy: 0.5)
+        // Low disk marks the graph's corner on every Mac, and never widens the item.
+        for here in [true, false] {
+            m.here = here
+            calm.here = here
+            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].flag, 1)
+            XCTAssertEqual(MacsItemController.columns([calm], now: now)[0].flag, 0)
+            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].x.upperBound,
+                           MacsItemController.columns([calm], now: now)[0].x.upperBound, accuracy: 0.5)
+        }
     }
 
     func testLoadMeterTrackIsTheMacsShareOfTheBiggestMacsCores() throws {
@@ -577,5 +612,22 @@ final class QuotasTests: XCTestCase {
         let t = s.today(now: now)!
         XCTAssertEqual(t.soFar, 60, accuracy: 0.001)
         XCTAssertEqual(t.projected, 60 + 10 * 18, accuracy: 0.001)
+    }
+
+    func testAccountSectionSummarySaysWhatAClosedSectionHolds() {
+        let claude = [Sub(name: "a", kind: .claude, weekUsed: 100), Sub(name: "b", kind: .claude, weekUsed: 40),
+                      Sub(name: "c", kind: .claude, weekUsed: 0, needsLogin: true)]
+        XCTAssertEqual(PopoverView.summary(claude), "30% left avg · 1 spent · 1 login")
+        let other = [Sub(name: "codex", kind: .codex, weekUsed: 41.6), Sub(name: "devin", kind: .devin, weekUsed: 12)]
+        XCTAssertEqual(PopoverView.summary(other), "Codex 58% left · Devin 88% left")
+    }
+
+    func testHeaderBarsCoverTheWholeSpanInAtMost24() {
+        XCTAssertEqual(MiniBars.binned([1, 2, 3]), [1, 2, 3])
+        let days = (1...30).map(Double.init)
+        let bars = MiniBars.binned(days)
+        XCTAssertLessThanOrEqual(bars.count, 24)
+        XCTAssertEqual(bars.reduce(0, +), days.reduce(0, +))
+        XCTAssertEqual(bars.last, 59)  // the newest two days, 29 and 30
     }
 }

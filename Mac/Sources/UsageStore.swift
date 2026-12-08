@@ -109,9 +109,9 @@ final class UsageStore {
         if span < 3600 {
             s.extras.append("spend shows from \(Format.time(day.from.addingTimeInterval(3600)))")
         } else if span < 86_400 {
-            s.extras.append("\(fmt(day.spent)) used in \(Int(span / 3600))h")
+            s.extras.append("\(fmt(day.spent)) spent in \(Int(span / 3600))h")
         } else {
-            s.extras.append("\(fmt(day.spent)) 24h · \(fmt(week.spent)) " + (span < Sub.week ? "\(Int(span / 86_400))d" : "7d"))
+            s.extras.append("\(fmt(day.spent)) spent 24h · \(fmt(week.spent)) " + (span < Sub.week ? "\(Int(span / 86_400))d" : "7d"))
         }
         return s
     }
@@ -142,7 +142,7 @@ final class UsageStore {
             }
             claude = Sub.ordered(RemoteLogins.annotate(claudeSubs, with: remote))
         }
-        let fresh = [codex, devin].compactMap { $0 }
+        let fresh = [codex, devin].compactMap { $0 }.map { history.hadBalance($0) ? $0.withEmptyBalance() : $0 }
         // Keep the last good reading for a provider that failed this time.
         others = Sub.ordered([Sub.Kind.codex, .devin].filter { on.contains($0) }.compactMap { k in fresh.first { $0.kind == k } ?? others.first { $0.kind == k } })
         if !on.contains(.claude) { claude = [] }

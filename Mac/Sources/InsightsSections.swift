@@ -55,12 +55,12 @@ struct InsightsSections: View, Equatable {
         let resets = resetHours(fleet)
         // Left at each hour if the fleet ran at the floor: where the projection sits above it at a reset, points expire.
         let floorLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.floor], extraSubs: 0, now: now) }
-        return Card(title: "Runway at the last \(window)'s rate", trailing: {
-            Menu("\(fleet.subs.count) + \(extra) subs") {
-                ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
-            }
-            .menuStyle(.borderlessButton).fixedSize()
-        }) {
+        let picker = Menu("\(fleet.subs.count) + \(extra) subs") {
+            ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        // The picker is a control, so it stays open or closed.
+        return Card(title: "Runway at the last \(window)'s rate", summary: { picker }, note: { picker }) {
             Chart {
                 // Each empty hour is shaded by how many extra subs would fill it: light for +1, dark for more than +5.
                 ForEach(needs.keys.sorted(), id: \.self) { h in
@@ -129,25 +129,20 @@ struct InsightsSections: View, Equatable {
                         .frame(width: 12, height: 8)
                     Text("Pace").foregroundStyle(.secondary)
                 }
-                .help("Points left across today's Claude subs, from Fleet's samples every 10 minutes. Colored by that hour's use against what the subs sustain, as the burn tiles are: green under 70%, red over 130%.")
                 // With extra subs picked, their "+N" swatch takes this room.
-                // The floor's swatch takes the Reset legend's room; the ticks explain themselves on hover.
+                // The floor's swatch takes the Reset legend's room.
                 if extra == 0 && store.band == nil {
                     HStack(spacing: 4) {
                         Rectangle().fill(Color.secondary).frame(width: 1.5, height: 8)
                         Text("Reset").foregroundStyle(.secondary)
                     }
-                    .help("A sub's weekly reset.")
                 }
-                if let band = store.band {
+                if store.band != nil {
                     Legend(color: Theme.amber, text: "Floor")
-                        .help("Left at each hour at \(String(format: "%.1f", band.floor)) points an hour, the steady pace that spends every account before it resets. Above this line at a reset, points expire.")
                 }
                 Legend(color: .primary, text: fleet.subs.count == 1 ? "1 sub" : "\(fleet.subs.count) subs")
-                    .help("The next 7 days: the last \(window)'s rate, spread over the hours the way last week used it.")
                 if extra > 0 { Legend(color: Theme.session, text: "+\(extra)") }
                 Text("Empty:").foregroundStyle(.secondary)
-                    .help("Extra subs count as new ones: capped at about \(Int(Runway.capPoints)) points per 5 hours for their first ~\(Runway.capDays) days.")
                 ForEach(1...6, id: \.self) { k in
                     Legend(color: extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(k)),
                            text: k > 5 ? "more" : "+\(k)")
@@ -241,17 +236,19 @@ struct InsightsSections: View, Equatable {
                         sub: n == 1 ? projected.map { "~\(Format.money($0 + (days.last?.codex ?? 0))) by 12am" } ?? "at API prices" : "\(Format.money(span.reduce(0) { $0 + $1.total } / Double(max(1, span.count))))/day")
         }
         // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
-        let claudeRate: String = rate.claude.map { String(format: " ($%.0f a Claude point", $0) } ?? " (Claude's rate isn't known yet"
-        let codexRate: String = rate.codex.map { String(format: ", $%.0f a Codex point).", $0) } ?? ")."
-        let unusedHelp: String = "Points still left on a Claude account or Codex when its week reset, priced at what a point cost at API prices over the last 14 days\(claudeRate)\(codexRate) 100 points is one sub's full week. Grey on the bars, on the day of the reset."
         let unusedMoney: Double = days.reduce(0.0) { $0 + wasted($1.date) }
-        return Card(title: "Spend by day", trailing: { EmptyView() }) {
+        let fortnight = days.suffix(14)
+        let perDay = fortnight.reduce(0) { $0 + $1.total } / Double(max(1, fortnight.count))
+        return Card(title: "Spend by day", summary: {
+            MiniBars(values: fortnight.map(\.total), color: .secondary)
+            Text("\(Format.money(days.last?.total ?? 0)) today · \(Format.money(perDay))/day 14d")
+                .foregroundStyle(.secondary).monospacedDigit()
+        }) {
             HStack(alignment: .top) {
                 stat("Today", 1)
                 stat("14 days", 14)
                 stat("30 days", 30)
                 Stat(label: "Unused 30 days", value: Format.money(unusedMoney), sub: "\(Int(unusedPoints.rounded())) pts at resets")
-                    .help(unusedHelp)
             }
             Chart {
                 ForEach(days) { d in
@@ -307,8 +304,7 @@ struct InsightsSections: View, Equatable {
                 HStack(spacing: 12) {
                     Text(dayLabel(sel.date)).fontWeight(.semibold)
                     // A service with no spend in the 30 days isn't in use, so it isn't named.
-                    if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude")
-                        .help(target.map { "The dashed line is \(Format.money($0)) a day, what \(store.fleet.subs.count) subs sustain at the last 14 days' dollars per point. Claude's bar is green under 0.9× of it, amber to 1.1×, then orange-red deepening to full red at 2.5×, as the 24-hour bars are." } ?? "") }
+                    if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude") }
                     if usesCodex { Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex") }
                     // Shown on every day while the 30 days had any, so the grey always has its name beside it.
                     if unusedPoints >= 0.5 {
@@ -319,7 +315,6 @@ struct InsightsSections: View, Equatable {
                     Spacer()
                 }
                 .font(.callout).monospacedDigit()
-                .help("Click a bar, or press ← and →, to pick a day")
             }
         }
     }
@@ -330,18 +325,36 @@ struct InsightsSections: View, Equatable {
     }
 }
 
-struct Card<Trailing: View, Content: View>: View {
+/// A popover section that folds to its header, as `Fold` does. Closed, the header says what's inside: `summary`, a
+/// small graphic and its numbers, which every card has, so an empty one stops a debug build.
+/// Open, the rows say it, so the header shows only `note`: a control, or a number the open rows don't show
+///.
+struct Card<Summary: View, Note: View, Content: View>: View {
     var title: String
-    @ViewBuilder var trailing: () -> Trailing
+    /// Whether the card starts open; a click flips it for as long as Fleet runs.
+    var opens = true
+    @ViewBuilder var summary: () -> Summary
+    @ViewBuilder var note: () -> Note
     @ViewBuilder var content: () -> Content
 
-    /// Open until clicked closed; the trailing control stays, since it's a control or a number the chart doesn't say.
-    @State private var open = true
+    /// Nil until clicked: until then the card follows `opens`.
+    @State private var flipped: Bool?
+    private var open: Bool { flipped ?? opens }
+
+    init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
+         @ViewBuilder note: @escaping () -> Note, @ViewBuilder content: @escaping () -> Content) {
+        assert(Summary.self != EmptyView.self, "Card \(title) needs a summary beside its chevron")
+        self.title = title
+        self.opens = opens
+        self.summary = summary
+        self.note = note
+        self.content = content
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: SectionTitle.below) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Button { open.toggle() } label: {
+                Button { flipped = !open } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         SectionTitle(title)
                         FoldChevron(open: open)
@@ -352,12 +365,20 @@ struct Card<Trailing: View, Content: View>: View {
                 .focusable(false)
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
                 Spacer()
-                trailing().font(.caption)
+                if open { note().font(.caption) } else { summary().font(.caption) }
             }
             if open { content().fadesIn() }
         }
         .padding(.horizontal, 4).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+extension Card where Note == EmptyView {
+    /// A card whose open rows say everything its summary does.
+    init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.init(title: title, opens: opens, summary: summary, note: { EmptyView() }, content: content)
     }
 }
 

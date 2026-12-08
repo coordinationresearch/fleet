@@ -76,7 +76,7 @@ struct MacsView: View {
                 // The headline, tiles and folds every popover shares: the picked Mac's load, then one tile per Mac
                 // that picks it, as range tiles pick a range.
                 VStack(alignment: .leading, spacing: SectionTitle.below) {
-                    hero(mac)
+                    hero(mac, m)
                     HStack(spacing: 0) { ForEach(m.macs, id: \.key) { tile($0, m) } }.padding(.horizontal, -4)
                     if mac.reachable { rangeRow(mac) }
                 }
@@ -92,21 +92,29 @@ struct MacsView: View {
 
     // MARK: headline and tiles
 
-    private func hero(_ mac: MacsReading.Mac) -> some View {
-        HeroLine(value: mac.reachable ? MacsItemController.loadText(mac.per_core) : "Off",
-                 valueColor: mac.reachable ? tint(mac.loadLevel) : .secondary,
-                 label: mac.reachable ? "per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "") : "\(mac.name) doesn't answer") {
+    private func hero(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
+        let last = m.quiet?[mac.key]?.ts
+        return HeroLine(value: mac.reachable ? MacsItemController.loadText(mac.per_core) : last.map(Self.since) ?? "–",
+                        valueColor: mac.reachable ? tint(mac.loadLevel) : .primary,
+                        label: mac.reachable ? "per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "")
+                            : last == nil ? "\(mac.name) hasn't answered yet" : "since \(mac.name) answered") {
             if let t = mac.readings?.cpu?.uptime_s { Text("up " + Self.ago(t)).font(.caption).monospacedDigit().foregroundStyle(.tertiary) }
         }
         .help([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role]
             .compactMap { $0 }.joined(separator: " · "))
     }
 
+    /// How long ago `ts` was.
+    private static func since(_ ts: Double) -> String { ago(max(0, Date().timeIntervalSince1970 - ts)) }
+
     /// One Mac's tile: its name over its load per core and free memory, and a load meter whose track is as long as
     /// the Mac's share of the biggest Mac's cores, so a glance shows how much each Mac can take.
     private func tile(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
         let picked = store.selected == mac.key
         let off = !mac.reachable
+        // A quiet Mac keeps its last numbers, in grey and with their age, over an empty meter.
+        let quiet = off ? m.quiet?[mac.key] : nil
+        let shown = quiet?.entry ?? mac
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Image(systemName: mac.symbol ?? "desktopcomputer").font(.system(size: 9)).foregroundStyle(hostColor(mac).opacity(off ? 0.4 : 1))
@@ -121,27 +129,34 @@ struct MacsView: View {
                         .help("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
                 }
                 if !off { healthMark(mac).fixedSize() }
+                if let ts = quiet?.ts {
+                    HStack(spacing: 3) {
+                        Image(systemName: "clock").font(.system(size: 9))
+                        Text(Self.since(ts)).font(.caption2).monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary).fixedSize()
+                }
             }
-            if off {
-                Text(mac.error ?? "doesn't answer").font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            if !shown.reachable {
+                Text("no reading yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else {
                 HStack(spacing: 0) {
-                    Text(MacsItemController.loadText(mac.per_core)).foregroundStyle(tint(mac.loadLevel))
-                    if let gb = mac.free_gb {
+                    Text(MacsItemController.loadText(shown.per_core)).foregroundStyle(off ? .secondary : tint(shown.loadLevel))
+                    if let gb = shown.free_gb {
                         Text(" · ").foregroundStyle(.tertiary)
-                        Text(String(format: "%.0f GB", gb)).foregroundStyle(mac.freeLevel > 0 ? color(mac.freeLevel) : .primary)
+                        Text(String(format: "%.0f GB", gb)).foregroundStyle(off ? .secondary : shown.freeLevel > 0 ? color(shown.freeLevel) : .primary)
                     }
                 }
                 .font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
             }
-            LoadMeter(perCore: off ? 0 : mac.per_core ?? 0, share: MacsReading.coreShare(mac, m.macs))
+            LoadMeter(perCore: off ? 0 : mac.per_core ?? 0, share: MacsReading.coreShare(shown, m.macs))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 4).padding(.vertical, 4)
         .background(picked ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .contentShape(Rectangle())
         .onTapGesture { rolling { pick(mac.key) } }
-        .help(mac.status)
+        .help(quiet?.why ?? mac.status)
     }
 
 
@@ -151,16 +166,16 @@ struct MacsView: View {
     private func detail(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
         if mac.reachable {
             VStack(alignment: .leading, spacing: SectionTitle.gap) {
+                // Controls first, Away inside it: settings and moves in one place near the top.
+                controlsSection(mac)
                 if let r = mac.readings {
                     cpu(mac, r.cpu, m)
-                    controlsSection(mac)
                     memory(mac, r.memory, m)
                     gpu(r.gpu, spark: m.series(mac.key, 2))
                     sensors(mac, r)
                     disk(r.disk, fallback: mac.disk, guard: mac.disk_guard)
                     network(r.network)
                 } else {
-                    controlsSection(mac)
                     if let e = mac.readings_error { Text("macmon: \(e)").font(.caption).foregroundStyle(.secondary) }
                 }
                 health(mac, all: m.macs)
@@ -168,7 +183,67 @@ struct MacsView: View {
                 runs(mac, all: m.macs)
                 using(mac)
             }
+        } else {
+            quietDetail(mac, m.quiet?[mac.key], m)
         }
+    }
+
+    /// A Mac that doesn't answer: why, as far as Fleet can tell, its last 24 hours, and its last reading folded and
+    /// faded.
+    private func quietDetail(_ mac: MacsReading.Mac, _ quiet: MacsReading.Quiet?, _ m: MacsReading) -> some View {
+        VStack(alignment: .leading, spacing: SectionTitle.gap) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(quiet?.why ?? mac.error ?? "No reading.").font(.callout.weight(.semibold))
+                    if let o = quiet?.overloaded { Text(o).font(.callout).foregroundStyle(.secondary) }
+                }
+                if let q = quiet, q.answered != nil { ReachStrip(quiet: q) }
+                HStack(spacing: 8) {
+                    if let share = store.screenShareURL(mac) {
+                        Button("Screen Share") { NSWorkspace.shared.open(share) }
+                    }
+                    // Find My answers for a Mac that's asleep or off the tailnet (user, 2026-12-07: "other ways to
+                    // check for sign of life").
+                    Button("Find My") { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/FindMy.app")) }
+                    if let ssh = mac.ssh {
+                        Button("Copy ssh command") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString("ssh \(ssh)", forType: .string)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    ProgressView().controlSize(.mini)
+                    Text("still trying").font(.caption).foregroundStyle(.secondary)
+                }
+                .controlSize(.small)
+            }
+            if let last = quiet?.entry, let ts = quiet?.ts {
+                VStack(alignment: .leading, spacing: SectionTitle.below) {
+                    Text("Last reading, \(MacsReading.Quiet.clock(ts))").font(.caption).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let r = last.readings {
+                            cpu(last, r.cpu, m)
+                            memory(last, r.memory, m)
+                            disk(r.disk, fallback: last.disk, guard: last.disk_guard)
+                        }
+                        health(last, all: m.macs)
+                        using(last)
+                    }
+                    .saturation(0.25).opacity(0.65)
+                }
+                .task(id: mac.key) { await store.readLong(mac) }
+            }
+        }
+    }
+
+    /// Whether the open Mac's sections show a reading from before it went quiet.
+    private var showsLast: Bool { openMac.map { !$0.reachable } ?? false }
+
+    private var openMac: MacsReading.Mac? { store.reading.flatMap { r in store.selected.flatMap(r.mac) ?? r.macs.first } }
+
+    /// When the open Mac's sections were read: now, or when a quiet Mac last answered.
+    private var asOf: Double {
+        openMac.flatMap { $0.reachable ? nil : store.reading?.quiet?[$0.key]?.ts } ?? Date().timeIntervalSince1970
     }
 
     /// The range every section's chart draws, 2 hours to 90 days, and the picked Mac's average CPU busy over it.
@@ -201,9 +276,14 @@ struct MacsView: View {
     private var range: TimeRange { TimeRange(rawValue: graphMinutes) ?? .h2 }
 
     /// The picked Mac's history over the picked range, as one section's chart.
+    @ViewBuilder
     private func trend(_ lines: [TrendChart.Line], _ unit: TrendChart.Unit, height: CGFloat = 56, marks: [Double] = []) -> some View {
         let key = store.selected ?? store.reading?.macs.first?.key
-        return TrendChart(buckets: key.flatMap { store.long[$0]?[graphMinutes] }, range: range, lines: lines, unit: unit, marks: marks, height: height)
+        let buckets = key.flatMap { store.long[$0]?[graphMinutes] }
+        // A quiet Mac's records can't be read now, so a chart Fleet hadn't read before it went quiet stays out.
+        if buckets != nil || !showsLast {
+            TrendChart(buckets: buckets, range: range, lines: lines, unit: unit, marks: marks, height: height)
+        }
     }
 
     /// Green at 30% average busy and under, yellow at 50%, amber at 70%, red at 90%, blended between.
@@ -288,8 +368,12 @@ struct MacsView: View {
         let fans = mac.fans.flatMap { f in f.installed == true ? "fans " + fanWord(f.mode ?? (f.pinned == true ? "pinned" : "auto")) : nil }
         let power = PowerMode.of(mac)?.current.map { PowerMode.word($0).lowercased() + " power" }
         let sims = (mac.sims ?? []).count
-        let summary = [fans, power, sims > 0 ? "\(sims) sim\(sims == 1 ? "" : "s")" : nil].compactMap { $0 }.joined(separator: " · ")
-        return section("Controls", summary: summary) { controls(mac) }
+        var parts = [fans, power, sims > 0 ? "\(sims) sim\(sims == 1 ? "" : "s")" : nil]
+        var opens = false
+        let summary = parts.compactMap { $0 }.joined(separator: " · ")
+        return section("Controls", summary: summary, opens: opens) {
+            controls(mac)
+        }
     }
 
     private func fanWord(_ mode: String) -> String {
@@ -320,8 +404,10 @@ struct MacsView: View {
 
     private func section(_ name: String, summary: String, level: Int = 0, opens: Bool = false, accessory: AnyView? = nil,
                          @ViewBuilder _ body: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, level: level, open: isOpen(name, opens), accessory: accessory, toggle: {
-            if toggled.contains(name) { toggled.remove(name) } else { toggled.insert(name) }
+        // A quiet Mac's last reading starts closed, whatever is open on the others.
+        let id = showsLast ? "last " + name : name
+        return Fold(name: name, summary: summary, level: level, open: isOpen(id, opens && !showsLast), accessory: accessory, toggle: {
+            if toggled.contains(id) { toggled.remove(id) } else { toggled.insert(id) }
         }, content: body)
     }
 
@@ -346,7 +432,7 @@ struct MacsView: View {
         let pc = mac.per_core ?? 0
         let cpuColor = Color(nsColor: MacsItemController.cpuColor)
         section("CPU", summary: [c?.usage.map { "\(Int($0.rounded()))%" }, String(format: "%.1f/core", pc), mac.trend].compactMap { $0 }.joined(separator: " · "),
-                level: mac.loadLevel, opens: true, accessory: spark(m.series(mac.key, 1), cpuColor)) {
+                level: mac.loadLevel, accessory: spark(m.series(mac.key, 1), cpuColor)) {
             trend([.init(metric: .cpu, name: "Busy", color: cpuColor, fill: true)], .percent)
             trend([.init(metric: .perCore, name: "Load per core", color: Theme.amber)], .perCore, height: 40, marks: [2, 4])
             if let c {
@@ -391,7 +477,6 @@ struct MacsView: View {
                     Spacer(minLength: 2)
                     if let l = c?.load ?? mac.load {
                         Text(l.map { String(format: "%.0f", $0) }.joined(separator: " ")).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                            .help("Load at 1, 5 and 15 minutes")
                     }
                 }
             }
@@ -413,7 +498,7 @@ struct MacsView: View {
         let pressure = mem?.pressure ?? mac.pressure.map { $0 >= 4 ? "critical" : $0 >= 2 ? "warning" : "normal" }
         let pLevel = pressure == "critical" ? 2 : pressure == "warning" ? 1 : 0
         section("Memory", summary: [mac.free_gb.map { String(format: "%.1f GB available", $0) }, swapUsed.map { String(format: "swap %.1f", $0 / gib) }, pressure]
-            .compactMap { $0 }.joined(separator: " · "), level: max(mac.freeLevel, pLevel), opens: true,
+            .compactMap { $0 }.joined(separator: " · "), level: max(mac.freeLevel, pLevel),
                 accessory: spark(m.series(mac.key, 3), Color(nsColor: MacsItemController.memColor))) {
             trend([.init(metric: .mem, name: "Used", color: Color(nsColor: MacsItemController.memColor), fill: true)], .percent)
             trend([.init(metric: .swap, name: "Swap", color: Theme.red)], .gb, height: 40)
@@ -450,14 +535,12 @@ struct MacsView: View {
                         if let g = mem?.swap_15m, abs(g) >= 0.1 * gib {
                             Text(String(format: "%+.1f in 15m", g / gib)).font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1)
                                 .foregroundStyle(g >= 0.5 * gib ? color(1) : .secondary)
-                                .help("Swap growth over the last 15 minutes. Growing swap is what freezes a Mac; swap that stays put is pages macOS hasn't needed back.")
                         }
                     }
                 }
             }
             label("Available") {
                 num(mac.free_gb.map { String(format: "%.1f GB", $0) } ?? "–", level: mac.freeLevel)
-                    .help("The RAM less Activity Monitor's Memory Used (app, wired and compressed): free pages plus file cache macOS can drop. The menu bar shows it, and heavy counts it.")
                 Spacer()
                 if let pressure, pLevel > 0 {
                     Text("pressure \(pressure)").font(.caption.weight(.semibold)).foregroundStyle(color(pLevel))
@@ -492,8 +575,9 @@ struct MacsView: View {
         let thermal = s?.thermal ?? "nominal"
         let tLevel = MacsReading.thermalLevel(thermal)
         let over = mac.badge == "over adapter"
-        section("Sensors", summary: [s?.cpu_temp.map { String(format: "%.0f°", $0) }, p?.sys_w.map { String(format: "%.0f W", $0) }, tLevel > 0 ? "throttling" : nil]
-            .compactMap { $0 }.joined(separator: " · "), level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0),
+        let batt = MacsReading.batteryNote(p)
+        section("Sensors", summary: [batt?.text, s?.cpu_temp.map { String(format: "%.0f°", $0) }, p?.sys_w.map { String(format: "%.0f W", $0) }, tLevel > 0 ? "throttling" : nil]
+            .compactMap { $0 }.joined(separator: " · "), level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0, batt?.level ?? 0),
                 accessory: longSpark([.cpuTemp], Theme.red, floor: 40, top: 105)) {
             trend([.init(metric: .cpuTemp, name: "CPU", color: Theme.red), .init(metric: .gpuTemp, name: "GPU", color: Theme.amber)], .celsius)
             trend([.init(metric: .fanRpm, name: "Fans", color: Theme.session)], .rpm, height: 40)
@@ -506,7 +590,6 @@ struct MacsView: View {
                     Spacer(minLength: 0)
                     if tLevel > 0 {
                         Text("throttling").font(.caption.weight(.semibold)).foregroundStyle(color(tLevel))
-                            .help("macOS thermal pressure is \(thermal): it's slowing the CPU to cool it. A pressure state, not a temperature limit.")
                     }
                 }
             }
@@ -582,9 +665,9 @@ struct MacsView: View {
                 }
                 if let g {
                     label("Guard") {
-                        Text(Self.guardLine(g, now: Date().timeIntervalSince1970))
+                        Text(Self.guardLine(g, now: asOf))
                             .font(.caption2).foregroundStyle((g.problems ?? []).isEmpty ? Color.secondary : Theme.amber)
-                            .lineLimit(2).help("Disk guard runs every 30 minutes: it removes stale agent worktrees, and under \(Int(floor)) GiB clears caches and moves old builds to the drive.")
+                            .lineLimit(2)
                         Spacer(minLength: 0)
                     }
                 }
@@ -607,7 +690,7 @@ struct MacsView: View {
             let now = Date().timeIntervalSince1970
             let failing = HealthAlert.failing(mac, now: now)
             if failing.isEmpty {
-                Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.green).help("Every health check passes")
+                Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.green)
             } else {
                 let lvl = HealthAlert.corner(mac, now: now) ? 2 : 1
                 Text("\(failing.count)").font(.caption2.weight(.bold)).monospacedDigit()
@@ -621,7 +704,7 @@ struct MacsView: View {
     @ViewBuilder
     private func health(_ mac: MacsReading.Mac, all: [MacsReading.Mac]) -> some View {
         if let h = mac.health {
-            let now = Date().timeIntervalSince1970
+            let now = asOf
             let failing = HealthAlert.failing(mac, now: now)
             let behind = HealthAlert.behind(mac, among: all)
             let lvl = HealthAlert.corner(mac, now: now) ? 2 : failing.isEmpty ? 0 : 1
@@ -767,7 +850,6 @@ struct MacsView: View {
                             if let proj = r.project { unit(proj) }
                             Text(Self.ago(Date().timeIntervalSince1970 - r.t)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
-                        .help("\(r.cmd)\npeak memory, then how long ago it ran")
                     }
                 }
             }
@@ -822,7 +904,7 @@ struct MacsView: View {
     private func using(_ mac: MacsReading.Mac) -> some View {
         let rows = Self.useRows(mac, tab: tab)
         let top = max(rows.map(\.value).max() ?? 1, tab == "CPU" ? 100 : 0.0001)
-        let host = store.actionHost(mac)
+        let host = showsLast ? nil : store.actionHost(mac)
         section("Using", summary: rows.first.map { "\($0.text) \($0.label)" } ?? "nothing read",
                 accessory: nil) {
             HStack {
@@ -1197,5 +1279,42 @@ struct TrendChart: View {
         return range == .d7
             ? (0...7).compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }.filter { $0 >= start }
             : MacsView.clockTicks(from: start, to: now, every: range == .m30 ? 600 : range == .h2 ? 1800 : range == .h12 ? 7200 : 21600)
+    }
+}
+
+/// A quiet Mac's last 24 hours, one bar per 10 minutes: green when it answered every read, amber when it missed some,
+/// red when it missed all of them, and empty when nothing asked.
+struct ReachStrip: View {
+    var quiet: MacsReading.Quiet
+    var now: Date = .now
+    private static let size = 600.0, count = 144
+
+    var body: some View {
+        let first = (now.timeIntervalSince1970 / Self.size).rounded(.down) * Self.size - Double(Self.count - 1) * Self.size
+        let rows = Dictionary((quiet.reach ?? []).filter { $0.count == 3 }.map { (Int(($0[0] - first) / Self.size), $0) }) { $1 }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 1) {
+                ForEach(0..<Self.count, id: \.self) { i in
+                    RoundedRectangle(cornerRadius: 1).fill(Self.color(rows[i])).frame(height: 18)
+                }
+            }
+            HStack {
+                Text("24 hours ago")
+                Spacer()
+                if let a = quiet.answered {
+                    // Counting started when this menu.py was installed, so name when the share starts until it has a day.
+                    let since = (quiet.reach ?? []).first?.first.flatMap { $0 > first ? " since " + MacsReading.Quiet.clock($0, now: now) : nil } ?? ""
+                    Text("answered \(Int((a * 100).rounded()))%\(since)").monospacedDigit()
+                }
+                Spacer()
+                Text("now")
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+        }
+    }
+
+    static func color(_ row: [Double]?) -> Color {
+        guard let row, row[2] > 0 else { return Theme.track }
+        return row[1] >= row[2] ? Theme.green : row[1] > 0 ? Theme.amber : Theme.red
     }
 }

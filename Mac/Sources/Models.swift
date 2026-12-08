@@ -21,6 +21,16 @@ struct Sub: Identifiable, Equatable, Sendable {
     var needsLogin = false
     /// Codex credits or Devin's extra-usage dollars left, recorded so Fleet can show what was spent.
     var balance: Double?
+    /// The sub with its balance at zero when this read had none. CodexBar leaves Codex's credits and
+    /// Devin's extra usage out of its output once they reach zero, so a sub that had one would lose
+    /// the line, and the last drop would never count as spent.
+    func withEmptyBalance() -> Sub {
+        guard balance == nil else { return self }
+        var s = self
+        s.balance = 0
+        s.extras.append(kind == .devin ? "\(Format.money(0)) extra usage left" : "0 credits")
+        return s
+    }
     /// The name as shown: capitalized, and all capitals for a short one, such as an acronym.
     /// `name` stays as cswap and the history key it.
     var label: String {

@@ -71,8 +71,12 @@ struct ChargeTopUp: Equatable {
 
 /// How the battery sits against the charge limit, for the menu bar.
 enum LimitState: Equatable, Sendable {
-    /// No limit, a top-up, off the charger, or at or under the limit as it should be.
+    /// No limit, a top-up, off the charger, charging up to the limit, or more than `slack` under it.
     case none
+    /// On the charger, at the limit or up to `slack` under it, and not charging: macOS holds it there, and lets the
+    /// battery cover load the adapter doesn't (-0.4 to -6.9 W at 80% on 2026-12-07). That isn't draining, and it has
+    /// no time to empty.
+    case holding(Int)
     /// Over the limit on the charger and not charging: macOS is bringing it down, as it does.
     case settling(Int)
     /// Charging past the limit by more than `slack`, or held over it on the charger for an hour without draining.
@@ -80,9 +84,18 @@ enum LimitState: Equatable, Sendable {
 
     static let slack = 5
 
+    /// The limit while macOS keeps to it (holding at it, or settling down to it), which the item marks on its icon.
+    var keeping: Int? {
+        switch self {
+        case .holding(let l), .settling(let l): l
+        case .none, .notHolding: nil
+        }
+    }
+
     /// `day` is the minute samples, newest last; `now` in seconds.
     static func of(_ r: BatteryReading, limit: Int?, toppingUp: Bool, day: [BatterySample], now: Double) -> LimitState {
-        guard let limit, limit < 100, !toppingUp, r.external, r.pct > limit else { return .none }
+        guard let limit, limit < 100, !toppingUp, r.external else { return .none }
+        if r.pct <= limit { return r.state != .charging && r.pct >= limit - slack ? .holding(limit) : .none }
         if r.state == .charging && r.pct > limit + slack { return .notHolding(limit) }
         let hour = day.filter { now - $0.t <= 3600 }
         let stuck = hour.count >= 50 && (hour.first.map { now - $0.t >= 3300 } ?? false)

@@ -120,11 +120,17 @@ enum LoadHistory {
         .filter { $0.ts >= since }
     }
 
+    /// Reuses the connection menu.py keeps open to that Mac (hostload.SHARED_SSH), since a new one over a slow link
+    /// can take longer than the 8 seconds it gets.
+    private static func ssh(_ host: String, _ command: String) -> [String] {
+        ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=~/.ssh/cm-swiftbar-%r@%h", host, command]
+    }
+
     /// A Mac's hourly rows for the last `hours` from `sample.py --hourly`: this Mac's own copy, or another's over ssh.
     static func hourly(ssh: String?, hours: Double) async -> [Record]? {
         let script = "~/\(Readers.macLoadPath)/sample.py --hourly \(Int(hours))"
         let out = if let ssh {
-            await Readers.run("/usr/bin/ssh", ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", ssh, "/usr/bin/python3 " + script], timeout: 120)
+            await Readers.run("/usr/bin/ssh", Self.ssh(ssh, "/usr/bin/python3 " + script), timeout: 120)
         } else {
             await Readers.run("/bin/sh", ["-c", "/usr/bin/python3 " + script], timeout: 120)
         }
@@ -135,7 +141,7 @@ enum LoadHistory {
     /// Another Mac's records from the last `hours`, through its own `sample.py --dump` over ssh; nil when it doesn't answer.
     static func remote(ssh: String, hours: Double) async -> [Record]? {
         let cmd = "/usr/bin/python3 ~/\(Readers.macLoadPath)/sample.py --dump \(String(format: "%.2f", hours))"
-        guard let data = await Readers.run("/usr/bin/ssh", ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", ssh, cmd], timeout: 60)
+        guard let data = await Readers.run("/usr/bin/ssh", Self.ssh(ssh, cmd), timeout: 60)
         else { return nil }
         return parse(String(decoding: data, as: UTF8.self))
     }

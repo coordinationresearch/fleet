@@ -278,8 +278,10 @@ def hold_age(seconds):
 
 
 class Slots:
-    """This Mac's slots. While a UI check holds the Mac (hostload's UI hold), every slot counts as
-    taken, unless the holder is this process or above it: a UI check's own builds still run. offscreen,
+    """This Mac's slots. A plain UI hold leaves them as they are: builds run beside it at nice 10 (user,
+    2026-12-08). While an exclusive hold (a pixel or timing capture, hostload.exclusive) holds the Mac, every slot
+    counts as taken, and for a command that drives UI (ui) so does any hold, since two UI runs at once spoil each
+    other. A hold by this process or one above it doesn't count: a UI check's own builds still run. offscreen,
     the script projects.passes_hold returned for the command, lets it take a slot through a hold, since
     that script draws only offscreen windows.
 
@@ -287,7 +289,7 @@ class Slots:
     shrinks with this Mac's free cores and memory. Tries take a lock in the slot folder in turn, so two
     heavies starting together see each other's slot."""
 
-    def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None):
+    def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None, ui=False):
         self.counter = count if callable(count) else (lambda: count)
         self.count = None if callable(count) else count
         self.folder = folder
@@ -296,24 +298,27 @@ class Slots:
         self.here = None
         self.why, self.saving = None, None
         self.offscreen, self.out, self.told = offscreen, out, False
+        self.ui = ui
 
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
-        whatever the command), or a UI check holds this Mac (unless the command is an offscreen check)."""
+        whatever the command), or a hold stops this command (an exclusive one, or any for a UI run), unless the
+        command is an offscreen check."""
         held = self.held()
-        shared = False
+        beside = False
         if held:
-            since = held[0].get("since")
+            blocking = [h for h in held if hostload.exclusive(h)] or (held if self.ui else [])
+            shown = blocking or held
+            since = shown[0].get("since")
             age = f", for {hold_age(time.time() - since)} so far" if since else ""
-            hold_why = f"{hostload.hold_text(held)} holds this Mac{age}"
-            if not self.offscreen and any(hostload.exclusive(h) for h in held):
-                self.why = hold_why
+            hold_why = f"{hostload.hold_text(shown)} holds this Mac{age}"
+            if not self.offscreen and blocking:
+                self.why = hold_why  # Notes's land reads this line as written
                 return None
-            shared = not self.offscreen
-            if not shared and not self.told:
+            beside = not self.offscreen
+            if not beside and not self.told:
                 self.told = True
-                self.out(f"{hostload.hold_text(held)} holds this Mac{age}, but {self.offscreen} renders offscreen, "
-                         "so it takes a slot when there is room.")
+                self.out(f"{hold_why}, but {self.offscreen} renders offscreen, so it takes a slot when there is room.")
         self.why = None
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         turn = FileLock(os.path.join(self.folder, "take.lock"))
@@ -324,14 +329,11 @@ class Slots:
             files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
             top = max([self.count] + [int(n[4:-5]) for n in files])
             busy = [i for i in range(1, top + 1) if held_elsewhere(os.path.join(self.folder, f"slot{i}.lock"))]
-            if shared and hostload.hold_blocks(held, len(busy)):
-                self.why = f"{hold_why}, and {len(busy)} heavy job{'s' if len(busy) != 1 else ''} already share it"
-                return None
             if len(busy) >= self.count:
                 return None
-            if shared and not self.told:
+            if beside and not self.told:
                 self.told = True
-                self.out(f"{hold_why}; this run shares it at nice 10, the one heavy job a UI hold takes.")
+                self.out(f"{hold_why}; this run goes beside it at nice 10, since only an exclusive hold stops builds.")
             for i in range(1, top + 2):
                 if i in busy:
                     continue
@@ -424,6 +426,11 @@ def first_line(mode, snap):
         why = refused_part(snap)
         return f"running here on {mac_name(snap['here'])} ({snap['mine']['per_core']:.1f} per core; {there})" + \
             (f"; {why}." if why else ".")
+    if choice == "wait":
+        why = refused_part(snap)
+        return (f"{loads(snap)}" + (f"; {why}" if why else "") + f". {mac_name(snap['here'])} builds only when no "
+                f"worker answers, so this waits up to {hostload.DAILY_WAIT / 60:g} minutes for a worker slot, then "
+                "runs here at nice 10.")
     if choice == "there":
         hot = power_part(snap)
         why = f", and {mac_name(snap['here'])} is {hot}" if hot else ""
@@ -436,11 +443,15 @@ def first_line(mode, snap):
 
 
 def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=None, out=say, announce=True,
-          check=None, give_up=None):
+          check=None, give_up=None, movable=None):
     """Where the command goes: ("here", slot number) once a slot is held, or ("there", snapshot).
     In auto mode every try re-reads the load and moves there when the choice becomes there. check, given the
     first snapshot, may return True to stop before any slot is taken: ("refused", snapshot). give_up, given each
-    snapshot and the seconds waited so far, may return why the wait ends: ("gave up", why)."""
+    snapshot and the seconds waited so far, may return why the wait ends: ("gave up", why).
+    A choice of "wait" (the daily Mac with no worker free but one answering, hostload.choose_among) takes no slot
+    here for up to hostload.DAILY_WAIT, while it keeps reading the load, and moves once a worker has room. Then, or
+    once no worker is worth waiting for, it takes a slot here as usual. movable(), when given, says whether this
+    command can move at all (a project projects.py knows); one that can't doesn't wait."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
     snap = snapshot(True)
     if announce:
@@ -453,14 +464,21 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     if can_move and snap["choice"] == "there":
         return "there", snap
     started = last = clock()
+    holding = can_move and snap["choice"] == "wait" and (movable is None or movable())
+    if can_move and snap["choice"] == "wait" and not holding:
+        out(f"this can't move to another Mac, so it runs on {mac_name(snap['here'])}.")
     waited = False
     while True:
-        slot = slots.take()
+        if holding and clock() - started >= hostload.DAILY_WAIT:
+            holding = False
+            out(f"no worker had room for {hostload.DAILY_WAIT / 60:g} minutes, so this runs on {mac_name(snap['here'])} "
+                "at nice 10 once a slot is free.")
+        slot = None if holding else slots.take()
         if slot is not None:
             if waited:
                 sleep(jitter())
             return "here", slot
-        if not waited and not (getattr(slots, "saving", None) and announce):
+        if not waited and not holding and not (getattr(slots, "saving", None) and announce):
             why = getattr(slots, "why", None)
             out(f"{why}; waiting." if why else f"all {slots.count} of {mac_name(snap['here'])}'s slots are held; waiting.")
         waited = True
@@ -473,6 +491,10 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
                 if snap["choice"] == "there":
                     out(f"{loads(snap)}, so this moves to {mac_name(snap['other'])}.")
                     return "there", snap
+            if holding and snap["choice"] != "wait":
+                holding = False
+                out(f"no worker is worth waiting for now ({refused_part(snap) or loads(snap)}), so this runs on "
+                    f"{mac_name(snap['here'])}.")
         why_not = give_up(snap, clock() - started) if give_up else None
         if why_not:
             return "gave up", why_not
@@ -480,9 +502,9 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
             last = clock()
             # The hold again, with its age, since a caller reading only the latest line names
             # what it waits behind, and the holder can change while this waits.
-            why = getattr(slots, "why", None)
+            why = None if holding else getattr(slots, "why", None)
             refused_now = refused_part(snap) if can_move else ""
-            waiting_for = "another Mac" if getattr(slots, "saving", None) else "a slot"
+            waiting_for = "another Mac" if getattr(slots, "saving", None) else "a worker" if holding else "a slot"
             parts = [f"still waiting for {waiting_for} after {int(last - started)} s"] + ([why] if why else []) + \
                 ([loads(snap)] if can_move else []) + ([refused_now] if refused_now else [])
             out("; ".join(parts) + ".")
@@ -1187,15 +1209,18 @@ def main(argv):
             return 3
         say(reason)
         mode, announce = "here", False
-    slots = Slots(slot_count(here_mac))
+    slots = Slots(slot_count(here_mac), ui=bool(drives_ui(command)))
     snapshot = hostload.snapshot if mode == "auto" else local_snapshot
     saver_on = None
 
     def run_here_after_wait():
         where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on)
         return run_here(command, slot, slots, here_mac)
+    def movable():
+        """Whether offload could take this command: a repository projects.py knows (offload's StayHere otherwise)."""
+        return bool((safe_repo_info(os.getcwd()) or {}).get("config"))
     try:
-        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on)
+        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on, movable=movable)
     except KeyboardInterrupt:
         return 130
     if where == "refused":

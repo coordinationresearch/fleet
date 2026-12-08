@@ -4,10 +4,13 @@
 The session-start hook, the build-time hook, `heavy`, and the watchdog read
 load through this file, so the threshold lives in one place.
 
-Load per core here is min(1-minute, 5-minute) load divided by cores. The
-1-minute figure spikes for a few seconds when a build starts, and the
-5-minute one lags a Mac that has already drained. Taking the lower of the two
-reads a Mac as busy only while it is busy now and has been for a while.
+Load per core here is max(1-minute, 5-minute) load divided by cores. A Mac
+reads busy as soon as a burst starts and stays busy until the burst has passed.
+Before 2026-12-08 it took the lower of the two, which read Atlas at 1.4 per core
+with its 5- and 15-minute loads near 70 on 18 cores: it dropped the moment a
+burst ended, so `heavy` piled the next builds onto the same Mac (16 Swift
+compiles at once that night, load 110). Reading the higher one sends that work
+to another Mac or the cloud lane instead (user, 2026-12-08).
 
 Load per core is what people read, but since 2026-11-23 it isn't what decides.
 The load average counts processes waiting, not only running: on 2026-11-22 the
@@ -22,9 +25,11 @@ UNSATURATED of its CPU is in use (cpu_saturated, kept with the tick sample), so
 the gate doesn't flip with each sample near SATURATED. Routing ranks Macs by load
 per core, as before; CPU decides only whether a Mac is overloaded (saturated()).
 
-The daily Mac keeps itself free (added 2026-11-25): its heavy sends each run to another
-Mac that would take it and is under SPARE_UNDER per core, even while it has room of its
-own, so your laptop stays quiet and Atlas does the builds.
+The daily Mac builds only when no worker answers (user, 2026-12-08, once Atlas stayed
+put on AC power beside Ember): its heavy sends each run to any worker that would take it,
+at any load of its own. With none free but one answering, the choice is "wait": heavy
+waits up to DAILY_WAIT for a worker slot, then runs here at nice 10. From 2026-11-25 to
+2026-12-08 it sent a run away only to a worker under 2 per core (SPARE_UNDER).
 
 Power and heat (power_busy, added 2026-11-23): a Mac at thermal state serious or
 above, drawing more than ADAPTER_MARGIN_W beyond what its adapter gives, or on
@@ -41,9 +46,11 @@ routing. No hook, probe or heavy path runs ioreg: on a loaded Laptop it took
 up to 1.7 s. A power.json missing or over POWER_MAX_AGE old reads as unread,
 and an unread value, or a reading from an older copy, counts as fine.
 
-A UI hold (ui-hold, in this folder) makes a Mac count as busy while the
-process that took it lives: heavy and the build hook start no new heavy work
-there, and the other Macs send it none. See the README's "UI hold".
+A UI hold (ui-hold, in this folder) lasts while the process that took it lives.
+Since 2026-12-08 a plain hold no longer stops builds: heavy runs them beside it at
+nice 10. An exclusive hold (a pixel or timing capture) makes its Mac count as busy:
+heavy and the build hook start no new heavy work there, and the other Macs send it
+none. See the README's "UI hold".
 
 The Macs are the entries of hosts.json beside this file, keyed by the start of
 each Mac's LocalHostName. Adding a Mac is one entry there, copied to every Mac.
@@ -78,7 +85,7 @@ SATURATED = 0.9     # share of CPU time in use at which a Mac's cores count as s
 UNSATURATED = 0.8   # share under which saturated cores stop counting as saturated (cpu_saturated's hysteresis)
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
-SPARE_UNDER = 2.0   # the daily Mac hands a run to another Mac under this load per core even with room of its own
+DAILY_WAIT = 10 * 60.0  # seconds the daily Mac's heavy waits for a worker slot before it runs here
 CACHE_TTL = 15.0    # seconds a remote reading stays fresh
 SSH_TIMEOUT = 3.0
 # What one heavy job takes, measured 2026-11-19: a test or UI run used 1 to 3 cores and 2 to 5 GB, a Swift
@@ -124,8 +131,12 @@ HOLD_MAX_AGE = float(os.environ.get("MAC_LOAD_HOLD_MAX_AGE") or 3600)
 # ps prints lstart in the reader's locale and time zone, so a reader in another one would take a live hold for a
 # reused pid. Every ps here runs in this one.
 PS_ENV = dict(os.environ, LC_ALL="C", TZ="UTC")
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-o", "ControlMaster=auto",
-            "-o", "ControlPath=" + os.path.expanduser("~/.ssh/cm-swiftbar-%r@%h"), "-o", "ControlPersist=120"]
+# The connection to each other Mac that menu.py, hostload and the sampler share. ServerAlive closes one whose Mac
+# or network went away after a minute; without it, every read through it timed out until TCP gave up.
+SHARED_SSH = ["-o", "BatchMode=yes", "-o", "ControlMaster=auto",
+              "-o", "ControlPath=" + os.path.expanduser("~/.ssh/cm-swiftbar-%r@%h"), "-o", "ControlPersist=600",
+              "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+SSH_OPTS = SHARED_SSH + ["-o", "ConnectTimeout=2"]
 
 
 def this_mac():
@@ -294,7 +305,7 @@ def saver_mode(mac=None):
 
 
 def per_core(one, five, cores):
-    return min(one, five) / max(cores, 1)
+    return max(one, five) / max(cores, 1)
 
 
 def reading(one, five, cores, source):
@@ -359,34 +370,32 @@ def ancestors(pid=None):
     return found
 
 
-# A UI hold shares its Mac with one heavy job at a time (user, 2026-11-30: a phone-shot hold kept every build off
-# Atlas for 21 minutes at 0.5 per core, and they piled onto Ember and Laptop). heavy runs that job at nice 10.
-# A hold that times something keeps the whole Mac: one taken with --exclusive, or one whose "what" is listed here.
-HOLD_SHARES = 1
+# A plain UI hold no longer stops builds: heavy runs them beside it at nice 10, as it runs every
+# job. From 2026-11-30 a hold shared its Mac with one heavy job and stopped the second. A hold that times something
+# (a pixel or timing capture) keeps the whole Mac: one taken with --exclusive yes, or one whose "what" is listed here.
 EXCLUSIVE_HOLDS = ("quick-add-bench", "details-bench", "real-keys")
 
 
 def exclusive(hold):
-    """Whether a UI hold keeps every heavy job off its Mac, rather than sharing it with HOLD_SHARES."""
+    """Whether a UI hold keeps every heavy job off its Mac (an exclusive hold), rather than letting builds run beside it."""
     what = hold.get("what") or ""
     return bool(hold.get("exclusive")) or what in EXCLUSIVE_HOLDS or what.endswith("-bench")
 
 
-def hold_blocks(held, jobs):
-    """Whether live holds stop one more heavy job on their Mac, which runs jobs heavy jobs now."""
-    return bool(held) and (any(exclusive(h) for h in held) or (jobs or 0) >= HOLD_SHARES)
+def hold_blocks(held):
+    """Whether live holds stop heavy jobs on their Mac: only an exclusive one does."""
+    return any(exclusive(h) for h in held or ())
 
 
 def reading_held(r):
-    """Whether a reading's holds stop one more heavy job there: hold_blocks with its job count, which a reading
-    without the slot math lacks, so its holds count as exclusive."""
-    held = (r or {}).get("held")
-    if not held:
-        return False
-    jobs = r.get("jobs")
-    if jobs is None:
-        jobs = r.get("slots_used")
-    return hold_blocks(held, HOLD_SHARES if jobs is None else jobs)
+    """Whether a reading's holds stop heavy jobs there (hold_blocks)."""
+    return hold_blocks((r or {}).get("held"))
+
+
+def ui_held(r):
+    """Whether a reading's Mac has any live UI hold, which a UI check moving there waits out: two checks that drive
+    windows at once spoil each other, though a build beside one runs (hold_blocks)."""
+    return bool((r or {}).get("held"))
 
 
 def take_hold(pid, what="", folder=None, exclusive_hold=False):
@@ -1223,10 +1232,19 @@ def speed_rank(mac):
 
 def takes_builds(mac):
     """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. Ember is
-    false since 2026-11-30, when two offloaded builds took its 10 cores and 32 GB to load 210 while Atlas sat
-    at 2.6 per core; it keeps UI checks, its own services and runs started there (user: "Pro 32 should really
-    be more like just for the UI test")."""
+    false since 2026-12-08: Atlas stays on AC power and takes 6 slots, and Ember keeps UI checks, the test
+    accounts, and runs started there. It was false for ten minutes on 2026-11-30 too, when two offloaded
+    builds took its 10 cores and 32 GB to load 210, until a plain UI hold on Atlas sent every build to Laptop;
+    plain holds no longer stop builds (hold_blocks)."""
     return (MACS.get(mac) or {}).get("builds", True) is not False
+
+
+def worth_waiting(mac, r):
+    """Whether the daily Mac's heavy waits for this worker to have room rather than build here: it answered over
+    SSH, takes builds, and nothing that outlasts a wait refuses it (a battery saver mode, battery power, a failing
+    health check). A full, overloaded or exclusively held worker clears in minutes."""
+    return bool(r) and takes_builds(mac) and r.get("saver") not in SAVER_MODES and not r.get("on_battery") \
+        and not health_stops(r, "builds")
 
 
 def choose_among(mine, theirs, daily=False):
@@ -1237,14 +1255,16 @@ def choose_among(mine, theirs, daily=False):
            core, among those not held, not overloaded, with room. When this Mac is overloaded, that Mac must also have cores that aren't
            saturated (saturated()) or be at most CLEAR_RATIO of this one's load per core, so a run doesn't
            move between two loaded Macs.
+    wait   the daily Mac only: no worker has room, but one is worth waiting for (worth_waiting). heavy waits up to
+           DAILY_WAIT for a worker slot, then runs here at nice 10.
     busy   nowhere has room: heavy queues here and moves if another Mac clears first.
     A Mac in a battery saver mode (its reading's "saver", resources()) counts as held: its work goes to any Mac
     that takes it, else the choice is busy and heavy waits for one, and no Mac sends it work.
+    daily (this Mac is hosts.json's "daily" Mac, your laptop) builds only when no worker answers (user,
+    2026-12-08): a run goes to any worker that would take it, at any load here, and with none free the choice is
+    wait. Installs, signing and deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
     A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
-    and sends its own to any Mac that would take one before the rules above.
-    daily (this Mac is hosts.json's "daily" Mac, your laptop) keeps itself free: a run goes to another Mac
-    that would take it and is under SPARE_UNDER per core even while this Mac has room (user, 2026-11-25: "keeping
-    this computer more free and pushing more to Atlas").
+    and sends its own to any Mac that would take one before the rules below.
     Overloaded means a high load with the cores really busy (overloaded()), not a high load average alone."""
     fits = [(mac, r) for mac, r in theirs.items()
             if r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES and not power_busy(r)
@@ -1256,6 +1276,12 @@ def choose_among(mine, theirs, daily=False):
     if reading_held(mine) or mine.get("saver") in SAVER_MODES:
         target = best(fits)
         return ("there", target) if target else ("busy", None)
+    if daily:
+        target = best(fits)
+        if target:
+            return "there", target
+        if any(worth_waiting(mac, r) for mac, r in theirs.items()):
+            return "wait", None
     if power_busy(mine):
         # On battery, throttling, or over its adapter: send the job to any Mac that takes it, and with none,
         # decide as if this Mac were fine, so work never stalls.
@@ -1263,12 +1289,7 @@ def choose_among(mine, theirs, daily=False):
         if target:
             return "there", target
     if not overloaded(mine):
-        if room(mine) < 1:
-            target = best(fits)
-        elif daily:
-            target = best([(mac, r) for mac, r in fits if r["per_core"] < SPARE_UNDER])
-        else:
-            target = None
+        target = best(fits) if room(mine) < 1 else None
         return ("there", target) if target else ("here", None)
     target = best([(mac, r) for mac, r in fits
                    if not saturated(r) or r["per_core"] <= mine["per_core"] * CLEAR_RATIO])
@@ -1284,21 +1305,20 @@ def age_text(seconds):
     return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
 
 
-def refusal(mine, r, now=None):
+def refusal(mine, r, now=None, daily=False):
     """Why choose_among wouldn't send a run from this Mac (reading mine) to another Mac (reading r), as a
     phrase, or None when that Mac would take it. Checked in choose_among's order: no answer, a UI hold,
     overloaded, no room (short memory named apart from full slots), then, with this Mac overloaded too,
-    cores saturated at over CLEAR_RATIO of this Mac's load. Added 2026-11-23: heavy printed only load per
-    core, and 85 of 88 runs stayed on Laptop with no word on why (Planner's factory-speed issue 09)."""
+    cores saturated at over CLEAR_RATIO of this Mac's load, which doesn't apply to the daily Mac. Added 2026-11-23:
+    heavy printed only load per core, and 85 of 88 runs stayed on Laptop with no word on why (Planner's
+    factory-speed issue 09)."""
     if not r:
         return "didn't answer over SSH"
-    held = r.get("held")
     if reading_held(r):
-        since = held[0].get("since")
+        only = [h for h in r["held"] if exclusive(h)]
+        since = only[0].get("since")
         age = f" for {age_text((now or time.time()) - since)}" if since else ""
-        known = r.get("jobs") is not None or r.get("slots_used") is not None
-        shared = "" if any(exclusive(h) for h in held) or not known else ", with the one heavy job it shares running"
-        return f"held by {hold_text(held)}{age}{shared}"
+        return f"held by {hold_text(only)}{age}, an exclusive hold"
     if r.get("saver") in SAVER_MODES:
         return f"in battery saver ({r['saver']} mode)"
     hot = power_busy(r)
@@ -1320,7 +1340,7 @@ def refusal(mine, r, now=None):
         slots = r.get("slots")
         filled = f"0 of {slots} slots free" if slots else "no free slot"
         return f"{filled} ({jobs} heavy job{'s' if jobs != 1 else ''} running)"
-    if overloaded(mine) and saturated(r) and r["per_core"] > mine["per_core"] * CLEAR_RATIO:
+    if not daily and overloaded(mine) and saturated(r) and r["per_core"] > mine["per_core"] * CLEAR_RATIO:
         cpu = f"{r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else "its cores busy"
         return (f"busy too ({r['per_core']:.1f} per core with {cpu}), over {CLEAR_RATIO:g} of this Mac's "
                 f"{mine['per_core']:.1f}")
@@ -1334,9 +1354,7 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
     for mac, r in theirs.items():
         if choice == "there" and mac == target:
             continue
-        why = refusal(mine, r, now) if takes_builds(mac) else "takes no builds (hosts.json)"
-        if why is None and daily and choice == "here" and r["per_core"] >= SPARE_UNDER:
-            why = f"busy ({r['per_core']:.1f} per core, at or over {SPARE_UNDER:g})"
+        why = refusal(mine, r, now, daily) if takes_builds(mac) else "takes no builds (hosts.json)"
         if why is None:
             if choice == "here" and not reading_held(mine) and not mine.get("saver") and not power_busy(mine) \
                     and room(mine) >= 1:
@@ -1382,7 +1400,8 @@ def snapshot(use_cache=True):
     choice, target = choose_among(mine, theirs, daily)
     refused = refusals(mine, theirs, choice, target, daily=daily)
     if target is None:
-        answered = [mac for mac, r in theirs.items() if r]
+        answered = [mac for mac, r in theirs.items() if r and takes_builds(mac)] or \
+            [mac for mac, r in theirs.items() if r]
         target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
     return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
             "macs": theirs, "refused": refused}
@@ -1447,13 +1466,26 @@ def brief(snap):
     line = "; ".join([mac_line(here, snap["mine"])] + [mac_line(mac, r) for mac, r in macs.items()]) + "."
     line = line[:1].upper() + line[1:]
     for mac, r in [(here, snap["mine"])] + list(macs.items()):
-        held = (r or {}).get("held")
-        if held:
-            text = hold_text(held)
-            line += f" {text[0].upper()}{text[1:]} holds {mac_name(mac)}, so it takes no new heavy work."
+        line += hold_sentence(mac, r)
     if snap.get("choice") == "there" and snap.get("other"):
         line += f" Heavy work goes to {mac_name(snap['other'])}."
+    elif snap.get("choice") == "wait":
+        line += (f" {mac_name(here)[:1].upper()}{mac_name(here)[1:]} builds only when no worker answers, so heavy "
+                 f"waits up to {DAILY_WAIT / 60:g} minutes for a worker slot, then runs here.")
     return line
+
+
+def hold_sentence(mac, r):
+    """" A UI check (…) holds Atlas, an exclusive hold, so it takes no new heavy work." for a reading with a hold that
+    stops builds, " A UI check (…) holds Atlas; builds run beside it at nice 10." for a plain one, else ""."""
+    held = (r or {}).get("held")
+    if not held:
+        return ""
+    if hold_blocks(held):
+        text = hold_text([h for h in held if exclusive(h)])
+        return f" {text[0].upper()}{text[1:]} holds {mac_name(mac)}, an exclusive hold, so it takes no new heavy work."
+    text = hold_text(held)
+    return f" {text[0].upper()}{text[1:]} holds {mac_name(mac)}; builds run beside it at nice 10."
 
 
 if __name__ == "__main__":

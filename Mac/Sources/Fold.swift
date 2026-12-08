@@ -88,8 +88,12 @@ struct FoldChevron: View {
         Image(systemName: "chevron.right")
             .font(.title3.weight(.semibold)).imageScale(.small)
             .foregroundStyle(Color.primary.opacity(0.5))
-            .rotationEffect(.degrees(open ? 90 : 0))
-            .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .chevron, value: open)
+            // The spring turns the chevron and nothing else: applied to the whole view it also sprang the chevron's
+            // position when the header moved as a fold opened, so it bobbed up and down beside a title that
+            // snapped.
+            .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .chevron) {
+                $0.rotationEffect(.degrees(open ? 90 : 0))
+            }
             .alignmentGuide(.firstTextBaseline) { $0.height / 2 + NSFont.preferredFont(forTextStyle: .title3).capHeight / 2 }
             .accessibilityHidden(true)
     }
@@ -126,18 +130,67 @@ struct PartsBar: View {
     }
 }
 
-/// Small bars for a run of counts, newest on the right, scaled to the run's peak.
+/// Small bars for a run of values, newest on the right, scaled to the run's peak. Each bar takes `color`, or its
+/// own from `colors` when given. A fixed `peak` scales them against a whole, such as 100% of a week, and draws
+/// each bar on a full-height track, so an empty one still shows as a gauge.
 struct MiniBars: View {
-    var values: [Int]
-    var color: Color
+    var values: [Double]
+    var color: Color = .secondary
+    var colors: [Color]? = nil
+    var peak: Double? = nil
+    init(values: [Int], color: Color) { self.values = values.map(Double.init); self.color = color }
+    init(values: [Double], color: Color = .secondary, colors: [Color]? = nil, peak: Double? = nil) {
+        self.values = values; self.color = color; self.colors = colors; self.peak = peak
+    }
     var body: some View {
-        let peak = max(values.max() ?? 1, 1)
+        let peak = max(self.peak ?? values.max() ?? 1, 0.0001)
         HStack(alignment: .bottom, spacing: 1) {
-            ForEach(Array(values.enumerated()), id: \.offset) { _, v in
-                RoundedRectangle(cornerRadius: 0.5).fill(v == 0 ? Theme.track : color)
-                    .frame(width: 2, height: v == 0 ? 1 : max(1.5, 11 * CGFloat(v) / CGFloat(peak)))
+            ForEach(Array(values.enumerated()), id: \.offset) { i, v in
+                let bar = RoundedRectangle(cornerRadius: 0.5).fill(v <= 0 ? Theme.track : colors?[safe: i] ?? color)
+                    .frame(width: self.peak == nil ? 2 : 3, height: v <= 0 ? 1 : max(1.5, 11 * CGFloat(min(v, peak) / peak)))
+                if self.peak != nil {
+                    ZStack(alignment: .bottom) { RoundedRectangle(cornerRadius: 0.5).fill(Theme.track).frame(width: 3, height: 11); bar }
+                } else {
+                    bar
+                }
             }
         }
         .frame(height: 11, alignment: .bottom)
+        .accessibilityHidden(true)
     }
+}
+
+extension MiniBars {
+    /// Sums a run into at most `bars` groups, newest kept whole, so a header covers its whole span.
+    static func binned(_ values: [Double], bars: Int = 24) -> [Double] {
+        guard values.count > bars else { return values }
+        let size = Int((Double(values.count) / Double(bars)).rounded(.up))
+        return stride(from: values.count, to: 0, by: -size).map { end in values[max(0, end - size)..<end].reduce(0, +) }.reversed()
+    }
+}
+
+/// A header-sized meter: amber under `floor`, green to `ceiling`, red past it, with a mark at `value`.
+struct MiniMeter: View {
+    var value: Double, floor: Double, ceiling: Double
+    var width: CGFloat = 40
+    var body: some View {
+        let top = max(ceiling * 1.25, value * 1.1, 0.0001)
+        let x = { (v: Double) in self.width * CGFloat(min(max(v, 0), top) / top) }
+        ZStack(alignment: .leading) {
+            HStack(spacing: 0) {
+                Rectangle().fill(Theme.amber.opacity(0.45)).frame(width: x(floor))
+                Rectangle().fill(Theme.green.opacity(0.6)).frame(width: max(0, x(ceiling) - x(floor)))
+                Rectangle().fill(Theme.red.opacity(0.45))
+            }
+            .frame(width: width, height: 6).clipShape(Capsule())
+            RoundedRectangle(cornerRadius: 1).fill(Color.primary).frame(width: 2, height: 10)
+                .offset(x: min(max(x(value) - 1, 0), width - 2))
+        }
+        .frame(width: width, height: 10)
+        .accessibilityHidden(true)
+    }
+}
+
+extension Array {
+    subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }

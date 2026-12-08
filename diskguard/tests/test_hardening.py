@@ -573,14 +573,39 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertIn(sha, self.refs().values())
 
-    def test_ignored_files_stay(self):
+    def unland(self):
+        """A commit only this worktree has, so its HEAD isn't on main."""
+        self.put("mine.txt")
+        self.g("add", "mine.txt", cwd=self.wt)
+        self.g("commit", "-qm", "mine", cwd=self.wt)
+
+    def test_ignored_files_stay_until_it_lands(self):
+        self.unland()
         f = self.put("notes.log", "only here")
         self.kept("notes.log")
         self.assertTrue(os.path.exists(f))
 
-    def test_ignored_folder_not_on_the_list_stays(self):
+    def test_ignored_folder_not_on_the_list_stays_until_it_lands(self):
+        self.unland()
         self.put("secret.local/x")
         self.kept("doesn't hold")
+
+    def test_landed_worktree_goes_with_its_ignored_files(self):
+        self.put("notes.log", "capture")
+        self.put("secret.local/x")
+        self.put("new.txt", "new\n")
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.exists(self.wt))
+        self.assertEqual(self.g("show", "refs/disk-guard/agent-x:new.txt"), "new\n")
+
+    def test_landed_worktree_with_a_repo_in_an_ignored_folder_stays(self):
+        for where in ("secret.local/nested", "node_modules/nested", ".build/nested"):
+            with self.subTest(where):
+                path = os.path.join(self.wt, *where.split("/"))
+                os.makedirs(path)
+                subprocess.run(["git", "init", "-q", path], check=True)
+                self.kept()
+                shutil.rmtree(path)
 
     def test_listed_name_that_git_tracks_or_does_not_ignore_stays(self):
         tracked = self.put("sub/.next/page.js", "src")
@@ -594,6 +619,7 @@ class Worktrees(Base):
         self.assertFalse(dg.regenerable(self.wt, os.path.join(self.wt, ".build2"), {}))
 
     def test_tracked_file_in_a_listed_folder_is_checked_like_any_other(self):
+        self.unland()
         f = self.put("node_modules/mine.js", "v1")
         self.g("add", "-f", "node_modules/mine.js", cwd=self.wt)
         self.g("commit", "-qm", "t", cwd=self.wt)
@@ -696,10 +722,33 @@ class Worktrees(Base):
         self.patch(MAX_UNTRACKED_BYTES=1000)
         self.kept("untracked")
 
-    def test_named_worktrees_are_never_touched(self):
-        wt = self.add("landing")
-        self.prune()
+    def test_named_worktree_stays_until_its_commits_are_on_main(self):
+        wt = os.path.join(self.repo, ".claude", "worktrees", "landing")
+        self.g("worktree", "add", "-q", "-b", "landing", wt)
+        self.file("r", ".claude", "worktrees", "landing", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.file("r", ".claude", "worktrees", "landing", ".scratch.log")
+        shutil.rmtree(self.wt)
+        self.g("worktree", "prune")
+        self.assertEqual(self.prune(), 0)
         self.assertTrue(os.path.isdir(wt))
+        self.g("merge", "-q", "--ff-only", "landing")  # main takes it
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.isdir(wt))
+
+    def test_a_remote_main_counts_as_landed(self):
+        wt = os.path.join(self.repo, ".claude", "worktrees", "builder")
+        self.g("worktree", "add", "-q", "-b", "builder", wt)
+        self.file("r", ".claude", "worktrees", "builder", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.assertFalse(dg.landed(wt))
+        self.g("update-ref", "refs/remotes/origin/main", "builder")
+        self.assertTrue(dg.landed(wt))
+        self.g("update-ref", "-d", "refs/remotes/origin/main")
+        self.g("update-ref", "refs/remotes/origin/feature", "builder")
+        self.assertFalse(dg.landed(wt))
 
     def test_age_and_open_files(self):
         self.patch(last_touched=lambda p: time.time())
@@ -750,8 +799,8 @@ class Worktrees(Base):
         real = dg.held
         for what in ("a.txt", "new.txt"):
             with self.subTest(what):
-                def late(wt, sha, what=what):
-                    out = real(wt, sha)
+                def late(wt, sha, *a, what=what):
+                    out = real(wt, sha, *a)
                     self.put(what, "late")
                     return out
                 with mock.patch.object(dg, "held", late):
@@ -762,8 +811,8 @@ class Worktrees(Base):
     def test_locked_between_the_check_and_the_delete(self):
         real = dg.held
 
-        def late(wt, sha):
-            out = real(wt, sha)
+        def late(wt, sha, *a):
+            out = real(wt, sha, *a)
             self.g("worktree", "lock", self.wt)
             return out
         self.patch(held=late)
@@ -837,8 +886,8 @@ class Worktrees(Base):
     def test_record_locked_at_the_last_moment_stays(self):
         real = dg.remove_worktree
 
-        def then_lock(path, sha, ref):
-            out = real(path, sha, ref)
+        def then_lock(path, sha, ref, *a):
+            out = real(path, sha, ref, *a)
             self.g("worktree", "lock", path)
             return out
         self.patch(remove_worktree=then_lock)
@@ -1022,6 +1071,25 @@ class BuildOutput(Base):
         with mock.patch.object(dg, "DRY", True):
             self.drop()
         self.assertTrue(os.path.exists(f))
+
+    def xcode_output(self, name):
+        self.dir("r", "ios", name, "Build", "Products")
+        self.dir("r", "ios", name, "Logs")
+        return self.file("r", "ios", name, "info.plist")
+
+    def test_ignored_xcode_output_goes_by_its_contents(self):
+        self.file("r", "ios", ".gitignore", text="build/\n")
+        f = self.xcode_output("build")
+        self.drop()
+        self.assertFalse(os.path.exists(os.path.dirname(f)))
+
+    def test_a_folder_named_build_without_xcode_output_stays(self):
+        self.file("r", "ios", ".gitignore", text="build/\nout/\n")
+        kept = self.file("r", "ios", "build", "Build", "notes.txt")  # no Logs or info.plist
+        not_ignored = self.xcode_output("out2")
+        self.drop()
+        self.assertTrue(os.path.exists(kept))
+        self.assertTrue(os.path.exists(not_ignored))
 
     def test_outside_a_repo_a_repo_inside_stays(self):
         path = self.dir("plain", "DerivedData", "nested")

@@ -111,12 +111,34 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(merged.histories, r.histories)
     }
 
+    func testAQuietMacKeepsItsLastReading() throws {
+        let entry = #"{"key": "Server", "name": "Ember", "status": "overloaded", "level": 2, "per_core": 12.51}"#
+        let off = #"{"key": "Server", "name": "Ember", "status": "unreachable", "level": 1, "error": "timed out"}"#
+        let json = #"{"macs": [\#(off)], "quiet": {"Server": {"ts": 100, "why": "Online on Tailscale, but SSH times out.", "entry": \#(entry), "reach": [[0, 3, 4], [600, 0, 2]]}}}"#
+        let r = try JSONDecoder().decode(MacsReading.self, from: Data(json.utf8))
+        let q = try XCTUnwrap(r.quiet?["Server"])
+        XCTAssertFalse(r.macs[0].reachable)
+        XCTAssertEqual(q.answered, 0.5)
+        XCTAssertEqual(q.overloaded, "It was overloaded when it went quiet: 13 per core.")
+        XCTAssertEqual([[0, 4, 4], [0, 1, 4], [0, 0, 4], [0, 0, 0], nil].map(ReachStrip.color),
+                       [Theme.green, Theme.amber, Theme.red, Theme.track, Theme.track])
+        // A popover read of the Mac once it answers clears what was known while it was quiet, and the reverse.
+        let back = MacsReading(macs: [try XCTUnwrap(q.entry)])
+        XCTAssertNil(r.merging(back).quiet?["Server"])
+        XCTAssertEqual(back.merging(r).quiet?["Server"], q)
+    }
+
     func testNumberLevels() throws {
         XCTAssertEqual([0.5, 1.99, 2, 3.99, 4, 9].map { MacsReading.level($0, 2, 4) }, [0, 0, 1, 1, 2, 2])
         XCTAssertEqual([40, 16, 15.9, 8, 7.9].map(MacsReading.freeLevel), [0, 0, 1, 1, 2])
         XCTAssertEqual([nil, "nominal", "fair", "serious", "critical"].map(MacsReading.thermalLevel), [0, 0, 0, 1, 2])
-        let tall = NSImage(size: NSSize(width: 4, height: 8))
-        XCTAssertEqual(MacsItemController.fit(tall, in: NSRect(x: 0, y: 0, width: 8, height: 8)), NSRect(x: 2, y: 0, width: 4, height: 8), "keeps the icon's shape")
+        typealias P = MacsReading.Readings.Power
+        func note(_ p: P?) -> String? { MacsReading.batteryNote(p).map { "\($0.text) \($0.level)" } }
+        XCTAssertNil(note(nil))
+        XCTAssertNil(note(P(has_battery: true, on_battery: false, battery_pct: 80, charging: false)))
+        XCTAssertNil(note(P(has_battery: false, on_battery: true, battery_pct: 80)))
+        XCTAssertEqual(note(P(has_battery: true, on_battery: true, battery_pct: 62.4)), "62% battery 0")
+        XCTAssertEqual(note(P(has_battery: true, on_battery: true, battery_pct: 15)), "15% battery 2")
         let r = try reading()
         let json = try raw()
         XCTAssertEqual(r.macs.map(\.loadLevel), json.map { $0["load_level"] as? Int })
