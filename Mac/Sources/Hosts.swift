@@ -1,5 +1,9 @@
 import Foundation
+#if os(macOS)
 import SystemConfiguration
+#else
+import Observation
+#endif
 
 /// Your Macs, from mac-load's hosts.json, the list `heavy` and the screen helper
 /// use too. A new Mac needs only an entry there: its key is the start of its
@@ -59,7 +63,12 @@ struct Host: Equatable, Sendable {
     /// This Mac's names, the LocalHostName first: the hostname follows the network ("Mac-27.lan"). From gethostname,
     /// because ProcessInfo's hostName looks this Mac up in DNS, and macOS then asks for local network access.
     static var localNames: [String] {
-        [SCDynamicStoreCopyLocalHostName(nil) as String?, hostname].compactMap { $0 }
+        #if os(macOS)
+        return [SCDynamicStoreCopyLocalHostName(nil) as String?, hostname].compactMap { $0 }
+        #else
+        // Not a Mac, so none of hosts.json's.
+        return []
+        #endif
     }
 
     private static var hostname: String? {
@@ -85,6 +94,18 @@ struct Host: Equatable, Sendable {
         return hosts.filter { $0.key != here?.key }
     }
 }
+
+#if !os(macOS)
+/// The Macs as the phone knows them. It has no hosts.json, so its copy of the stores (FleetFeed) sets them from the
+/// feed's glance, and the Pipeline screen names and colors each Mac's sessions with them (SessionBand.macs). A view
+/// that reads them draws again when they arrive.
+@MainActor
+@Observable
+final class PhoneHosts {
+    static let shared = PhoneHosts()
+    var hosts: [Host] = []
+}
+#endif
 
 /// Each other Mac's cswap logins, read over SSH from cswap's usage cache, a plain
 /// file, so it needs no keychain. A login cswap struck as dead there needs

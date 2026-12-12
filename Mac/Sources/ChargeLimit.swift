@@ -1,5 +1,12 @@
 import Foundation
+#if os(macOS)
 import ObjectiveC
+#endif
+
+/// How far macOS took a write to the charge limit: all of it, none of it (it refused the first call, so nothing
+/// changed), or part (it set the limit but didn't turn it on, so the limit it keeps changed while charging stays as it
+/// was).
+enum ChargeWrite: Equatable, Sendable { case took, refused, partly }
 
 /// macOS's own Charge Limit (System Settings > Battery > Charging, macOS 26.4 and later), read and set
 /// through PowerUISmartChargeClient in the private PowerUI framework, as System Settings does. It needs
@@ -11,6 +18,7 @@ enum ChargeLimit {
     /// What Fleet sets by default and goes back to after a top-up.
     static let standard = 80
 
+    #if os(macOS)
     private static let client: NSObject? = {
         guard dlopen("/System/Library/PrivateFrameworks/PowerUI.framework/Versions/A/PowerUI", RTLD_NOW) != nil,
               let cls = NSClassFromString("PowerUISmartChargeClient") as? NSObject.Type else { return nil }
@@ -41,26 +49,64 @@ enum ChargeLimit {
         return on != 0 && (1..<100).contains(pct) ? pct : 100
     }
 
-    /// Sets the limit; 100 turns it off so the battery charges to full. True when macOS took it.
+    /// Whether macOS is charging to full past the limit to recalibrate the battery gauge, as it does after the
+    /// battery runs flat (its log: "Battery mitigations are in place, MCL will be ignored"; Nova at 98% on
+    /// 2026-12-10 after dying twice overnight). PowerUI names the state, so this compares the name, not its number (18).
+    static func gauging() -> Bool {
+        typealias State = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt64>,
+                                          UnsafeMutablePointer<ObjCBool>, UnsafeMutablePointer<NSError?>?) -> Bool
+        typealias Name = @convention(c) (AnyClass, Selector, UInt64) -> NSString?
+        guard let (c, s, read) = imp("smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:", State.self),
+              let utils = NSClassFromString("PowerUISmartChargeUtilities") else { return false }
+        let ns = NSSelectorFromString("stringForSmartChargingUIState:")
+        guard let m = class_getClassMethod(utils, ns) else { return false }
+        var state: UInt64 = 0, limit: UInt64 = 0, override = ObjCBool(false), error: NSError?
+        guard read(c, s, &state, &limit, &override, &error), error == nil else { return false }
+        return unsafeBitCast(method_getImplementation(m), to: Name.self)(utils, ns, state) == "ChargingUpForGauging"
+    }
+
+    /// Sets the limit; 100 turns it off so the battery charges to full. Says how far macOS took it.
     @discardableResult
-    static func set(_ pct: Int) -> Bool {
+    static func set(_ pct: Int) -> ChargeWrite {
         typealias SetLimit = @convention(c) (AnyObject, Selector, UInt8, UnsafeMutablePointer<NSError?>?) -> Bool
         typealias Toggle = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSError?>?) -> Bool
-        var error: NSError?
         if pct >= 100 {
-            guard let (c, s, disable) = imp("disableMCL:", Toggle.self) else { return false }
-            return disable(c, s, &error) && error == nil
+            guard let (c, s, disable) = imp("disableMCL:", Toggle.self) else { return .refused }
+            return steps(pct, setLimit: { _ in false }, enable: { false }, disable: {
+                var error: NSError?
+                return disable(c, s, &error) && error == nil
+            })
         }
-        guard (50..<100).contains(pct), let (c, s, setLimit) = imp("setMCLLimit:error:", SetLimit.self),
-              let (_, es, enable) = imp("enableMCL:", Toggle.self) else { return false }
-        guard setLimit(c, s, UInt8(pct), &error), error == nil else { return false }
-        return enable(c, es, &error) && error == nil
+        guard let (c, s, setLimit) = imp("setMCLLimit:error:", SetLimit.self), let (_, es, enable) = imp("enableMCL:", Toggle.self) else {
+            return .refused
+        }
+        return steps(pct, setLimit: { pct in
+            var error: NSError?
+            return setLimit(c, s, pct, &error) && error == nil
+        }, enable: {
+            var error: NSError?
+            return enable(c, es, &error) && error == nil
+        }, disable: { false })
+    }
+    #else
+    /// iOS has no charge limit to read or set.
+    static func read() -> Int? { nil }
+    static func gauging() -> Bool { false }
+    @discardableResult static func set(_ pct: Int) -> ChargeWrite { .refused }
+    #endif
+
+    /// PowerUI's calls for a write, in order, and how far it got: 100 turns the limit off in one call; any other
+    /// limit from 50 to 99 is set, then turned on, so a failure at the second call took part of it.
+    static func steps(_ pct: Int, setLimit: (UInt8) -> Bool, enable: () -> Bool, disable: () -> Bool) -> ChargeWrite {
+        if pct >= 100 { return disable() ? .took : .refused }
+        guard (50..<100).contains(pct), setLimit(UInt8(pct)) else { return .refused }
+        return enable() ? .took : .partly
     }
 }
 
 /// The popover's top-up: charge to full now, and put the limit back once the Mac is unplugged.
 /// `restore` is the limit to go back to, kept across restarts so a relaunch mid top-up still restores it.
-struct ChargeTopUp: Equatable {
+struct ChargeTopUp: Codable, Equatable {
     var restore: Int?
 
     /// What to set after a reading, if anything: the saved limit once the charger is gone.
@@ -81,6 +127,9 @@ enum LimitState: Equatable, Sendable {
     case settling(Int)
     /// Charging past the limit by more than `slack`, or held over it on the charger for an hour without draining.
     case notHolding(Int)
+    /// macOS charging to full past the limit on purpose, to recalibrate the battery gauge (ChargeLimit.gauging).
+    /// It charges as if there were no limit, and the limit takes over again once the gauge has its full reading.
+    case calibrating(Int)
 
     static let slack = 5
 
@@ -88,13 +137,22 @@ enum LimitState: Equatable, Sendable {
     var keeping: Int? {
         switch self {
         case .holding(let l), .settling(let l): l
-        case .none, .notHolding: nil
+        case .none, .notHolding, .calibrating: nil
         }
     }
 
-    /// `day` is the minute samples, newest last; `now` in seconds.
-    static func of(_ r: BatteryReading, limit: Int?, toppingUp: Bool, day: [BatterySample], now: Double) -> LimitState {
+    /// Whether the limit stops the battery where it is: no time to full or empty, and no projection.
+    var stops: Bool {
+        switch self {
+        case .holding, .settling, .notHolding: true
+        case .none, .calibrating: false
+        }
+    }
+
+    /// `day` is the minute samples, newest last; `now` in seconds; `gauging` is ChargeLimit.gauging.
+    static func of(_ r: BatteryReading, limit: Int?, toppingUp: Bool, day: [BatterySample], now: Double, gauging: Bool = false) -> LimitState {
         guard let limit, limit < 100, !toppingUp, r.external else { return .none }
+        if gauging { return .calibrating(limit) }
         if r.pct <= limit { return r.state != .charging && r.pct >= limit - slack ? .holding(limit) : .none }
         if r.state == .charging && r.pct > limit + slack { return .notHolding(limit) }
         let hour = day.filter { now - $0.t <= 3600 }

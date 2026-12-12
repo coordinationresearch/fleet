@@ -18,6 +18,7 @@ actions change things, and the menu runs them only when the user clicks:
     collect.py fans MODE           set the fans' mode (follow, pinned or auto)
     collect.py powermode MODE [SOURCE]   set the power mode (low, auto or high) for battery or charger,
                                    the current source when left out, through fleet-powermode
+    collect.py speedtest           run networkQuality once (about 1 GB) and keep the result
 
 nice.py imports this file for the process table and the exempt rules.
 Written for /usr/bin/python3 (3.9), so no newer syntax.
@@ -989,6 +990,119 @@ def net_bytes():
         return None
 
 
+BANDS = {1: "2.4", 2: "5", 3: "6"}  # CWChannelBand, in GHz
+WIDTHS = {1: 20, 2: 40, 3: 80, 4: 160}  # CWChannelWidth, in MHz
+
+
+def wifi_link():
+    """The Wi-Fi link as CoreWLAN reads it, through the Objective-C runtime so nothing is installed: {"on": False}
+    while Wi-Fi is off, {"on": True, "joined": False} with no network, else signal and noise (dBm), the link rate
+    (Mbps), band (GHz), channel, width (MHz) and "default_route", whether the default route leaves through it (False
+    on Ethernet, None when the route doesn't read). None with no Wi-Fi interface. About 15 ms."""
+    objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+    ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreWLAN.framework/CoreWLAN")
+    objc.objc_getClass.restype = objc.sel_registerName.restype = ctypes.c_void_p
+    objc.objc_getClass.argtypes = objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+    objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+
+    def send(obj, sel, restype=ctypes.c_void_p):
+        f = ctypes.CFUNCTYPE(restype, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+        return f(obj, objc.sel_registerName(sel))
+
+    pool = objc.objc_autoreleasePoolPush()
+    try:
+        iface = send(send(objc.objc_getClass(b"CWWiFiClient"), b"sharedWiFiClient"), b"interface")
+        if not iface:
+            return None
+        if not send(iface, b"powerOn", ctypes.c_bool):
+            return {"on": False}
+        rssi = send(iface, b"rssiValue", ctypes.c_long)
+        ch = send(iface, b"wlanChannel")
+        if not rssi or not ch:
+            return {"on": True, "joined": False}
+        name = send(send(iface, b"interfaceName"), b"UTF8String", ctypes.c_char_p)
+        return {"on": True, "joined": True, "rssi": rssi, "noise": send(iface, b"noiseMeasurement", ctypes.c_long) or None,
+                "tx_mbps": round(send(iface, b"transmitRate", ctypes.c_double)),
+                "band": BANDS.get(send(ch, b"channelBand", ctypes.c_long)),
+                "channel": send(ch, b"channelNumber", ctypes.c_long),
+                "width_mhz": WIDTHS.get(send(ch, b"channelWidth", ctypes.c_long)),
+                "default_route": default_route_via(name.decode() if name else None)}
+    finally:
+        objc.objc_autoreleasePoolPop(pool)
+
+
+def default_route_via(name):
+    """Whether the default route leaves through interface `name`, or None when the route doesn't read or leaves
+    through a tunnel (a VPN's utun, which hides the interface under it)."""
+    try:
+        out = subprocess.run(["/sbin/route", "-n", "get", "default"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=2, check=False).stdout.decode(errors="replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"interface:\s*(\S+)", out)
+    if not m or not name or not m.group(1).startswith("en"):
+        return None
+    return m.group(1) == name
+
+
+SPEEDTEST = os.path.expanduser("~/.local/state/mac-load/speedtest.json")
+
+
+def speedtest_result(path=None):
+    """The last speed test this Mac ran (action_speedtest's file), or None."""
+    try:
+        with open(path or SPEEDTEST) as f:
+            saved = json.load(f)
+        return saved if isinstance(saved, dict) and saved.get("t") else None
+    except (OSError, ValueError):
+        return None
+
+
+def parse_speedtest(text, now):
+    """speedtest.json's dict from `networkQuality -c`'s JSON: the time, down and up in bits per second, responsiveness
+    in round trips per minute, and the interface; {"t", "error"} when it doesn't read."""
+    try:
+        d = json.loads(text)
+        down, up = d.get("dl_throughput"), d.get("ul_throughput")
+        if not isinstance(down, (int, float)) or not isinstance(up, (int, float)):
+            raise ValueError("no throughput in its output")
+        rpm = d.get("responsiveness")
+        return {"t": now, "down_bps": int(down), "up_bps": int(up),
+                "rpm": int(rpm) if isinstance(rpm, (int, float)) else None, "interface": d.get("interface_name")}
+    except ValueError as e:
+        return {"t": now, "error": "networkQuality: %s" % (str(e)[:120] or "unreadable output")}
+
+
+def mbps(bps):
+    return "%d Mbps" % round(bps / 1e6) if bps >= 1e7 else "%.1f Mbps" % (bps / 1e6)
+
+
+def action_speedtest(path=None):
+    """Runs Apple's networkQuality once (about 20 s and 1 GB of traffic) and keeps its result for the Network
+    section, failure included, so the section shows the last test's age either way."""
+    now = time.time()
+    try:
+        r = subprocess.run(["/usr/bin/networkQuality", "-c", "-M", "40"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=60, check=False)
+        result = parse_speedtest(r.stdout.decode(errors="replace"), now)
+    except subprocess.TimeoutExpired:
+        result = {"t": now, "error": "networkQuality timed out"}
+    except OSError as e:
+        return Refused("networkQuality didn't start: %s" % (e.strerror or type(e).__name__))
+    path = path or SPEEDTEST
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(result, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+    if result.get("error"):
+        return Refused(result["error"])
+    return "↓ %s · ↑ %s" % (mbps(result["down_bps"]), mbps(result["up_bps"]))
+
+
 def parse_block_stats(plist_bytes):
     """(bytes read, bytes written) summed over every IOBlockStorageDriver, from ioreg's plist."""
     import plistlib
@@ -1070,7 +1184,8 @@ def _w(val):
     return None if val is None else round(val, 2)
 
 
-def build_readings(mm, before, after, vm, power, thermal, load, disk, swap, pressure_level, ram, uptime):
+def build_readings(mm, before, after, vm, power, thermal, load, disk, swap, pressure_level, ram, uptime, wifi=None,
+                   speed=None):
     """The "readings" dict for one Mac; every input may be None and its fields read None then."""
     secs = (after or {}).get("t", 0) - (before or {}).get("t", 0)
     split = cpu_split((before or {}).get("ticks"), (after or {}).get("ticks"))
@@ -1110,7 +1225,8 @@ def build_readings(mm, before, after, vm, power, thermal, load, disk, swap, pres
         "disk": {"free": (disk or {}).get("free"), "total": (disk or {}).get("total"),
                  "read_mbps": round(dio[0] / 1e6, 2) if dio else None,
                  "write_mbps": round(dio[1] / 1e6, 2) if dio else None},
-        "network": {"down_bps": int(net[0]) if net else None, "up_bps": int(net[1]) if net else None},
+        "network": {"down_bps": int(net[0]) if net else None, "up_bps": int(net[1]) if net else None,
+                    "wifi": wifi, "speedtest": speed},
     }
 
 
@@ -1250,8 +1366,16 @@ def add_readings(result, table, grouper, out_groups, group_keys, before, energy0
         swap = dict(swap, **swap_growth(swap.get("used")))
     result["readings"] = build_readings(
         result.get("macmon"), before, after, vm_stat(), power_facts(), thermal_state(), result.get("load"),
-        result.get("disk"), swap, result.get("pressure"), ram, uptime_seconds())
+        result.get("disk"), swap, result.get("pressure"), ram, uptime_seconds(), wifi_or_error(), speedtest_result())
     result["watchdog"] = watchdog()
+
+
+def wifi_or_error():
+    """wifi_link(), or {"error"} when CoreWLAN didn't answer, so a failed read shows as unknown, not as no Wi-Fi."""
+    try:
+        return wifi_link()
+    except Exception as e:  # noqa: BLE001 - the rest of the readings stand
+        return {"error": "%s: %s" % (type(e).__name__, str(e)[:120])}
 
 
 MIN_WINDOW = 0.5  # seconds the rates in "readings" cover at least
@@ -1411,16 +1535,18 @@ def fans_at(st, level):
 
 
 def fan_run(mode, tool=FAN_TOOL):
-    """(ok, message) from `sudo -n worker-fans max|auto|set PERCENT`; mode is those words, space separated."""
+    """(ok, message) from `sudo -n worker-fans max|auto|set PERCENT`; mode is those words, space separated. ok is True
+    on exit 0, False only when worker-fans isn't installed (nothing ran), and None for any other ending: a timeout or
+    a nonzero exit after it started may have moved some fans (max forces each fan in turn and can fail on the next)."""
     if not os.path.exists(tool):
         return False, "fan control not installed; run: " + FAN_INSTALL
     try:
         r = subprocess.run(["/usr/bin/sudo", "-n", tool] + mode.split(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=60, check=False)
     except subprocess.TimeoutExpired:
-        return False, "worker-fans %s timed out" % mode
+        return None, "worker-fans %s timed out" % mode
     out = r.stdout.decode(errors="replace").strip()
-    return r.returncode == 0, "worker-fans %s: exit %d %s" % (mode, r.returncode, out[-300:])
+    return (True if r.returncode == 0 else None), "worker-fans %s: exit %d %s" % (mode, r.returncode, out[-300:])
 
 
 def cpu_temp(macmon=MACMON):
@@ -1489,11 +1615,11 @@ def action_fans(mode, tool=FAN_TOOL, pin=FAN_PIN, mode_path=FAN_MODE, follow_pat
     Each sets FAN_MODE and moves the fans now."""
     mode = {"max": "pinned", "pin": "pinned"}.get(mode, mode)
     if mode not in FAN_MODES:
-        return "bad fan mode %r" % mode
+        return Refused("bad fan mode %r" % mode)
     if mode == "pinned":
         ok, msg = fan_run("max", tool)
         if not ok:
-            return "not pinned. " + msg
+            return (Refused if ok is False else Unsure)("not pinned. " + msg)
     if mode == "follow":
         # Fans already at max stay there through the usual 5 calm minutes rather than dropping at once.
         _write(follow_path, json.dumps({"up": fans_at_max(fan_status(tool)), "calm_since": None,
@@ -1506,7 +1632,9 @@ def action_fans(mode, tool=FAN_TOOL, pin=FAN_PIN, mode_path=FAN_MODE, follow_pat
     if mode == "pinned":
         return "pinned at max. " + msg
     if mode == "auto":
-        return "automatic. " + fan_run("auto", tool)[1]
+        # The mode file says automatic now; fans worker-fans didn't hand back may still be forced.
+        ok, msg = fan_run("auto", tool)
+        return "automatic. " + msg if ok else Unsure("automatic. " + msg)
     msg, info = apply_fans(os.getloadavg()[0] / (os.cpu_count() or 1), temp, tool=tool, pin=pin,
                            mode_path=mode_path, follow_path=follow_path)
     held = info and info.get("up")
@@ -1566,38 +1694,66 @@ def powermode_state(tool=POWER_TOOL, run=None, sudoers=POWER_SUDOERS):
 def action_powermode(mode, source=None, tool=POWER_TOOL, run=None):
     """The power picker and the Low Power notification action: `sudo -n fleet-powermode MODE [SOURCE]`."""
     if mode not in POWER_MODES:
-        return "bad power mode %r" % mode
+        return Refused("bad power mode %r" % mode)
     if source is not None and source not in POWER_SOURCES:
-        return "bad power source %r" % source
+        return Refused("bad power source %r" % source)
     if not os.path.exists(tool):
-        return "power mode helper not installed; run: sudo " + POWER_INSTALL_CMD
+        return Refused("power mode helper not installed; run: sudo " + POWER_INSTALL_CMD)
     cmd = ["/usr/bin/sudo", "-n", tool, mode] + ([source] if source else [])
     try:
         r = (run or subprocess.run)(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, timeout=30, check=False)
     except subprocess.TimeoutExpired:
-        return "fleet-powermode %s timed out" % mode
+        return Unsure("fleet-powermode %s timed out" % mode)
     out = r.stdout.decode(errors="replace").strip()
     if r.returncode != 0:
-        return "power mode not changed: exit %d %s" % (r.returncode, out[-300:])
+        # The helper started, so pmset may have run before it failed or was stopped: whatever the exit, it may have
+        # changed. Only the checks above, before it starts, refuse.
+        return Unsure("power mode not changed: exit %d %s" % (r.returncode, out[-300:]))
     return out or "power mode %s" % mode
 
 
 # ---------------------------------------------------------------- actions
+# Each action returns its one line. A line that's a Refused changed nothing, and only a check made before a helper
+# starts or a file is written may say so (an argument, a missing helper, a process that never started, Stop's pid
+# checks). An Unsure may have changed something it can't vouch for: once a helper has started (worker-fans,
+# fleet-powermode, simctl), every ending but exit 0 is one, a nonzero exit, a signal and a timeout alike. Any other
+# line ran. Both are plain strings to a caller that prints them (Fleet's popover, SwiftBar); `collect.py --outcome
+# ACTION ...`, which `menu.py act --outcome` asks for, prints the kind as well, for a caller that needs it.
+
+# The outcome protocol's version. A caller that needs the kind checks the worker's installed collect.py and menu.py
+# for this text and runs nothing while either lacks it, so it never reads an older copy's outcomes, which refused
+# after a helper had started.
+OUTCOME = "act --outcome 2"
+
+
+class Refused(str):
+    """An action's line when it changed nothing."""
+
+
+class Unsure(str):
+    """An action's line when it may have changed something it can't vouch for."""
+
+
+def outcome_of(line):
+    """{"outcome": "ran" | "refused" | "unsure", "line"} for an action's line."""
+    kind = "refused" if isinstance(line, Refused) else "unsure" if isinstance(line, Unsure) else "ran"
+    return {"outcome": kind, "line": str(line)}
+
 
 def action_stop(pid, start):
     table = process_table()
     p = table.get(pid)
     if p is None:
-        return "pid %d is gone" % pid
+        return Refused("pid %d is gone" % pid)
     if p.uid != ME or proc_start(pid) != start:
-        return "pid %d is a different process now; not stopping" % pid
+        return Refused("pid %d is a different process now; not stopping" % pid)
     kids = children_map(table)
     if not Grouper(table).group(pid)[0].startswith(("wt:", "tmp:")):
-        return "pid %d is not in a worktree group; not stopping" % pid
+        return Refused("pid %d is not in a worktree group; not stopping" % pid)
     why = stop_refusal(table, kids, p, exempt_pids(table, kids))
     if why:
-        return "pid %d: %s; not stopping" % (pid, why)
+        return Refused("pid %d: %s; not stopping" % (pid, why))
     tree = [pid] + descendants(table, kids, pid)
     sent = 0
     for t in tree:
@@ -1606,26 +1762,55 @@ def action_stop(pid, start):
             sent += 1
         except OSError:
             pass
-    return "sent SIGTERM to %d of %d processes under pid %d (%s)" % (sent, len(tree), pid, p.args[:120])
+    line = "sent SIGTERM to %d of %d processes under pid %d (%s)" % (sent, len(tree), pid, p.args[:120])
+    return line if sent else Refused(line)
 
 
 def action_sim_shutdown(udid):
     if udid != "all" and not re.match(r"^[0-9A-F-]{36}$", udid):
-        return "bad simulator id %r" % udid
-    r = subprocess.run(["/usr/bin/xcrun", "simctl", "shutdown", udid], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, timeout=60, check=False)
-    return "simctl shutdown %s: exit %d %s" % (udid, r.returncode, r.stdout.decode()[-200:].strip())
+        return Refused("bad simulator id %r" % udid)
+    try:
+        r = subprocess.run(["/usr/bin/xcrun", "simctl", "shutdown", udid], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        return Unsure("simctl shutdown %s timed out" % udid)
+    except OSError as e:
+        return Refused("simctl shutdown %s didn't start: %s" % (udid, e.strerror or type(e).__name__))
+    line = "simctl shutdown %s: exit %d %s" % (udid, r.returncode, r.stdout.decode(errors="replace")[-200:].strip())
+    # simctl started: a nonzero exit may come after the simulator took the shutdown (a lost reply).
+    return Unsure(line) if r.returncode else line
+
+
+def action_line(argv):
+    """The line of the action argv names, or None when it names none."""
+    if len(argv) >= 3 and argv[0] == "stop":
+        try:
+            pid, start = int(argv[1]), int(argv[2])
+        except ValueError:
+            return Refused("stop takes a pid and its start time")
+        return action_stop(pid, start)
+    if len(argv) >= 2 and argv[0] == "sim-shutdown":
+        return action_sim_shutdown(argv[1])
+    if len(argv) >= 2 and argv[0] == "fans":
+        return action_fans(argv[1])
+    if 2 <= len(argv) <= 3 and argv[0] == "powermode":
+        return action_powermode(argv[1], argv[2] if len(argv) == 3 else None)
+    if argv == ["speedtest"]:
+        return action_speedtest()
+    return None
 
 
 def main(argv):
-    if len(argv) >= 3 and argv[0] == "stop":
-        print(action_stop(int(argv[1]), int(argv[2])))
-    elif len(argv) >= 2 and argv[0] == "sim-shutdown":
-        print(action_sim_shutdown(argv[1]))
-    elif len(argv) >= 2 and argv[0] == "fans":
-        print(action_fans(argv[1]))
-    elif 2 <= len(argv) <= 3 and argv[0] == "powermode":
-        print(action_powermode(argv[1], argv[2] if len(argv) == 3 else None))
+    if argv[:1] == ["--outcome"]:
+        try:
+            line = action_line(argv[1:])
+        except Exception as e:  # noqa: BLE001 - stopped partway through, it may have changed something
+            line = Unsure("%s failed: %s: %s" % (" ".join(argv[1:2]), type(e).__name__, str(e)[:200]))
+        print(json.dumps(outcome_of(Refused("no such action: %s" % " ".join(argv[1:3])) if line is None else line)))
+        return
+    line = action_line(argv)
+    if line is not None:
+        print(line)
     else:
         print(json.dumps(collect(with_macmon="--macmon" in argv)))
 

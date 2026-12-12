@@ -410,37 +410,72 @@ def watchdog_rows():
 
 # ---------------------------------------------------------------- actions
 
+# The outcome protocol's version, as collect.py's OUTCOME: a caller that needs the kind checks the worker's installed
+# menu.py for this text and runs nothing while it lacks it.
+OUTCOME = "act --outcome 2"
+
+
 def act(argv):
     """`act HOST ACTION ...` (HOST is local or an ssh alias), or `act powermode KEY MODE [SOURCE]`, which finds
-    the Mac by its hosts.json key."""
+    the Mac by its hosts.json key. Prints the action's line, as Fleet's popover and SwiftBar show it.
+
+    `act --outcome HOST ACTION ...`, for a caller that needs the kind and not only the line, prints one JSON line
+    instead: collect.py's outcome_of, {"outcome": "ran" | "refused" | "unsure", "line"}, or {"outcome": "unknown",
+    "line", "exit"} when no outcome came back (ssh's or Python's exit and what it printed, so the caller can tell a Mac
+    that was never reached), or {"outcome": "unsure", "line": "timed out"}."""
+    outcome = argv[:1] == ["--outcome"]
+    if outcome:
+        argv = argv[1:]
     if argv[0] == "powermode":
         host, why = powermode_host(argv[1:])
         if host is None:
-            print(why)
+            print(json.dumps({"outcome": "refused", "line": why}) if outcome else why)
             sys.exit(2)
         argv = [host, "powermode"] + argv[2:]
     host, args = argv[0], argv[1:]
+    sent = (["--outcome"] if outcome else []) + args
     if host == "local":
-        cmd, stdin = [PY, COLLECT] + args, None
+        cmd, stdin = [PY, COLLECT] + sent, None
     else:
-        cmd, stdin = SSH[:-1] + [host, PY, "-"] + [shlex.quote(a) for a in args], open(COLLECT, "rb")
+        cmd, stdin = SSH[:-1] + [host, PY, "-"] + [shlex.quote(a) for a in sent], open(COLLECT, "rb")
+    code = None
     try:
         r = subprocess.run(cmd, stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=90, check=False)
-        result = r.stdout.decode(errors="replace").strip()
+        result, code = r.stdout.decode(errors="replace").strip(), r.returncode
     except subprocess.TimeoutExpired:
         result = "timed out"
     finally:
         if stdin:
             stdin.close()
+    answer = act_outcome(result, code) if outcome else None
+    entry = {"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"), "host": host, "action": args,
+             "result": answer["line"] if answer else result}
+    if answer:
+        entry["outcome"] = answer["outcome"]
     try:
         os.makedirs(STATE_DIR, exist_ok=True)
         with open(os.path.join(STATE_DIR, "actions.jsonl"), "a") as f:
-            f.write(json.dumps({"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-                                "host": host, "action": args, "result": result}) + "\n")
+            f.write(json.dumps(entry) + "\n")
     except OSError:
         pass
-    print(result)
+    print(json.dumps(answer) if answer else result)
+
+
+def act_outcome(result, code):
+    """`act --outcome`'s answer from what collect.py printed and its exit (None when it timed out): collect.py's own
+    outcome line, the last one that reads (ssh may print warnings before it), else "unknown" with the exit."""
+    if code is None:
+        return {"outcome": "unsure", "line": "timed out"}
+    for line in reversed(result.splitlines()):
+        try:
+            got = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("outcome") in ("ran", "refused", "unsure") \
+                and isinstance(got.get("line"), str):
+            return {"outcome": got["outcome"], "line": got["line"]}
+    return {"outcome": "unknown", "line": result, "exit": code}
 
 
 def powermode_host(args, macs=None):

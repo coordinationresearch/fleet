@@ -64,6 +64,52 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(BatteryReading.parse(battery: b, pack: nil)?.state, .ac, "a trickle under 100 mA isn't draining")
     }
 
+    /// A display's 96 W chosen over the plugged-in 140 W adapter (Nova, 2026-12-10 18:21 to 19:09).
+    @MainActor func testShortOfTheFullAdapter() throws {
+        var b = try fixture().battery
+        b["ExternalConnected"] = true
+        b["AdapterDetails"] = ["Watts": 96, "AdapterVoltage": 20000, "Current": 4800]
+        b["AppleRawAdapterDetails"] = [["Watts": 96], ["Watts": 140, "Name": "140W USB-C Power Adapter"]]
+        let r = try XCTUnwrap(BatteryReading.parse(battery: b, pack: nil))
+        XCTAssertEqual(r.shortW, 96)
+        XCTAssertEqual(r.unusedW, 140)
+        XCTAssertNotEqual(BatteryItemController.icon(pct: 50, height: 22, short: true).tiffRepresentation,
+                          BatteryItemController.icon(pct: 50, height: 22).tiffRepresentation, "the bolt is amber")
+
+        b["AdapterDetails"] = ["Watts": 140]
+        let full = try XCTUnwrap(BatteryReading.parse(battery: b, pack: nil))
+        XCTAssertNil(full.shortW)
+        XCTAssertNil(full.unusedW, "the 140 W adapter is the one in use")
+
+        b["ExternalConnected"] = false
+        XCTAssertNil(try XCTUnwrap(BatteryReading.parse(battery: b, pack: nil)).shortW, "on battery nothing is short")
+    }
+
+    @MainActor func testChargeRateAndShortMinutes() {
+        var r = reading(external: true, charging: true, amps: 2.8)  // 12 V × 2.8 A
+        XCTAssertEqual(BatteryView.chargeRate(r), "+34 W")
+        r.amps = -0.7
+        XCTAssertEqual(BatteryView.chargeRate(r), "−8 W", "draining on the charger")
+        r.amps = 0.05
+        XCTAssertNil(BatteryView.chargeRate(r), "under 1 W")
+        XCTAssertNil(BatteryView.chargeRate(reading(amps: -6)), "on battery the Power header has the draw")
+
+        let s = [BatterySample(t: 0, pct: 50, draw: 80, batt: 0, ac: true, adapter: 96),
+                 BatterySample(t: 60, pct: 50, draw: 80, batt: 0, ac: true, adapter: 140),
+                 BatterySample(t: 120, pct: 50, draw: 80, batt: -80, ac: false),
+                 BatterySample(t: 180, pct: 50, draw: 80, batt: 0, ac: true)]
+        XCTAssertEqual(s.map(\.short), [true, false, false, false], "a sample from before the field isn't short")
+        XCTAssertEqual(BatteryMath.hours(s).first?.short, 0.25)
+    }
+
+    @MainActor func testPowerScaleIgnoresASpike() {
+        let day = Array(repeating: 120.0, count: 300) + [176, 217.5]
+        XCTAssertEqual(YScale(peak: BatteryView.powerPeak(adapterW: 140, draws: day)).top, 150, "the 140 W adapter tops out at 150")
+        XCTAssertEqual(BatteryView.powerPeak(adapterW: 96, draws: day), 140, "a weaker adapter keeps the 140 W scale")
+        XCTAssertEqual(BatteryView.powerPeak(adapterW: nil, draws: day), 120, "on battery one spike doesn't set the scale")
+        XCTAssertEqual(BatteryView.powerPeak(adapterW: nil, draws: []), 0)
+    }
+
     private func reading(pct: Int = 50, external: Bool = false, charging: Bool = false, amps: Double, macMinutes: Int? = nil) -> BatteryReading {
         BatteryReading(pct: pct, external: external, charging: charging, full: false, remainingMAh: 4000, maxMAh: 8000, designMAh: 8500,
                        cycles: 1, volts: 12, amps: amps, celsius: nil, macMinutes: macMinutes, adapter: nil, telemetryW: nil, notChargingReason: nil)
@@ -360,7 +406,7 @@ final class BatteryTests: XCTestCase {
     @MainActor
     func testAmberMeansRunningLowOnly() {
         func ink(_ r: BatteryReading, _ minutes: Double?) -> NSColor {
-            BatteryItemController.ink(BatteryItemController.level(r, minutes: minutes))
+            BatteryItemController.ink(BatteryItem.level(r, minutes: minutes))
         }
         XCTAssertEqual(ink(reading(amps: -5), 70), .labelColor, "a calm reading, in any mode")
         XCTAssertEqual(ink(reading(amps: -5), 29), .barAmber, "under 30 minutes")
@@ -372,7 +418,7 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(ink(reading(external: true, amps: -2), 20), .barAmber, "and so is under 30 minutes")
         XCTAssertEqual(ink(reading(amps: -5), 8), .systemRed, "under 10 minutes")
         XCTAssertEqual(ink(reading(pct: 9, amps: -5), 70), .systemRed, "10% or under")
-        XCTAssertEqual(BatteryItemController.level(reading(pct: 90, external: true, charging: true, amps: 2), minutes: 20, limit: .notHolding(80)), 1,
+        XCTAssertEqual(BatteryItem.level(reading(pct: 90, external: true, charging: true, amps: 2), minutes: 20, limit: .notHolding(80)), 1,
                        "lim stays amber")
         XCTAssertEqual(BatteryItemController.iconFill(pct: 9), .systemRed)
         XCTAssertEqual(BatteryItemController.iconFill(pct: 80), .labelColor)
@@ -405,8 +451,8 @@ final class BatteryTests: XCTestCase {
         XCTAssertLessThan(full.size.width, 26 * NSImage.barScale, "the icon alone")
         XCTAssertGreaterThan(charging.size.width, onBattery.size.width, "charging adds the bolt")
         XCTAssertEqual(BatteryMath.clock(70), "1:10")
-        XCTAssertEqual(BatteryItemController.level(reading(external: true, amps: -2), minutes: 90), 0, "draining on the charger is the orange bolt, not amber")
-        XCTAssertEqual(BatteryItemController.level(reading(amps: -5), minutes: 9), 2)
+        XCTAssertEqual(BatteryItem.level(reading(external: true, amps: -2), minutes: 90), 0, "draining on the charger is the orange bolt, not amber")
+        XCTAssertEqual(BatteryItem.level(reading(amps: -5), minutes: 9), 2)
     }
     @MainActor
     func testTopUpChargesToFullAndPutsTheLimitBackOnceUnplugged() throws {
@@ -415,7 +461,8 @@ final class BatteryTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         var current = 80, writes: [Int] = []
         let store = BatteryStore(log: nil, archive: nil, alerts: nil,
-                                 limits: (read: { current }, write: { current = $0; writes.append($0); return true }), defaults: defaults)
+                                 limits: (read: { current }, write: { current = $0; writes.append($0); return .took }, gauging: { false }),
+                                 defaults: defaults)
         store.start()
         XCTAssertEqual(store.limit, 80)
         store.startTopUp()
@@ -433,19 +480,24 @@ final class BatteryTests: XCTestCase {
     }
 
     @MainActor
-    func testTopUpWithNoLimitOnGoesBackToTheStandardAndCancelRestoresAtOnce() {
+    func testTopUpGoesByTheLimitAtThePressAndCancelRestoresAtOnce() {
         var current = 100, writes: [Int] = []
         let store = BatteryStore(log: nil, archive: nil, alerts: nil,
-                                 limits: (read: { current }, write: { current = $0; writes.append($0); return true }), defaults: nil)
+                                 limits: (read: { current }, write: { current = $0; writes.append($0); return .took }, gauging: { false }),
+                                 defaults: nil)
         store.start()
         store.limitCharge()
         XCTAssertEqual(store.limit, 80)
-        current = 100
         store.startTopUp()
         store.endTopUp()
         XCTAssertEqual(store.limit, 80)
         XCTAssertEqual(writes, [80, 100, 80])
         XCTAssertFalse(store.toppingUp)
+        current = 100
+        XCTAssertEqual(store.startTopUp(), .refused("The limit is off, so This Mac already charges to 100%"),
+                       "turned off in System Settings since the minute's read: nothing to top up, and nothing to put back")
+        XCTAssertEqual(store.limit, 100)
+        XCTAssertEqual(writes, [80, 100, 80])
         XCTAssertEqual(ChargeTopUp(restore: 85).afterReading(external: false), 85)
         XCTAssertNil(ChargeTopUp(restore: 85).afterReading(external: true))
     }
@@ -458,8 +510,8 @@ final class BatteryTests: XCTestCase {
         }
         let draining = reading(pct: 92, external: true, amps: -1.5)
         XCTAssertEqual(LimitState.of(draining, limit: 80, toppingUp: false, day: [], now: now), .settling(80), "macOS bringing it down")
-        XCTAssertEqual(BatteryItemController.level(draining, minutes: 90, limit: .settling(80)), 0, "not amber while it comes down to the limit")
-        XCTAssertEqual(BatteryItemController.level(draining, minutes: 20), 1, "the same drain with no limit is amber under 30 minutes")
+        XCTAssertEqual(BatteryItem.level(draining, minutes: 90, limit: .settling(80)), 0, "not amber while it comes down to the limit")
+        XCTAssertEqual(BatteryItem.level(draining, minutes: 20), 1, "the same drain with no limit is amber under 30 minutes")
         XCTAssertEqual(LimitState.of(reading(pct: 90, external: true, charging: true, amps: 2), limit: 80, toppingUp: false, day: [], now: now),
                        .notHolding(80), "charging past the limit")
         XCTAssertEqual(LimitState.of(reading(pct: 84, external: true, charging: true, amps: 2), limit: 80, toppingUp: false, day: [], now: now),
@@ -472,6 +524,14 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(LimitState.of(still, limit: 100, toppingUp: false, day: held(97), now: now), .none, "no limit")
         XCTAssertEqual(LimitState.of(reading(pct: 97, amps: -3), limit: 80, toppingUp: false, day: [], now: now), .none, "off the charger")
         XCTAssertEqual(LimitState.of(reading(pct: 80, external: true, amps: 0), limit: 80, toppingUp: false, day: [], now: now), .holding(80), "at the limit")
+        let charging = reading(pct: 98, external: true, charging: true, amps: 1.7)
+        XCTAssertEqual(LimitState.of(charging, limit: 80, toppingUp: false, day: [], now: now, gauging: true), .calibrating(80),
+                       "macOS charging to full to recalibrate isn't the limit failing")
+        XCTAssertEqual(LimitState.of(charging, limit: 80, toppingUp: true, day: [], now: now, gauging: true), .none, "a top-up")
+        XCTAssertEqual(BatteryItem.level(charging, minutes: 13, limit: .calibrating(80)), 0, "not amber")
+        XCTAssertFalse(LimitState.calibrating(80).stops, "it keeps its time to full")
+        XCTAssertEqual(BatteryItemController.image(charging, minutes: 13, limit: .calibrating(80)).size,
+                       BatteryItemController.image(charging, minutes: 13).size, "drawn as plain charging")
         let settling = BatteryItemController.image(draining, minutes: 90, limit: .settling(80))
         XCTAssertEqual(settling.size.width, BatteryItemController.icon(pct: 92, height: 22).size.width, "the plain icon, no wider")
     }
@@ -490,7 +550,7 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(state(reading(pct: 78, external: true, charging: true, amps: 2)), .none, "charging up to the limit")
         XCTAssertEqual(state(spike, toppingUp: true), .none, "a top-up")
         XCTAssertEqual(state(reading(pct: 80, amps: -5)), .none, "off the charger")
-        XCTAssertEqual(BatteryItemController.level(spike, minutes: 20, limit: .holding(80)), 0, "never amber")
+        XCTAssertEqual(BatteryItem.level(spike, minutes: 20, limit: .holding(80)), 0, "never amber")
         let held = BatteryItemController.image(spike, minutes: 4000, limit: .holding(80))
         XCTAssertEqual(held.size.width, BatteryItemController.icon(pct: 80, height: 22).size.width, "the icon with its limit tick, no wider")
         XCTAssertLessThan(held.size.width, BatteryItemController.image(spike, minutes: 4000).size.width, "not the draining percent and time")

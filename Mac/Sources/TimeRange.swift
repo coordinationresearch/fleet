@@ -57,6 +57,8 @@ struct RangeTile: Identifiable {
     var color: Color
     var mark: Double? = nil
     var parts: [(Double, Color)] = []
+    /// Hover text for what the tile hides, or empty for none.
+    var tip = ""
     var id: Int { range.minutes }
 }
 
@@ -101,6 +103,7 @@ struct RangeTiles: View {
                 .background(picked == t.range.minutes ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
                 .contentShape(Rectangle())
                 .onTapGesture { rolling { pick(t.range.minutes) } }
+                .tip(t.tip)
             }
         }
         // The tiles' inset is for the picked one's background; pull the row out by it so the labels line up

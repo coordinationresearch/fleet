@@ -5,7 +5,7 @@ import Foundation
 /// spawned, a headless run (`claude -p`, the Agent SDK, `codex exec`) an agent or a script started (on
 /// November 23 one agent polling cloud logs started 148 in an hour), or a Claude Code cloud session.
 /// The raw values are starts.py's.
-enum SessionKind: Int, CaseIterable, Sendable {
+enum SessionKind: Int, CaseIterable, Sendable, Codable, CodingKeyRepresentable {
     case yours = 0, headless = 1, subagent = 2, cloud = 3
 
     /// Bottom up, as the chart stacks them.
@@ -40,7 +40,7 @@ enum SessionKind: Int, CaseIterable, Sendable {
             let kv = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
             guard kv.count == 2, let k = allCases.first(where: { $0.label.lowercased().hasPrefix(kv[0].lowercased()) }) else { continue }
             let spec = kv[1].split(separator: "@", maxSplits: 1).map(String.init)
-            out[k] = Color(nsColor: MacsItemController.hostColor(spec[0])).opacity(spec.count > 1 ? Double(spec[1]) ?? 1 : 1)
+            out[k] = Color(nsColor: MacsItem.hostColor(spec[0])).opacity(spec.count > 1 ? Double(spec[1]) ?? 1 : 1)
         }
         return out
     }
@@ -50,11 +50,18 @@ enum SessionKind: Int, CaseIterable, Sendable {
 }
 
 /// A session started on one of the Macs, or in the cloud.
-struct SessionStart: Equatable, Sendable {
+struct SessionStart: Equatable, Sendable, Codable {
     var at: Date
     var kind: SessionKind
     /// The Mac's hosts.json label, or the name it reported when none matched.
     var mac: String = ""
+
+    /// Starts in one order, by time, kind and Mac, each time in whole seconds, so two copies of a reading hold equal
+    /// lists.
+    static func canonical(_ starts: [SessionStart]) -> [SessionStart] {
+        starts.map { SessionStart(at: Date(timeIntervalSince1970: $0.at.timeIntervalSince1970.rounded(.down)), kind: $0.kind, mac: $0.mac) }
+            .sorted { ($0.at, $0.kind.rawValue, $0.mac) < ($1.at, $1.kind.rawValue, $1.mac) }
+    }
 }
 
 /// One Mac's `starts.py` output: a start hour, kind, short session id and size per session.
@@ -85,16 +92,19 @@ struct SessionReading: Decodable, Sendable {
         return order.compactMap { best[$0]?.start }
     }
 
-    static func read(since: Date) async -> [SessionStart] {
-        guard let script else { return [] }
+    /// Every Mac's starts, and the hosts.json names of the Macs that answered; nil when none did.
+    static func read(since: Date) async -> (starts: [SessionStart], macs: [String])? {
+        guard let script else { return nil }
         let readings = await Readers.onEveryMac(script, args: [String(Int(since.timeIntervalSince1970))])
             .compactMap { try? JSONDecoder().decode(SessionReading.self, from: $0) }
-        return merge(readings, hosts: Host.all())
+        guard !readings.isEmpty else { return nil }
+        let hosts = Host.all()
+        return (SessionStart.canonical(merge(readings, hosts: hosts)), readings.map { Host.this(hosts, names: [$0.host])?.name ?? $0.host })
     }
 }
 
 /// Sessions started in each hour of the last 7 days, by kind.
-struct SessionHours: Equatable, Sendable {
+struct SessionHours: Equatable, Sendable, Codable {
     var days: [Date]
     /// Each kind's grid, a row per day and a column per hour.
     var counts: [SessionKind: [[Int]]]
@@ -120,7 +130,7 @@ struct SessionHours: Equatable, Sendable {
 
 /// Sessions started each day, by kind, in whole weeks from the week of the first transcript through this
 /// one, at most `weeks` of them: the columns of the heat map.
-struct SessionDays: Equatable, Sendable {
+struct SessionDays: Equatable, Sendable, Codable {
     /// The first day of the first week.
     var first: Date
     /// Today's index; the days after it in this week are left blank.
@@ -167,6 +177,7 @@ struct SessionHourGrid: View {
     var all: Bool
     var starts: [SessionStart]
     @State private var hover: (day: Int, hour: Int)?
+    @Environment(\.popoverWiden) private var widen
 
     var body: some View {
         let counts = hours.sum(SessionKind.shown(all: all))
@@ -176,7 +187,7 @@ struct SessionHourGrid: View {
             ForEach(Array(hours.days.enumerated()), id: \.offset) { i, day in
                 GridRow {
                     Text(String(Format.weekday(day).prefix(1))).font(.caption2).foregroundStyle(.secondary)
-                        .frame(width: 10, alignment: .leading)
+                        .frame(width: 10 * widen, alignment: .leading)
                     ForEach(0..<24, id: \.self) { h in
                         let v = counts[i][h]
                         let on = hover.map { $0.day == i && $0.hour == h } ?? false
@@ -190,7 +201,7 @@ struct SessionHourGrid: View {
                                 }
                             }
                             .overlay { if on { RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.7), lineWidth: 1) } }
-                            .onHover { inside in
+                            .linger { inside in
                                 if inside { hover = (i, h) } else if on { hover = nil }
                             }
                     }
@@ -204,9 +215,9 @@ struct SessionHourGrid: View {
                 }
             }
         }
-        .popover(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+        .panel(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
             if let hv = hover, hours.days.indices.contains(hv.day) {
-                SessionDayDetail(day: hours.days[hv.day], starts: starts, all: all, hour: hv.hour).frame(width: 300).padding(12)
+                SessionDayDetail(day: hours.days[hv.day], starts: starts, all: all, hour: hv.hour).frame(width: 300 * widen).padding(12)
             }
         }
     }
@@ -219,6 +230,7 @@ struct SessionHeatMap: View {
     var all: Bool
     var starts: [SessionStart]
     @State private var hover: Int?
+    @Environment(\.popoverWiden) private var widen
 
     var body: some View {
         let d = days
@@ -256,7 +268,7 @@ struct SessionHeatMap: View {
                                 .fill(v == 0 ? Theme.track : tint.opacity(0.22 + Double(v) / Double(peak) * 0.78))
                                 .frame(width: 12, height: 12)
                                 .overlay { if hover == i { RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.7), lineWidth: 1) } }
-                                .onHover { inside in
+                                .linger { inside in
                                     if inside { hover = i } else if hover == i { hover = nil }
                                 }
                         } else {
@@ -266,8 +278,8 @@ struct SessionHeatMap: View {
                 }
             }
         }
-        .popover(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
-            if let i = hover { SessionDayDetail(day: d.date(i), starts: starts, all: all).frame(width: 300).padding(12) }
+        .panel(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+            if let i = hover { SessionDayDetail(day: d.date(i), starts: starts, all: all).frame(width: 300 * widen).padding(12) }
         }
     }
 }

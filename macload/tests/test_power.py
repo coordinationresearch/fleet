@@ -50,11 +50,13 @@ DESKTOP = """AC Power:
 class Run:
     """A stand-in for subprocess.run that records the command and answers with fixed output."""
 
-    def __init__(self, out=b"", code=0):
-        self.out, self.code, self.calls = out, code, []
+    def __init__(self, out=b"", code=0, exc=None):
+        self.out, self.code, self.exc, self.calls = out, code, exc, []
 
     def __call__(self, cmd, **kw):
         self.calls.append(cmd)
+        if self.exc:
+            raise self.exc
         return subprocess.CompletedProcess(cmd, self.code, stdout=self.out)
 
 
@@ -313,6 +315,182 @@ class EntryFields(unittest.TestCase):
                                return_value={"powermode": None, "power_modes": None, "power_tool": False}):
             d = collect.collect(with_macmon=False, reuse=reuse)
         self.assertEqual((d["powermode"], d["power_modes"], d["power_tool"]), (None, None, False))
+
+
+class ActionOutcome(unittest.TestCase):
+    """Each action's line says whether it ran, was refused, or may have run."""
+
+    def kind(self, line):
+        return collect.outcome_of(line)["outcome"]
+
+    def test_powermode(self):
+        with tempfile.NamedTemporaryFile() as tool:
+            ok = collect.action_powermode("low", "battery", tool=tool.name, run=Run(b"power mode low"))
+            failed = collect.action_powermode("low", "battery", tool=tool.name, run=Run(b"no", code=1))
+            late = collect.action_powermode("low", "battery", tool=tool.name,
+                                            run=Run(exc=subprocess.TimeoutExpired("x", 30)))
+            both = collect.action_powermode("low", tool=tool.name, run=Run(b"no", code=1))
+        # A helper that started and failed may have run pmset before it failed: only its own pre-checks refuse.
+        self.assertEqual([self.kind(x) for x in (ok, failed, late, both)], ["ran", "unsure", "unsure", "unsure"])
+        self.assertEqual(self.kind(collect.action_powermode("turbo")), "refused")
+        self.assertEqual(self.kind(collect.action_powermode("low", "battery", tool="/nonexistent")), "refused")
+
+    def test_stop(self):
+        with mock.patch.object(collect, "process_table", return_value={}):
+            self.assertEqual(collect.outcome_of(collect.action_stop(42, 5)),
+                             {"outcome": "refused", "line": "pid 42 is gone"})
+
+    def test_a_stop_that_signals_nothing_is_refused(self):
+        p = mock.MagicMock(uid=collect.ME, args="node test")
+        with mock.patch.object(collect, "process_table", return_value={42: p}), \
+                mock.patch.object(collect, "proc_start", return_value=5), \
+                mock.patch.object(collect, "children_map", return_value={}), \
+                mock.patch.object(collect, "Grouper") as g, \
+                mock.patch.object(collect, "exempt_pids", return_value=set()), \
+                mock.patch.object(collect, "stop_refusal", return_value=None), \
+                mock.patch.object(collect, "descendants", return_value=[]), \
+                mock.patch.object(collect.os, "kill", side_effect=ProcessLookupError()):
+            g.return_value.group.return_value = ("wt:x",)
+            self.assertEqual(self.kind(collect.action_stop(42, 5)), "refused")
+            with mock.patch.object(collect.os, "kill"):
+                self.assertEqual(self.kind(collect.action_stop(42, 5)), "ran")
+
+    def test_sim_shutdown(self):
+        udid = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
+        for run, kind in ((Run(b""), "ran"), (Run(b"Unable to shutdown device in current state: Shutdown", code=149),
+                                               "unsure"),
+                          (Run(exc=subprocess.TimeoutExpired("x", 60)), "unsure"),
+                          (Run(exc=FileNotFoundError(2, "No such file")), "refused")):
+            with mock.patch.object(collect.subprocess, "run", run):
+                self.assertEqual(self.kind(collect.action_sim_shutdown(udid)), kind, run.code)
+        self.assertEqual(self.kind(collect.action_sim_shutdown("bad")), "refused")
+
+    def test_fans(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = {"tool": os.path.join(d, "tool"), "pin": os.path.join(d, "pin"),
+                     "mode_path": os.path.join(d, "mode"), "follow_path": os.path.join(d, "follow")}
+            open(paths["tool"], "w").close()
+            self.assertEqual(self.kind(collect.action_fans("loud", **paths)), "refused")
+            with mock.patch.object(collect, "fan_run", return_value=(False, "fan control not installed")):
+                self.assertEqual(self.kind(collect.action_fans("pinned", **paths)), "refused")
+                self.assertEqual(self.kind(collect.action_fans("auto", **paths)), "unsure",
+                                 "the mode file changed, the fans didn't")
+            with mock.patch.object(collect, "fan_run", return_value=(None, "worker-fans max timed out")):
+                self.assertEqual(self.kind(collect.action_fans("pinned", **paths)), "unsure")
+            with mock.patch.object(collect, "fan_run", return_value=(True, "worker-fans max: exit 0")):
+                self.assertEqual(self.kind(collect.action_fans("pinned", **paths)), "ran")
+
+    def test_fan_run_says_a_timeout_may_have_run(self):
+        with tempfile.NamedTemporaryFile() as tool, \
+                mock.patch.object(collect.subprocess, "run", Run(exc=subprocess.TimeoutExpired("x", 60))):
+            self.assertEqual(collect.fan_run("max", tool.name), (None, "worker-fans max timed out"))
+
+    def test_worker_fans_failing_after_it_started_may_have_moved_the_fans(self):
+        # worker-fans max can force one fan, fail on the next and exit 1: the fans may have moved.
+        with tempfile.TemporaryDirectory() as d:
+            paths = self.fan_paths(d)
+            with mock.patch.object(collect.subprocess, "run", Run(b"fan 2: SMC write failed", code=1)):
+                self.assertEqual(self.kind(collect.action_fans("pinned", **paths)), "unsure")
+                self.assertEqual(collect.fan_run("max", paths["tool"])[0], None)
+        self.assertEqual(collect.fan_run("max", "/nonexistent")[0], False)
+
+    def test_a_power_helper_that_started_and_failed_may_have_run(self):
+        with tempfile.NamedTemporaryFile() as tool:
+            for code in (1, 3, -9):
+                line = collect.action_powermode("low", "battery", tool=tool.name, run=Run(b"pmset failed", code=code))
+                self.assertEqual(self.kind(line), "unsure", code)
+
+    def test_simctl_failing_after_it_started_may_have_run(self):
+        with mock.patch.object(collect.subprocess, "run", Run(b"lost the reply", code=1)):
+            self.assertEqual(self.kind(collect.action_sim_shutdown("0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")), "unsure")
+
+    def test_no_started_helper_ending_is_a_refusal(self):
+        udid = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D"
+        for code in (1, 2, 3, 75, 137, -15):
+            with tempfile.TemporaryDirectory() as d:
+                paths = self.fan_paths(d)
+                run = Run(b"failed", code=code)
+                with mock.patch.object(collect.subprocess, "run", run):
+                    lines = [collect.action_powermode("high", "charger", tool=paths["tool"], run=run),
+                             collect.action_powermode("auto", tool=paths["tool"], run=run),
+                             collect.action_sim_shutdown(udid), collect.action_sim_shutdown("all"),
+                             collect.action_fans("pinned", **paths), collect.action_fans("auto", **paths)]
+                self.assertNotIn("refused", [self.kind(x) for x in lines], code)
+
+    def test_the_protocol_line_is_in_both_scripts(self):
+        # A caller that needs the kind runs nothing while a deployed collect.py or menu.py lacks it.
+        self.assertEqual(collect.OUTCOME, "act --outcome 2")
+        self.assertEqual(menu.OUTCOME, collect.OUTCOME)
+
+    def fan_paths(self, d):
+        paths = {"tool": os.path.join(d, "tool"), "pin": os.path.join(d, "pin"),
+                 "mode_path": os.path.join(d, "mode"), "follow_path": os.path.join(d, "follow")}
+        open(paths["tool"], "w").close()
+        return paths
+
+    def test_main_prints_the_outcome_as_json(self):
+        for line, want in ((collect.Refused("pid 42 is gone"), "refused"), (collect.Unsure("timed out"), "unsure"),
+                           ("power mode low", "ran")):
+            with mock.patch.object(collect, "action_powermode", return_value=line), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                collect.main(["--outcome", "powermode", "low", "battery"])
+            self.assertEqual(json.loads(out.getvalue()), {"outcome": want, "line": str(line)})
+
+    def test_an_error_inside_an_action_may_have_run(self):
+        with mock.patch.object(collect, "action_fans", side_effect=KeyError("x")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            collect.main(["--outcome", "fans", "auto"])
+        self.assertEqual(json.loads(out.getvalue())["outcome"], "unsure")
+
+    def test_without_the_flag_main_prints_the_line_alone(self):
+        with mock.patch.object(collect, "action_powermode", return_value=collect.Refused("bad power mode 'x'")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            collect.main(["powermode", "x"])
+        self.assertEqual(out.getvalue(), "bad power mode 'x'\n")
+
+
+class MenuActOutcome(unittest.TestCase):
+    def act(self, argv, run):
+        with tempfile.TemporaryDirectory() as state, mock.patch.object(menu, "STATE_DIR", state), \
+                mock.patch.object(menu.subprocess, "run", run), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            menu.act(argv)
+            with open(os.path.join(state, "actions.jsonl")) as f:
+                logged = [json.loads(line) for line in f]
+        return out.getvalue(), logged
+
+    def test_local_passes_the_flag_to_collect_and_prints_its_outcome(self):
+        run = Run(b'{"outcome": "refused", "line": "pid 42 is gone"}\n')
+        out, logged = self.act(["--outcome", "local", "stop", "42", "5"], run)
+        self.assertEqual(run.calls, [[menu.PY, menu.COLLECT, "--outcome", "stop", "42", "5"]])
+        self.assertEqual(json.loads(out), {"outcome": "refused", "line": "pid 42 is gone"})
+        self.assertEqual((logged[0]["result"], logged[0]["outcome"], logged[0]["action"]),
+                         ("pid 42 is gone", "refused", ["stop", "42", "5"]))
+
+    def test_remote_passes_the_flag_over_ssh(self):
+        run = Run(b'Warning: Permanently added atlas.\n{"outcome": "ran", "line": "automatic. ok"}\n')
+        out, _ = self.act(["--outcome", "atlas", "fans", "auto"], run)
+        self.assertEqual(run.calls[0][0], "/usr/bin/ssh")
+        self.assertEqual(run.calls[0][-6:], ["atlas", menu.PY, "-", "--outcome", "fans", "auto"])
+        self.assertEqual(json.loads(out), {"outcome": "ran", "line": "automatic. ok"})
+
+    def test_no_answer_from_collect_reports_the_exit(self):
+        run = Run(b"ssh: connect to host atlas port 22: Operation timed out", code=255)
+        out, logged = self.act(["--outcome", "atlas", "fans", "auto"], run)
+        self.assertEqual(json.loads(out), {"outcome": "unknown", "exit": 255,
+                                           "line": "ssh: connect to host atlas port 22: Operation timed out"})
+        self.assertEqual(logged[0]["outcome"], "unknown")
+
+    def test_a_timeout_may_have_run(self):
+        out, _ = self.act(["--outcome", "atlas", "fans", "auto"], Run(exc=subprocess.TimeoutExpired("x", 90)))
+        self.assertEqual(json.loads(out), {"outcome": "unsure", "line": "timed out"})
+
+    def test_without_the_flag_nothing_changes(self):
+        run = Run(b"pid 42 is gone\n")
+        out, logged = self.act(["local", "stop", "42", "5"], run)
+        self.assertEqual(run.calls, [[menu.PY, menu.COLLECT, "stop", "42", "5"]])
+        self.assertEqual(out, "pid 42 is gone\n")
+        self.assertNotIn("outcome", logged[0])
 
 
 if __name__ == "__main__":

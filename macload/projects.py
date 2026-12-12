@@ -11,6 +11,8 @@ main clone (folders). heavy runs a repository that matches none on this Mac.
                  Node version changed.
     node_setup   a Node script in the repository that readies node_modules by itself, run before
                  each command in place of npm_ci.
+    kept_mirrors a pattern for the sending worktree's path whose mirror on the other Mac the newest-8
+                 limit never removes, so its builds stay warm; only 3 days unused removes it.
 """
 import ast
 import json
@@ -74,6 +76,12 @@ def find(origin_url, folder):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip("-.") or "repo", {}
 
 
+
+
+def kept_mirror(config, top):
+    """Whether the worktree at top is one whose mirror the project's kept_mirrors keeps out of the newest-8 limit."""
+    pattern = (config or {}).get("kept_mirrors")
+    return bool(pattern and top and re.search(pattern, top))
 
 
 def safe_name(name):

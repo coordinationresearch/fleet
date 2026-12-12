@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Carbon.HIToolbox
 import os
@@ -67,3 +68,4 @@ final class HotKey {
         }
     }
 }
+#endif

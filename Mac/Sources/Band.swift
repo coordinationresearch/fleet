@@ -4,8 +4,8 @@ import Foundation
 /// no weekly quota should expire unused). cswap spends the account that resets soonest first, so every
 /// reset is a deadline: the points left on it and on every account resetting before it must be gone by then.
 /// `docs/plans/zero-waste.md` has the plan.
-struct Band: Equatable, Sendable {
-    struct Deadline: Equatable, Sendable {
+struct Band: Equatable, Sendable, Codable {
+    struct Deadline: Equatable, Sendable, Codable {
         var name: String
         var reset: Date
         /// Points left on this account.
@@ -42,8 +42,8 @@ struct Band: Equatable, Sendable {
 
     enum Zone: Sendable { case under, inside, over }
     func zone(_ perHour: Double) -> Zone { perHour < floor ? .under : perHour > ceiling ? .over : .inside }
-    /// Burn against the floor: 1.5× is half again what avoids waste.
-    func ratio(_ perHour: Double) -> Double { floor > 0.05 ? perHour / floor : 0 }
+    /// Burn against the ceiling, the menu bar's number: over 1× runs dry before the resets refill.
+    func ratio(_ perHour: Double) -> Double { ceiling > 0.05 ? perHour / ceiling : 0 }
 
     /// Deadlines closer than this aren't counted: a reset minutes away would ask for any pace at all.
     static let soonest = 0.25

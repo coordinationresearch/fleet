@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// A popover section's title, as your planner app draws its totals: title3, bold, in the primary ink, in the
@@ -24,7 +23,7 @@ extension Animation {
 /// opacity animates. Each popover follows its content's size, so animating a fold's height resized the popover
 /// every frame and everything above and below the fold slid around.
 private struct FadeIn: ViewModifier {
-    @State private var shown = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    @State private var shown = Platform.reduceMotion
     func body(content: Content) -> some View {
         content.opacity(shown ? 1 : 0).onAppear { withAnimation(.snappy(duration: 0.2)) { shown = true } }
     }
@@ -91,10 +90,10 @@ struct FoldChevron: View {
             // The spring turns the chevron and nothing else: applied to the whole view it also sprang the chevron's
             // position when the header moved as a fold opened, so it bobbed up and down beside a title that
             // snapped.
-            .animation(NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .chevron) {
+            .animation(Platform.reduceMotion ? nil : .chevron) {
                 $0.rotationEffect(.degrees(open ? 90 : 0))
             }
-            .alignmentGuide(.firstTextBaseline) { $0.height / 2 + NSFont.preferredFont(forTextStyle: .title3).capHeight / 2 }
+            .alignmentGuide(.firstTextBaseline) { $0.height / 2 + PlatformFont.preferredFont(forTextStyle: .title3).capHeight / 2 }
             .accessibilityHidden(true)
     }
 }

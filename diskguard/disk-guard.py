@@ -10,8 +10,9 @@ diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each 
   1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/*), at any free space. Each is a
      full checkout plus build output (1-3 GB). Before removing one it commits any uncommitted work to
      refs/disk-guard/<name> in that repo (git log refs/disk-guard/<name>). A worktree is stale when nothing has
-     touched it for STALE_HOURS and no process has anything in it open. One not named agent-* goes only when its
-     HEAD is on main or master; any whose HEAD is there loses what git ignores in it too.
+     touched it for STALE_HOURS (LOW_STALE_HOURS under FLOOR_GIB) and no process has anything in it open.
+     One not named agent-* goes only when its HEAD is on main or master, or on a pushed branch; any whose
+     HEAD is on main or master loses what git ignores in it too.
   2. Under FLOOR_GIB free: empties CACHE_PATHS, removes old temp folders and DerivedData, and deletes simulators whose
      runtime is gone.
   3. Still under FLOOR_GIB: removes old iOS device support, and build output in idle Claude Code worktrees.
@@ -35,7 +36,7 @@ CONFIG = os.path.join(HOME, ".config", "fleet", "disk-guard.json")  # optional: 
 DATA = "/System/Volumes/Data"
 
 STALE_HOURS = 24           # agent worktree untouched this long is removed
-URGENT_STALE_HOURS = 2      # ...when the disk is under URGENT_BELOW_GIB
+LOW_STALE_HOURS = 2         # ...when the disk is under FLOOR_GIB
 URGENT_BELOW_GIB = 20
 FLOOR_GIB = 50              # cleanup beyond stale worktrees starts under this; floor_gib in CONFIG changes it
 CACHE_BELOW_GIB = FLOOR_GIB
@@ -276,7 +277,19 @@ def open_paths():
 
 OPEN_REUSE_SECONDS = 5  # how old an lsof listing may be for a temp entry: a busy Mac's temp folder can hold 95,000
 TEMP_SECONDS = 600      # and the temp pass stops after this long; the next run goes on with the rest
-_listing = [0.0, None]
+_listing = [0.0, None, None]
+
+
+def held_index(found):
+    """Each open path and every folder above it. Matching a path against the whole listing took about 6 ms
+    with Atlas's 29,000 open paths (2026-12-11), and the temp sweep asks for each of its thousands of entries.
+    The set answers the same question in one lookup per name."""
+    index = set()
+    for f in found:
+        while f and f not in index:
+            index.add(f)
+            f = f.rpartition("/")[0]
+    return index
 
 
 def busy(path, reuse=0):
@@ -284,13 +297,13 @@ def busy(path, reuse=0):
     listing at most `reuse` seconds old will do."""
     now = time.monotonic()
     if not reuse or _listing[1] is None or now - _listing[0] > reuse:
-        _listing[:] = [now, open_paths()]
-    found = _listing[1]
-    if found is None:
+        found = open_paths()
+        _listing[:] = [now, found, None if found is None else held_index(found)]
+    if _listing[1] is None:
         return True
     names = {path, os.path.realpath(path)}
     names |= {DATA + n for n in names}
-    return any(f == n or f.startswith(n + "/") for f in found for n in names)
+    return any(n in _listing[2] for n in names)
 
 
 def newest(path):
@@ -328,9 +341,11 @@ def remove_old(path, cutoff, reuse=0):
     return remove(path, check=check)
 
 
-def last_touched(path):
-    """Newest mtime among the worktree's top level and its git admin files (index, HEAD, logs). None when it can't
-    be read, which callers treat as just touched."""
+def last_touched(path, deep=True):
+    """Newest mtime among the worktree's top level and its git admin files (index, HEAD, logs), and with `deep`,
+    the newest change of anything in it. None when it can't be read, which callers treat as just touched. The deep
+    walk reads every file, node_modules too, about 2.5 seconds for one of Notes's worktrees, so callers ask for it
+    only once the quick read says the worktree may go."""
     try:
         times = [os.stat(path).st_mtime]
         with os.scandir(path) as entries:
@@ -346,9 +361,11 @@ def last_touched(path):
                 pass
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    if not deep:
+        return max(times)
     # A deep edit changes none of the above, and a subagent working in the folder has nothing open there.
-    deep = newest(path)
-    return None if deep is None else max(times + [deep])
+    latest = newest(path)
+    return None if latest is None else max(times + [latest])
 
 
 MAX_UNTRACKED_BYTES = 500 << 20  # bigger untracked payloads are left alone, not committed
@@ -603,6 +620,17 @@ def landed(wt):
         return False
 
 
+def pushed(wt):
+    """True when the worktree's HEAD is on any remote branch, so its commits are safe off this Mac. False when that can't
+    be told."""
+    try:
+        head = ask(wt, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        return bool(ask(wt, "for-each-ref", "--count=1", "--format=%(refname)", f"--contains={head}",
+                        "refs/remotes").strip())
+    except (Keep, OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
 def prune_agent_worktrees(stale_hours):
     now = time.time()
     seen = set()
@@ -617,13 +645,21 @@ def prune_agent_worktrees(stale_hours):
                 if not e.is_dir(follow_symlinks=False):
                     continue
                 path = e.path
-                touched = last_touched(path)
-                if touched is None or (now - touched) / 3600 < stale_hours:
+                # Cheapest first: the quick read, then the git checks, and the deep walk only for a worktree that
+                # may go. Walking every worktree first, about 1,170 of them on the daily Mac, kept every run going
+                # about 40 minutes at most of a core, so a run started as soon as the last ended.
+                # The deep walk can only find a newer change, so a quick read that's fresh settles it.
+                quick = last_touched(path, deep=False)
+                if quick is None or (now - quick) / 3600 < stale_hours:
                     continue
                 # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
-                # then its ignored files go with it.
+                # then its ignored files go with it,
+                # or on a pushed branch, keeping any ignored file the snapshot can't hold.
                 on_main = landed(path)
-                if not e.name.startswith("agent-") and not on_main:
+                if not e.name.startswith("agent-") and not on_main and not pushed(path):
+                    continue
+                touched = last_touched(path)
+                if touched is None or (now - touched) / 3600 < stale_hours:
                     continue
                 if busy(path):
                     log("skip_busy", path=path)
@@ -785,12 +821,22 @@ def rebuildable(path):
 
 def drop_build_output(path):
     """Delete rebuildable build output inside an idle folder. The next build or install makes it again."""
+    for full in build_output(path):
+        if not busy(full):  # a preview's remove only says so
+            remove_tree(full)
+
+
+def build_output(path):
+    """The build folders inside path that drop_build_output may delete. The walk skips each one it finds, so it
+    reads the source and never a node_modules."""
+    found = []
     for dirpath, dirnames, _ in os.walk(path):
         for d in [d for d in dirnames if d in BUILD_DIRS or derived_data(os.path.join(dirpath, d))]:
             full = os.path.join(dirpath, d)
-            if not os.path.islink(full) and rebuildable(full) and not busy(full):  # a preview's remove only says so
-                remove_tree(full)
+            if not os.path.islink(full) and rebuildable(full):
+                found.append(full)
             dirnames.remove(d)
+    return found
 
 
 
@@ -836,6 +882,13 @@ def drop_idle_worktree_builds():
                     continue
                 seen.add(real)
                 hours = build_idle_hours(wt)
+                # Cheapest first, as in prune_agent_worktrees: the quick read, then whether anything is left to drop,
+                # and the deep walk, node_modules too, only then. Walking every worktree deep each run kept a fifth of
+                # a core busy on both workers, and on Ember 22 worktrees git no longer knew, with nothing it may drop,
+                # were walked and logged as dropped every half hour.
+                quick = last_touched(wt, deep=False)
+                if quick is None or (now - quick) / 3600 < hours or not build_output(wt):
+                    continue
                 touched = last_touched(wt)
                 if touched is None or (now - touched) / 3600 < hours or busy(wt):
                     continue
@@ -968,8 +1021,8 @@ def main():
         return
     start = gib_free()
     watchdog(start)
-    if start < URGENT_BELOW_GIB:
-        stale = min(stale, URGENT_STALE_HOURS)
+    if start < FLOOR_GIB:
+        stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"
     tsx_entries = cap_tsx_cache()
     PHASE[0] = "removing stale agent worktrees"

@@ -154,7 +154,53 @@ class CollectParsers(unittest.TestCase):
         self.assertIsNone(r["cpu"]["user"])
         self.assertIsNone(r["memory"]["free_gb"])
         self.assertIsNone(r["network"]["down_bps"])
+        self.assertEqual((r["network"]["wifi"], r["network"]["speedtest"]), (None, None))
         self.assertEqual(r["sensors"]["fans"], [])
+
+
+class WifiAndSpeedtest(unittest.TestCase):
+    NQ = json.dumps({"dl_throughput": 616384576, "ul_throughput": 37814296, "responsiveness": 331.6,
+                     "interface_name": "en0", "other": {}})
+
+    def test_speedtest_parses_networkquality(self):
+        self.assertEqual(collect.parse_speedtest(self.NQ, 5.0),
+                         {"t": 5.0, "down_bps": 616384576, "up_bps": 37814296, "rpm": 331, "interface": "en0"})
+
+    def test_speedtest_without_throughput_is_an_error(self):
+        for text in ("", "not json", json.dumps({"error_code": -1009})):
+            r = collect.parse_speedtest(text, 5.0)
+            self.assertEqual(sorted(r), ["error", "t"], text)
+
+    def test_action_keeps_the_result_and_says_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state", "speedtest.json")
+            run = mock.Mock(return_value=mock.Mock(stdout=self.NQ.encode()))
+            with mock.patch.object(collect.subprocess, "run", run):
+                line = collect.action_speedtest(path)
+            self.assertEqual(line, "↓ 616 Mbps · ↑ 38 Mbps")
+            self.assertEqual(collect.speedtest_result(path)["down_bps"], 616384576)
+
+    def test_a_failed_test_is_kept_and_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "speedtest.json")
+            with mock.patch.object(collect.subprocess, "run", mock.Mock(return_value=mock.Mock(stdout=b""))):
+                line = collect.action_speedtest(path)
+            self.assertIsInstance(line, collect.Refused)
+            self.assertIn("error", collect.speedtest_result(path))
+
+    def test_default_route(self):
+        out = lambda text: mock.Mock(return_value=mock.Mock(stdout=text.encode()))  # noqa: E731
+        for text, want in (("   route to: default\n  interface: en0\n", True), ("  interface: en7\n", False),
+                           ("  interface: utun4\n", None), ("route: writing to routing socket: not in table", None)):
+            with mock.patch.object(collect.subprocess, "run", out(text)):
+                self.assertEqual(collect.default_route_via("en0"), want, text)
+
+    def test_live_wifi_read_has_its_shape(self):
+        w = collect.wifi_or_error()
+        self.assertNotIn("error", w or {})
+        if w and w.get("joined"):
+            self.assertLess(w["rssi"], 0)
+            self.assertIn(w["band"], ("2.4", "5", "6", None))
 
 
 class CollectMatchesHostload(unittest.TestCase):
@@ -583,9 +629,13 @@ class PowerRouting(unittest.TestCase):
     def test_daily_mac_builds_only_when_no_worker_answers(self):
         # user, 2026-12-08: Atlas stays on AC power, so Laptop sends every run to a worker that has room, at any
         # load, waits for one that answers (choice "wait", hostload.DAILY_WAIT), and builds only when none does.
+        # Since 2026-12-10 Laptop takes a run only when no worker has room, a last resort (PortableBuildsAgain in
+        # test_heavy.py), so these readings give it none: they cover what happens when it can't take the run.
         choose = hostload.choose_among
-        mine = mac(0.6, room=2)
-        self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3)}), ("here", None), "a worker keeps it")
+        mine = mac(0.6, room=0)
+        self.assertEqual(choose(mac(0.6, room=2), {"Atlas": mac(0.2, room=3)}), ("here", None), "a worker keeps it")
+        self.assertEqual(choose(mac(0.6, room=2, free_gb=90.0), {"Atlas": mac(0.2, room=3, free_gb=26.0)}, daily=True),
+                         ("there", "Atlas"), "a worker with room comes before Laptop, whatever its free memory")
         self.assertEqual(choose(mine, {"Atlas": mac(0.2, room=3)}, daily=True), ("there", "Atlas"))
         self.assertEqual(choose(mine, {"Atlas": mac(3.5, room=1)}, daily=True), ("there", "Atlas"),
                          "no SPARE_UNDER cutoff")
@@ -654,6 +704,7 @@ class PowerRouting(unittest.TestCase):
         marked = [{"pid": 9, "what": "phone-shot", "since": 1.0, "exclusive": True}]
         self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=marked, jobs=0)}), ("here", None))
 
+    @mock.patch.dict(hostload.MACS, {"Server": dict(hostload.MACS["Server"], extra_job_gb=16)})  # Ember's, to 2026-12-10
     def test_a_small_worker_takes_a_second_job_only_with_16_gb_free(self):
         def room(gb, jobs, fresh=0):
             return hostload.slot_math({"cores": 10, "free_cores": 8.0, "free_gb": gb, "slots_used": jobs,

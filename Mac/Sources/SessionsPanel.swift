@@ -48,17 +48,35 @@ struct SessionBand: Equatable {
     var label: String
     var color: Color
 
+    #if os(macOS)
     /// The Macs in the order the Agents rows list them, the daily Mac first.
-    static let macs = Host.all().sorted { ($0.role == "daily" ? 0 : 1, $0.name) < ($1.role == "daily" ? 0 : 1, $1.name) }
+    static let macs = ordered(Host.all())
+    static let byMac = bands(macs)
+
+    /// The hosts.json name for a Mac's reported hostname or label, or Other.
+    static func mac(_ reported: String) -> String { mac(reported, in: macs) }
+    #else
+    /// The phone has no hosts.json: the Macs the feed's glance names, which arrive after launch (PhoneHosts).
+    @MainActor static var macs: [Host] { ordered(PhoneHosts.shared.hosts) }
+    @MainActor static var byMac: [SessionBand] { bands(macs) }
+
+    @MainActor static func mac(_ reported: String) -> String { mac(reported, in: macs) }
+    #endif
     /// Sessions on a Mac hosts.json doesn't list, and archive minutes from before 2026-11-30 that don't say which Mac.
     static let other = SessionBand(label: "Other", color: Color(nsColor: .systemGray).opacity(0.55))
     /// Yellow, as the Agents rows draw cloud sessions: By Mac has no Yours band, and Atlas is blue.
     static let cloud = SessionBand(label: SessionKind.cloud.label, color: Color(nsColor: .cloudYellow))
-    static let byMac = macs.map { SessionBand(label: $0.name, color: Color(nsColor: $0.nsColor)) } + [other, cloud]
     static let byKind = SessionKind.stack.map { SessionBand(label: $0.label, color: $0.color) }
 
-    /// The hosts.json name for a Mac's reported hostname or label, or Other.
-    static func mac(_ reported: String) -> String {
+    private static func ordered(_ hosts: [Host]) -> [Host] {
+        hosts.sorted { ($0.role == "daily" ? 0 : 1, $0.name) < ($1.role == "daily" ? 0 : 1, $1.name) }
+    }
+
+    private static func bands(_ macs: [Host]) -> [SessionBand] {
+        macs.map { SessionBand(label: $0.name, color: Color(nsColor: $0.nsColor)) } + [other, cloud]
+    }
+
+    private static func mac(_ reported: String, in macs: [Host]) -> String {
         if macs.contains(where: { $0.name == reported }) { return reported }
         return Host.this(macs, names: [reported])?.name ?? other.label
     }
@@ -79,6 +97,8 @@ struct SessionsPanel: View {
     /// Stacks the chart by Mac instead of by kind.
     @AppStorage("pipelineSessionsByMac") private var byMac = false
     @State private var hover: Int?
+    @Environment(\.popoverWiden) private var widen
+    @Environment(\.demoPanel) private var demoPanel
 
     private var range: TimeRange { TimeRange(rawValue: rangeMinutes) ?? .h2 }
 
@@ -98,6 +118,13 @@ struct SessionsPanel: View {
                     switches
                 }
             }
+        }
+        .task {
+            // A demo screenshot on the phone opens the 2-hour chart's slot of 10 minutes ago once the screen has read
+            // its parts.
+            guard demoPanel == "sessions" else { return }
+            try? await Task.sleep(for: .seconds(2))
+            hover = LiveSeries.minutes - 10
         }
     }
 
@@ -210,9 +237,9 @@ struct SessionsPanel: View {
             return xs.indices.contains(i) ? i : nil
         } }
         .frame(height: height)
-        .popover(isPresented: Binding(get: { hover.map { xs.indices.contains($0) } ?? false },
-                                      set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
-            if let h = hover, xs.indices.contains(h) { detail(h).frame(width: 300).padding(12) }
+        .panel(isPresented: Binding(get: { hover.map { xs.indices.contains($0) } ?? false },
+                                    set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+            if let h = hover, xs.indices.contains(h) { detail(h).frame(width: 300 * widen).padding(12) }
         }
     }
 
@@ -220,7 +247,7 @@ struct SessionsPanel: View {
     private func hoverLayer(_ proxy: ChartProxy, index: @escaping (Date) -> Int?) -> some View {
         GeometryReader { geo in
             Rectangle().fill(.clear).contentShape(Rectangle())
-                .onContinuousHover { phase in
+                .point { phase in
                     switch phase {
                     case .active(let p):
                         guard let plot = proxy.plotFrame else { return }
@@ -321,10 +348,10 @@ struct SessionsPanel: View {
             return xs.indices.contains(i) ? i : nil
         } }
         .frame(height: 90)
-        .popover(isPresented: Binding(get: { hover.map { xs.indices.contains($0) } ?? false },
-                                      set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
+        .panel(isPresented: Binding(get: { hover.map { xs.indices.contains($0) } ?? false },
+                                    set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
             if let h = hover, xs.indices.contains(h) {
-                SessionDayDetail(day: xs[h], starts: starts, all: all).frame(width: 300).padding(12)
+                SessionDayDetail(day: xs[h], starts: starts, all: all).frame(width: 300 * widen).padding(12)
             }
         }
     }
@@ -411,7 +438,7 @@ struct LiveMinuteDetail: View {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
                     ForEach(macs, id: \.host) { m in
                         GridRow {
-                            Text(Host.this(Host.all(), names: [m.host])?.name ?? m.host).foregroundStyle(.secondary)
+                            Text(Host.this(SessionBand.macs, names: [m.host])?.name ?? m.host).foregroundStyle(.secondary)
                             Text(all ? "\(m.sessions[index]) yours · \(m.spawned[index]) subagents and headless" : "\(m.sessions[index])").monospacedDigit()
                         }
                     }

@@ -1,13 +1,16 @@
 import Foundation
 
 /// One paid usage pool: a Claude account, Codex, or Devin.
-struct Sub: Identifiable, Equatable, Sendable {
-    enum Kind: String, Sendable, CaseIterable { case claude, codex, devin }
+struct Sub: Identifiable, Equatable, Sendable, Codable {
+    enum Kind: String, Sendable, CaseIterable, Codable, CodingKeyRepresentable { case claude, codex, devin }
 
     var id: String { "\(kind.rawValue):\(name)" }
     var name: String
     var kind: Kind
     var active = false
+    /// Weekly points used in the last hour, from cswap's log; nil when none. Sessions keep the account they
+    /// started on after cswap switches, and cloud lanes and `cswap run` pick their own, so several burn at once.
+    var lastHour: Double?
     /// Percent of the weekly limit used, 0...100.
     var weekUsed: Double
     var weekReset: Date?
@@ -15,6 +18,9 @@ struct Sub: Identifiable, Equatable, Sendable {
     var pace: Double?
     var sessionUsed: Double?
     var sessionReset: Date?
+    /// Percent of the account's Fable limit used, a limit inside the week: Fable's use counts against both.
+    var fableUsed: Double?
+    var fableReset: Date?
     /// Short lines shown under the row: credits, reset credits, extra usage.
     var extras: [String] = []
     /// cswap can't read this account until it's logged in again.
@@ -47,6 +53,14 @@ struct Sub: Identifiable, Equatable, Sendable {
     var email: String?
     /// No weekly window yet: it starts with the account's first message.
     var unstarted: Bool { weekReset == nil && weekUsed <= 0 && !needsLogin }
+    /// The service's own usage page, which a click on the row opens. claude.ai shows the account the browser is signed in as.
+    var dashboard: URL {
+        switch kind {
+        case .claude: URL(string: "https://claude.ai/settings/usage")!
+        case .codex: URL(string: "https://chatgpt.com/codex/cloud/settings/analytics#usage")!
+        case .devin: URL(string: "https://app.devin.ai/settings/usage")!
+        }
+    }
 
     var isFull: Bool { weekUsed >= 98 }
     var left: Double { max(0, 100 - weekUsed) }
@@ -89,7 +103,7 @@ struct Day: Identifiable, Equatable, Sendable, Codable {
 
 /// The Claude subs taken together. With n subs the target is n full weekly
 /// limits a week, which is n × 100 / 7 points a day: one full limit a day for seven.
-struct Fleet: Equatable, Sendable {
+struct Fleet: Equatable, Sendable, Codable {
     var subs: [Sub]
     /// Points used per day, averaged over the last 7 days.
     var burnPerDay: Double = 0

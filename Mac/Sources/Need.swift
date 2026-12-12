@@ -13,7 +13,7 @@ struct UsageWindow: Equatable, Sendable {
 /// A week of Claude use counted in subs: the points used over the hours some
 /// account had room, stretched to a full week. Hours with every account full
 /// don't count, so a week the fleet ran dry isn't read as a light one.
-struct WeekNeed: Equatable, Sendable {
+struct WeekNeed: Equatable, Sendable, Codable {
     var end: Date
     var used: Double
     var dryHours: Int

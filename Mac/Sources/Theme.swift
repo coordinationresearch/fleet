@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import Charts
 import SwiftUI
 
@@ -7,6 +9,8 @@ enum Theme {
     static let amber = Color(nsColor: .systemOrange)
     static let red = Color(nsColor: .systemRed)
     static let session = Color(nsColor: .systemTeal)
+    /// Fable: its part of Spend's bars and each Claude account's Fable limit. Indigo, since purple is to-land.
+    static let fable = Color(nsColor: .systemIndigo)
     static let claude = Color(nsColor: .systemBlue)
     /// Codex, and wired memory beside the app's blue: teal, since Fleet draws no purple.
     static let codex = Color(nsColor: .systemTeal)
@@ -23,6 +27,7 @@ enum Theme {
     /// outside. The range tiles use it so a tile's color says how high its number is, not just which side of a line.
     static func heat(_ x: Double) -> Color {
         let x = min(max(x, 0), 1)
+        #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
             // A yellow stop between green and orange: blending those two directly passes through olive.
             let stops: [NSColor] = [.systemGreen, .systemYellow, .systemOrange, .systemRed]
@@ -34,6 +39,11 @@ enum Theme {
             }
             return out
         })
+        #else
+        let stops: [PlatformColor] = [.systemGreen, .systemYellow, .systemOrange, .systemRed]
+        let at = x * Double(stops.count - 1), i = min(Int(at), stops.count - 2)
+        return Color(nsColor: stops[i].blended(withFraction: at - Double(i), of: stops[i + 1]) ?? stops[i])
+        #endif
     }
 
     /// Amber at level 1, red at 2 and above.
@@ -66,7 +76,7 @@ struct HeroLine<Trailing: View>: View {
 }
 
 /// The weekly bar: red for what's spent, green for what's left, a black
-/// pace tick, and an optional thin session bar above.
+/// pace tick, an optional thin session bar above, and the Fable limit's thin indigo bar below.
 struct UsageBar: View {
     var sub: Sub
     var body: some View {
@@ -84,6 +94,9 @@ struct UsageBar: View {
                         }
                     }
                 }
+            if let f = sub.fableUsed {
+                bar(f, color: Theme.fable, height: 3)
+            }
         }
     }
 
@@ -109,17 +122,14 @@ struct UsageBar: View {
 }
 
 
-extension NSColor {
+extension PlatformColor {
     /// Amber for menu bar text and tints: systemOrange is too pale on a light menu bar, so light mode gets a darker one.
-    static let barAmber = NSColor(name: "barAmber") { a in
-        a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemOrange : NSColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1)
-    }
+    static let barAmber = dynamic("barAmber", light: PlatformColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1), dark: .systemOrange)
     /// Cloud sessions: yellow, which no Mac, repo or state uses, darkened on light backgrounds where systemYellow washes out.
-    static let cloudYellow = NSColor(name: "cloudYellow") { a in
-        a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .systemYellow : NSColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1)
-    }
+    static let cloudYellow = dynamic("cloudYellow", light: PlatformColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1), dark: .systemYellow)
 }
 
+#if os(macOS)
 extension NSImage {
     /// Every menu bar item draws at this multiple of its design size.
     static let barScale: CGFloat = 1.15
@@ -133,6 +143,7 @@ extension NSImage {
         }
     }
 }
+#endif
 
 /// A y-axis that tops out just above the data with 4 or 5 gridlines, instead of Charts' own rounding,
 /// which put a peak of 52 under a top of 100.

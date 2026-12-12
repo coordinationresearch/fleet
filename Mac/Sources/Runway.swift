@@ -4,7 +4,7 @@ import Foundation
 /// from `rates`, is drawn from the open sub that resets soonest, the way
 /// cswap is used, and each sub frees its usage when its window resets.
 struct Runway: Equatable, Sendable {
-    struct Point: Equatable, Sendable { var hour: Int; var left: Double }
+    struct Point: Equatable, Sendable, Codable { var hour: Int; var left: Double }
 
     var points: [Point]
     /// Hours from now when every sub is empty.

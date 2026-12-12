@@ -4,11 +4,15 @@ import SwiftUI
 /// The Quotas popover's card for spend over the window picked in the burn row (TimeRange.picks, 2h to 90d):
 /// API-price dollars per bucket on every Mac (per day from CodexBar's spend past 7 days), colored against the dashed line the subs sustain (the tallest
 /// bar labeled with how many times the line it reaches), and the
-/// window's pace in weekly points an hour. The runway card above the daily spend follows the same pick.
+/// window's pace: cswap's measured points an hour against what the subs sustain, the Burn row's number for the
+/// same window. Until 2026-12-08 the pace was the dollars times the last 24 hours' points per dollar, which read
+/// 2.2× beside a 1.3× tile, since points per dollar swings hour to hour. The runway card follows the same pick.
 struct LiveSpend: View {
     var live: LiveStore
     /// Every day's spend, oldest first, for the ranges past the live ledger's 7 days.
     var days: [Day] = []
+    /// cswap's measured burn, which the pace reads; with none, or a log that doesn't reach back over the window, no pace shows.
+    var burn: Burn? = nil
     /// The window the burn row picked; the runway card reads the same key.
     @AppStorage("runwayMinutes") private var minutes = TimeRange.d1.minutes
 
@@ -29,7 +33,8 @@ struct LiveSpend: View {
         let total = daily ? buckets.reduce(0, +) : l.usdMinutes[minutes] ?? buckets.reduce(0, +)
         // Over the days there are, so 36 days of spend under a 90-day pick isn't read as a slow quarter.
         let spanMinutes = daily ? Double(max(1, n) * 1440) : Double(minutes)
-        let ratio = pace.map { $0.pointsPerHour(total, minutes: spanMinutes) / max($0.capacity, 0.01) }
+        let measured = burn.flatMap { $0.covers(minutes) ? $0 : nil }
+        let ratio = measured.map { $0.ratio(minutes) }
         let line = pace?.sustainable(minutes: Double(size))
         let peak = buckets.indices.max { buckets[$0] < buckets[$1] }
         // Headroom over the tallest bar for its "2.3×" label.
@@ -38,7 +43,12 @@ struct LiveSpend: View {
         // Built before the view, in typed steps: Xcode 26 can't type-check them inside one.
         let spanLabel: String = daily && n < range.days ? "last \(n)d" : "last \(range.label)"
         let rateLabel: String = daily ? "\(Self.dollars(total / Double(max(1, n))))/day" : "\(Self.dollars(total * 60 / spanMinutes))/h"
-        let paceLabel: String = pace.map { String(format: " · %.1f pts/h", $0.pointsPerHour(total, minutes: spanMinutes)) } ?? ""
+        let paceLabel: String = measured.map { String(format: " · %.1f pts/h", $0.perHour[minutes] ?? 0) } ?? ""
+        // Fable's part, only where every Mac's Fable ledger reaches back over the window; past 7 days there's none.
+        let fable: Double? = daily ? nil : l.fable(minutes: minutes)
+        let fableBuckets: [Double] = fable == nil ? [] : l.fableBuckets[minutes] ?? []
+        // In the bars' indigo, so it keys them too.
+        let fableLabel: String = fable.map { "Fable \(Self.dollars($0)) (\(Int((100 * $0 / max(total, 0.01)).rounded()))%)" } ?? ""
         let summary: String = "\(Self.dollars(total)) \(spanLabel) · \(rateLabel)\(paceLabel)"
         // The header's bars cover the card's whole span, in at most 24.
         let recent = MiniBars.binned(buckets)
@@ -67,6 +77,16 @@ struct LiveSpend: View {
                             }
                         }
                 }
+                // Fable's dollars as the bottom of each bar, in indigo.
+                ForEach(Array(fableBuckets.enumerated()), id: \.offset) { i, v in
+                    if v > 0 {
+                        RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
+                                      xEnd: .value("minute", Double((i - n + 1) * size) - gap),
+                                      yStart: .value("dollars", 0.0), yEnd: .value("dollars", min(v, buckets.indices.contains(i) ? buckets[i] : v)))
+                            .foregroundStyle(Theme.fable)
+                            .cornerRadius(2)
+                    }
+                }
                 if let line {
                     // Color.white, not .primary: inside a chart .primary resolves to the accent blue, which barely showed.
                     RuleMark(y: .value("sustainable", line)).foregroundStyle(Color.white.opacity(0.9))
@@ -89,6 +109,10 @@ struct LiveSpend: View {
             HStack(spacing: 6) {
                 Text(summary)
                     .foregroundStyle(.secondary)
+                if !fableLabel.isEmpty {
+                    Text("·").foregroundStyle(.secondary)
+                    Text(fableLabel).foregroundStyle(Theme.fable)
+                }
                 Spacer()
                 Text("\(Self.dollars(l.lastFive)) last 5 min").foregroundStyle(.tertiary)
             }
@@ -114,7 +138,7 @@ struct LiveSpend: View {
     static func barColor(_ ratio: Double) -> Color {
         guard ratio >= 1.1 else { return color(ratio) }
         let f = 0.4 + 0.6 * min((ratio - 1.1) / 1.4, 1)
-        return Color(nsColor: NSColor.systemOrange.blended(withFraction: f, of: .systemRed) ?? .systemRed)
+        return Color(nsColor: PlatformColor.systemOrange.blended(withFraction: f, of: .systemRed) ?? .systemRed)
     }
 
     static func dollars(_ v: Double) -> String {

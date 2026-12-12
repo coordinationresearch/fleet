@@ -214,3 +214,31 @@ class Hourly(unittest.TestCase):
         later = time.time() + 10
         os.utime(os.path.join(self.cache, "2026-11-20.jsonl"), (later, later))
         self.assertEqual([r["busy"] for r in sample.hourly_kept(48, folder=self.logs, cache=self.cache, now=now)], [0.5, 0.8])
+
+
+class WifiFields(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "seen.json")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_signal_while_joined(self):
+        f = sample.wifi_fields(self.path, link={"joined": True, "rssi": -71, "tx_mbps": 576}, result={})
+        self.assertEqual(f, {"wifi_rssi": -71, "wifi_tx": 576})
+        self.assertEqual(sample.wifi_fields(self.path, link={"on": False}, result={}), {})
+
+    def test_a_speed_test_lands_in_one_record(self):
+        t = {"t": 500.0, "down_bps": 300e6, "up_bps": 100e6}
+        first = sample.wifi_fields(self.path, link={}, result=t)
+        self.assertEqual((first["speed_down"], first["speed_up"]), (300e6, 100e6))
+        self.assertEqual(sample.wifi_fields(self.path, link={}, result=t), {}, "the same test isn't counted twice")
+        self.assertIn("speed_down", sample.wifi_fields(self.path, link={}, result=dict(t, t=600.0)))
+
+    def test_a_failed_test_records_nothing(self):
+        self.assertEqual(sample.wifi_fields(self.path, link={}, result={"t": 500.0, "error": "timed out"}), {})
+
+    def test_hourly_rows_average_the_signal(self):
+        rows = sample.hourly_rows([{"ts": ts(3, 10, 1), "wifi_rssi": -70}, {"ts": ts(3, 10, 2), "wifi_rssi": -60}])
+        self.assertEqual(rows[0]["wifi_rssi"], -65)

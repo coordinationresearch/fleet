@@ -1,3 +1,4 @@
+#if os(macOS)
 import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
@@ -68,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = NSHostingController(rootView: PopoverView(store: store, live: live))
         store.start()
         live.subs = { [unowned self] in max(self.store.claude.count, 1) }
+        live.onRead = { [alerts] s in alerts.fableLeads(s.fableLeads) }
         live.start()
         // Created last, so it sits leftmost, where WorkerStats was.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
@@ -178,3 +180,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
 }
+#endif

@@ -108,6 +108,12 @@ def run_place(mode, snaps, slots):
 
 
 class Placing(unittest.TestCase):
+    def setUp(self):
+        heavy.PLACED.clear()
+
+    def tearDown(self):
+        heavy.PLACED.clear()
+
     def test_here_takes_a_slot_without_waiting(self):
         where, found, said, clock, _ = run_place("auto", [snap("here", mine=0.5, theirs=9.0)], FakeSlots())
         self.assertEqual((where, found), ("here", 1))
@@ -180,8 +186,8 @@ class Placing(unittest.TestCase):
         snaps = [self.daily(), self.daily(), self.daily("there"), self.daily("there")]
         where, found, said, _, _ = run_place("auto", snaps, slots)
         self.assertEqual((where, found["choice"], slots.tries), ("there", "there", 0))
-        self.assertIn("Laptop builds only when no worker answers, so this waits up to 10 minutes for a worker slot, "
-                      "then runs here at nice 10.", said[0])
+        self.assertIn("Laptop has no room either (it builds under 1.5 per core, 2 jobs at most, past its memory "
+                      "gates), so this waits up to 10 minutes for a worker slot, then runs here at nice 10.", said[0])
 
     def test_wait_runs_here_after_ten_minutes(self):
         slots = FakeSlots()
@@ -192,12 +198,38 @@ class Placing(unittest.TestCase):
         self.assertIn("no worker had room for 10 minutes, so this runs on Laptop at nice 10 once a slot is free.", said)
         self.assertTrue(any(line.startswith("still waiting for a worker after") for line in said), said)
 
-    def test_wait_ends_when_no_worker_is_worth_waiting_for(self):
+    def test_wait_ends_when_the_daily_mac_has_room(self):
         slots = FakeSlots()
         where, found, said, clock, _ = run_place("auto", [self.daily(), self.daily("here", theirs=None)], slots)
         self.assertEqual((where, found), ("here", 1))
         self.assertLess(clock.now, 60)
-        self.assertTrue(any(line.startswith("no worker is worth waiting for now") for line in said), said)
+        self.assertTrue(any(line.startswith("Laptop has room now") for line in said), said)
+
+    def test_a_worker_missing_one_read_doesnt_end_the_wait(self):
+        # 2026-12-10: a worker's SSH read timing out (busy) ended waits at once, and Swift builds ran on Laptop
+        # at 5 to 6 per core.
+        slots = FakeSlots()
+        snaps = [self.daily(), self.daily("busy", theirs=None), self.daily(), self.daily("there"), self.daily("there")]
+        where, found, _, _, _ = run_place("auto", snaps, slots)
+        self.assertEqual((where, found["choice"], slots.tries), ("there", "there", 0))
+
+    def test_a_wait_through_busy_reads_still_runs_here_after_ten_minutes(self):
+        slots = FakeSlots()
+        where, found, _, clock, _ = run_place("auto", [self.daily(), self.daily("busy", theirs=None)], slots)
+        self.assertEqual((where, found), ("here", 1))
+        self.assertGreaterEqual(clock.now, heavy.hostload.DAILY_WAIT)
+        self.assertEqual(heavy.PLACED.get("why"), "waited for a worker")
+        heavy.PLACED.clear()
+
+    def test_the_log_says_why_a_run_went_where_it_did(self):
+        heavy.PLACED.clear()
+        run_place("auto", [snap("here", mine=0.5, theirs=9.0)], FakeSlots())
+        self.assertEqual(heavy.PLACED.get("why"), "choice here")
+        heavy.PLACED.clear()
+        heavy.PLACED.update(where="here", why="--here")
+        self.assertEqual(heavy.placement(["--here", "--", "npm", "test"], 0, 9, 1, "Laptop", None)["why"], "--here")
+        heavy.PLACED.clear()
+        self.assertEqual(heavy.local_kind(["xcodebuild", "-scheme", "X"]), "raw xcodebuild")
 
     def test_a_command_that_cant_move_doesnt_wait(self):
         clock, said = Clock(), []
@@ -291,20 +323,21 @@ class Untracked(unittest.TestCase):
         self.assertEqual((r["slots"], r["room"]), (2, 2), "a reading without the key, from an older copy")
 
     def test_an_overloaded_mac_takes_no_new_job(self):
-        # Laptop on 2026-11-21: 11 per core, 7 jobs stalled on memory using 5 cores, room read as 1.
+        # Laptop on 2026-11-21: 11 per core, 7 jobs stalled on memory using 5 cores, room read as 1. Read on Atlas
+        # since 2026-12-10, since Laptop now has no room at all from 2.0 per core (PortableBuildsAgain).
         r = heavy.hostload.slot_math({"cores": 18, "free_cores": 5.0, "free_gb": 38.0, "slots_used": 5,
-                                      "slot_weights": [0.25] * 5, "per_core": 11.3}, "Laptop")
+                                      "slot_weights": [0.25] * 5, "per_core": 11.3}, "Atlas")
         self.assertEqual((r["room"], r["overloaded"]), (0, True))
         r = heavy.hostload.slot_math({"cores": 18, "free_cores": 5.0, "free_gb": 38.0, "slots_used": 0,
-                                      "per_core": 11.3}, "Laptop")
+                                      "per_core": 11.3}, "Atlas")
         self.assertEqual(r["room"], 1, "a Mac running no heavy job still takes one, so work never stalls")
         r = heavy.hostload.slot_math({"cores": 18, "free_cores": 5.0, "free_gb": 38.0, "slots_used": 2,
-                                      "slot_weights": [0.25] * 2, "per_core": 3.9}, "Laptop")
+                                      "slot_weights": [0.25] * 2, "per_core": 3.9}, "Atlas")
         self.assertGreaterEqual(r["room"], 1)
         self.assertIn("no room for more while over 4 per core",
-                      heavy.hostload.mac_line("Laptop", dict(heavy.hostload.slot_math(
+                      heavy.hostload.mac_line("Atlas", dict(heavy.hostload.slot_math(
                           {"cores": 18, "free_cores": 5.0, "free_gb": 38.0, "slots_used": 5,
-                           "slot_weights": [0.25] * 5, "per_core": 11.3}, "Laptop"), per_core=11.3)))
+                           "slot_weights": [0.25] * 5, "per_core": 11.3}, "Atlas"), per_core=11.3)))
 
     @mock.patch.object(heavy.hostload, "takes_builds", lambda mac: True)  # "Server" stands in for any worker here
     def test_busy_waits_here_while_overloaded_and_moves_when_the_worker_clears(self):
@@ -549,6 +582,34 @@ class Pruning(unittest.TestCase):
             self.mirror(f"m{i}", i * 0.1)
         removed = heavy.prune_mirrors(self.folder, self.folder, "mine", now=self.now)
         self.assertEqual(sorted(removed), ["m7", "m8", "m9"])
+
+    def test_a_kept_mirror_is_outside_the_newest_eight(self):
+        # Notes's land queue mirror went cold on most runs while each worker used 19 to 24 mirrors an hour.
+        self.mirror("mine", 0)
+        for i in range(10):
+            self.mirror(f"m{i}", i * 0.1)
+        land = self.mirror("land", 2)
+        with open(land + ".kept", "w"):
+            pass
+        removed = heavy.prune_mirrors(self.folder, self.folder, "mine", now=self.now)
+        self.assertEqual(sorted(removed), ["m7", "m8", "m9"])
+        self.assertTrue(os.path.isdir(land))
+
+    def test_a_kept_mirror_still_goes_after_three_days_unused(self):
+        self.mirror("mine", 0)
+        land = self.mirror("land", 4)
+        with open(land + ".kept", "w"):
+            pass
+        self.assertEqual(heavy.prune_mirrors(self.folder, self.folder, "mine", now=self.now), ["land"])
+        self.assertFalse(os.path.exists(land + ".kept"))
+        self.assertFalse(os.path.exists(land + ".used"))
+
+    def test_kept_mirrors_names_only_the_land_queue_checkout(self):
+        config = {"kept_mirrors": r"/notes-land-tree/[0-9a-f]{16}$"}
+        self.assertTrue(heavy.projects.kept_mirror(config, "/private/var/folders/j9/x/T/notes-land-tree/fd9e2bc2c5601057"))
+        self.assertFalse(heavy.projects.kept_mirror(config, "/Users/me/.paradev/worktrees/Notes/land-queue-overlap"))
+        self.assertFalse(heavy.projects.kept_mirror(config, "/private/var/folders/j9/x/T/notes-land-typing-tree/fd9e2bc2c5601057"))
+        self.assertFalse(heavy.projects.kept_mirror({}, "/T/notes-land-tree/fd9e2bc2c5601057"))
 
     def test_a_locked_mirror_stays(self):
         self.mirror("mine", 0)
@@ -1093,6 +1154,8 @@ class WhyRefused(unittest.TestCase):
 
 
 
+
+
 class PlacementLog(unittest.TestCase):
     """Each placed run is one line in placements.jsonl, for Fleet's last-hour row (2026-11-23)."""
 
@@ -1119,6 +1182,24 @@ class PlacementLog(unittest.TestCase):
             with open(os.path.join(archive, day)) as f:
                 self.assertEqual(len(f.readlines()), 1000)
 
+
+    def test_logs_the_wait_before_the_command_started(self):
+        heavy.PLACED["where"] = "here"
+        self.assertEqual(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None, waited=42.6)["waited"], 43)
+        heavy.PLACED["where"] = "cloud"
+        self.assertIsNone(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None)["waited"])
+
+    def test_run_main_measures_the_wait_from_its_start_to_the_command(self):
+        logged = []
+        def fake_main(_argv):
+            heavy.PLACED.update(where="here", at=time.monotonic() + 30)
+            return 0
+        with mock.patch.object(heavy, "main", fake_main), \
+                mock.patch.object(heavy, "log_placement", logged.append), \
+                mock.patch.object(heavy, "safe_repo_info", lambda _cwd: None), \
+                mock.patch.object(heavy.hostload, "this_mac", lambda: "Laptop"):
+            heavy.run_main(["--", "npm", "test"])
+        self.assertEqual(logged[0]["waited"], 30)
 
     def test_nothing_placed_or_the_receiving_side_logs_nothing(self):
         self.assertIsNone(heavy.placement(["--", "npm", "test"], 2, 0, 0, "Laptop", None))
@@ -1166,6 +1247,8 @@ CHECK_IN = {"mode": "check-in", "why": "Check-in is on and the Mac is on the mov
 
 
 
+
+
 DESK = {"mode": "desk", "why": "a key or the mouse moved 4 s ago"}
 
 
@@ -1173,3 +1256,162 @@ DESK = {"mode": "desk", "why": "a key or the mouse moved 4 s ago"}
 
 
 
+
+
+
+
+def reading(per_core=1.0, free_gb=40.0, swap_gb=0.0, ram_gb=64.0, cores=18, free_cores=10.0, used=0, **extra):
+    """A Mac's reading through the real slot math, as resources() builds it."""
+    return dict({"per_core": per_core, "free_gb": free_gb, "swap_gb": swap_gb, "ram_gb": ram_gb, "cores": cores,
+                 "free_cores": free_cores, "slots_used": used, "slot_weights": [1.0] * used, "held": []}, **extra)
+
+
+def math(mac, **kw):
+    return heavy.hostload.slot_math(reading(**kw), mac)
+
+
+class MemoryGates(unittest.TestCase):
+    """user, 2026-12-10: no new job on a Mac with swap over 25% of its RAM or free memory under 20% of it, unless every
+    Mac is over. Atlas (64 GB) sat at 24 to 37 GB of swap that day while heavy kept sending it builds."""
+    hostload = heavy.hostload
+
+    def test_the_two_gates(self):
+        self.assertIsNone(self.hostload.mem_gate({"ram_gb": 64, "swap_gb": 16.0, "free_gb": 12.8}))
+        self.assertEqual(self.hostload.mem_gate({"ram_gb": 64, "swap_gb": 37.1, "free_gb": 30.0}),
+                         "swap at 37 GB, over 25% of its 64 GB of RAM")
+        self.assertEqual(self.hostload.mem_gate({"ram_gb": 64, "swap_gb": 2.0, "free_gb": 12.7}),
+                         "only 13 GB free, under 20% of its 64 GB of RAM")
+        self.assertIsNotNone(self.hostload.mem_gate({"ram_gb": 64, "swap_gb": 0, "free_gb": 20.0}, fresh=1),
+                             "a job started in the last 30 s counts its 8 GB as spent")
+        self.assertIsNone(self.hostload.mem_gate({"swap_gb": 40.0, "free_gb": 1.0}), "an older copy's reading passes")
+
+    def test_gated_mac_has_no_room_whatever_its_slots_say(self):
+        swapping = math("Atlas", swap_gb=24.0, free_gb=40.0)
+        self.assertEqual((swapping["room"], swapping["room_any"]), (0, 4))
+        self.assertIn("swap at 24 GB", swapping["mem_gate"])
+        short = math("Atlas", free_gb=12.0)
+        self.assertEqual(short["room"], 0, "a Mac running none no longer always has room for one")
+        self.assertEqual(short["room_any"], 1, "it keeps room for one, for a run with nowhere else to go")
+        self.assertEqual(math("Atlas", free_gb=40.0)["room"], 4)
+
+    def test_no_mac_sends_to_a_gated_mac(self):
+        mine = reading(per_core=3.0, room=0, jobs=2, ram_gb=128.0, free_gb=90.0)
+        theirs = {"Atlas": math("Atlas", swap_gb=30.0), "Server": math("Server", ram_gb=32.0, free_gb=5.0, cores=10)}
+        self.assertEqual(self.hostload.choose_among(mine, theirs), ("here", None), "full here, but the others are gated")
+        refused = self.hostload.refusals(mine, theirs, "here", None)
+        self.assertEqual(refused["Atlas"], "memory gate: swap at 30 GB, over 25% of its 64 GB of RAM")
+        self.assertEqual(refused["Server"], "memory gate: only 5 GB free, under 20% of its 32 GB of RAM")
+
+    def test_a_gated_worker_waits_for_another_mac_rather_than_start_here(self):
+        mine = math("Atlas", swap_gb=30.0)
+        self.assertEqual(self.hostload.choose_among(mine, {"Server": math("Server", ram_gb=32.0, free_gb=20.0, cores=10)}),
+                         ("there", "Server"))
+        self.assertEqual(self.hostload.choose_among(mine, {"Server": math("Server", ram_gb=32.0, free_gb=20.0, cores=10,
+                                                                         used=2)}), ("busy", None))
+
+    def test_only_when_every_mac_is_over_does_an_idle_gated_mac_take_one(self):
+        mine = math("Atlas", swap_gb=30.0, free_gb=20.0)
+        theirs = {"Server": math("Server", ram_gb=32.0, free_gb=4.0, cores=10)}
+        self.assertTrue(self.hostload.all_over(mine, theirs))
+        self.assertEqual(self.hostload.choose_among(mine, theirs), ("here", None), "Atlas has more free memory")
+        busy_here = math("Atlas", swap_gb=30.0, free_gb=20.0, used=1)
+        self.assertEqual(self.hostload.choose_among(busy_here, theirs), ("there", "Server"),
+                         "Ember runs none, so it gets the one job")
+        theirs["Laptop"] = math("Laptop", ram_gb=128.0, free_gb=90.0, per_core=1.0)
+        self.assertFalse(self.hostload.all_over(mine, theirs), "one Mac past its gates is enough")
+        self.assertEqual(self.hostload.choose_among(mine, theirs), ("there", "Laptop"))
+
+    def test_free_memory_first_then_speed(self):
+        mine = reading(per_core=1.0, room=0, jobs=4)
+        atlas = math("Atlas", free_gb=26.0)
+        ember = math("Server", ram_gb=32.0, free_gb=11.0, cores=10)
+        self.assertEqual(self.hostload.choose_among(mine, {"Atlas": atlas, "Server": ember}), ("there", "Atlas"))
+        self.assertEqual(self.hostload.choose_among(mine, {"Atlas": math("Atlas", free_gb=17.0),
+                                                           "Server": math("Server", ram_gb=32.0, free_gb=31.0, cores=10)}),
+                         ("there", "Server"), "Ember has more free memory")
+        self.assertEqual(self.hostload.choose_among(mine, {"Atlas": math("Atlas", free_gb=17.0),
+                                                           "Server": math("Server", ram_gb=32.0, free_gb=20.0, cores=10)}),
+                         ("there", "Atlas"), "2 jobs' worth each, so the faster Mac")
+        refused = self.hostload.refusals(mine, {"Atlas": math("Atlas", free_gb=17.0),
+                                                "Server": math("Server", ram_gb=32.0, free_gb=31.0, cores=10)},
+                                         "there", "Server")
+        self.assertEqual(refused["Atlas"], "the worker has more free memory")
+
+    def test_slot_count_honors_the_gate(self):
+        saved, gate = self.hostload.resources, heavy.GATE_OPEN[0]
+        try:
+            self.hostload.resources = lambda *_a: dict(math("Atlas", swap_gb=30.0), slots_used=0)
+            heavy.GATE_OPEN[0] = False
+            self.assertEqual(heavy.slot_count("Atlas", {})(), 0, "a gated Mac starts nothing new")
+            heavy.GATE_OPEN[0] = True
+            self.assertEqual(heavy.slot_count("Atlas", {})(), 1, "one at a time when the run has nowhere else to go")
+            self.hostload.resources = lambda *_a: math("Atlas", free_gb=40.0)
+            heavy.GATE_OPEN[0] = False
+            self.assertEqual(heavy.slot_count("Atlas", {})(), 4)
+        finally:
+            self.hostload.resources, heavy.GATE_OPEN[0] = saved, gate
+
+    def test_place_opens_the_gate_only_when_every_mac_is_over(self):
+        gate = heavy.GATE_OPEN[0]
+        try:
+            run_place("auto", [dict(snap("busy"), all_over=False)], FakeSlots())
+            self.assertFalse(heavy.GATE_OPEN[0])
+            run_place("auto", [dict(snap("busy"), all_over=True)], FakeSlots())
+            self.assertTrue(heavy.GATE_OPEN[0])
+            self.assertTrue(heavy.local_snapshot()["all_over"], "--here has nowhere else to go")
+        finally:
+            heavy.GATE_OPEN[0] = gate
+
+    def test_brief_names_the_gate(self):
+        line = self.hostload.mac_line("Atlas", math("Atlas", swap_gb=30.0))
+        self.assertIn("closed by its memory gate (swap at 30 GB, over 25% of its 64 GB of RAM)", line)
+
+
+class PortableBuildsAgain(unittest.TestCase):
+    """user, 2026-12-10: Laptop takes Mac-only builds again at nice 10, up to 2 jobs, under 1.5 per core and past
+    the memory gates, and only as the last resort, after every worker with room."""
+    hostload = heavy.hostload
+
+    def portable(self, **kw):
+        return math("Laptop", **dict({"ram_gb": 128.0, "free_gb": 90.0, "per_core": 1.2}, **kw))
+
+    def test_a_worker_with_room_wins_over_portables_free_memory(self):
+        theirs = {"Atlas": math("Atlas", free_gb=26.0, per_core=1.0), "Server": math("Server", ram_gb=32.0, free_gb=11.0, cores=10)}
+        self.assertEqual(self.hostload.choose_among(self.portable(), theirs, daily=True), ("there", "Atlas"))
+
+    def test_portable_runs_it_when_no_worker_has_room(self):
+        theirs = {"Atlas": math("Atlas", free_gb=26.0, used=4), "Server": math("Server", ram_gb=32.0, swap_gb=9.0, cores=10)}
+        self.assertEqual(self.hostload.choose_among(self.portable(), theirs, daily=True), ("here", None))
+
+    def test_portable_closes_at_1_5_per_core(self):
+        busy = self.portable(per_core=1.5)
+        self.assertEqual(busy["room"], 0)
+        self.assertTrue(busy["daily_busy"])
+        self.assertGreaterEqual(busy["room_any"], 1, "after the 10-minute wait it still runs here")
+        theirs = {"Atlas": math("Atlas", free_gb=26.0, used=4)}
+        self.assertEqual(self.hostload.choose_among(busy, theirs, daily=True), ("wait", None))
+        self.assertEqual(self.hostload.refusal(reading(), busy),
+                         "at 1.5 per core, and the daily Mac takes builds only under 1.5")
+
+    def test_at_most_2_jobs(self):
+        self.assertEqual(self.portable(used=1, free_cores=17.0)["room"], 1)
+        self.assertEqual(self.portable(used=2, free_cores=17.0)["room"], 0)
+        self.assertEqual(self.portable(used=2, free_cores=17.0)["room_any"], 0)
+        untracked = self.portable(free_cores=17.0, untracked=[{"cpu": 400.0}] * 2, untracked_load=2.0, slots_untracked=2)
+        self.assertEqual(untracked["room"], 0, "untracked builds count toward the 2")
+
+    def test_portable_gated_takes_nothing(self):
+        swapping = self.portable(swap_gb=33.0)
+        self.assertEqual(swapping["room"], 0)
+        self.assertEqual(self.hostload.choose_among(swapping, {"Atlas": math("Atlas", free_gb=26.0, used=4)}, daily=True),
+                         ("wait", None))
+
+    def test_a_worker_sends_to_portable_by_the_same_rule(self):
+        theirs = {"Laptop": self.portable(), "Server": math("Server", ram_gb=32.0, free_gb=11.0, cores=10)}
+        self.assertEqual(self.hostload.choose_among(reading(per_core=9.0, room=0, jobs=4), theirs), ("there", "Server"),
+                         "a worker with room before Laptop")
+        theirs["Server"] = math("Server", ram_gb=32.0, swap_gb=9.0, cores=10)
+        self.assertEqual(self.hostload.choose_among(reading(per_core=9.0, room=0, jobs=4), theirs), ("there", "Laptop"))
+        theirs["Server"] = math("Server", ram_gb=32.0, free_gb=11.0, cores=10)
+        theirs["Laptop"] = self.portable(per_core=2.5)
+        self.assertEqual(self.hostload.choose_among(reading(per_core=9.0, room=0, jobs=4), theirs), ("there", "Server"))

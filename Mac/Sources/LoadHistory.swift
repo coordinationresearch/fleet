@@ -6,10 +6,10 @@ import Foundation
 enum LoadHistory {
     /// What a section chart can draw from the records. `cpu` is the busy share as a percent; the rest are the
     /// record's own units (percent, GB, °C, rpm, bytes per second, watts). The rates, watts, GPU temperature and fan
-    /// speed start on 2026-11-27, when sample.py began recording them.
+    /// speed start on 2026-11-27, when sample.py began recording them; Wi-Fi signal and speed tests on 2026-12-11.
     enum Metric: CaseIterable, Sendable {
         case cpu, perCore, mem, swap, gpu, cpuTemp, gpuTemp, fanRpm, diskFree, diskRead, diskWrite, netIn, netOut,
-             cpuW, gpuW, sysW, inW
+             cpuW, gpuW, sysW, inW, wifiRssi, speedDown, speedUp
     }
 
     struct Record: Decodable, Sendable {
@@ -31,6 +31,9 @@ enum LoadHistory {
         var gpu_w: Double?
         var sys_w: Double?
         var in_w: Double?
+        var wifi_rssi: Double?
+        var speed_down: Double?
+        var speed_up: Double?
 
         func value(_ m: Metric) -> Double? {
             switch m {
@@ -51,6 +54,9 @@ enum LoadHistory {
             case .gpuW: gpu_w
             case .sysW: sys_w
             case .inW: in_w
+            case .wifiRssi: wifi_rssi
+            case .speedDown: speed_down
+            case .speedUp: speed_up
             }
         }
     }
@@ -122,7 +128,7 @@ enum LoadHistory {
 
     /// Reuses the connection menu.py keeps open to that Mac (hostload.SHARED_SSH), since a new one over a slow link
     /// can take longer than the 8 seconds it gets.
-    private static func ssh(_ host: String, _ command: String) -> [String] {
+    static func ssh(_ host: String, _ command: String) -> [String] {
         ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=~/.ssh/cm-swiftbar-%r@%h", host, command]
     }
 
@@ -144,5 +150,28 @@ enum LoadHistory {
         guard let data = await Readers.run("/usr/bin/ssh", Self.ssh(ssh, cmd), timeout: 60)
         else { return nil }
         return parse(String(decoding: data, as: UTF8.self))
+    }
+}
+
+/// A bucket encodes as one array: its time in epoch seconds, then each metric in `Metric.allCases` order, null where the
+/// bucket has none. A keyed object per bucket would make every Mac's history for every range several times larger.
+extension LoadHistory.Bucket: Codable {
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        t = Date(timeIntervalSince1970: try c.decode(Double.self))
+        var values: [LoadHistory.Metric: Double] = [:]
+        for m in LoadHistory.Metric.allCases where !c.isAtEnd {
+            if let v = try c.decodeIfPresent(Double.self) { values[m] = v }
+        }
+        self.values = values
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.unkeyedContainer()
+        try c.encode(t.timeIntervalSince1970)
+        // Metrics past the last one with a value are left off, so a bucket from before the newer fields stays short.
+        let all = LoadHistory.Metric.allCases
+        let last = all.lastIndex { values[$0] != nil } ?? -1
+        for m in all.prefix(last + 1) { try c.encode(values[m]) }
     }
 }

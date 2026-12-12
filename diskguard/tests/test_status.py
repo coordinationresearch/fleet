@@ -33,7 +33,7 @@ class IdleWorktreeBuilds(unittest.TestCase):
         dg.REPO_GLOBS, dg.open_paths, dg.DRY = [self.d], (lambda: ["/nothing"]), False
         self.touched, self.log = dg.last_touched, dg.log
         dg.log = lambda *a, **k: None
-        dg.last_touched = lambda p: os.stat(p).st_mtime
+        dg.last_touched = lambda p, deep=True: os.stat(p).st_mtime
 
     def tearDown(self):
         import shutil

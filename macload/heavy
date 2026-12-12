@@ -80,6 +80,10 @@ SLOTS_SETTING = "HEAVY_SLOTS"  # the old gate's override, which orchestrator mer
 REFUSED = ()
 SLOT_DIR = hostload.SLOT_DIR
 DEFAULT_SLOTS = 2
+# Whether this run may start on a Mac that fails a memory gate (hostload.mem_gate) when nothing of heavy's runs there:
+# only when every Mac fails one (the snapshot's all_over) or the run can't go anywhere else (--here, a run that
+# couldn't move, an offload this Mac took). place() sets it from each snapshot; serve_run and local_snapshot open it.
+GATE_OPEN = [False]
 POLL = 7.0          # seconds between tries while waiting
 SAY_EVERY = 60.0    # seconds between waiting lines
 JITTER = (0.5, 6.0)  # seconds, after a wait, so waiters don't all start on the same dip
@@ -87,7 +91,8 @@ CACHE_ROOT = "Library/Caches/mac-load/offload"  # under the other Mac's home fol
 # The receiving Mac's mirrors: each holds node_modules and build folders (DerivedData is about 1.3 GB),
 # and the receiving Mac's disk is shared with other work.
 MIRROR_MAX_AGE = 3 * 86400  # seconds unused before a mirror goes
-MIRRORS_KEPT = 8            # per project, newest first
+MIRRORS_KEPT = 8            # per project, newest first; a .kept mirror is outside the count
+MIRROR_FILES = (".lock", ".flock", ".used", ".kept")  # the files beside each mirror, never mirrors
 MIN_FREE = 30 << 30         # bytes free the receiving Mac needs to take an offload
 REMOTE_HEAVY = '"$HOME"/.local/share/fleet/mac-load/heavy'
 HEARTBEAT = 15.0
@@ -102,6 +107,10 @@ PLACEMENT_LINES = 5000
 PLACEMENT_ARCHIVE = os.path.join(os.environ.get("MAC_LOAD_PLACEMENTS") or os.path.join(
     os.path.dirname(os.path.realpath(__file__)), "logs"), "placements")
 PLACED = {}  # where the run went: "here", "there" (the other Mac, a UI check's move included) or "cloud"
+# PLACED["why"]: the rule that put it there, a few words for the log (--here, a local command, room, a wait that ran
+# out, GitHub Actions...). Added 2026-12-10: the placement log alone couldn't say which of Laptop's runs were --here.
+# PLACED["at"]: time.monotonic() when the command started here or its offload began, so the log can say how long
+# it waited for a slot first. A cloud lane has none: its wait happens in the cloud.
 SILENCE = 120.0     # the other Mac stops the command after this long without a heartbeat
 LOST = 255
 MARKER = b"heavy: started on "
@@ -184,6 +193,13 @@ def drives_ui(command):
         if match:
             return match.group(0)
     return None
+
+
+def local_kind(command):
+    """local_reason's rule in a few words for the placement log: the LOCAL_COMMANDS name, the UI run, or raw xcodebuild."""
+    text = as_text(command)
+    return next((name for name in LOCAL_COMMANDS if name in text), None) or drives_ui(text) or \
+        ("raw xcodebuild" if re.search(XCODEBUILD, text) else "other")
 
 
 def local_reason(command):
@@ -368,8 +384,15 @@ def slot_count(mac, env=None):
     def computed():
         try:
             r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
+            used = r.get("slots_used", 0)
+            if r.get("mem_gate"):
+                # A gated Mac starts nothing new, but one job at a time when GATE_OPEN says
+                # the run has nowhere else to go.
+                return max(1, used) if GATE_OPEN[0] else used
+            if r.get("room_any") is not None:
+                return max(1, used + r["room_any"])
             if r.get("room") is not None:
-                return max(1, r.get("slots_used", 0) + r["room"])
+                return max(1, used + r["room"])
             return max(1, r["slots"] - r.get("slots_untracked", 0))
         except Exception:  # noqa: BLE001
             return DEFAULT_SLOTS
@@ -428,8 +451,9 @@ def first_line(mode, snap):
             (f"; {why}." if why else ".")
     if choice == "wait":
         why = refused_part(snap)
-        return (f"{loads(snap)}" + (f"; {why}" if why else "") + f". {mac_name(snap['here'])} builds only when no "
-                f"worker answers, so this waits up to {hostload.DAILY_WAIT / 60:g} minutes for a worker slot, then "
+        return (f"{loads(snap)}" + (f"; {why}" if why else "") + f". {mac_name(snap['here'])} has no room either "
+                f"(it builds under {hostload.DAILY_UNDER:g} per core, {hostload.DAILY_JOBS} jobs at most, past its "
+                f"memory gates), so this waits up to {hostload.DAILY_WAIT / 60:g} minutes for a worker slot, then "
                 "runs here at nice 10.")
     if choice == "there":
         hot = power_part(snap)
@@ -450,10 +474,12 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     snapshot and the seconds waited so far, may return why the wait ends: ("gave up", why).
     A choice of "wait" (the daily Mac with no worker free but one answering, hostload.choose_among) takes no slot
     here for up to hostload.DAILY_WAIT, while it keeps reading the load, and moves once a worker has room. Then, or
-    once no worker is worth waiting for, it takes a slot here as usual. movable(), when given, says whether this
-    command can move at all (a project projects.py knows); one that can't doesn't wait."""
+    once the daily Mac itself has room (a choice of here), it takes a slot here as usual; a later read with no
+    worker worth waiting for (busy) doesn't end the wait. movable(), when given, says whether this command can move
+    at all (a project projects.py knows); one that can't doesn't wait."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
     snap = snapshot(True)
+    GATE_OPEN[0] = bool(snap.get("all_over", True))
     if announce:
         out(first_line(mode, snap))
     if check is not None and check(snap):
@@ -465,18 +491,21 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
         return "there", snap
     started = last = clock()
     holding = can_move and snap["choice"] == "wait" and (movable is None or movable())
-    if can_move and snap["choice"] == "wait" and not holding:
+    stuck, expired = can_move and snap["choice"] == "wait" and not holding, False
+    if stuck:
         out(f"this can't move to another Mac, so it runs on {mac_name(snap['here'])}.")
     waited = False
     while True:
         if holding and clock() - started >= hostload.DAILY_WAIT:
-            holding = False
+            holding, expired = False, True
             out(f"no worker had room for {hostload.DAILY_WAIT / 60:g} minutes, so this runs on {mac_name(snap['here'])} "
                 "at nice 10 once a slot is free.")
         slot = None if holding else slots.take()
         if slot is not None:
             if waited:
                 sleep(jitter())
+            PLACED.setdefault("why", "waited for a worker" if expired else "can't move" if stuck or not can_move
+                              else f"choice {snap['choice']}")
             return "here", slot
         if not waited and not holding and not (getattr(slots, "saving", None) and announce):
             why = getattr(slots, "why", None)
@@ -485,16 +514,20 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
         sleep(POLL)
         if can_move:
             snap = snapshot(True)
+            GATE_OPEN[0] = bool(snap.get("all_over", True))
             if snap["choice"] == "there":
                 sleep(jitter())
                 snap = snapshot(True)
                 if snap["choice"] == "there":
                     out(f"{loads(snap)}, so this moves to {mac_name(snap['other'])}.")
                     return "there", snap
-            if holding and snap["choice"] != "wait":
+            # Only room here ends the wait early. A worker that misses one 3-second SSH read or a health check
+            # mid-wait makes the choice busy for a tick; on 2026-12-10 that ended waits at once and sent Swift
+            # builds to Laptop at 5 to 6 per core (last resort, user 2026-12-10). The wait still ends at
+            # DAILY_WAIT.
+            if holding and snap["choice"] == "here":
                 holding = False
-                out(f"no worker is worth waiting for now ({refused_part(snap) or loads(snap)}), so this runs on "
-                    f"{mac_name(snap['here'])}.")
+                out(f"{mac_name(snap['here'])} has room now ({loads(snap)}), so this runs there.")
         why_not = give_up(snap, clock() - started) if give_up else None
         if why_not:
             return "gave up", why_not
@@ -515,15 +548,16 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
 def local_snapshot(_cache=True):
     here = hostload.this_mac()
     mine = hostload.local_load(with_resources=False)
+    # all_over: a run kept here has nowhere else to go, so a gated Mac still runs one at a time (GATE_OPEN).
     return {"here": here, "other": hostload.other_mac(here) if here else None, "mine": mine, "theirs": None,
-            "choice": "here"}
+            "choice": "here", "all_over": True}
 
 
 
 
 # ---------------------------------------------------------------- running a child
 
-def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None):
+def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, stderr=None):
     """Runs argv in a process group of its own to the end, and returns its exit code, 128 + the
     signal when a signal ended it. TERM, HUP, and INT sent to heavy go to the whole group, and once
     the child exits after one, whatever it left in the group gets SIGKILL. A SIGKILLed heavy can't
@@ -542,7 +576,7 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None):
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             previous[sig] = signal.signal(sig, forward)
     try:
-        child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdout=stdout, stdin=stdin)
+        child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdout=stdout, stdin=stdin, stderr=stderr)
         if on_start:
             on_start(child)
         if signalled:  # a signal that came before the child existed
@@ -560,17 +594,26 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None):
 
 
 def run_here(command, slot, slots, here_mac):
-    PLACED["where"] = "here"
+    PLACED.update(where="here", at=time.monotonic())
     say(f"slot {slot} of {slots.count} on {mac_name(here_mac)}, at nice 10.")
     started = time.monotonic()
+    done, stopped = threading.Event(), []
+    on_start = None
     try:
-        code = run_child(["nice", "-n", "10", *command])
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start)
     except OSError:
         code = 127
     finally:
+        done.set()
         slots.release()
+    if stopped:
+        say(f"stopped after {duration(time.monotonic() - started)}: {saver_text(stopped[0], here_mac)}. "
+            f"{saver_until(stopped[0], here_mac)}")
+        return SAVER_EXIT
     say(f"exit {code} on {mac_name(here_mac)}, after {duration(time.monotonic() - started)}.")
     return code
+
+
 
 
 def duration(seconds):
@@ -698,7 +741,7 @@ def offload(info, there_mac, command):
     alias = hostload.MACS[there_mac]["ssh"]
     name = mac_name(there_mac)
     project, slug = info["project"], info["slug"]
-    PLACED["where"] = "there"
+    PLACED.update(where="there", at=time.monotonic())
     if not info["config"]:
         # With no prepare step, an offloaded npm test fails with 127 after the started line, which
         # would read as the command's own result.
@@ -744,7 +787,8 @@ def offload(info, there_mac, command):
     serve = {"proto": PROTOCOL, "cache": cache, "mirror": mirror, "commit": commit, "main_clone": main_clone,
              "local_files": info["local_files"], "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
              "node_setup": info["config"].get("node_setup", ""),
-             "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline")}
+             "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
+             "kept": projects.kept_mirror(info["config"], info["top"])}
     return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
 
@@ -944,17 +988,20 @@ def last_used(path):
 def prune_mirrors(folder, cache, keep, now=None, max_age=MIRROR_MAX_AGE, most=MIRRORS_KEPT):
     """Removes the project's mirrors unused for max_age, and the oldest beyond the newest `most`,
     with their refs/offload refs. keep, this run's mirror, counts as the newest and stays, and so
-    does any mirror whose lock another run holds. Returns the names removed."""
+    does any mirror whose lock another run holds. A mirror with a .kept file (projects.py's
+    kept_mirrors) is outside the count: only max_age removes it. Returns the names removed."""
     now = time.time() if now is None else now
     found = []
     for name in os.listdir(folder):
         path = os.path.join(folder, name)
-        if name != keep and os.path.isdir(path) and not name.endswith((".lock", ".flock", ".used")):
+        if name != keep and os.path.isdir(path) and not name.endswith(MIRROR_FILES):
             found.append((last_used(path), name))
     found.sort(reverse=True)
     removed, kept = [], 1
     for used, name in found:
         path = os.path.join(folder, name)
+        if now - used <= max_age and os.path.exists(path + ".kept"):
+            continue
         if now - used <= max_age and kept < most:
             kept += 1
             continue
@@ -965,8 +1012,9 @@ def prune_mirrors(folder, cache, keep, now=None, max_age=MIRROR_MAX_AGE, most=MI
         try:
             shutil.rmtree(path, ignore_errors=True)
             shutil.rmtree(path + ".lock", ignore_errors=True)  # heavy 1's lock folder
-            if os.path.exists(path + ".used"):
-                os.unlink(path + ".used")
+            for extra in (".used", ".kept"):
+                if os.path.exists(path + extra):
+                    os.unlink(path + extra)
             subprocess.run(["git", "-C", cache, "update-ref", "-d", f"refs/offload/{name}"],
                            capture_output=True, stdin=subprocess.DEVNULL)
             removed.append(name)
@@ -1126,6 +1174,7 @@ def serve_run(serve, command):
     cache = os.path.join(os.path.expanduser("~"), serve["cache"])
     mirror_lock = FileLock(mirror + ".flock")
     slots = Slots(slot_count(here))
+    GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
     try:
         if not mirror_lock.take():
@@ -1133,6 +1182,10 @@ def serve_run(serve, command):
             wait_for(mirror_lock.take, "the mirror", watch, serve.get("deadline"))
         with open(mirror + ".used", "w"):
             pass
+        if serve.get("kept"):
+            # A mirror projects.py's kept_mirrors names: the newest-8 limit passes it by (prune_mirrors).
+            with open(mirror + ".kept", "w"):
+                pass
         try:
             removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
             if removed:
@@ -1192,6 +1245,8 @@ def main(argv):
             "other sessions' builds and suites.")
         return 2
     offloaded = os.environ.get("MAC_LOAD_OFFLOADED") == "1"
+    if mode != "auto":
+        PLACED["why"] = f"--{mode}"
     if serve is not None:
         return serve_run(serve, command)
     here_mac = hostload.this_mac()
@@ -1208,6 +1263,7 @@ def main(argv):
                 + " (--there exits 3)")
             return 3
         say(reason)
+        PLACED["why"] = "local: " + local_kind(command)
         mode, announce = "here", False
     slots = Slots(slot_count(here_mac), ui=bool(drives_ui(command)))
     snapshot = hostload.snapshot if mode == "auto" else local_snapshot
@@ -1229,6 +1285,7 @@ def main(argv):
         return run_here(command, found, slots, here_mac)
     # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
     targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]] if mode == "there" else [])
+    PLACED.setdefault("why", "a worker had room")
     for target in targets:
         try:
             return offload(repo_info(os.getcwd()), target, command)
@@ -1236,12 +1293,14 @@ def main(argv):
             say(f"{stay}; --there exits 3." if mode == "there" else f"{stay}, so it runs here.")
             if mode == "there":
                 return 3
+            PLACED["why"] = "can't move"
             return run_here_after_wait()
         except (OffloadError, OSError, subprocess.SubprocessError) as error:
             if mode == "there":
                 say(f"couldn't run it on {mac_name(target)}: {error}.")
                 continue
             say(f"couldn't run it on {mac_name(target)} ({error}), so it runs here instead.")
+            PLACED["why"] = "offload failed"
             return run_here_after_wait()
     say("no other Mac could take it; --there exits 3.")
     return 3
@@ -1249,9 +1308,10 @@ def main(argv):
 
 
 
-def placement(argv, code, seconds, peak_bytes, here_mac, info):
+def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
     """The log line for one run main() placed, or None when it placed nothing (a refusal or a usage error), or
-    when it is the other Mac's side of an offload, which the sending Mac logs."""
+    when it is the other Mac's side of an offload, which the sending Mac logs. waited is the seconds before the
+    command started (PLACED["at"]), None for a cloud lane."""
     where = PLACED.get("where")
     if where is None or os.environ.get("MAC_LOAD_OFFLOADED") == "1":
         return None
@@ -1263,7 +1323,9 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info):
         return None
     return {"t": round(time.time()), "mac": here_mac, "where": where, "project": (info or {}).get("project"),
             "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
-            "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None}
+            "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
+            "waited": None if waited is None else round(waited), "why": PLACED.get("why"),
+            **({"actions": PLACED["actions"]} if PLACED.get("actions") else {})}
 
 
 def log_placement(entry, path=None, archive=None):
@@ -1300,8 +1362,9 @@ def run_main(argv):
     try:
         if PLACED.get("where"):
             peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS
+            at = PLACED.get("at")
             entry = placement(argv, code, time.monotonic() - started, peak, hostload.this_mac(),
-                              safe_repo_info(os.getcwd()))
+                              safe_repo_info(os.getcwd()), waited=None if at is None else at - started)
             if entry:
                 log_placement(entry)
     except Exception:  # noqa: BLE001 - the log never changes the run's exit

@@ -30,7 +30,7 @@ enum Unused {
 }
 
 /// One day's unused points for each provider on the Spend by day chart.
-struct UnusedDay: Equatable, Sendable {
+struct UnusedDay: Equatable, Sendable, Codable {
     var claude: Double = 0
     var codex: Double = 0
     var total: Double { claude + codex }

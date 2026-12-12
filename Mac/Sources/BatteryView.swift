@@ -21,6 +21,8 @@ struct BatteryView: View {
 
     /// Sections clicked closed; each starts open, and a flip holds for as long as Fleet runs.
     @State private var closed: Set<String> = []
+    @Environment(\.popoverWiden) private var widen
+    @Environment(\.controlsOn) private var controlsOn
 
     var body: some View {
         VStack(alignment: .leading, spacing: SectionTitle.gap) {
@@ -37,7 +39,7 @@ struct BatteryView: View {
             }
         }
         .padding(14)
-        .frame(width: 360)
+        .frame(width: 360 * widen)
         // The 7d tile's average needs the week, so it reads whenever the popover opens (at most every 5 minutes).
         .onAppear { store.readWeek(); store.readDays() }
         .rollsNumbers()
@@ -49,10 +51,10 @@ struct BatteryView: View {
     private func header(_ r: BatteryReading) -> some View {
         let left = store.minutesLeft, toFull = store.minutesToFull
         let limit = store.limitState
-        let lvl = BatteryItemController.level(r, minutes: left?.minutes, limit: limit)
+        let lvl = BatteryItem.level(r, minutes: left?.minutes, limit: limit)
         // The time is the headline's label; where the estimate comes from is in its tooltip.
         let time: (String, String)? = switch r.state {
-        case _ where limit != .none: nil  // coming down to the limit stops there, so no time to empty
+        case _ where limit.stops: nil  // coming down to the limit stops there, so no time to empty
         case .charging: toFull.map { ((r.toppingOff ? "done in " : "full in ") + BatteryMath.words($0.minutes), $0.averaged ? "5-min rate" : "macOS") }
         case .battery: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "macOS") }
         case .draining: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "now") }
@@ -63,10 +65,12 @@ struct BatteryView: View {
         case (.holding, _): ("held at limit", Theme.green)
         case (.settling(let l), _): ("down to \(l)%", Theme.green)
         case (.notHolding, _): ("limit not holding", Theme.amber)
+        // Load past the adapter drains it mid-recalibration, which "draining" below says (Nova, 07:45 to 08:05 on 2026-12-10).
+        case (.calibrating, let s) where s != .draining: ("recalibrating", .primary)  // the Charge chart and the item give the time to full
         case (_, .draining): (time.map { "draining · " + $0.0 } ?? "draining", Theme.amber)
         default: (time?.0, lvl > 0 ? color(lvl) : .primary)
         }
-        let draining = r.state == .draining && limit == .none
+        let draining = r.state == .draining && !limit.stops
         let fill = lvl > 0 ? color(lvl) : draining ? Theme.amber : r.state == .battery ? Color.primary.opacity(0.75) : Theme.green
         let mark: String? = switch r.state {
         case .charging: "bolt.fill"
@@ -85,12 +89,15 @@ struct BatteryView: View {
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .center, spacing: 12) {
                 HeroLine(value: "\(r.pct)%", valueColor: lvl > 0 ? color(lvl) : .primary, label: word, labelColor: wordColor) { EmptyView() }
-                    .help(time.map { "Estimate from \($0.1)" } ?? "")
+                    .tip(time.map { "Estimate from \($0.1)" } ?? "")
                 BatteryMeter(pct: Double(r.pct), color: fill, mark: mark, markColor: draining ? Theme.amber : Theme.green)
                     .frame(width: 92, height: 34)
-                    .help(state)
+                    .tip(state)
             }
-            if store.saver?.mode == "out" { OutBanner(saver: store.saver, ending: store.saverRunning != nil) { Task { await store.endCheckIn() } } }
+            if store.saver?.mode == "out" {
+                OutBanner(saver: store.saver, ending: store.saverRunning != nil) { Task { await store.endCheckIn() } }
+                    .disabled(!controlsOn)
+            }
             rangeTiles(r.adapter?.watts)
         }
     }
@@ -102,6 +109,7 @@ struct BatteryView: View {
         let over = adapterW.map { r.drawW > $0 } ?? false
         // The draw now rides in the header; the chart's dashed line is the adapter, so no bar repeats it.
         let now = "\(Int(r.drawW.rounded())) W" + (adapterW.map { " of \(Int($0)) W" + (over ? ", over" : "") } ?? " from the battery")
+            + (r.unusedW.map { ", \(Int($0)) W unused" } ?? "")
         return fold("Power", summary: now, note: now, spacing: 10) {
             Group { if isWeek { weekPowerChart(adapterW) } else { powerChart(adapterW) } }.frame(height: 84)
         }
@@ -167,7 +175,7 @@ struct BatteryView: View {
     /// Each hour's average draw as a bar, its peak as a tick above it.
     private func weekPowerChart(_ adapterW: Double?) -> some View {
         let hours = longRows
-        let y = YScale(peak: max(adapterW ?? 0, hours.map(\.peak).max() ?? 0), floor: 20)
+        let y = YScale(peak: Self.powerPeak(adapterW: adapterW, draws: hours.map(\.peak)), floor: 20)
         return Chart {
             ForEach(hours) { h in
                 BarMark(x: .value("t", h.t, unit: longUnit), y: .value("W", h.draw)).foregroundStyle(Theme.claude.opacity(0.7)).cornerRadius(2)
@@ -180,6 +188,7 @@ struct BatteryView: View {
         }
         .chartXScale(domain: weekDomain)
         .chartYScale(domain: y.domain)
+        .chartPlotStyle { $0.clipped() }
         .chartYAxis { AxisMarks(position: .leading, values: y.ticks) { v in
             AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
         } }
@@ -199,6 +208,9 @@ struct BatteryView: View {
                 if h.onBattery > 0 {
                     RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.onBattery + 1))
                         .foregroundStyle(Theme.amber).cornerRadius(1)
+                } else if h.short > 0 {
+                    RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.short + 1))
+                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity)).cornerRadius(1)
                 }
             }
         }
@@ -210,7 +222,7 @@ struct BatteryView: View {
         .chartXAxis { weekAxis }
     }
 
-    private struct Point: Identifiable { var t: Date; var v: Double; var ac: Bool; var id: Double { t.timeIntervalSince1970 } }
+    private struct Point: Identifiable { var t: Date; var v: Double; var ac: Bool; var short = false; var id: Double { t.timeIntervalSince1970 } }
 
     private var points: [Point] {
         (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: $0.draw, ac: $0.ac) }
@@ -221,7 +233,7 @@ struct BatteryView: View {
     /// Where the charge is heading: to empty on battery or while draining, to full while charging.
     /// The dashed line runs at most a third of the window ahead, ending part way when the target is further.
     private var projection: (end: Date, pct: Double, full: Bool)? {
-        guard let r = store.reading, store.limitState == .none else { return nil }  // coming down to the limit stops there
+        guard let r = store.reading, !store.limitState.stops else { return nil }  // coming down to the limit stops there
         let target: Double, minutes: Double
         switch r.state {
         case .battery, .draining:
@@ -253,10 +265,18 @@ struct BatteryView: View {
 
     private var visiblePoints: [Point] { points.filter { $0.t >= domain.lowerBound } }
 
-    /// The power graph's scale: up to the adapter's watts, the most this Mac can take in, or the highest
-    /// draw shown when it's above that (on battery, or drawing past the adapter).
+    /// The power graphs' peak: on the charger, the adapter's watts, at least BatteryReading.fullW, so 140 W tops out
+    /// at 150; on battery, the 99th percentile of `draws`. Readings above it clip at the top: a single 217 W
+    /// telemetry reading on 2026-12-10 (with the battery giving 41 W on a 140 W adapter) stretched the axis to 300
+    /// (the user: "I probably don't need to have anything over 150").
+    static func powerPeak(adapterW: Double?, draws: [Double]) -> Double {
+        if let adapterW { return max(adapterW, BatteryReading.fullW) }
+        let sorted = draws.sorted()
+        return sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.99))]
+    }
+
     private func powerScale(_ adapterW: Double?) -> YScale {
-        YScale(peak: max(adapterW ?? 0, visiblePoints.map(\.v).max() ?? 0), floor: 20)
+        YScale(peak: Self.powerPeak(adapterW: adapterW, draws: visiblePoints.map(\.v)), floor: 20)
     }
 
     private func powerChart(_ adapterW: Double?) -> some View {
@@ -272,6 +292,7 @@ struct BatteryView: View {
         }
         .chartXScale(domain: domain)
         .chartYScale(domain: powerScale(adapterW).domain)
+        .chartPlotStyle { $0.clipped() }
         .chartYAxis { AxisMarks(position: .leading, values: powerScale(adapterW).ticks) { v in
             AxisGridLine(); AxisValueLabel { Text("\(v.as(Int.self) ?? 0)").font(.caption2) }
         } }
@@ -289,14 +310,28 @@ struct BatteryView: View {
         }
     }
 
+    /// The Charge strip's faded amber: minutes on the charger at under 140 W, beside solid amber for minutes on battery
+    ///.
+    static let shortOpacity = 0.45
+
+    /// Watts going into the battery on the charger, "+34 W", or out of it, "−8 W"; nil on battery, where the Power
+    /// header's draw says it, and under 1 W.
+    static func chargeRate(_ r: BatteryReading?) -> String? {
+        guard let r, r.external, abs(r.batteryW) >= 1 else { return nil }
+        let w = Int(r.batteryW.rounded())
+        return (w > 0 ? "+" : "−") + "\(abs(w)) W"
+    }
+
     private var dayCharge: some View {
-        let pts = (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: Double($0.pct), ac: $0.ac) }
+        let pts = (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: Double($0.pct), ac: $0.ac, short: $0.short) }
             .filter { $0.t >= domain.lowerBound }
         let proj = projection
         let pct = store.reading.map { Double($0.pct) }
         let ends = proj.flatMap { p in p.full ? (p.pct >= 100 ? "full " : "empty ") + p.end.formatted(date: .omitted, time: .shortened) : nil }
-        return fold("Charge", summary: ([pct.map { "\(Int($0))%" }, ends].compactMap { $0 }).joined(separator: " · "),
-                    note: ends ?? "", spacing: 10) {
+        let rate = Self.chargeRate(store.reading)
+        let note = [rate, ends].compactMap { $0 }.joined(separator: " · ")
+        return fold("Charge", summary: ([pct.map { "\(Int($0))%" }, rate, ends].compactMap { $0 }).joined(separator: " · "),
+                    note: note, spacing: 10) {
             Chart {
                 ForEach(pts) { p in
                     AreaMark(x: .value("t", p.t), y: .value("%", p.v)).foregroundStyle(Theme.green.opacity(0.12))
@@ -304,6 +339,9 @@ struct BatteryView: View {
                 }
                 ForEach(pts.filter { !$0.ac }) { p in
                     RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: 2).foregroundStyle(Theme.amber)
+                }
+                ForEach(pts.filter(\.short)) { p in
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: 2).foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
                 }
                 if let proj, let pct {
                     LineMark(x: .value("t", now), y: .value("%", pct), series: .value("s", "projection"))
@@ -327,16 +365,18 @@ struct BatteryView: View {
 
     // MARK: power mode
 
-    /// The power picker, then on the daily Mac the battery saver's mode row and the Lid row.
+    /// The power picker, then on the daily Mac the battery saver's mode row and the Lid row. On the phone, which is
+    /// none of the Macs, the daily Mac's.
     @ViewBuilder
     private var powerMode: some View {
-        if let macs, let mac = macs.here {
+        if let macs, let mac = macs.own {
             let power = PowerMode.of(mac)
             if power != nil || mac.role == "daily" {
                 fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
                     if let power {
                         HStack(spacing: 8) {
                             PowerPicker(power: power, caption: false) { mode in Task { await macs.setPowerMode(mac, mode, source: power.source) } }
+                                .disabled(!controlsOn)
                         }
                     }
                     if mac.role == "daily" {
@@ -358,7 +398,7 @@ struct BatteryView: View {
             HStack(alignment: .top, spacing: 0) {
                 stat("Health", r.health.map { String(format: "%.0f%%", $0) } ?? "–", level: healthLvl,
                      r.cycles.map { "\($0) cycles" } ?? "")
-                    .help([r.maxMAh.map { mah in r.designMAh.map { "\(Int(mah)) of \(Int($0)) mAh" } ?? "\(Int(mah)) mAh" },
+                    .tip([r.maxMAh.map { mah in r.designMAh.map { "\(Int(mah)) of \(Int($0)) mAh" } ?? "\(Int(mah)) mAh" },
                            r.celsius.map { String(format: "%.1f °C", $0) }].compactMap { $0 }.joined(separator: " · "))
                 stat("Today", String(format: "%.0f Wh", today.wh), BatteryMath.words(today.onBattery / 60) + " on battery")
                 chargeLimit(r)
@@ -366,7 +406,7 @@ struct BatteryView: View {
             Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 5) {
                 electrics("Battery", volts: r.volts, amps: r.amps, watts: r.batteryW, signed: true)
                 if let a = r.adapter {
-                    electrics("Adapter", volts: a.volts, amps: a.amps, watts: a.watts, signed: false).help(a.name)
+                    electrics("Adapter", volts: a.volts, amps: a.amps, watts: a.watts, signed: false).tip(a.name)
                 }
             }
             .padding(.top, 4)
@@ -420,6 +460,7 @@ struct BatteryView: View {
                     }
                 }
                 .font(.caption)
+                .disabled(!controlsOn)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -429,19 +470,30 @@ struct BatteryView: View {
     /// IOKit shows: plugged in, not full, and not charging. At the charge limit, the Limit row says it.
     private func chargingNote(_ r: BatteryReading) -> String? {
         guard r.external, !r.charging, !r.full, r.state == .ac else { return nil }
-        if store.limitState != .none { return nil }
+        if store.limitState.stops { return nil }
         return "on hold at \(r.pct)% (optimized charging, a charge limit, or heat)"
     }
 
     // MARK: energy users
 
+    /// On the phone, which can't run `top` on the Mac, the newest minute's top five as the battery log recorded them
+    /// (BatterySample.top), and that minute's time. Nil on the Mac.
+    private var recorded: (users: [EnergyUser], at: Date)? {
+        guard store.remote, let s = (store.day + store.recent).last(where: { $0.top?.isEmpty == false }), let top = s.top else { return nil }
+        return (top.enumerated().map { EnergyUser(pid: $0.offset, command: $0.element.n, power: $0.element.w) }, Date(timeIntervalSince1970: s.t))
+    }
+
     private var users: some View {
-        let top = max(store.users.map(\.power).max() ?? 1, 1)
-        return fold("Energy", summary: store.users.first.map { "\($0.command) \(Int($0.power.rounded()))" } ?? "reading top…",
-                    note: store.users.isEmpty ? "reading top…" : "", spacing: 6) {
-            ForEach(store.users.prefix(6)) { u in
+        let recorded = recorded
+        let users = recorded?.users ?? store.users
+        let waiting = store.remote ? "none recorded" : "reading top…"
+        let top = max(users.map(\.power).max() ?? 1, 1)
+        return fold("Energy", summary: users.first.map { "\($0.command) \(Int($0.power.rounded()))" } ?? waiting,
+                    note: users.isEmpty ? waiting : recorded.map { Format.time($0.at) } ?? "", spacing: 6) {
+            ForEach(users.prefix(6)) { u in
                 HStack(spacing: 8) {
-                    Text(String(format: "%.0f", u.power)).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 34, alignment: .trailing)
+                    Text(String(format: "%.0f", u.power)).font(.caption.weight(.semibold)).monospacedDigit()
+                        .frame(width: 34 * widen, alignment: .trailing)
                     ZStack(alignment: .leading) {
                         GeometryReader { g in
                             RoundedRectangle(cornerRadius: 3).fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
@@ -449,7 +501,8 @@ struct BatteryView: View {
                         Text(u.command).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
                     }
                     .frame(height: 16)
-                    .help("pid \(u.pid)")
+                    // A recorded minute names groups, not processes, so it has no pid to show.
+                    .tip(recorded == nil ? "pid \(u.pid)" : "")
                 }
             }
         }

@@ -25,11 +25,19 @@ UNSATURATED of its CPU is in use (cpu_saturated, kept with the tick sample), so
 the gate doesn't flip with each sample near SATURATED. Routing ranks Macs by load
 per core, as before; CPU decides only whether a Mac is overloaded (saturated()).
 
-The daily Mac builds only when no worker answers (user, 2026-12-08, once Atlas stayed
-put on AC power beside Ember): its heavy sends each run to any worker that would take it,
-at any load of its own. With none free but one answering, the choice is "wait": heavy
-waits up to DAILY_WAIT for a worker slot, then runs here at nice 10. From 2026-11-25 to
-2026-12-08 it sent a run away only to a worker under 2 per core (SPARE_UNDER).
+Memory gates (user, 2026-12-10, after Atlas sat at 24 to 37 GB of swap all day): heavy
+starts or sends no new job to a Mac whose swap is over SWAP_GATE of its RAM or whose free
+memory is under FREE_GATE of it (mem_gate), whatever its slots say. "A Mac running none
+always has room for one" holds for a gated Mac only when every Mac that answered is gated
+too (all_over). Among the Macs with room, routing picks the one with the most free memory,
+counted in whole JOB_GB jobs, then the fastest (rank).
+
+The daily Mac takes builds again since 2026-12-10, at nice 10: up to DAILY_JOBS jobs while it
+is under DAILY_UNDER per core and passes the gates, and only when no worker has room: it ranks after
+every worker (is_daily; user, 2026-12-10, "more as last resort"). With no Mac free but a worker answering, the choice is "wait": heavy
+waits up to DAILY_WAIT for a slot, then runs here at nice 10. From 2026-12-08 to 2026-12-10
+it built only when no worker answered, which swapped Atlas into the ground while Laptop's
+128 GB sat at 1.2 to 2.7 per core.
 
 Power and heat (power_busy, added 2026-11-23): a Mac at thermal state serious or
 above, drawing more than ADAPTER_MARGIN_W beyond what its adapter gives, or on
@@ -62,7 +70,8 @@ slot count: at least min_slots (Laptop 3, the worker 2, else cores // 6),
 raised by one per JOB_CORES free cores up to max_slots, and lowered below
 the floor only when free memory (JOB_GB per job) runs short, and to none while the Mac is overloaded
 with a job running. Routing runs a job here while this Mac has room and isn't
-overloaded, else on the fastest Mac with room (speed_rank), then the one with the most room.
+overloaded, else on the Mac with room that has the most free memory, then the fastest (rank).
+No Mac that fails a memory gate (mem_gate) takes a new job unless every Mac does.
 
     hostload.py          prints every Mac and the choice as JSON
     hostload.py --brief  prints one line, as the hooks show it
@@ -86,6 +95,10 @@ UNSATURATED = 0.8   # share under which saturated cores stop counting as saturat
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
 DAILY_WAIT = 10 * 60.0  # seconds the daily Mac's heavy waits for a worker slot before it runs here
+DAILY_UNDER = 1.5   # load per core under which the daily Mac takes builds, a last resort
+DAILY_JOBS = 2      # most jobs the daily Mac runs at once, heavy's and untracked ones together
+SWAP_GATE = 0.25    # share of its RAM in swap over which a Mac takes no new job (mem_gate; user, 2026-12-10)
+FREE_GATE = 0.20    # share of its RAM free under which a Mac takes no new job (mem_gate; user, 2026-12-10)
 CACHE_TTL = 15.0    # seconds a remote reading stays fresh
 SSH_TIMEOUT = 3.0
 # What one heavy job takes, measured 2026-11-19: a test or UI run used 1 to 3 cores and 2 to 5 GB, a Swift
@@ -118,7 +131,7 @@ def load_hosts(path=HOSTS):
 MACS = load_hosts()
 STATE = os.path.expanduser("~/.local/state/mac-load")
 # heavy's slot locks, slot1.lock and up. In your home, not the shared /tmp, where another account
-# could make the folder first and plant a lock name that links to one of his files.
+# could make the folder first and plant a lock name that links to one of your files.
 SLOT_DIR = os.path.join(STATE, "heavy-slots")
 TICKS = os.path.join(STATE, "cpu-ticks.json")
 POWER = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick); readers use power_reading
@@ -215,7 +228,7 @@ def idle_seconds(timeout=3):
 
 def desk_state(idle=None):
     """The desk mode while the user is using this Mac: a key press or mouse movement under DESK_IDLE ago, or an
-    idle time ioreg can't read, since a test window on his screen costs more than a wait. None once he's away."""
+    idle time ioreg can't read, since a test window on your screen costs more than a wait. None once he's away."""
     idle = idle_seconds() if idle is None else idle
     if idle is not None and idle >= DESK_IDLE:
         return None
@@ -985,6 +998,23 @@ def max_slots(mac, cores):
     return max(min_slots(mac, cores), int(cores // JOB_CORES))
 
 
+def mem_gate(r, fresh=0):
+    """Why a reading's Mac takes no new job for memory, or None: swap over SWAP_GATE of its RAM, or free memory
+    (free_gb, less JOB_GB for each job started in the last RECENT seconds) under FREE_GATE of it. Added 2026-12-10
+    (user: "we ideally should have protections against something like this ever happening"), after Atlas (64 GB)
+    sat at 24 to 37 GB of swap all day and memguard paused builds 121 times. A reading without ram_gb, from an
+    older copy, passes."""
+    ram = (r or {}).get("ram_gb")
+    if not ram:
+        return None
+    swap, free = r.get("swap_gb"), r.get("free_gb")
+    if swap is not None and swap > SWAP_GATE * ram:
+        return f"swap at {swap:.0f} GB, over {SWAP_GATE:.0%} of its {ram:.0f} GB of RAM"
+    if free is not None and free - fresh * JOB_GB < FREE_GATE * ram:
+        return f"only {max(0.0, free - fresh * JOB_GB):.0f} GB free, under {FREE_GATE:.0%} of its {ram:.0f} GB of RAM"
+    return None
+
+
 def slot_math(r, mac=None):
     """Adds "room" (how many more heavy jobs start now), "slots" (the jobs running plus room),
     "jobs" (the jobs running), "slots_load" (what they fill, by the CPU they use), "min_slots", and
@@ -1003,7 +1033,12 @@ def slot_math(r, mac=None):
     memory, which is what fails, can lower it below the floor: room is never more than one job per JOB_GB
     free. A slot taken in the last RECENT seconds counts as a whole job, and its memory and cores as
     spent, since its load hasn't shown yet. No Mac runs more than JOB_LIMIT times max_slots jobs, and a
-    Mac running none always has room for one, so work never stalls."""
+    Mac running none has room for one (room_any), so work never stalls.
+
+    Since 2026-12-10 two rules close room on top of that, whatever the slots say: a Mac that fails a memory gate
+    (mem_gate: swap over SWAP_GATE of its RAM, or under FREE_GATE of it free) and the daily Mac at DAILY_UNDER per
+    core or more. The daily Mac also runs at most DAILY_JOBS jobs. room_any keeps the room without the two rules,
+    for a run that can't go anywhere else."""
     floor, cap = min_slots(mac, r["cores"]), max_slots(mac, r["cores"])
     used, fresh = r.get("slots_used", 0), r.get("slots_recent", 0)
     weights = r.get("slot_weights")
@@ -1039,6 +1074,18 @@ def slot_math(r, mac=None):
     r["overloaded"] = over
     if count == 0:
         room = max(room, 1)
+    daily = (MACS.get(mac) or {}).get("role") == "daily"
+    if daily:  # your laptop: never more than DAILY_JOBS at once
+        room = max(0 if count else 1, min(room, DAILY_JOBS - count))
+    # room_any is what a Mac runs when the run can't go anywhere else: the rules above, with the floor of one job.
+    # room, what routing reads, also closes a Mac that fails a memory gate (mem_gate) and the daily Mac at
+    # DAILY_UNDER per core or more. heavy's own slot count reads room_any, except on a gated Mac.
+    r["room_any"] = room
+    gate = mem_gate(r, fresh)
+    r["mem_gate"] = gate
+    r["daily_busy"] = bool(daily and r.get("per_core") is not None and r["per_core"] >= DAILY_UNDER)
+    if gate or r["daily_busy"]:
+        room = 0
     r["room"] = room
     r["jobs"] = count
     r["slots"] = used + r.get("slots_untracked", 0) + room
@@ -1212,14 +1259,48 @@ def choose(here_per_core, there_per_core, here_held=False, there_held=False):
     return "busy"
 
 
-def room(r):
+def room(r, fallback=False):
     """How many more heavy jobs a reading's Mac takes now. A reading from a copy of this file older than
-    2026-11-19 has no slot math; it counts as room for one while under BUSY."""
+    2026-11-19 has no slot math; it counts as room for one while under BUSY. With fallback (every Mac fails a
+    memory gate, all_over), a gated Mac running no job has room for one, as every Mac did before 2026-12-10."""
     if not r:
         return 0
+    if fallback and gated(r) and not r.get("jobs") and not r.get("daily_busy"):
+        return max(1, r.get("room") or 0)
     if r.get("room") is not None:
         return r["room"]
     return 0 if overloaded(r) else 1
+
+
+def gated(r):
+    """A reading's memory gate phrase (mem_gate), from its slot math or worked out from its memory fields."""
+    if not r:
+        return None
+    return r.get("mem_gate") or mem_gate(r)
+
+
+def all_over(mine, theirs):
+    """True when this Mac and every other Mac that answered and takes builds fail a memory gate: only then does a
+    gated Mac running no job get room for one (user, 2026-12-10)."""
+    return bool(gated(mine)) and all(gated(r) for mac, r in theirs.items() if r and takes_builds(mac))
+
+
+def rank(mac, r):
+    """The sort key for Macs with room, best first under max(): the daily Mac after every worker (is_daily), then the
+    most free memory in whole JOB_GB jobs, then the
+    fastest (speed_rank), then the most room, then the lowest load per core. Whole jobs, so the speed decides between
+    Macs a few GB apart. Added 2026-12-10: picking the fastest first sent every run to Atlas while it swapped 37 GB and
+    Laptop's 128 GB sat idle."""
+    free = (r or {}).get("free_gb")
+    jobs = int(free // JOB_GB) if free is not None else 0
+    return (not is_daily(mac), jobs, -speed_rank(mac), room(r), -(r or {}).get("per_core", 0.0))
+
+
+def is_daily(mac):
+    """Whether mac is the daily Mac: hosts.json's "daily" role, or None, which choose_among passes for the daily Mac
+    ranking itself. It ranks after every worker with room, a last resort (user, 2026-12-10: "just want to have a
+    higher perf threshold and generally more as last resort")."""
+    return mac is None or (MACS.get(mac) or {}).get("role") == "daily"
 
 
 def speed_rank(mac):
@@ -1231,11 +1312,11 @@ def speed_rank(mac):
 
 
 def takes_builds(mac):
-    """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. Ember is
-    false since 2026-12-08: Atlas stays on AC power and takes 6 slots, and Ember keeps UI checks, the test
-    accounts, and runs started there. It was false for ten minutes on 2026-11-30 too, when two offloaded
-    builds took its 10 cores and 32 GB to load 210, until a plain UI hold on Atlas sent every build to Laptop;
-    plain holds no longer stop builds (hold_blocks)."""
+    """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. No Mac sets
+    it now. Ember had it on 2026-11-30 for ten minutes, when two offloaded builds took its 10 cores and 32 GB to
+    load 210, and from the morning of 2026-12-08 until that afternoon, when Atlas sat at 6.3 per core and Laptop
+    at 3.8 while Ember idled at 0.8 (the lead). Ember is overflow now: speed_rank puts Atlas first whenever it has
+    room, and slot_math gives Ember one job, a second only with extra_job_gb free."""
     return (MACS.get(mac) or {}).get("builds", True) is not False
 
 
@@ -1250,36 +1331,47 @@ def worth_waiting(mac, r):
 def choose_among(mine, theirs, daily=False):
     """(choice, target Mac) for this Mac's reading and {mac: reading or None} for the others.
 
-    here   this Mac isn't held, isn't overloaded, and has room (or no other Mac has room).
-    there  the fastest other Mac (speed_rank), then the one with the most room, then the lowest load per
-           core, among those not held, not overloaded, with room. When this Mac is overloaded, that Mac must also have cores that aren't
+    here   this Mac isn't held, isn't overloaded, and has room (or no other Mac has room and this one passes its
+           memory gates).
+    there  among the other Macs not held, not overloaded, with room, the one with the most free memory, then the
+           fastest (rank). When this Mac is overloaded, that Mac must also have cores that aren't
            saturated (saturated()) or be at most CLEAR_RATIO of this one's load per core, so a run doesn't
            move between two loaded Macs.
-    wait   the daily Mac only: no worker has room, but one is worth waiting for (worth_waiting). heavy waits up to
+    wait   the daily Mac only: no Mac has room, but a worker is worth waiting for (worth_waiting). heavy waits up to
            DAILY_WAIT for a worker slot, then runs here at nice 10.
     busy   nowhere has room: heavy queues here and moves if another Mac clears first.
+    Memory gates (mem_gate, 2026-12-10): a Mac whose swap is over SWAP_GATE of its RAM or whose free memory is under
+    FREE_GATE of it has no room, whatever its slots say. Only when every Mac that answered is gated (all_over) does a
+    gated Mac running no job get room for one again.
     A Mac in a battery saver mode (its reading's "saver", resources()) counts as held: its work goes to any Mac
     that takes it, else the choice is busy and heavy waits for one, and no Mac sends it work.
-    daily (this Mac is hosts.json's "daily" Mac, your laptop) builds only when no worker answers (user,
-    2026-12-08): a run goes to any worker that would take it, at any load here, and with none free the choice is
-    wait. Installs, signing and deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
+    daily (this Mac is hosts.json's "daily" Mac, your laptop) ranks itself after every worker with room, a
+    last resort (user, 2026-12-10), with room only under DAILY_UNDER per core and DAILY_JOBS jobs (slot_math); with
+    no Mac free the choice is wait. From 2026-12-08 to 12-10 it built only when no worker answered. Installs, signing and
+    deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
     A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
     and sends its own to any Mac that would take one before the rules below.
     Overloaded means a high load with the cores really busy (overloaded()), not a high load average alone."""
+    fallback = all_over(mine, theirs)
     fits = [(mac, r) for mac, r in theirs.items()
             if r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES and not power_busy(r)
-            and not health_stops(r, "builds") and not overloaded(r) and room(r) >= 1]
+            and not health_stops(r, "builds") and not overloaded(r) and room(r, fallback) >= 1]
 
     def best(found):
-        return max(found, key=lambda mr: (-speed_rank(mr[0]), room(mr[1]), -mr[1]["per_core"]))[0] if found else None
+        return max(found, key=lambda mr: rank(mr[0], mr[1]))[0] if found else None
 
     if reading_held(mine) or mine.get("saver") in SAVER_MODES:
         target = best(fits)
         return ("there", target) if target else ("busy", None)
     if daily:
-        target = best(fits)
+        # The daily Mac is the last resort: it keeps a run only when no worker has room, and has
+        # room itself only under DAILY_UNDER per core, under DAILY_JOBS, past the gates (slot_math).
+        me = None if power_busy(mine) or overloaded(mine) or room(mine, fallback) < 1 else [(None, mine)]
+        target = best(fits + (me or []))
         if target:
             return "there", target
+        if me:
+            return "here", None
         if any(worth_waiting(mac, r) for mac, r in theirs.items()):
             return "wait", None
     if power_busy(mine):
@@ -1289,8 +1381,11 @@ def choose_among(mine, theirs, daily=False):
         if target:
             return "there", target
     if not overloaded(mine):
-        target = best(fits) if room(mine) < 1 else None
-        return ("there", target) if target else ("here", None)
+        target = best(fits) if room(mine, fallback) < 1 else None
+        if target:
+            return "there", target
+        # A gated Mac keeps no run another Mac could take later: it waits (busy) for one to clear.
+        return ("busy", None) if gated(mine) and not fallback else ("here", None)
     target = best([(mac, r) for mac, r in fits
                    if not saturated(r) or r["per_core"] <= mine["per_core"] * CLEAR_RATIO])
     return ("there", target) if target else ("busy", None)
@@ -1305,7 +1400,7 @@ def age_text(seconds):
     return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
 
 
-def refusal(mine, r, now=None, daily=False):
+def refusal(mine, r, now=None, daily=False, fallback=False):
     """Why choose_among wouldn't send a run from this Mac (reading mine) to another Mac (reading r), as a
     phrase, or None when that Mac would take it. Checked in choose_among's order: no answer, a UI hold,
     overloaded, no room (short memory named apart from full slots), then, with this Mac overloaded too,
@@ -1330,7 +1425,12 @@ def refusal(mine, r, now=None, daily=False):
     if overloaded(r):
         cpu = f", {r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else ""
         return f"overloaded ({r['per_core']:.1f} per core{cpu})"
-    if room(r) < 1:
+    gate = gated(r)
+    if gate and room(r, fallback) < 1:
+        return f"memory gate: {gate}"
+    if r.get("daily_busy"):
+        return f"at {r['per_core']:.1f} per core, and the daily Mac takes builds only under {DAILY_UNDER:g}"
+    if room(r, fallback) < 1:
         free_gb = r.get("free_gb")
         if free_gb is not None and free_gb < JOB_GB:
             return f"only {free_gb:.0f} GB of memory free ({JOB_GB:g} GB per job)"
@@ -1351,16 +1451,19 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
     """{mac: phrase} for every other Mac a choice didn't send the run to: refusal()'s reason, "not needed"
     when this Mac kept it with room to spare, or that another Mac had more room."""
     out = {}
+    fallback = all_over(mine, theirs)
     for mac, r in theirs.items():
         if choice == "there" and mac == target:
             continue
-        why = refusal(mine, r, now, daily) if takes_builds(mac) else "takes no builds (hosts.json)"
+        why = refusal(mine, r, now, daily, fallback) if takes_builds(mac) else "takes no builds (hosts.json)"
         if why is None:
             if choice == "here" and not reading_held(mine) and not mine.get("saver") and not power_busy(mine) \
-                    and room(mine) >= 1:
-                why = f"not needed: this Mac has room for {room(mine)} more"
+                    and room(mine, fallback) >= 1:
+                why = f"not needed: this Mac has room for {room(mine, fallback)} more"
             elif target:
-                why = (f"{mac_name(target)} is faster" if speed_rank(target) < speed_rank(mac)
+                target_jobs, their_jobs = rank(target, theirs.get(target))[1], rank(mac, r)[1]
+                why = (f"{mac_name(target)} has more free memory" if target_jobs > their_jobs
+                       else f"{mac_name(target)} is faster" if speed_rank(target) < speed_rank(mac)
                        else f"{mac_name(target)} had more room")
             else:
                 why = "not chosen"
@@ -1404,7 +1507,7 @@ def snapshot(use_cache=True):
             [mac for mac, r in theirs.items() if r]
         target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
     return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
-            "macs": theirs, "refused": refused}
+            "macs": theirs, "refused": refused, "all_over": all_over(mine, theirs)}
 
 
 def mac_line(mac, r):
@@ -1437,6 +1540,11 @@ def mac_line(mac, r):
                 line += f" (up to {r['max_slots']} slots)"
     if r.get("swap_gb") is not None:
         line += f", swap {r['swap_gb']:.1f} GB"
+    gate = gated(r)
+    if gate:
+        line += f", closed by its memory gate ({gate})"
+    elif r.get("daily_busy"):
+        line += f", over the {DAILY_UNDER:g} per core it builds under"
     hot = power_busy(r)
     if hot:
         line += f", {hot}"
@@ -1470,8 +1578,7 @@ def brief(snap):
     if snap.get("choice") == "there" and snap.get("other"):
         line += f" Heavy work goes to {mac_name(snap['other'])}."
     elif snap.get("choice") == "wait":
-        line += (f" {mac_name(here)[:1].upper()}{mac_name(here)[1:]} builds only when no worker answers, so heavy "
-                 f"waits up to {DAILY_WAIT / 60:g} minutes for a worker slot, then runs here.")
+        line += (f" No Mac has room, so heavy waits up to {DAILY_WAIT / 60:g} minutes for a slot, then runs here.")
     return line
 
 

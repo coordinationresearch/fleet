@@ -40,7 +40,7 @@ struct InsightsSections: View, Equatable {
         let fleet = store.fleet
         // cswap's log gives every window; before it loads, only Fleet's own 24 hours exist.
         let rates = store.runwayRates(minutes: rateMinutes, now: now)
-        let window = store.burn == nil ? "24h" : TimeRange(rawValue: rateMinutes)?.label ?? "24h"
+        let window = store.burn.flatMap { TimeRange(rawValue: $0.rateWindow(rateMinutes))?.label } ?? "24h"
         let base = Runway.project(subs: fleet.subs, rates: rates, extraSubs: 0, now: now)
         let plus = Runway.project(subs: fleet.subs, rates: rates, extraSubs: extra, now: now)
         let needs = Runway.extraNeeded(subs: fleet.subs, rates: rates, now: now)
@@ -55,6 +55,8 @@ struct InsightsSections: View, Equatable {
         let resets = resetHours(fleet)
         // Left at each hour if the fleet ran at the floor: where the projection sits above it at a reset, points expire.
         let floorLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.floor], extraSubs: 0, now: now) }
+        // Left at each hour at the ceiling, the menu bar's 1×: it reaches 0 at the leanest reset.
+        let ceilingLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.ceiling], extraSubs: 0, now: now) }
         let picker = Menu("\(fleet.subs.count) + \(extra) subs") {
             ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
         }
@@ -96,6 +98,12 @@ struct InsightsSections: View, Equatable {
                             .foregroundStyle(Theme.amber.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
                     }
                 }
+                if let ceilingLine {
+                    ForEach(ceilingLine.points, id: \.hour) { p in
+                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "ceiling"))
+                            .foregroundStyle(Theme.red.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+                    }
+                }
                 ForEach(base.points, id: \.hour) { p in
                     LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "base"))
                         .foregroundStyle(Color.primary).lineStyle(StrokeStyle(lineWidth: 2))
@@ -123,31 +131,20 @@ struct InsightsSections: View, Equatable {
             .frame(height: 110)
             Text(runwayLine(base, plus, needs: needs, weakest: weakest)).font(.callout)
             HStack(spacing: 6) {
+                Legend(colors: [BurnRow.heat(0.7), BurnRow.heat(1), BurnRow.heat(1.3)], text: "Pace")
                 HStack(spacing: 4) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(LinearGradient(colors: [BurnRow.heat(0.7), BurnRow.heat(1), BurnRow.heat(1.3)], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: 12, height: 8)
-                    Text("Pace").foregroundStyle(.secondary)
-                }
-                // With extra subs picked, their "+N" swatch takes this room.
-                // The floor's swatch takes the Reset legend's room.
-                if extra == 0 && store.band == nil {
-                    HStack(spacing: 4) {
-                        Rectangle().fill(Color.secondary).frame(width: 1.5, height: 8)
-                        Text("Reset").foregroundStyle(.secondary)
-                    }
+                    Rectangle().fill(Color.secondary).frame(width: 1.5, height: 8)
+                    Text("Reset").foregroundStyle(.secondary).lineLimit(1).fixedSize()
                 }
                 if store.band != nil {
                     Legend(color: Theme.amber, text: "Floor")
+                    Legend(color: Theme.red, text: "Ceiling")
                 }
                 Legend(color: .primary, text: fleet.subs.count == 1 ? "1 sub" : "\(fleet.subs.count) subs")
                 if extra > 0 { Legend(color: Theme.session, text: "+\(extra)") }
-                Text("Empty:").foregroundStyle(.secondary)
-                ForEach(1...6, id: \.self) { k in
-                    Legend(color: extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(k)),
-                           text: k > 5 ? "more" : "+\(k)")
-                        .help(k > 5 ? "Even +5 leaves \(Self.emptyText(needs, extra: 5))" : "With +\(k): \(Self.emptyText(needs, extra: k))")
-                }
+                // Empty hours run light to dark by how many extra subs would fill them, as one gradient like Pace's.
+                Legend(colors: (1...6).map { k in extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(k)) },
+                       text: "Empty")
             }
             .font(.caption)
         }
@@ -310,7 +307,7 @@ struct InsightsSections: View, Equatable {
                     if unusedPoints >= 0.5 {
                         let u = store.unused[sel.date] ?? UnusedDay()
                         Legend(color: Theme.unused, text: "\(Format.money(wasted(sel.date))) unused")
-                            .help("\(Int(u.claude.rounded())) Claude and \(Int(u.codex.rounded())) Codex points left when their weeks reset this day")
+                            .tip("\(Int(u.claude.rounded())) Claude and \(Int(u.codex.rounded())) Codex points left when their weeks reset this day")
                     }
                     Spacer()
                 }
@@ -339,7 +336,8 @@ struct Card<Summary: View, Note: View, Content: View>: View {
 
     /// Nil until clicked: until then the card follows `opens`.
     @State private var flipped: Bool?
-    private var open: Bool { flipped ?? opens }
+    @Environment(\.cardsOpen) private var cardsOpen
+    private var open: Bool { flipped ?? (opens || cardsOpen) }
 
     init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
          @ViewBuilder note: @escaping () -> Note, @ViewBuilder content: @escaping () -> Content) {
@@ -374,6 +372,11 @@ struct Card<Summary: View, Note: View, Content: View>: View {
     }
 }
 
+extension EnvironmentValues {
+    /// Every card starts open, as a fold's `expandAll` does: for snapshots and the phone's demo screenshots.
+    @Entry var cardsOpen = false
+}
+
 extension Card where Note == EmptyView {
     /// A card whose open rows say everything its summary does.
     init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
@@ -394,13 +397,18 @@ private struct Stat: View {
     }
 }
 
+/// A swatch and its label; several colors draw a wider gradient swatch.
 private struct Legend: View {
-    var color: Color, text: String
+    var colors: [Color], text: String
     var round = false
+    init(color: Color, text: String, round: Bool = false) { self.init(colors: [color], text: text, round: round) }
+    init(colors: [Color], text: String, round: Bool = false) { self.colors = colors; self.text = text; self.round = round }
     var body: some View {
         HStack(spacing: 4) {
-            RoundedRectangle(cornerRadius: round ? 4 : 2).fill(color).frame(width: 8, height: 8)
-            Text(text).foregroundStyle(.secondary)
+            RoundedRectangle(cornerRadius: round ? 4 : 2)
+                .fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                .frame(width: colors.count > 1 ? 14 : 8, height: 8)
+            Text(text).foregroundStyle(.secondary).lineLimit(1).fixedSize()
         }
     }
 }

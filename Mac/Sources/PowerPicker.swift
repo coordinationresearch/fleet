@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// Low / Automatic / High for one Mac's current power source, in the Battery popover and in each Mac's
@@ -22,12 +21,12 @@ struct PowerPicker: View {
             Text("\(power.current.map(PowerMode.word) ?? "Unknown") · control not installed")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 0)
+            #if os(macOS)
+            // The install runs in a Mac's Terminal, so the phone has no Copy (docs/plans/fleet-iphone.md, technical call 3).
             if let cmd = power.install {
-                Button("Copy install command") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(cmd, forType: .string)
-                }.controlSize(.small)
+                Button("Copy install command") { Platform.copy(cmd) }.controlSize(.small)
             }
+            #endif
         }
     }
 }

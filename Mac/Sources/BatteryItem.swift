@@ -1,12 +1,32 @@
+#if os(macOS)
 import AppKit
 import Observation
+#endif
+import Foundation
 
+/// What the Battery item shares with the popover, on every platform.
+enum BatteryItem {
+    /// Red under 10 minutes or 10%, amber under 30 minutes or 20%, and amber when the limit isn't holding.
+    /// Draining on the charger isn't amber: its orange bolt says it.
+    static func level(_ r: BatteryReading, minutes: Double?, limit: LimitState = .none) -> Int {
+        if case .notHolding = limit { return 1 }
+        if limit.keeping != nil { return 0 }
+        guard r.discharging else { return 0 }
+        if (minutes.map { $0 < 10 } ?? false) || r.pct <= 10 { return 2 }
+        if (minutes.map { $0 < 30 } ?? false) || r.pct <= 20 { return 1 }
+        return 0
+    }
+}
+
+#if os(macOS)
 /// The Battery menu bar item, for the Mac Fleet runs on. On the charger and not charging it's a
 /// battery icon. Charging adds a bolt, the percent, and time to full. On battery it's the percent
 /// over time left. Draining on the charger adds an orange bolt, with the numbers in the label color. Against the charge
 /// limit (ChargeLimit): holding at it or coming down to it on the charger is the plain icon with a tick at the limit
 ///, and a limit that isn't holding (LimitState.notHolding)
-/// is the percent in amber with "lim" and an orange bolt. In a battery saver mode (Saver.swift) the item sits on a
+/// is the percent in amber with "lim" and an orange bolt. On the charger at under 140 W (BatteryReading.shortW) the bolt
+/// is amber, in the icon and beside the percent. macOS charging past the limit to recalibrate (LimitState.calibrating)
+/// draws as plain charging. In a battery saver mode (Saver.swift) the item sits on a
 /// rounded fill (SaverFill): yellow for Out, Apple's Low Power color, and blue for Check-in. The fill takes the
 /// padding macOS puts around the image, so the item's width doesn't change (the user, 2026-12-05: "we're already very
 /// low on width in the top bar"). Otherwise color in the item means warnings only.
@@ -51,11 +71,18 @@ final class BatteryItemController {
         }
         guard let r else { button.toolTip = "Reading the battery"; return }
         let draw = "drawing \(Int(r.drawW.rounded())) W" + (r.adapter.map { " of the \(Int($0.watts)) W adapter" } ?? "")
+            + (r.shortW.map { _ in ", short of \(Int(BatteryReading.fullW)) W" } ?? "")
+            + (r.unusedW.map { ", a \(Int($0)) W adapter plugged in and unused" } ?? "")
         switch (limit, r.state) {
         case (.holding(let l), _): button.toolTip = "Held at the \(l)% charge limit, \(r.pct)% now, \(draw)."
         case (.settling(let l), _): button.toolTip = "\(l)% limit, \(r.pct)% now, coming down on the charger, \(draw)."
         case (.notHolding(let l), .charging): button.toolTip = "Charge limit not holding: charging at \(r.pct)% past the \(l)% limit, \(draw)."
         case (.notHolding(let l), _): button.toolTip = "Charge limit not holding: \(r.pct)% for an hour on the charger, over the \(l)% limit, \(draw)."
+        case (.calibrating, .draining):
+            button.toolTip = "\(r.pct)%, draining on the charger, so macOS's charge to full to recalibrate waits"
+                + (left.map { ", \(BatteryMath.words($0)) left" } ?? "") + ", \(draw)."
+        case (.calibrating(let l), _): button.toolTip = "\(r.pct)%, macOS charging to full to recalibrate the battery, then back to the \(l)% limit"
+            + (toFull.map { ", full in \(BatteryMath.words($0))" } ?? "") + ", \(draw)."
         default: break
         }
         if limit != .none { return }
@@ -68,20 +95,9 @@ final class BatteryItemController {
         }
     }
 
-    /// Red under 10 minutes or 10%, amber under 30 minutes or 20%, and amber when the limit isn't holding.
-    /// Draining on the charger isn't amber: its orange bolt says it.
-    static func level(_ r: BatteryReading, minutes: Double?, limit: LimitState = .none) -> Int {
-        if case .notHolding = limit { return 1 }
-        if limit.keeping != nil { return 0 }
-        guard r.discharging else { return 0 }
-        if (minutes.map { $0 < 10 } ?? false) || r.pct <= 10 { return 2 }
-        if (minutes.map { $0 < 30 } ?? false) || r.pct <= 20 { return 1 }
-        return 0
-    }
-
     /// The item's image. `saver` is saver's mode ("off", "out", "check-in"); Out and Check-in draw it on SaverFill.
     static func image(_ r: BatteryReading?, minutes: Double?, limit: LimitState = .none, saver: String? = nil) -> NSImage {
-        let lvl = r.map { level($0, minutes: minutes, limit: limit) } ?? 0
+        let lvl = r.map { BatteryItem.level($0, minutes: minutes, limit: limit) } ?? 0
         let img = base(r, minutes: minutes, limit: limit, over: SaverFill.ink(saver, level: lvl))
         guard let fill = SaverFill.fill(saver, level: lvl) else { return img }
         return filled(img, fill)
@@ -112,10 +128,11 @@ final class BatteryItemController {
     /// The image without a saver fill. `over` is the one ink for everything when it sits on a fill.
     static func base(_ r: BatteryReading?, minutes: Double?, limit: LimitState = .none, over: NSColor? = nil) -> NSImage {
         let h: CGFloat = 22
-        if let l = limit.keeping { return icon(pct: r?.pct, height: h, over: over, limit: l) }
+        let short = r?.shortW != nil
+        if let l = limit.keeping { return icon(pct: r?.pct, height: h, over: over, limit: l, short: short) }
         let held = { if case .notHolding = limit { return true } else { return false } }()
-        guard let r, held || (r.state != .ac && !r.toppingOff) else { return icon(pct: r?.pct, height: h, over: over) }
-        let lvl = level(r, minutes: minutes, limit: limit)
+        guard let r, held || (r.state != .ac && !r.toppingOff) else { return icon(pct: r?.pct, height: h, over: over, short: short) }
+        let lvl = BatteryItem.level(r, minutes: minutes, limit: limit)
         let color = over ?? ink(lvl)
         let font = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .bold)
         let top = NSAttributedString(string: "\(r.pct)%", attributes: [.font: font, .foregroundColor: color])
@@ -126,7 +143,7 @@ final class BatteryItemController {
         let boltW: CGFloat = bolt ? 7 : 0, gap: CGFloat = bolt ? 2 : 0
         return NSImage.bar(NSSize(width: boltW + gap + numW, height: h)) { _ in
             if bolt {
-                (over ?? (held || r.state == .draining ? NSColor.systemOrange : NSColor.labelColor)).setFill()
+                (over ?? (held || r.state == .draining ? NSColor.systemOrange : short ? NSColor.barAmber : NSColor.labelColor)).setFill()
                 boltPath(in: NSRect(x: 0, y: (h - 12) / 2, width: boltW, height: 12)).fill()
             }
             let x = boltW + gap
@@ -139,8 +156,9 @@ final class BatteryItemController {
     /// A battery outline filled to the charge, with a bolt for the charger: what's left while it's
     /// plugged in and not charging. The bolt is cut out of the fill with a thin gap around it, so
     /// it reads on a full battery and on a half-full one alike. `limit` adds a tick through the outline at that
-    /// charge, sticking out above and below it, while macOS keeps the battery to the limit.
-    static func icon(pct: Int?, height h: CGFloat, over: NSColor? = nil, limit: Int? = nil) -> NSImage {
+    /// charge, sticking out above and below it, while macOS keeps the battery to the limit. `short` draws the bolt
+    /// amber: on the charger at under BatteryReading.fullW.
+    static func icon(pct: Int?, height h: CGFloat, over: NSColor? = nil, limit: Int? = nil, short: Bool = false) -> NSImage {
         let bodyW: CGFloat = 17, bodyH: CGFloat = 10, nubW: CGFloat = 1.5
         return NSImage.bar(NSSize(width: bodyW + nubW + 1, height: h)) { _ in
             let body = NSRect(x: 0.5, y: (h - bodyH) / 2, width: bodyW, height: bodyH)
@@ -163,9 +181,10 @@ final class BatteryItemController {
             bolt.stroke()
             bolt.fill()
             NSGraphicsContext.current?.compositingOperation = .sourceOver
-            (over ?? .labelColor).setFill()
+            (over ?? (short ? .barAmber : .labelColor)).setFill()
             boltPath(in: NSRect(x: body.midX - 2.4, y: body.minY + 1.4, width: 4.8, height: bodyH - 2.8)).fill()
             if let limit {
+                (over ?? .labelColor).setFill()
                 let x = inner.minX + inner.width * CGFloat(min(100, limit)) / 100
                 NSBezierPath(roundedRect: NSRect(x: x - 0.6, y: body.minY - 2.5, width: 1.2, height: bodyH + 5), xRadius: 0.6, yRadius: 0.6).fill()
             }
@@ -221,6 +240,7 @@ enum SaverFill {
         }
     }
 }
+#endif
 
 /// How a battery saver mode looks in the popover: SaverBadge shows the mode's symbol in its color (the user,
 /// 2026-11-25 22:55). The menu bar item uses SaverFill instead, so it doesn't widen.
@@ -228,7 +248,7 @@ enum SaverMark {
     /// The badge's color, system colors that adapt to light and dark: yellow for Out, as SaverFill, blue for Check-in (Atlas's
     /// hosts.json color, since every session runs there). Nil when the mode is off or unknown. The menu bar item
     /// doesn't use it: color there means warnings only.
-    static func color(_ mode: String?) -> NSColor? {
+    static func color(_ mode: String?) -> PlatformColor? {
         switch mode {
         case "out": .systemYellow
         case "check-in": .systemBlue

@@ -19,12 +19,18 @@ struct LiveReading: Decodable, Equatable, Sendable {
     var usd_buckets_min: [String: [Double]]? = nil
     /// Minutes of spend this Mac's ledger holds, up to 7 days and an hour.
     var covered_min: Int
+    /// Fable's part of `usd_min` and `usd_buckets_min`, and the minutes its ledger holds, which started later.
+    var fable_min: [String: Double]? = nil
+    var fable_buckets_min: [String: [Double]]? = nil
+    var fable_covered_min: Int? = nil
+    /// Lead sessions (not subagents or headless runs) that wrote a Fable reply in the last 10 minutes.
+    var fable_leads: Int? = nil
 }
 
 /// Every Mac's readings merged minute by minute, with the cloud sessions building from fleet.py.
 /// Sessions are the top-level terminal sessions (Claude and Codex) the user started; subagents are the ones
 /// sessions spawn, and headless the `claude -p`, Agent SDK and `codex exec` runs agents and scripts start.
-struct LiveSeries: Equatable, Sendable {
+struct LiveSeries: Equatable, Sendable, Codable {
     static let minutes = 120
 
     /// The first minute shown; the last is `start + 119 minutes`, the minute in progress.
@@ -48,14 +54,26 @@ struct LiveSeries: Equatable, Sendable {
     var macs: [MacNow] = []
     /// Each Mac's sessions and spawned runs minute by minute, lined up with `sessions`, for the chart's hover.
     var perMac: [MacRow] = []
+    /// Fable's part of `usdMinutes` and `usdBuckets`. Empty when a Mac's live.py doesn't split it.
+    var fableMinutes: [Int: Double] = [:]
+    var fableBuckets: [Int: [Double]] = [:]
+    /// Hours every Mac's Fable ledger covers; nil when a Mac doesn't report one.
+    var fableCoveredHours: Double? = nil
+    /// Lead sessions on Fable across the Macs; nil when a Mac doesn't report it.
+    var fableLeads: Int? = nil
+    /// Fable's dollars over a window, or nil when a Mac's Fable ledger doesn't reach back over it.
+    func fable(minutes: Int) -> Double? {
+        guard let h = fableCoveredHours, h * 60 >= Double(min(minutes, Int(coveredHours * 60))) else { return nil }
+        return fableMinutes[minutes]
+    }
 
-    struct MacNow: Equatable, Sendable {
+    struct MacNow: Equatable, Sendable, Codable {
         var host: String
         var sessions: Int
         var spawned: Int
     }
 
-    struct MacRow: Equatable, Sendable {
+    struct MacRow: Equatable, Sendable, Codable {
         var host: String
         var sessions: [Int]
         var spawned: [Int]
@@ -115,6 +133,7 @@ struct LiveSeries: Equatable, Sendable {
         var sessions = Array(repeating: 0, count: n), subagents = sessions, headless = sessions, usd = Array(repeating: 0.0, count: n)
         var hours: [Int: Double] = [:]
         var buckets: [Int: [Double]] = [:]
+        var fableHours: [Int: Double] = [:], fableBuckets: [Int: [Double]] = [:]
         var macs: [MacNow] = []
         var perMac: [MacRow] = []
         for r in readings {
@@ -145,7 +164,16 @@ struct LiveSeries: Equatable, Sendable {
                 for (i, v) in row.enumerated() where sum.indices.contains(i) { sum[i] += v }
                 buckets[h] = sum
             }
+            for (k, v) in r.fable_min ?? [:] { if let m = Int(k) { fableHours[m, default: 0] += v } }
+            for (k, row) in r.fable_buckets_min ?? [:] {
+                guard let h = Int(k) else { continue }
+                var sum = fableBuckets[h] ?? Array(repeating: 0, count: row.count)
+                for (i, v) in row.enumerated() where sum.indices.contains(i) { sum[i] += v }
+                fableBuckets[h] = sum
+            }
         }
+        let fableCovered = readings.contains { $0.fable_covered_min == nil } ? nil : readings.compactMap(\.fable_covered_min).min()
+        let leads = readings.contains { $0.fable_leads == nil } ? nil : readings.compactMap(\.fable_leads).reduce(0, +)
         let start = Date(timeIntervalSince1970: ref.start)
         let samples = cloud.sorted { $0.at < $1.at }
         let cloudRow = (0..<n).map { i -> Int in
@@ -156,14 +184,16 @@ struct LiveSeries: Equatable, Sendable {
                           hosts: readings.map(\.host).sorted(), usdMinutes: hours,
                           coveredHours: Double(readings.map(\.covered_min).min() ?? 0) / 60,
                           usdBuckets: buckets, macs: macs.sorted { $0.host < $1.host },
-                          perMac: perMac.sorted { $0.host < $1.host })
+                          perMac: perMac.sorted { $0.host < $1.host },
+                          fableMinutes: fableHours, fableBuckets: fableBuckets,
+                          fableCoveredHours: fableCovered.map { Double($0) / 60 }, fableLeads: leads)
     }
 }
 
 /// Weekly points against dollars: how many points of one sub's week a dollar at API prices
 /// used over the window both cover, from cswap's log and the Macs' transcripts. Cloud sessions
 /// draw points too but leave no transcript here, so the rate runs a little high while they work.
-struct LivePace: Equatable, Sendable {
+struct LivePace: Equatable, Sendable, Codable {
     var pointsPerDollar: Double
     var hours: Double
     /// Points an hour the subs sustain (n × 100 a week).
@@ -194,9 +224,13 @@ final class LiveStore {
     private(set) var pace: LivePace?
     /// The archive's last 24 hours, minute by minute, for the Sessions chart's 24h range; read every 5 minutes.
     private(set) var day: [LiveMinute] = []
+    /// When `series` was last read; a read that fails keeps the last series and this.
+    private(set) var readAt: Date?
     @ObservationIgnored private var dayReadAt: Date?
     /// Claude subs counted for the pace; the Quotas item knows how many.
     @ObservationIgnored var subs: () -> Int = { 7 }
+    /// Called with each merged reading, for the lead-on-Fable alert.
+    @ObservationIgnored var onRead: (LiveSeries) -> Void = { _ in }
     @ObservationIgnored private var cloud: [(at: Date, n: Int)] = []
     @ObservationIgnored private let burn = BurnLog()
     @ObservationIgnored private var timer: Timer?
@@ -250,6 +284,8 @@ final class LiveStore {
         let readings = await Readers.onEveryMac(script, args: name)
             .compactMap { try? JSONDecoder().decode(LiveReading.self, from: $0) }
         guard let s = LiveSeries.merge(readings, cloud: cloud) else { return }
+        readAt = .now
+        onRead(s)
         let p = LivePace.from(series: s, steps: burn.read(now: .now), subs: subs(), now: .now)
         rolling {
             if s != series { series = s }
@@ -301,8 +337,38 @@ final class LiveStore {
     }
 }
 
+extension LiveStore {
+    /// What Live's views read, as one value: `state` takes it, `apply` shows it in another copy of the views. A stored
+    /// property in neither this nor `localOnly` fails a test. The Macs that answered the last read are `series.hosts`
+    /// and `series.macs`, all read at `readAt`; a Mac that didn't is in neither.
+    struct State: Codable, Equatable {
+        var series: LiveSeries?
+        var pace: LivePace?
+        var day: [LiveMinute]
+        var readAt: Date?
+    }
+
+    /// What reads on this Mac (the timer, cswap's log, the cloud samples behind the series, the archive's place) and
+    /// the hooks the app sets.
+    static let localOnly: Set<String> = ["dayReadAt", "subs", "onRead", "cloud", "burn", "timer", "reading", "archived"]
+
+    var state: State { State(series: series, pace: pace, day: day, readAt: readAt) }
+
+    /// Shows a reading taken elsewhere. It runs nothing and archives nothing.
+    func apply(_ s: State) {
+        if s.series != series || s.pace != pace {
+            rolling {
+                if s.series != series { series = s.series }
+                if s.pace != pace { pace = s.pace }
+            }
+        }
+        if s.day != day { day = s.day }
+        readAt = s.readAt
+    }
+}
+
 /// One finished minute from the live archive.
-struct LiveMinute: Equatable, Sendable {
+struct LiveMinute: Equatable, Sendable, Codable {
     var t: Date
     var sessions: Int
     var subagents: Int

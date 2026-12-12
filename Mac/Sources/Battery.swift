@@ -3,8 +3,8 @@ import Foundation
 /// One read of the battery from IOKit's AppleSmartBattery, plus the temperature and raw charge
 /// that newer macOS keeps only on its AppleSmartBatteryPack child. Units are converted on parse:
 /// volts, amps (positive while charging), watts, °C, mAh.
-struct BatteryReading: Equatable, Sendable {
-    struct Adapter: Equatable, Sendable { var name: String; var watts: Double; var volts: Double?; var amps: Double? }
+struct BatteryReading: Codable, Equatable, Sendable {
+    struct Adapter: Codable, Equatable, Sendable { var name: String; var watts: Double; var volts: Double?; var amps: Double? }
 
     var pct: Int
     var external: Bool
@@ -24,6 +24,24 @@ struct BatteryReading: Equatable, Sendable {
     var telemetryW: Double?
     /// ChargerData.NotChargingReason, kept for the record; its bits aren't documented.
     var notChargingReason: Int?
+    /// The strongest adapter plugged in, from AppleRawAdapterDetails, which lists every USB-C source: with a display
+    /// and the 140 W adapter both plugged in, macOS sometimes takes the display's 96 W (Nova, 2026-12-10).
+    var strongestW: Double? = nil
+
+    /// Nova's own charger. Below it on the charger, a busy Mac draws past the adapter and drains or stops
+    /// charging: at 6% on a display's 96 W on 2026-12-10 it sat at 86 W and gained 1% in 45 minutes.
+    static let fullW: Double = 140
+    /// On the charger at under fullW: a weaker charger, a display's USB-C power, or a 140 W adapter on a cable
+    /// that carries less (60 W on 2026-12-08). The Battery item's bolt turns amber.
+    var shortW: Double? {
+        guard external, let w = adapter?.watts, w < Self.fullW else { return nil }
+        return w
+    }
+    /// A stronger adapter that's plugged in and unused, in watts.
+    var unusedW: Double? {
+        guard let w = adapter?.watts, let s = strongestW, s > w + 1 else { return nil }
+        return s
+    }
 
     /// Signed: positive while charging, negative while the battery feeds the system.
     var batteryW: Double { volts * amps }
@@ -72,6 +90,7 @@ struct BatteryReading: Equatable, Sendable {
             return Adapter(name: (ad["Name"] as? String) ?? (ad["Description"] as? String) ?? "Adapter",
                            watts: w, volts: number(ad["AdapterVoltage"]).map { $0 / 1000 }, amps: number(ad["Current"]).map { $0 / 1000 })
         }
+        let raw = (b["AppleRawAdapterDetails"] as? [[String: Any]] ?? []).compactMap { number($0["Watts"]) }
         // 65535 means macOS is still working out its estimate.
         let minutes = number(b["TimeRemaining"]).map(Int.init).flatMap { (1..<6000).contains($0) ? $0 : nil }
         let charger = b["ChargerData"] as? [String: Any]
@@ -90,7 +109,8 @@ struct BatteryReading: Equatable, Sendable {
             macMinutes: minutes.flatMap { $0 > 0 && $0 < 65535 ? $0 : nil },
             adapter: (bool(b["ExternalConnected"]) ?? false) ? adapter : nil,
             telemetryW: max(load, powerIn) > 0 ? max(load, powerIn) / 1000 : nil,
-            notChargingReason: number(charger?["NotChargingReason"]).map(Int.init))
+            notChargingReason: number(charger?["NotChargingReason"]).map(Int.init),
+            strongestW: raw.max())
     }
 
     /// IOKit hands back signed currents as 64-bit two's complement, and a plist read of
@@ -121,6 +141,11 @@ struct BatterySample: Codable, Equatable, Sendable {
     /// The minute's top five energy users, largest first, from the Macs item's Energy tab readings
     /// (EnergyTally). Nil in samples from before 2026-11-25 and in a minute with no reading.
     var top: [EnergyShare]? = nil
+    /// The adapter's watts on the charger. Nil off the charger and in samples from before 2026-12-10.
+    var adapter: Double? = nil
+
+    /// On the charger at under BatteryReading.fullW.
+    var short: Bool { ac && (adapter.map { $0 < BatteryReading.fullW } ?? false) }
 }
 
 /// One energy user in a minute sample: a process group's label, as the Macs item's Energy tab names it,
@@ -159,7 +184,7 @@ struct EnergyTally: Equatable, Sendable {
 }
 
 /// One hour of battery samples, for the 7-day graphs.
-struct BatteryHour: Equatable, Identifiable, Sendable {
+struct BatteryHour: Codable, Equatable, Identifiable, Sendable {
     var t: Date
     /// Average and highest draw in watts.
     var draw: Double
@@ -170,6 +195,8 @@ struct BatteryHour: Equatable, Identifiable, Sendable {
     var last: Int
     /// The share of the hour's samples taken off the charger, 0 to 1.
     var onBattery: Double
+    /// The share taken on the charger at under BatteryReading.fullW, 0 to 1.
+    var short: Double = 0
     var id: Double { t.timeIntervalSince1970 }
 }
 
@@ -186,7 +213,8 @@ enum BatteryMath {
             let g = groups[start]!.sorted { $0.t < $1.t }
             return BatteryHour(t: Date(timeIntervalSince1970: start), draw: g.map(\.draw).reduce(0, +) / Double(g.count),
                                peak: g.map(\.draw).max()!, low: g.map(\.pct).min()!, high: g.map(\.pct).max()!,
-                               last: g.last!.pct, onBattery: Double(g.filter { !$0.ac }.count) / Double(g.count))
+                               last: g.last!.pct, onBattery: Double(g.filter { !$0.ac }.count) / Double(g.count),
+                               short: Double(g.filter(\.short).count) / Double(g.count))
         }
     }
 

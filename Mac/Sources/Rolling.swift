@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// Numbers roll to their new value: each popover's root sets
@@ -13,7 +12,7 @@ extension Animation {
 
 @MainActor
 func rolling(_ change: () -> Void) {
-    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+    if Platform.reduceMotion {
         change()
     } else {
         withAnimation(.roll, change)

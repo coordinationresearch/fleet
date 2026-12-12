@@ -82,6 +82,21 @@ final class QuotasTests: XCTestCase {
         XCTAssertTrue(subs[2].unstarted)
     }
 
+    func testFableLimitReadsFromScoped() throws {
+        let json = """
+        {"accounts": [
+          {"number": 1, "alias": "personal", "usage": {"sevenDay": {"pct": 21.0, "resetsAt": "2026-12-14T17:59:59.677672+00:00"},
+           "scoped": [{"pct": 2.0, "resetsAt": "2026-12-14T17:59:59.677870+00:00", "name": "Fable"}]}},
+          {"number": 2, "alias": "old", "usage": {"sevenDay": {"pct": 5.0}}}
+        ]}
+        """
+        let subs = try Parse.claudeSubs(cswap: Data(json.utf8), now: now)
+        XCTAssertEqual(subs[0].fableUsed, 2)
+        XCTAssertEqual(subs[0].fableReset, Parse.date("2026-12-14T17:59:59Z"))
+        XCTAssertNil(subs[1].fableUsed, "a cswap without scoped limits shows no Fable bar, not 0%")
+        XCTAssertEqual(PopoverView.summary(subs), "87% left avg · Fable 98% left")
+    }
+
     func testCodexShowsResetCreditAndCredits() throws {
         let sub = try XCTUnwrap(Parse.providerSub(fixture("codex"), kind: .codex, now: now))
         XCTAssertEqual(sub.weekUsed, 98)
@@ -89,6 +104,11 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(sub.extras.count, 2)
         XCTAssertTrue(sub.extras[0].hasPrefix("1 full reset · expires Dec 12"), sub.extras[0])
         XCTAssertEqual(sub.extras[1], "17,785 credits")
+    }
+
+    func testEachKindOpensItsUsagePage() {
+        let hosts = Sub.Kind.allCases.map { Sub(name: "x", kind: $0, weekUsed: 0).dashboard.host }
+        XCTAssertEqual(hosts, ["claude.ai", "chatgpt.com", "app.devin.ai"])
     }
 
     func testSpentBalanceStaysAtZero() throws {
@@ -122,12 +142,52 @@ final class QuotasTests: XCTestCase {
     }
 
 
-    func testResetCountdownStaysInHoursUnder48() {
+    func testResetCountdownStaysInHoursUpTo72() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertEqual(Format.until(now.addingTimeInterval(5 * 3600), now: now), "5h")
-        XCTAssertEqual(Format.until(now.addingTimeInterval(26 * 3600), now: now), "26h")
-        XCTAssertEqual(Format.until(now.addingTimeInterval(47 * 3600), now: now), "47h")
-        XCTAssertEqual(Format.until(now.addingTimeInterval(49 * 3600), now: now), "2d")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(49 * 3600), now: now), "49h")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(72 * 3600), now: now), "72h")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(80 * 3600), now: now), "3d")
+    }
+
+    func testFullRowDropsTomorrowUnder24Hours() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let soon = now.addingTimeInterval(13 * 3600)
+        let row = SubRow.trailingText(Sub(name: "a", kind: .claude, weekUsed: 100, weekReset: soon), now: now)
+        XCTAssertEqual(row, Format.brief(soon) + " · 13h")
+        let later = now.addingTimeInterval(40 * 3600)
+        let far = SubRow.trailingText(Sub(name: "a", kind: .claude, weekUsed: 100, weekReset: later), now: now)
+        XCTAssertEqual(far, Format.weekday(later).prefix(2) + " " + Format.brief(later) + " · 40h")
+        XCTAssertFalse(far.contains("tmrw"))
+    }
+
+    func testFullRowRoundsToTheHourPast24Hours() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let hour = now.addingTimeInterval(51 * 3600)
+        let far = SubRow.trailingText(Sub(name: "a", kind: .claude, weekUsed: 100, weekReset: hour.addingTimeInterval(-60)), now: now)
+        XCTAssertEqual(far, Format.weekday(hour).prefix(2) + " " + Format.brief(hour) + " · 51h")
+        XCTAssertFalse(far.contains(":"))
+        XCTAssertNotNil(far.wholeMatch(of: /[A-Z][a-z] \d{1,2}[ap] · 51h/), far)
+        let soon = now.addingTimeInterval(13 * 3600 - 60)
+        XCTAssertEqual(SubRow.trailingText(Sub(name: "a", kind: .claude, weekUsed: 100, weekReset: soon), now: now), Format.brief(soon) + " · 13h")
+    }
+
+    func testBriefTimeDropsTheM() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let day = cal.startOfDay(for: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(Format.brief(day.addingTimeInterval(11 * 3600)), "11a")
+        XCTAssertEqual(Format.brief(day.addingTimeInterval(19 * 3600 + 59 * 60)), "7:59p")
+    }
+
+    func testWhenSaysTomorrowForTheNextDay() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 20, minute: 15))!
+        let at = { (day: Int, hour: Int) in cal.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour))! }
+        XCTAssertFalse(Format.when(at(8, 22), now: now, calendar: cal).hasPrefix("tmrw"))
+        XCTAssertTrue(Format.when(at(9, 14), now: now, calendar: cal).hasPrefix("tmrw "))
+        XCTAssertFalse(Format.when(at(10, 20), now: now, calendar: cal).hasPrefix("tmrw"))
     }
 
     func testBandFloorIsTheMostAnyResetNeeds() {
@@ -146,7 +206,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(band.zone(3), .under)
         XCTAssertEqual(band.zone(5), .inside)
         XCTAssertEqual(band.zone(9), .over)
-        XCTAssertEqual(band.ratio(6), 1.5, accuracy: 0.001)
+        XCTAssertEqual(band.ratio(6), 0.75, accuracy: 0.001)
     }
 
     func testBandSkipsResetsMinutesAwayAndDeadLogins() {
@@ -312,23 +372,323 @@ final class QuotasTests: XCTestCase {
         2026-11-23 09:50:00,100 - INFO - usage b@x.com: 7d 0% (resets Dec 5 03:59)
         2026-11-23 09:55:00,100 - INFO - usage b@x.com: 7d 3% (resets Dec 5 03:59)
         """
-        var last: [String: Double] = [:]
-        let steps = Burn.steps(Substring(log), last: &last)
+        var state = Burn.LogState()
+        let steps = Burn.steps(Substring(log), state: &state)
         // a: +6; the 1-point dip is a stale reading, not a climb to count twice. b: +2, reset, +3.
         XCTAssertEqual(steps.map(\.points), [6, 2, 3])
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
         let at = f.date(from: "2026-11-23 10:00")!
+        // Each account's last hour, for the in-use rings: a's 9:00 rise is an hour old at 10:00.
+        XCTAssertEqual(state.lastHour(now: at), ["b@x.com": 5])
+        XCTAssertEqual(state.lastHour(now: f.date(from: "2026-11-23 09:30")!), ["a@x.com": 6, "b@x.com": 2])
         let burn = Burn.from(steps, subs: 7, now: at)
         XCTAssertNil(burn.perHour[30])               // 30m is no longer a window
         XCTAssertEqual(burn.perHour[120], 11.0 / 2)
-        XCTAssertEqual(burn.perHour[Burn.menuBar], 11.0 / 4)
+        XCTAssertEqual(burn.rate(picked: 120)?.perHour, 11.0 / 2)
         XCTAssertEqual(burn.ratio(120), 5.5 / (700.0 / 168), accuracy: 0.001)
         // With the log starting at 9:00, a 30-day window averages the hour it holds and shows a dash.
         let short = Burn.from(steps, subs: 7, now: at, since: f.date(from: "2026-11-23 09:00")!)
         XCTAssertEqual(short.perHour[TimeRange.d30.minutes], 11)
         XCTAssertTrue(short.covers(120))
         XCTAssertFalse(short.covers(TimeRange.d30.minutes))
+        // No subs read, or a log with no rise for 12 hours: unknown, not 0.0×.
+        XCTAssertFalse(Burn.from(steps, subs: 0, now: at).covers(120))
+        XCTAssertTrue(Burn.from(steps, subs: 7, now: at.addingTimeInterval(11 * 3600)).covers(120))
+        let dead = Burn.from(steps, subs: 7, now: at.addingTimeInterval(13 * 3600))
+        XCTAssertFalse(dead.covers(120))
+        XCTAssertEqual(dead.stopped, steps.last?.at)
+        XCTAssertNil(dead.rate(picked: 120))
     }
+
+    func testHeaderSaysHowLongUntilDryWithin48Hours() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(PopoverView.dry(nil, now: now), "lasts the week")
+        XCTAssertEqual(PopoverView.dry(31, now: now), "dry in 31h")
+        XCTAssertEqual(PopoverView.dry(47, now: now), "dry in 47h")
+        XCTAssertEqual(PopoverView.dry(60, now: now), "dry " + Format.when(now.addingTimeInterval(60 * 3600), now: now))
+    }
+
+    /// 2026-12-09: cswap's reads failed with "network" for every account from 19:44 to 23:09, and the 2h tile read
+    /// 0.0×. While they fail the window is unknown; the rise logged once they resume spreads over the stretch.
+    func testFailedReadsAreUnknownAndTheirPointsSpreadOverThem() {
+        let before = """
+        2026-12-09 19:38:00,000 - INFO - usage a@x: 7d 41% (resets Dec 10 00:00)
+        2026-12-09 19:40:00,000 - WARNING - Usage fetch failed for account 9: http-429, retry-after 0s
+        2026-12-09 19:44:00,000 - WARNING - Usage fetch failed for account 1: network
+        2026-12-09 19:44:01,000 - WARNING - Usage fetch failed for account 2: network
+        2026-12-09 22:59:00,000 - WARNING - Usage fetch failed for account 3: network
+        """
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        let start = f.date(from: "2026-12-09 19:40")!
+        var state = Burn.LogState()
+        XCTAssertEqual(Burn.steps(Substring(before), state: &state), [])
+        let now = f.date(from: "2026-12-09 23:10")!
+        XCTAssertEqual(state.dark(now: now), start)
+        let dark = Burn.from([], subs: 7, now: now, since: f.date(from: "2026-12-01 00:00")!, dark: state.dark(now: now))
+        XCTAssertFalse(dark.covers(120))
+        XCTAssertTrue(dark.covers(TimeRange.d1.minutes))
+        // The runway at the 2h rate reads 24h's instead.
+        XCTAssertEqual(dark.rateWindow(120), TimeRange.d1.minutes)
+        XCTAssertEqual(dark.rateWindow(TimeRange.d7.minutes), TimeRange.d7.minutes)
+        // The menu bar and Pace follow the runway to 24h.
+        XCTAssertEqual(dark.rate(picked: 120)?.minutes, TimeRange.d1.minutes)
+        // An hour after the last failure, the stretch counts as over.
+        XCTAssertNil(state.dark(now: f.date(from: "2026-12-10 00:00")!))
+
+        let after = "2026-12-09 23:10:00,000 - INFO - usage a@x: 7d 55% (resets Dec 10 00:00)\n"
+        let steps = Burn.steps(Substring(after), state: &state)
+        XCTAssertNil(state.dark(now: now))
+        // 14 points over 19:40 to 23:10, in 42 steps of 5 minutes.
+        XCTAssertEqual(steps.count, 42)
+        XCTAssertEqual(steps.first?.at, start.addingTimeInterval(300))
+        XCTAssertEqual(steps.reduce(0) { $0 + $1.points }, 14, accuracy: 0.001)
+        XCTAssertEqual(Burn.from(steps, subs: 7, now: now).perHour[120]!, 4, accuracy: 0.01)
+        // One account's rate limit alone is not a failed stretch.
+        var one = Burn.LogState()
+        _ = Burn.steps("2026-12-09 19:40:00,000 - WARNING - Usage fetch failed for account 9: http-429\n", state: &one)
+        XCTAssertNil(one.dark(now: start.addingTimeInterval(60)))
+    }
+
+    // MARK: A usage series beside cswap's log
+
+    /// A cswap log and a usage series in a temp folder, and a BurnLog that reads both.
+    private struct BurnFiles {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        var log: URL { dir.appendingPathComponent("claude-swap.log") }
+        var series: URL { dir.appendingPathComponent("usage.tsv") }
+
+        init(log text: String, series rows: String? = "") throws {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try text.write(to: log, atomically: true, encoding: .utf8)
+            if let rows { try rows.write(to: series, atomically: true, encoding: .utf8) }
+        }
+        func append(_ text: String, to url: URL) throws {
+            let h = try FileHandle(forWritingTo: url)
+            defer { try? h.close() }
+            _ = try h.seekToEnd()
+            try h.write(contentsOf: Data(text.utf8))
+        }
+        @MainActor func reader() -> BurnLog { BurnLog(url: log, archive: nil, series: series) }
+        func remove() { try? FileManager.default.removeItem(at: dir) }
+    }
+
+    /// 2026-12-08 at that wall time on this Mac, as cswap's log lines read.
+    private func dec8(_ time: String) -> Date {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f.date(from: "2026-12-08 " + time)!
+    }
+
+    private func row(_ at: Date, _ email: String, _ pct: Double) -> String {
+        String(format: "%.3f\t%@\t%g\tcache\n", at.timeIntervalSince1970, email, pct)
+    }
+
+    private func failures(_ times: [String]) -> String {
+        times.enumerated().map { "2026-12-08 \($1),000 - WARNING - Usage fetch failed for account \($0 + 1): network\n" }.joined()
+    }
+
+    /// Codex, round 2: a reading fetched at 12:00 and written at 12:15 came after failed reads for three accounts at
+    /// 12:01 to 12:03 and ended their outage early. Merged by time, it goes before them and is counted there.
+    @MainActor
+    func testALateSeriesRowLandsBeforeTheFailedReadsAfterIt() throws {
+        let files = try BurnFiles(log: "2026-12-08 11:50:00,000 - INFO - usage a@x: 7d 40% (resets Dec 13 11:00)\n"
+                                  + failures(["12:01:00", "12:02:00", "12:03:00"]))
+        defer { files.remove() }
+        let reader = files.reader()
+        let now = dec8("12:15:00")
+        XCTAssertEqual(reader.read(now: now), [])
+        XCTAssertEqual(reader.dark(now: now), dec8("12:01:00"))
+        try files.append(row(dec8("12:00:00"), "a@x", 42), to: files.series)
+        XCTAssertEqual(reader.read(now: now), [Burn.Step(at: dec8("12:00:00"), points: 2)])
+        XCTAssertEqual(reader.dark(now: now), dec8("12:01:00"), "still failing")
+        // A row after the failures ends them; its point spreads over 12:01 to 12:10.
+        try files.append(row(dec8("12:10:00"), "a@x", 43), to: files.series)
+        let later = dec8("12:20:00")
+        XCTAssertEqual(reader.read(now: later), [Burn.Step(at: dec8("12:00:00"), points: 2),
+                                                 Burn.Step(at: dec8("12:05:30"), points: 0.5),
+                                                 Burn.Step(at: dec8("12:10:00"), points: 0.5)])
+        XCTAssertNil(reader.dark(now: later))
+    }
+
+    /// Rows that arrive late and out of order, with log lines between, end as a fresh read of the final files does.
+    @MainActor
+    func testRowsArrivingOutOfOrderEndAsAFreshRead() throws {
+        let files = try BurnFiles(log: "2026-12-08 11:00:00,000 - INFO - usage a@x: 7d 30% (resets Dec 13 11:00)\n")
+        defer { files.remove() }
+        let reader = files.reader()
+        let now = dec8("13:00:00")
+        _ = reader.read(now: now)
+        try files.append(row(dec8("11:40:00"), "a@x", 35) + row(dec8("11:05:00"), "b@x", 12), to: files.series)
+        try files.append(failures(["11:20:00", "11:21:00", "11:22:00"])
+                         + "2026-12-08 11:30:00,000 - INFO - usage b@x: 7d 10% (resets Dec 16 14:00)\n", to: files.log)
+        _ = reader.read(now: now)
+        try files.append(row(dec8("11:10:00"), "a@x", 33) + row(dec8("11:50:00"), "b@x", 15), to: files.series)
+        _ = reader.read(now: now)
+        try files.append(row(dec8("11:25:00"), "a@x", 34), to: files.series)
+        try files.append(failures(["12:40:00", "12:41:00", "12:42:00"]), to: files.log)
+        let steps = reader.read(now: now)
+        let fresh = files.reader()
+        XCTAssertEqual(steps, fresh.read(now: now))
+        XCTAssertEqual(reader.dark(now: now), fresh.dark(now: now))
+        XCTAssertEqual(reader.dark(now: now), dec8("12:40:00"))
+        XCTAssertEqual(steps.reduce(0) { $0 + $1.points }, 3 + 1 + 1 + 3, accuracy: 0.001)
+    }
+
+    /// Series rows out of time order, with the log's last reading again and a stale dip, each rise counted once.
+    @MainActor
+    func testSeriesRowsMergeWithTheLogByTime() throws {
+        let log = "2026-12-08 11:00:00,000 - INFO - usage a@x: 7d 30% (resets Dec 13 11:00)\n"
+            + "2026-12-08 11:05:00,250 - INFO - usage b@x: 5h 3% (resets 13:29) · 7d 10% (resets Dec 16 14:00)\n"
+        // Out of time order: a 35, b 10 (the log's reading again), a 40, a 39 (a stale dip), a 41, b 12.
+        let rows = [("11:20:00", "a@x", 40.0), ("11:10:00", "a@x", 35), ("11:06:00", "b@x", 10), ("11:30:00", "a@x", 41),
+                    ("11:25:00", "a@x", 39), ("11:15:00", "b@x", 12)].map { row(dec8($0.0), $0.1, $0.2) }.joined()
+        let files = try BurnFiles(log: log, series: rows)
+        defer { files.remove() }
+        XCTAssertEqual(files.reader().read(now: dec8("12:00:00")), [
+            Burn.Step(at: dec8("11:10:00"), points: 5), Burn.Step(at: dec8("11:15:00"), points: 2),
+            Burn.Step(at: dec8("11:20:00"), points: 5), Burn.Step(at: dec8("11:30:00"), points: 1)])
+    }
+
+    /// Laptop's log went from 12:28 Eastern back to 9:34 Pacific on 2026-12-08. With no series the log reads in its
+    /// own order, as it did before the series, a piece at a time or at once.
+    @MainActor
+    func testALogThatGoesBackReadsInItsOwnOrder() throws {
+        let first = """
+        2026-12-08 12:20:00,000 - INFO - usage a@x: 7d 60% (resets Dec 10 00:00)
+        2026-12-08 12:25:00,000 - WARNING - Usage fetch failed for account 1: network
+        2026-12-08 12:26:00,000 - WARNING - Usage fetch failed for account 2: network
+        2026-12-08 12:27:00,000 - WARNING - Usage fetch failed for account 3: network
+        2026-12-08 12:28:23,000 - INFO - usage a@x: 7d 63% (resets Dec 10 00:00)
+
+        """
+        let second = """
+        2026-12-08 09:34:09,206 - WARNING - Usage fetch failed for account 3: network
+        2026-12-08 09:40:00,000 - INFO - usage a@x: 7d 64% (resets Dec 10 00:00)
+        2026-12-08 09:50:00,000 - INFO - usage b@x: 7d 5% (resets Dec 12 00:00)
+        2026-12-08 10:10:00,000 - INFO - usage b@x: 7d 9% (resets Dec 12 00:00)
+
+        """
+        let files = try BurnFiles(log: first, series: nil)
+        defer { files.remove() }
+        let reader = BurnLog(url: files.log, archive: nil)
+        let now = dec8("12:30:00")
+        _ = reader.read(now: now)
+        try files.append(second, to: files.log)
+        var state = Burn.LogState()
+        let expected = Burn.steps(Substring(first + second), state: &state)
+        XCTAssertEqual(reader.read(now: now), expected)
+        XCTAssertEqual(expected.reduce(0) { $0 + $1.points }, 3 + 1 + 4)
+        XCTAssertEqual(reader.dark(now: now), state.dark(now: now))
+    }
+
+    @MainActor
+    func testASeriesReplacedIsReadAgainAndAPartRowWaits() throws {
+        let files = try BurnFiles(log: "2026-12-08 11:00:00,000 - INFO - usage a@x: 7d 30% (resets Dec 13 11:00)\n",
+                                  series: row(dec8("11:10:00"), "a@x", 32))
+        defer { files.remove() }
+        let reader = files.reader()
+        let now = dec8("12:00:00")
+        XCTAssertEqual(reader.read(now: now).map(\.points), [2])
+        // A row still being written waits for its newline.
+        let next = row(dec8("11:20:00"), "a@x", 35)
+        try files.append(String(next.dropLast(4)), to: files.series)
+        XCTAssertEqual(reader.read(now: now).map(\.points), [2])
+        try files.append(String(next.suffix(4)), to: files.series)
+        XCTAssertEqual(reader.read(now: now).map(\.points), [2, 3])
+        // A new file under the same name, as long as the old one, is read from its start.
+        try (row(dec8("11:10:00"), "a@x", 31) + row(dec8("11:20:00"), "a@x", 36)).write(to: files.series, atomically: true, encoding: .utf8)
+        XCTAssertEqual(reader.read(now: now).map(\.points), [1, 5])
+        // Gone, it reads as no series.
+        try FileManager.default.removeItem(at: files.series)
+        XCTAssertEqual(reader.read(now: now), [])
+    }
+
+    @MainActor
+    func testFirstIsTheEarlierFilesFirstTime() throws {
+        let files = try BurnFiles(log: "2026-12-08 11:00:00,000 - INFO - Refresh starting for account 1 (sha256:000000000000).\n",
+                                  series: row(dec8("12:00:00"), "a@x", 30) + row(dec8("10:00:00"), "a@x", 29))
+        defer { files.remove() }
+        let reader = files.reader()
+        _ = reader.read(now: dec8("13:00:00"))
+        XCTAssertEqual(reader.first, dec8("10:00:00"))
+        try (row(dec8("12:00:00"), "a@x", 30)).write(to: files.series, atomically: true, encoding: .utf8)
+        _ = reader.read(now: dec8("13:00:00"))
+        XCTAssertEqual(reader.first, dec8("11:00:00"))
+        XCTAssertEqual(BurnLog(url: files.log, archive: nil).read(now: dec8("13:00:00")), [], "no series unless given one")
+    }
+
+    func testSeriesRowsThatDontParseAreSkipped() {
+        let good = row(dec8("11:00:00"), "a@x", 30)
+        // spend-down's cut row first: no percent, no reading.
+        let text = "1796947804.000\t-\t-\tcut\n" + good
+            + "garbage\n17969.5\ta@x\n1796947804.1\ta@x\t31\tcache\textra\n1.2.3\ta@x\t5\tcache\n"
+            + "1796947804\ta x\t5\tcache\n1796947804\ta@x\t-5\tcache\n"
+        XCTAssertEqual(Burn.seriesReadings(Substring(text)).map(\.pct), [30])
+        XCTAssertEqual(Burn.seriesReadings(Substring(good)).first?.at, dec8("11:00:00"))
+    }
+
+    func testLogKeysKeepTheFileOrderAndTheMilliseconds() {
+        let text = """
+        2026-12-08 12:28:23,500 - INFO - usage a@x: 7d 26% (resets Dec 11 02:00)
+        2026-12-08 09:34:09,206 - WARNING - Usage fetch failed for account 3: network
+        2026-12-08 12:30:00,000 - INFO - usage a@x: 7d 27% (resets Dec 11 02:00)
+
+        """
+        let r = Burn.readings(Substring(text))
+        let ms = { (time: String) in Int64(self.dec8(time).timeIntervalSince1970) * 1000 }
+        XCTAssertEqual(r.map(\.key), [ms("12:28:23") + 500, ms("12:28:23") + 500, ms("12:30:00")])
+        XCTAssertEqual(r.map(\.at), [dec8("12:28:23"), dec8("09:34:09"), dec8("12:30:00")])
+        XCTAssertEqual(r.map(\.pct), [26, nil, 27])
+        // A row between the two keys merges after the first two readings, a row on a key after the log's.
+        let merged = Burn.merge(r, Burn.seriesReadings(Substring(row(dec8("12:29:00"), "a@x", 26) + row(dec8("12:30:00"), "b@x", 1))))
+        XCTAssertEqual(merged.map(\.account), ["a@x", "3", "a@x", "a@x", "b@x"])
+        XCTAssertEqual(merged.map(\.pct), [26, nil, 26, 27, 1])
+    }
+
+    /// Codex, slice 8 redesign: a log line's key, its stamp plus the fraction as a Date, could land a float's last bit
+    /// after the same millisecond read from a series row, so Fleet merged the row first where spend-down merges the
+    /// line first. Both key by whole milliseconds.
+    func testALogLineAndARowOnTheSameMillisecondMergeLogFirst() {
+        let base = Int(dec8("12:00:00").timeIntervalSince1970)
+        let wrong = (1...999).filter { ms in
+            let log = Burn.readings(Substring(String(format: "2026-12-08 12:00:00,%03d - INFO - usage a@x: 7d 30%% (resets Dec 13 11:00)\n", ms)))
+            let series = Burn.seriesReadings(Substring(String(format: "%d.%03d\tb@x\t5\tcache\n", base, ms)))
+            return Burn.merge(log, series).map(\.account) != ["a@x", "b@x"]
+        }
+        XCTAssertEqual(wrong, [])
+    }
+
+    /// Codex, slice 8 redesign: with no series, working everything out again from all readings at each change moved a
+    /// backdated reading's rise. The first read let go of the 12:01 outage, which no account's later reading could
+    /// reach; worked out whole, c's backdated 11:50 reading reached it and its point spread over 12:01 to 12:20.
+    /// With no series file, as on Laptop, BurnLog adds each read's lines to the last as it did before the series.
+    @MainActor
+    func testWithNoSeriesEachReadAddsToTheLastAsBefore() throws {
+        let first = """
+        2026-12-08 12:00:00,000 - INFO - usage a@x: 7d 10% (resets Dec 13 11:00)
+        2026-12-08 12:01:00,000 - WARNING - Usage fetch failed for account 1: network
+        2026-12-08 12:02:00,000 - WARNING - Usage fetch failed for account 2: network
+        2026-12-08 12:03:00,000 - WARNING - Usage fetch failed for account 3: network
+        2026-12-08 12:05:00,000 - INFO - usage b@x: 7d 20% (resets Dec 13 11:00)
+        2026-12-08 12:06:00,000 - INFO - usage a@x: 7d 10% (resets Dec 13 11:00)
+
+        """
+        let second = """
+        2026-12-08 11:50:00,000 - INFO - usage c@x: 7d 5% (resets Dec 13 11:00)
+        2026-12-08 12:20:00,000 - INFO - usage c@x: 7d 6% (resets Dec 13 11:00)
+
+        """
+        let files = try BurnFiles(log: first, series: nil)
+        defer { files.remove() }
+        let now = dec8("12:30:00")
+        let readers = [files.reader(), BurnLog(url: files.log, archive: nil)]
+        XCTAssertEqual(readers.map { $0.read(now: now) }, [[], []])
+        try files.append(second, to: files.log)
+        var state = Burn.LogState()
+        let before = Burn.steps(Substring(first), state: &state) + Burn.steps(Substring(second), state: &state)
+        XCTAssertEqual(before, [Burn.Step(at: dec8("12:20:00"), points: 1)])
+        XCTAssertEqual(readers.map { $0.read(now: now) }, [before, before])
+    }
+
 
     func testNewSubsFillOnlyFiveHourWindowsAtATime() {
         // Every sub full for the week, burning 8 points an hour.
@@ -510,6 +870,15 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(text.body, "Only 93 GiB free after cleanup and offload. Disk guard keeps clearing every 30 minutes toward 100 GB.")
     }
 
+    func testDiskAlertRepeatsDailyWhileShort() {
+        let now = 2_000_000.0
+        XCTAssertTrue(DiskAlert.due(lastSent: 0, now: now))
+        XCTAssertFalse(DiskAlert.due(lastSent: now - 23 * 3600, now: now))
+        XCTAssertTrue(DiskAlert.due(lastSent: now - 24 * 3600, now: now))
+        // The Bool an older Fleet stored.
+        XCTAssertTrue(DiskAlert.due(lastSent: 1, now: now))
+    }
+
     func testCriticalDiskAlertFollowsTheLiveReadingEvenWithAStaleGuard() throws {
         func live(_ gb: Double) throws -> MacsReading.Mac {
             let json = #"{"key": "Server", "name": "Ember", "cores": 10, "load": [1, 1, 1], "status": "calm", "level": 0, "per_core": 0.1, "trend": "steady", "disk": {"free": \#(gb * 1e9), "total": 1e12}}"#
@@ -629,5 +998,14 @@ final class QuotasTests: XCTestCase {
         XCTAssertLessThanOrEqual(bars.count, 24)
         XCTAssertEqual(bars.reduce(0, +), days.reduce(0, +))
         XCTAssertEqual(bars.last, 59)  // the newest two days, 29 and 30
+    }
+
+    func testSpendReadsAtMostEvery15Minutes() {
+        // 2026-12-10: each install relaunched Fleet on three Macs, and each launch started two codexbar cost reads.
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertTrue(UsageStore.spendDue(lastStart: nil, now: now))
+        XCTAssertFalse(UsageStore.spendDue(lastStart: now.addingTimeInterval(-14 * 60), now: now))
+        XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(-15 * 60), now: now))
+        XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(3600), now: now), "a clock set back doesn't stop reads")
     }
 }

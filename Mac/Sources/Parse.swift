@@ -25,8 +25,9 @@ enum Parse {
         /// cswap's last good reading, kept when the account's login has expired.
         var lastGoodUsage: Usage?
     }
-    private struct Usage: Decodable { var fiveHour: Window?; var sevenDay: Window? }
-    private struct Window: Decodable { var pct: Double?; var resetsAt: String?; var expectedPct: Double? }
+    /// `scoped` holds the limits inside the week, such as Fable's: its use counts against the week and against its own limit.
+    private struct Usage: Decodable { var fiveHour: Window?; var sevenDay: Window?; var scoped: [Window]? }
+    private struct Window: Decodable { var pct: Double?; var resetsAt: String?; var expectedPct: Double?; var name: String? }
 
     static func claudeSubs(cswap data: Data, now: Date) throws -> [Sub] {
         let list = try JSONDecoder().decode(CswapList.self, from: data)
@@ -36,6 +37,8 @@ enum Parse {
             let stale = a.usage == nil && a.lastGoodUsage != nil
             var week = a.usage?.sevenDay ?? a.lastGoodUsage?.sevenDay
             let session = a.usage?.fiveHour
+            var fable = (a.usage ?? a.lastGoodUsage)?.scoped?.first { $0.name == "Fable" }
+            if stale, let r = date(fable?.resetsAt), r <= now { fable = nil }
             if stale, let r = date(week?.resetsAt), r <= now { week = nil }
             let reset = date(week?.resetsAt)
             var extras: [String] = []
@@ -51,6 +54,8 @@ enum Parse {
                 pace: week?.expectedPct ?? Sub.elapsedPace(reset: reset, now: now),
                 sessionUsed: session?.pct,
                 sessionReset: date(session?.resetsAt),
+                fableUsed: fable?.pct,
+                fableReset: date(fable?.resetsAt),
                 extras: extras,
                 needsLogin: a.usageStatus == "relogin_required",
                 slot: a.number,
@@ -192,16 +197,19 @@ enum Format {
         f.amSymbol = "am"; f.pmSymbol = "pm"
         return f.string(from: d)
     }
-    /// "10pm" within 20 hours, else "Wed 8:59pm".
-    static func when(_ d: Date, now: Date = .now) -> String {
-        if d.timeIntervalSince(now) < 20 * 3600 { return time(d) }
+    /// "11a" or "7:59p": `time` without the "m", for a label short on width.
+    static func brief(_ d: Date) -> String { String(time(d).dropLast()) }
+    /// "10pm" later today, "tmrw 2pm" tomorrow, else "Wed 8:59pm".
+    static func when(_ d: Date, now: Date = .now, calendar: Calendar = .current) -> String {
+        if calendar.isDate(d, inSameDayAs: now) { return time(d) }
+        if let next = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(d, inSameDayAs: next) { return "tmrw " + time(d) }
         return weekday(d) + " " + time(d)
     }
     static func weekday(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated)) }
     static func day(_ d: Date) -> String { d.formatted(.dateTime.month(.abbreviated).day()) }
-    /// "5h", "26h" or "3d": hours under 48, since "1d" could mean 25 hours or 47.
+    /// "5h", "60h" or "4d": hours up to 72, since "2d" could mean 49 hours or 71.
     static func until(_ d: Date, now: Date = .now) -> String {
         let h = d.timeIntervalSince(now) / 3600
-        return h < 47.5 ? "\(max(0, Int(h.rounded())))h" : "\(Int((h / 24).rounded()))d"
+        return h < 72.5 ? "\(max(0, Int(h.rounded())))h" : "\(Int((h / 24).rounded()))d"
     }
 }

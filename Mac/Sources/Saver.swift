@@ -1,10 +1,12 @@
 import Foundation
+#if os(macOS)
 import IOKit.ps
+#endif
 
 /// The battery saver's state from `saver.py --json` (macload/saver.py), and the `saver check-in` command. The wake
 /// nudge (plan slice 9) and the Battery item's mode row (slice 1) both use it; `AwayStore.checkIn` runs the command
 /// and shows its lines in the Macs popover's Away section.
-struct SaverState: Decodable, Equatable, Sendable {
+struct SaverState: Codable, Equatable, Sendable {
     var mode: String
     var why: String
     /// On battery or a small adapter (a power bank reads as a 65 W charger); nil while saver's power reading is stale.
@@ -42,8 +44,12 @@ struct SaverState: Decodable, Equatable, Sendable {
 
     /// macOS's own answer when saver's power reading is stale: true on battery.
     static func onBattery() -> Bool? {
+        #if os(macOS)
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return nil }
         return type == kIOPSBatteryPowerValue
+        #else
+        return nil
+        #endif
     }
 }

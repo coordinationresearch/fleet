@@ -29,7 +29,7 @@ Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Batt
 For Quotas and Battery alone, download Fleet from [Releases](https://github.com/coordinationresearch/fleet/releases). For the Macs item too, clone this repository and follow these steps. Step 3 is only for building the app yourself.
 
 1. List your Macs: copy `macload/hosts.example.json` to `macload/hosts.json` and give each Mac its LocalHostName prefix, `ssh` alias and `role` (`daily` for the one you use, `worker` for the rest).
-2. On every Mac, run `macload/install.sh`. It copies the collector and `heavy` to `~/.local/share/fleet/mac-load`, links `heavy` into `~/.local/bin`, and starts a launch agent that records each minute's load.
+2. On every Mac, run `macload/install.sh`. It copies the collector and `heavy` to `~/.local/share/fleet/mac-load`, links `heavy` into `~/.local/bin`, and starts a launch agent that records each minute's load. `macload/install.sh --uninstall` stops the sampler and removes its launch agent and `heavy`'s link; the load records stay.
 3. Build and run the app:
 
    ```sh
@@ -99,7 +99,7 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 - `~/.local/share/fleet/mac-load/logs/load/`: one JSON line per minute per Mac, kept until you delete it.
 - `~/Library/Application Support/Fleet/`: Quotas' spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
-Fleet reads nothing over the network itself. It runs CodexBar and `cswap` locally, and reads other Macs over your own SSH.
+Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar and `cswap` locally, and reads other Macs over your own SSH.
 
 ## Tests
 

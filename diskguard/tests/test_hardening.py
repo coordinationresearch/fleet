@@ -243,6 +243,7 @@ class Checks(Base):
             self.assertEqual(dg.open_paths(), ["/x/y"])
             self.assertTrue(dg.busy("/x"))
             self.assertFalse(dg.busy("/x/yy"))
+            self.assertFalse(dg.busy("/x/y/z"))
             self.assertFalse(dg.busy("/z"))
 
     def test_busy_sees_the_resolved_and_data_names(self):
@@ -364,17 +365,33 @@ class Checks(Base):
 
 
 
+    def test_idle_builds_walk_deep_only_when_something_may_go(self):
+        self.dir("repo", ".claude", "worktrees", "agent-a", "src")
+        walked = []
+        self.patch(REPO_GLOBS=[os.path.join(self.d, "repo")], recently_changed=lambda w, m: False,
+                   last_touched=lambda p, deep=True: walked.append(p) if deep else 0)
+        dg.drop_idle_worktree_builds()  # no build output
+        self.file("repo", ".claude", "worktrees", "agent-a", "node_modules", "f")
+        self.patch(rebuildable=lambda p: False)  # git no longer knows the worktree
+        dg.drop_idle_worktree_builds()
+        self.patch(rebuildable=lambda p: True, last_touched=lambda p, deep=True: walked.append(p) if deep else time.time())
+        dg.drop_idle_worktree_builds()  # the quick read is fresh
+        self.assertEqual(walked, [])
+        self.patch(last_touched=lambda p, deep=True: walked.append(p) or 1 if deep else 1)
+        self.assertEqual(dg.drop_idle_worktree_builds(), 1)
+        self.assertEqual(len(walked), 1)
+
     def test_idle_builds_need_the_age_and_lsof(self):
         wt = self.dir("repo", ".claude", "worktrees", "agent-a")
         self.file("repo", ".claude", "worktrees", "agent-a", "node_modules", "f")
         self.patch(REPO_GLOBS=[os.path.join(self.d, "repo")], recently_changed=lambda w, m: False,
-                   last_touched=lambda p: None)
+                   last_touched=lambda p, deep=True: None)
         dg.drop_idle_worktree_builds()
         self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
-        self.patch(last_touched=lambda p: time.time())
+        self.patch(last_touched=lambda p, deep=True: time.time())
         dg.drop_idle_worktree_builds()
         self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
-        self.patch(last_touched=lambda p: 1, recently_changed=lambda w, m: True)
+        self.patch(last_touched=lambda p, deep=True: 1, recently_changed=lambda w, m: True)
         dg.drop_idle_worktree_builds()
         self.assertTrue(os.path.exists(os.path.join(wt, "node_modules", "f")))
         self.patch(recently_changed=lambda w, m: False)
@@ -516,7 +533,7 @@ class Worktrees(Base):
         self.g("add", "-A")
         self.g("commit", "-qm", "base")
         self.n = 0
-        self.patch(REPO_GLOBS=[self.repo], last_touched=lambda p: 0)
+        self.patch(REPO_GLOBS=[self.repo], last_touched=lambda p, deep=True: 0)
         self.wt = self.add("agent-x")
 
     def g(self, *a, cwd=None):
@@ -737,6 +754,24 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertFalse(os.path.isdir(wt))
 
+    def test_only_a_worktree_that_may_go_is_walked(self):
+        # 2026-12-10: walking each of about 1,170 worktrees, node_modules and all, before asking whether
+        # it may go kept every run going about 40 minutes.
+        wt = os.path.join(self.repo, ".claude", "worktrees", "cloud-check-y")
+        self.g("worktree", "add", "-q", "-b", "cloud-check-y", wt)
+        self.file("r", ".claude", "worktrees", "cloud-check-y", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        shutil.rmtree(self.wt)
+        self.g("worktree", "prune")
+        walked = []
+        self.patch(last_touched=lambda p, deep=True: walked.append(p) if deep else 0)
+        self.assertEqual(self.prune(), 0)  # named, not on main and not pushed
+        self.assertEqual(walked, [])
+        self.patch(last_touched=lambda p, deep=True: walked.append(p) if deep else time.time())
+        self.assertEqual(self.prune(), 0)  # the quick read says it was just touched
+        self.assertEqual(walked, [])
+
     def test_a_remote_main_counts_as_landed(self):
         wt = os.path.join(self.repo, ".claude", "worktrees", "builder")
         self.g("worktree", "add", "-q", "-b", "builder", wt)
@@ -750,12 +785,30 @@ class Worktrees(Base):
         self.g("update-ref", "refs/remotes/origin/feature", "builder")
         self.assertFalse(dg.landed(wt))
 
+    def test_a_named_worktree_on_a_pushed_branch_goes_keeping_its_ignored_files(self):
+        wt = os.path.join(self.repo, ".claude", "worktrees", "cloud-check-x-abc1234")
+        self.g("worktree", "add", "-q", "-b", "claude/x", wt)
+        self.file("r", ".claude", "worktrees", "cloud-check-x-abc1234", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        shutil.rmtree(self.wt)
+        self.g("worktree", "prune")
+        self.assertFalse(dg.pushed(wt))
+        self.assertEqual(self.prune(), 0)  # its commit is on no remote yet
+        self.g("update-ref", "refs/remotes/origin/claude/x", "claude/x")
+        self.assertTrue(dg.pushed(wt))
+        self.file("r", ".claude", "worktrees", "cloud-check-x-abc1234", "notes.local")
+        self.assertEqual(self.prune(), 0)  # an ignored file the snapshot can't hold keeps it
+        os.remove(os.path.join(wt, "notes.local"))
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.isdir(wt))
+
     def test_age_and_open_files(self):
-        self.patch(last_touched=lambda p: time.time())
+        self.patch(last_touched=lambda p, deep=True: time.time())
         self.kept()
-        self.patch(last_touched=lambda p: None)
+        self.patch(last_touched=lambda p, deep=True: None)
         self.kept()
-        self.patch(last_touched=lambda p: 0)
+        self.patch(last_touched=lambda p, deep=True: 0)
         self.open = [os.path.join(self.wt, "a.txt")]
         self.kept()
         self.open = None
@@ -763,13 +816,13 @@ class Worktrees(Base):
 
     def test_opened_or_touched_during_the_run(self):
         answers = iter([0, time.time()])
-        self.patch(last_touched=lambda p: next(answers))
+        self.patch(last_touched=lambda p, deep=True: next(answers) if deep else 0)
         self.kept("touched since")
-        self.patch(last_touched=lambda p: 0)
+        self.patch(last_touched=lambda p, deep=True: 0)
         answers = iter([0, None])
-        self.patch(last_touched=lambda p: next(answers))
+        self.patch(last_touched=lambda p, deep=True: next(answers) if deep else 0)
         self.kept("touched since")
-        self.patch(last_touched=lambda p: 0)
+        self.patch(last_touched=lambda p, deep=True: 0)
         busy = iter([False, True])
         self.patch(busy=lambda p: next(busy))
         self.kept("in use")
@@ -874,7 +927,7 @@ class Worktrees(Base):
 
     def test_recent_worktree_stays_when_nothing_moves(self):
         now = time.time()
-        self.patch(last_touched=lambda p: now)
+        self.patch(last_touched=lambda p, deep=True: now)
         self.kept()
 
     def test_dry_run_leaves_a_clean_worktree_and_its_record(self):
@@ -1158,7 +1211,7 @@ class Review2(Base):
         subprocess.run(["git", "-C", repo, "commit", "-qm", "x"], check=True)
         wt = os.path.join(repo, ".claude", "worktrees", "agent-x")
         subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", wt], check=True)
-        self.patch(REPO_GLOBS=[repo], last_touched=lambda p: 0, remove_worktree=lambda *a: "not everything could be removed")
+        self.patch(REPO_GLOBS=[repo], last_touched=lambda p, deep=True: 0, remove_worktree=lambda *a: "not everything could be removed")
         dg.prune_agent_worktrees(1)
         skip = [kw for e, kw in self.events if e == "skip_unsafe"]
         self.assertTrue(skip and skip[0].get("ref", "").startswith("refs/disk-guard/") and skip[0].get("sha"))

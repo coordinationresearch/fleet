@@ -1,5 +1,7 @@
 import Foundation
+#if os(macOS)
 import IOKit
+#endif
 import Observation
 
 /// The battery of the Mac Fleet runs on, read from IOKit every 10 seconds. It keeps the last
@@ -34,10 +36,16 @@ final class BatteryStore {
     private let alerts: Alerts?
     private let log: URL?
     private let archive: URL?
-    /// macOS's charge limit in percent, 100 while off, nil where there is none or before the first read.
+    /// What macOS last read back as its charge limit, in percent, 100 while off: nil where there is no limit to read,
+    /// before the first read, and after a write until a read succeeds. Never what a write asked for; the limit a
+    /// top-up puts back is `topUp.restore`.
     private(set) var limit: Int?
+    /// A write's readback failed, so `limit` is unknown and each reading reads it again until a read succeeds.
+    @ObservationIgnored private var limitUnread = false
+    /// macOS charging to full past the limit to recalibrate the gauge (ChargeLimit.gauging), read with the limit.
+    private(set) var gauging = false
     private(set) var topUp: ChargeTopUp
-    private let limits: (read: @MainActor () -> Int?, write: @MainActor (Int) -> Bool)?
+    private let limits: (read: @MainActor () -> Int?, write: @MainActor (Int) -> ChargeWrite, gauging: @MainActor () -> Bool)?
     private let defaults: UserDefaults?
     private static let restoreKey = "chargeTopUpRestore"
     /// The battery saver's mode; nil before the first read, or where saver.py isn't installed or didn't answer.
@@ -48,9 +56,11 @@ final class BatteryStore {
     @ObservationIgnored private let awakeReader: (@Sendable () async -> AwakeState?)?
     @ObservationIgnored private var saverReading = false
     @ObservationIgnored private var powerObserver: NSObjectProtocol?
+    /// Shows a battery read elsewhere, as the phone does (FleetFeed): it reads, writes, alerts and runs nothing.
+    private(set) var remote = false
 
     init(log: URL? = BatteryLog.url, archive: URL? = Archive.installed ? Archive.battery : nil, alerts: Alerts? = Alerts(),
-         limits: (read: @MainActor () -> Int?, write: @MainActor (Int) -> Bool)? = (ChargeLimit.read, ChargeLimit.set), defaults: UserDefaults? = .standard,
+         limits: (read: @MainActor () -> Int?, write: @MainActor (Int) -> ChargeWrite, gauging: @MainActor () -> Bool)? = (ChargeLimit.read, ChargeLimit.set, ChargeLimit.gauging), defaults: UserDefaults? = .standard,
          saver: (@Sendable () async -> SaverState?)? = { await SaverState.read() },
          awake: (@Sendable () async -> AwakeState?)? = { await AwakeState.read() }) {
         saverReader = saver
@@ -65,7 +75,8 @@ final class BatteryStore {
 
     /// A store with a fixed reading and history, for snapshots and tests. It reads and writes nothing.
     init(reading: BatteryReading, recent: [BatterySample], day: [BatterySample], users: [EnergyUser], now: Date, saver: SaverState? = nil,
-         awake: AwakeState? = nil) {
+         awake: AwakeState? = nil, gauging: Bool = false) {
+        self.gauging = gauging
         saverReader = nil
         awakeReader = nil
         self.saver = saver
@@ -83,6 +94,13 @@ final class BatteryStore {
         self.users = users
         week = BatteryMath.hours(day)
         updatedAt = now
+    }
+
+    /// The phone's copy of the store: `apply` shows the daily Mac's battery, and nothing reads here.
+    static func remote() -> BatteryStore {
+        let s = BatteryStore(log: nil, archive: nil, alerts: nil, limits: nil, defaults: nil, saver: nil, awake: nil)
+        s.remote = true
+        return s
     }
 
     /// Reads the week from the archive, at most every 5 minutes, merged with the last 24 hours.
@@ -128,13 +146,15 @@ final class BatteryStore {
 
     /// Whether this Mac has a battery at all.
     static var present: Bool {
+        #if os(macOS)
         let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard s != 0 else { return false }
         IOObjectRelease(s)
         return true
+        #else
+        return false
+        #endif
     }
-
-    var state: BatteryReading.State? { reading?.state }
 
     var minutesLeft: (minutes: Double, averaged: Bool)? {
         reading.flatMap { BatteryMath.minutesLeft($0, recent: recent, now: (updatedAt ?? .now).timeIntervalSince1970) }
@@ -149,8 +169,10 @@ final class BatteryStore {
     }
 
     func start() {
+        guard !remote else { return }
         if let log { day = BatteryLog.load(from: log) }
         limit = limits?.read()
+        gauging = limits?.gauging() ?? false
         refresh()
         refreshSaver()
         powerObserver = NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
@@ -162,7 +184,7 @@ final class BatteryStore {
     }
 
     func refresh(now: Date = .now) {
-        guard let r = Self.read() else { return }
+        guard !remote, let r = Self.read() else { return }
         record(r, now: now)
     }
 
@@ -172,13 +194,19 @@ final class BatteryStore {
         if let was = reading, was.external != r.external { refreshSaver() }
         rolling { reading = r }
         updatedAt = now
-        let sample = BatterySample(t: t, pct: r.pct, draw: (r.drawW * 10).rounded() / 10, batt: (r.batteryW * 10).rounded() / 10, ac: r.external)
+        let sample = BatterySample(t: t, pct: r.pct, draw: (r.drawW * 10).rounded() / 10, batt: (r.batteryW * 10).rounded() / 10, ac: r.external,
+                                   adapter: r.external ? r.adapter?.watts : nil)
         recent = recent.filter { t - $0.t <= 600 } + [sample]
         if let restore = topUp.afterReading(external: r.external) {
-            endTopUp(setting: restore)
+            // Tried at each unplugged reading until macOS takes it.
+            endTopUpHere(setting: restore)
         }
-        if (day.last.map { t - $0.t >= 60 } ?? true) {
-            limit = limits?.read() ?? limit  // a minute's lag behind a change in System Settings
+        let minute = day.last.map { t - $0.t >= 60 } ?? true
+        // An unknown limit after a write lasts one reading when macOS answers; otherwise a minute's lag behind a
+        // change in System Settings.
+        if limitUnread || minute { readLimit() }
+        if minute {
+            gauging = limits?.gauging() ?? false
             refreshSaver()
             var sample = sample
             sample.top = energy.top()
@@ -215,19 +243,29 @@ final class BatteryStore {
 
     /// The mode row's End check-in and End out: `saver off`, which ends Check-in and sets the battery power mode
     /// back to High, then a fresh read.
-    func endCheckIn() async { await runSaver("off") }
+    func endCheckIn() async { await runSaver("off", .saverOff) }
 
     /// The mode row's Go out: `saver out`, which sets the battery power mode to Low, then a fresh read.
-    func goOut() async { await runSaver("out") }
+    func goOut() async { await runSaver("out", .saverOut) }
 
     /// The verb `saver` last ran from the mode row, while it runs.
     private(set) var saverRunning: String?
 
-    private func runSaver(_ verb: String) async {
-        guard saverReader != nil, saverRunning == nil else { return }
+    /// Who runs the mode row's and the Limit row's presses: this Mac (`saver`, and macOS's charge limit through
+    /// ChargeLimit), or another runner.
+    @ObservationIgnored var controlRunner: ControlRunner = .here
+
+    private func runSaver(_ verb: String, _ control: Control) async {
+        if case .here = controlRunner, saverReader == nil { return }
+        guard saverRunning == nil else { return }
         saverRunning = verb
-        let (exe, args) = SaverState.command(verb)
-        _ = await Readers.run(exe.path, args, timeout: 40)
+        switch controlRunner {
+        case .here:
+            let (exe, args) = SaverState.command(verb)
+            _ = await Readers.run(exe.path, args, timeout: 40)
+        case .elsewhere(let run):
+            _ = await run(control)
+        }
         saverRunning = nil
         refreshSaver()
     }
@@ -237,37 +275,198 @@ final class BatteryStore {
     var toppingUp: Bool { topUp.restore != nil }
 
     var limitState: LimitState {
-        reading.map { LimitState.of($0, limit: limit, toppingUp: toppingUp, day: day, now: (updatedAt ?? .now).timeIntervalSince1970) } ?? .none
+        reading.map { LimitState.of($0, limit: limit, toppingUp: toppingUp, day: day, now: (updatedAt ?? .now).timeIntervalSince1970,
+                                     gauging: gauging) } ?? .none
     }
 
-    /// Charges to full now and puts the current limit (or the standard one) back once the Mac is unplugged.
-    func startTopUp() {
-        guard let limits, !toppingUp else { return }
-        let back = limit.flatMap { $0 < 100 ? $0 : nil } ?? ChargeLimit.standard
-        guard limits.write(100) else { return }
-        topUp.restore = back
-        defaults?.set(back, forKey: Self.restoreKey)
-        limit = limits.read() ?? 100
+    /// Top up to 100%: charges to full now and puts the limit back once the Mac is unplugged. Here it runs at once and
+    /// says what came of it; elsewhere the runner's answer comes later, and this returns nil.
+    @discardableResult
+    func startTopUp() -> ControlOutcome? { charge(.chargeTopUp) }
+
+    /// Cancel top-up: sets the limit the top-up saved again now.
+    @discardableResult
+    func endTopUp() -> ControlOutcome? { charge(.chargeCancel) }
+
+    /// Limit to 80%: turns the limit on at the standard 80% where it's off.
+    @discardableResult
+    func limitCharge() -> ControlOutcome? { charge(.chargeLimit) }
+
+    private func charge(_ control: Control) -> ControlOutcome? {
+        switch controlRunner {
+        case .here:
+            return chargeHere(control)
+        case .elsewhere(let run):
+            Task { _ = await run(control) }
+            return nil
+        }
     }
 
-    /// Ends a top-up early, or after unplugging, setting the saved limit again.
-    func endTopUp(setting pct: Int? = nil) {
-        guard let back = pct ?? topUp.restore else { return }
-        _ = limits?.write(back)
-        topUp.restore = nil
-        defaults?.removeObject(forKey: Self.restoreKey)
-        limit = limits?.read() ?? back
+    /// One of the Limit row's presses on this Mac. It reads the limit at the press, since the minute's read can be a
+    /// minute behind System Settings, and goes by that reading: a top-up starts only while a limit is on and puts that
+    /// limit back, and Limit to 80% writes only while none is. With `offered` it also refuses what the row wouldn't
+    /// offer at that reading (chargeRefusal), for a press made from a copy of the row that may be a minute old. `mac`
+    /// names this Mac in the refusals.
+    func chargeHere(_ control: Control, offered: Bool = false, mac: String = "This Mac") -> ControlOutcome {
+        guard let limits, !remote else { return .refused(Self.noLimits) }
+        let now = limits.read()
+        if let now { observe(now) }
+        if offered, let why = chargeRefusal(control, limit: now, mac: mac) { return .refused(why) }
+        switch control {
+        case .chargeTopUp: return topUpHere(from: now, mac: mac)
+        case .chargeCancel: return endTopUpHere(setting: nil, before: now)
+        case .chargeLimit: return limitChargeHere(from: now, mac: mac)
+        default: return .refused("\(control.name) isn't a charge control")
+        }
     }
 
-    /// Turns the limit on at the standard 80% where it's off.
-    func limitCharge() {
-        guard let limits, limits.write(ChargeLimit.standard) else { return }
-        limit = limits.read() ?? ChargeLimit.standard
+    /// Reads the limit, keeping the last one read when the read fails.
+    private func readLimit() {
+        if let read = limits?.read() { observe(read) }
+    }
+
+    /// A read that succeeded.
+    private func observe(_ read: Int) {
+        limit = read
+        limitUnread = false
+    }
+
+    /// What a write's readback says, a failed one included: `limit` is unknown until a read succeeds.
+    private func readBack(_ after: Int?) {
+        limit = after
+        limitUnread = after == nil
+    }
+
+    /// Saves the limit to put back before it writes, so a Fleet that stops mid-press still puts it back, and drops it
+    /// again only when macOS refused the write and the limit reads on: nothing changed that needs putting back. A cap
+    /// that is off, or may be off, keeps it, and the unplug puts it back. `before` is the limit read at the press.
+    private func topUpHere(from before: Int?, mac: String) -> ControlOutcome {
+        guard let limits else { return .refused(Self.noLimits) }
+        guard !toppingUp else { return .refused("A top-up is already on") }
+        guard let back = before else { return .refused(Self.unread(mac)) }
+        guard back < 100 else { return .refused(Self.off(mac)) }
+        keepRestore(back)
+        let wrote = limits.write(100)
+        let after = limits.read()
+        readBack(after)
+        if wrote == .refused, let after, after < 100 { keepRestore(nil) }
+        switch Self.came(wrote, asked: 100, before: before, after: after) {
+        case .ran: return .ran("Charging to 100%; the limit goes back to \(back)% when it's unplugged")
+        case .refused: return .refused("macOS didn't turn the limit off")
+        case .unsure:
+            return .unsure(wrote == .refused ? "macOS didn't turn the limit off, but it \(Self.reads(after))"
+                                             : "macOS took the top-up, but the limit \(Self.reads(after))")
+        }
+    }
+
+    /// The limit a top-up puts back, here and in the defaults so a relaunch mid top-up still puts it back; nil ends
+    /// the top-up.
+    private func keepRestore(_ pct: Int?) {
+        topUp.restore = pct
+        if let pct { defaults?.set(pct, forKey: Self.restoreKey) } else { defaults?.removeObject(forKey: Self.restoreKey) }
+    }
+
+    /// Ends a top-up early (Cancel top-up, `before` the limit read at the press), or after unplugging (`setting` the
+    /// saved limit), by setting the saved limit again. The top-up ends only when the cap reads on, or, with no
+    /// readback, when macOS took the write. Otherwise it stays on: the row still offers Cancel top-up, and each
+    /// unplugged reading tries again. A Mac that can't set a limit ends it at once, so it never holds a top-up it
+    /// can't end. The press ran when the limit reads back as set; an ended top-up is never a plain refusal, since
+    /// Fleet's own state changed.
+    @discardableResult
+    private func endTopUpHere(setting pct: Int?, before: Int? = nil) -> ControlOutcome {
+        guard !remote else { return .refused(Self.noLimits) }
+        guard let back = pct ?? topUp.restore else { return .refused("No top-up is on") }
+        guard let limits else {
+            keepRestore(nil)
+            return .unsure("The top-up ended, but macOS didn't take the \(back)% limit")
+        }
+        let wrote = limits.write(back)
+        let after = limits.read()
+        readBack(after)
+        let ended = after.map { $0 < 100 } ?? (wrote == .took)
+        if ended { keepRestore(nil) }
+        let came = Self.came(wrote, asked: back, before: before, after: after)
+        if came == .ran { return .ran("Top-up ended; the limit is \(back)% again") }
+        if ended { return .unsure("The top-up ended, but the \(back)% limit \(Self.reads(after))") }
+        if came == .refused { return .refused("macOS didn't take the \(back)% limit; the top-up is still on") }
+        switch wrote {
+        case .partly: return .unsure("macOS set the \(back)% limit but didn't turn it on; the top-up is still on")
+        case .took: return .unsure("macOS took the \(back)% limit, but it reads off; the top-up is still on")
+        case .refused: return .unsure("macOS didn't take the \(back)% limit, and it \(Self.reads(after)); the top-up is still on")
+        }
+    }
+
+    /// `before` is the limit read at the press.
+    private func limitChargeHere(from before: Int?, mac: String) -> ControlOutcome {
+        guard let limits else { return .refused(Self.noLimits) }
+        guard let before else { return .refused(Self.unread(mac)) }
+        guard before >= 100 else { return .refused(Self.already(before)) }
+        let asked = ChargeLimit.standard
+        let wrote = limits.write(asked)
+        let after = limits.read()
+        readBack(after)
+        switch Self.came(wrote, asked: asked, before: before, after: after) {
+        case .ran: return .ran("Limit on at \(asked)%")
+        case .refused: return .refused("macOS didn't take the \(asked)% limit")
+        case .unsure:
+            switch wrote {
+            case .took: return .unsure("macOS took the \(asked)% limit, but it \(Self.reads(after))")
+            case .partly: return .unsure("macOS set the \(asked)% limit but didn't turn it on")
+            case .refused: return .unsure("macOS didn't take the \(asked)% limit")
+            }
+        }
+    }
+
+    private static let noLimits = "Fleet can't read or set the charge limit here"
+    private static func unread(_ mac: String) -> String { "Fleet couldn't read \(mac)'s charge limit" }
+    private static func off(_ mac: String) -> String { "The limit is off, so \(mac) already charges to 100%" }
+    private static func already(_ pct: Int) -> String { "The limit is already \(pct)%" }
+
+    /// What a write of `asked` came to, by how far macOS took it and what the limit reads after it. It ran only when
+    /// macOS took all of it and the limit reads `asked`, and it was refused only when macOS refused its first call and
+    /// the limit reads as it did `before`. Anything else may have run, a limit set but not turned on among them.
+    private static func came(_ wrote: ChargeWrite, asked: Int, before: Int?, after: Int?) -> ControlOutcome.Kind {
+        switch wrote {
+        case .took: after == asked ? .ran : .unsure
+        case .partly: .unsure
+        case .refused: after != nil && after == before ? .refused : .unsure
+        }
+    }
+
+    /// How the limit read back after a write: "reads 80%", "reads off", or "didn't read back".
+    private static func reads(_ pct: Int?) -> String {
+        guard let pct else { return "didn't read back" }
+        return pct >= 100 ? "reads off" : "reads \(pct)%"
+    }
+
+    /// Why the Limit row wouldn't offer this press now, or nil when it would: the buttons BatteryView's chargeLimit
+    /// shows, by the store's last read of the limit. `mac` names this Mac.
+    func chargeRefusal(_ control: Control, mac: String = "This Mac") -> String? { chargeRefusal(control, limit: limit, mac: mac) }
+
+    private func chargeRefusal(_ control: Control, limit: Int?, mac: String) -> String? {
+        guard let r = reading else { return "Fleet hasn't read \(mac)'s battery yet" }
+        switch control {
+        case .chargeTopUp:
+            if toppingUp { return "A top-up is already on" }
+            guard let limit else { return Self.unread(mac) }
+            if limit >= 100 { return Self.off(mac) }
+            if !r.external { return "\(mac) isn't on the charger" }
+        case .chargeCancel:
+            if !toppingUp { return "No top-up is on" }
+        case .chargeLimit:
+            if toppingUp { return "A top-up is on; Cancel top-up puts the limit back" }
+            guard let limit else { return Self.unread(mac) }
+            if limit < 100 { return Self.already(limit) }
+        default:
+            return "\(control.name) isn't a charge control"
+        }
+        return nil
     }
 
     // MARK: energy users, only while the popover shows
 
     func popoverOpened() {
+        guard !remote else { return }
         refreshSaver()
         topTask?.cancel()
         topTask = Task { [weak self] in
@@ -287,11 +486,17 @@ final class BatteryStore {
 
     // MARK: IOKit
 
+    /// This Mac's battery; nil on iOS.
     static func read() -> BatteryReading? {
+        #if os(macOS)
         guard let battery = properties("AppleSmartBattery") else { return nil }
         return BatteryReading.parse(battery: battery, pack: properties("AppleSmartBatteryPack"))
+        #else
+        return nil
+        #endif
     }
 
+    #if os(macOS)
     private static func properties(_ cls: String) -> [String: Any]? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(cls))
         guard service != 0 else { return nil }
@@ -300,5 +505,55 @@ final class BatteryStore {
         guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
               let dict = props?.takeRetainedValue() as? [String: Any] else { return nil }
         return dict
+    }
+    #endif
+}
+
+extension BatteryStore {
+    /// What the Battery popover and item read, as one value: `state` takes it, `apply` shows it in another copy of the
+    /// popover. A stored property in neither this nor `localOnly` fails a test, so nothing the popover shows can be
+    /// left out of it.
+    struct State: Codable, Equatable {
+        var reading: BatteryReading?
+        var recent: [BatterySample]
+        var day: [BatterySample]
+        var week: [BatteryHour]
+        var days: [BatteryHour]
+        var updatedAt: Date?
+        var limit: Int?
+        var gauging: Bool
+        var topUp: ChargeTopUp
+        var saver: SaverState?
+        var awake: AwakeState?
+    }
+
+    /// What reads and writes on this Mac (timers, readers, the log, the archive, macOS's charge limit and whether its
+    /// last readback failed, the alerts), the minute's energy tally, a press of the mode row while it runs, `top`'s
+    /// energy users, which stay with this Mac's popover: another copy shows each minute's recorded top five from `day`
+    /// instead, who runs its presses (`controlRunner`), and whether this copy is the phone's (`remote`).
+    static let localOnly: Set<String> = [
+        "weekReadAt", "daysKept", "daysReadAt", "users", "energy", "timer", "topTask", "alerts", "log", "archive", "limits",
+        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "remote",
+        "controlRunner",
+    ]
+
+    var state: State {
+        State(reading: reading, recent: recent, day: day, week: week, days: days, updatedAt: updatedAt, limit: limit,
+              gauging: gauging, topUp: topUp, saver: saver, awake: awake)
+    }
+
+    /// Shows a battery read elsewhere. It reads, writes and alerts nothing.
+    func apply(_ s: State) {
+        if reading != s.reading { rolling { reading = s.reading } }
+        recent = s.recent
+        if day != s.day { day = s.day }
+        if week != s.week { week = s.week }
+        if days != s.days { days = s.days }
+        updatedAt = s.updatedAt
+        limit = s.limit
+        gauging = s.gauging
+        topUp = s.topUp
+        if saver != s.saver { saver = s.saver }
+        if awake != s.awake { awake = s.awake }
     }
 }

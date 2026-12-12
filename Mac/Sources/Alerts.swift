@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -6,13 +7,66 @@ import UserNotifications
 /// 80% of its week. Each fires once until it clears.
 @MainActor
 final class Alerts: NSObject, UNUserNotificationCenterDelegate {
-    private let defaults = UserDefaults.standard
+    /// One alert as this Fleet raised it, posted or not.
+    struct Raised: Equatable, Sendable {
+        /// The alert's key, the same from every Mac's Fleet: alert.dry, alert.memory.<Mac>,
+        /// alert.login.<account hash>.<Mac> (loginKey). One Mac's Fleet writes each alert to the outbox
+        /// (AlertOutbox.swift): the daily Mac its battery, its nudges and the alerts about itself; the worker the quota
+        /// alerts and the alerts about the other Macs. The outbox's reader refuses an alert from the other Mac and takes
+        /// only the kinds of key it lists, so a new alert here needs its row there.
+        var key: String
+        var title: String
+        var body: String
+        /// The button it carries, by a short name: "low-power" or "check-in".
+        var action: String?
+    }
+
+    typealias Outbox = @MainActor (Raised) -> Void
+    /// Adds one notification on this Mac; `ask` is true the first time this instance posts.
+    typealias Poster = @MainActor (_ request: UNNotificationRequest, _ ask: Bool) -> Void
+
+    private let defaults: UserDefaults
+    /// Only the installed Fleet on the daily Mac posts (Archive.live), so Fleet Dev, its snapshots and the workers'
+    /// copies never double up.
+    private let posts: Bool
+    /// Gets every alert this Fleet raises, posted or not; nil for none.
+    private let outbox: Outbox?
+    private let poster: Poster
+    /// This Mac's hosts.json entry. On a Mac that isn't the daily one nobody reads its notifications, so the alerts
+    /// about this Mac alone (its login) name it.
+    private let here: Host?
     private var asked = false
 
-    override init() {
+    /// This Mac's hosts.json entry, read once.
+    nonisolated static let thisMac = Host.this(Host.all())
+
+    /// The installed Fleet's outbox, else none.
+    static var liveOutbox: Outbox? {
+        return nil
+    }
+
+    static let center: Poster = { request, ask in
+        let center = UNUserNotificationCenter.current()
+        Task {
+            if ask { _ = try? await center.requestAuthorization(options: [.alert, .sound]) }
+            try? await center.add(request)
+        }
+    }
+
+    init(defaults: UserDefaults = .standard, posts: Bool = Archive.live, outbox: Outbox? = Alerts.liveOutbox,
+         poster: @escaping Poster = Alerts.center, here: Host? = Alerts.thisMac) {
+        self.defaults = defaults
+        self.posts = posts
+        self.outbox = outbox
+        self.poster = poster
+        self.here = here
         super.init()
+        #if os(macOS)
+        // The phone's copy of the stores makes one too (UsageStore's), and must leave the app's own notification
+        // delegate and categories alone.
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().setNotificationCategories(Self.categories)
+        #endif
     }
 
     // MARK: Low Power on the 30-minute battery notification
@@ -55,7 +109,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         guard defaults.string(forKey: Self.outEndedKey) != at else { return }
         defaults.set(at, forKey: Self.outEndedKey)
         guard let t = Self.localTime(at), now.timeIntervalSince(t) < 15 * 60 else { return }
-        post("Out mode ended", "You're on a real charger, so Low Power Mode is off again.", id: "saver.out-ended")
+        post("Out mode ended", "You're on a real charger, so Low Power Mode is off again.", key: "saver.out-ended", id: "saver.out-ended")
     }
 
     nonisolated static func localTime(_ text: String) -> Date? {
@@ -73,16 +127,16 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     /// Runs only when the user taps Low Power or Switch to check-in; nothing switches a mode on its own.
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         switch response.actionIdentifier {
-        case Self.lowPowerAction: await Self.lowPower()
+        case Self.lowPowerAction: await lowPower()
         case Self.checkInAction: await MainActor.run { Self.onCheckIn?() }
         default: break
         }
     }
 
-    static func lowPower() async {
-        let out = await Readers.run("/usr/bin/python3", ["-I", MacsStore.menu] + lowPowerArgs, timeout: 60)
+    func lowPower() async {
+        let out = await Readers.run("/usr/bin/python3", ["-I", MacsStore.menu] + Self.lowPowerArgs, timeout: 60)
         let text = out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
-        if !text.hasPrefix("power mode low") { deliver("Low Power didn't switch on", text, category: nil) }
+        if !text.hasPrefix("power mode low") { post("Low Power didn't switch on", text, key: "alert.low-power-failed") }
     }
 
     /// Show the banner even while the popover has the app active.
@@ -91,26 +145,36 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func check(fleet: Fleet, rates: [Double], devin: Sub?, claude: [Sub], now: Date) {
-        // Once per expiry: re-arms when the account reads again.
+        // Once per expiry: re-arms when the account reads again. Each flag has its alert's own key (loginKey), so the
+        // account under a new cswap name isn't told again.
+        for sub in claude { moveLoginFlags(sub) }
         for sub in claude {
-            let key = "alert.login." + sub.name
+            let key = ownLoginKey(sub)
             if sub.needsLogin, !defaults.bool(forKey: key) {
                 defaults.set(true, forKey: key)
-                post("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Open Fleet and click Log in on its row.")
+                if let mac = elsewhere {
+                    post(Self.loginTitle(sub, on: mac), Self.loginBody(on: mac), key: key)
+                } else {
+                    post("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Open Fleet and click Log in on its row.",
+                         key: key)
+                }
             } else if !sub.needsLogin {
                 defaults.removeObject(forKey: key)
             }
         }
         for sub in claude {
             for mac in sub.loginExpiredOn {
-                let key = "alert.login." + sub.name + "." + mac
+                let key = Self.loginKey(sub, on: mac)
                 if !defaults.bool(forKey: key) {
                     defaults.set(true, forKey: key)
-                    post("\(sub.label)'s Claude login expired on \(mac)", "Sessions there can't use it. On \(mac), log in with Claude Code, then run cswap add.")
+                    post(Self.loginTitle(sub, on: mac), Self.loginBody(on: mac), key: key)
                 }
             }
-            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("alert.login." + sub.name + ".") {
-                if !sub.loginExpiredOn.contains(String(key.dropFirst(("alert.login." + sub.name + ".").count))) { defaults.removeObject(forKey: key) }
+            // Another Mac's flag re-arms once its login reads there again. This Mac's own flag shares the prefix and
+            // re-arms above, from this Mac's own reading.
+            let own = ownLoginKey(sub), prefix = "alert.login." + Self.loginAccount(sub) + "."
+            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) && key != own {
+                if !sub.loginExpiredOn.contains(String(key.dropFirst(prefix.count))) { defaults.removeObject(forKey: key) }
             }
         }
         guard !fleet.subs.isEmpty else { return }
@@ -122,7 +186,8 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         if buy > told {
             defaults.set(buy, forKey: "alert.buy")
             post("Buy \(buy > 5 ? "5+" : "\(buy)") Claude sub\(buy == 1 ? "" : "s") now",
-                 "At the last 24h's rate Claude runs dry \(dryIn.map { Format.when(now.addingTimeInterval(Double($0) * 3600), now: now) } ?? "this week"). A new sub gives at most about \(Int(Runway.capPerHour)) points an hour for its first ~\(Runway.capDays) days.")
+                 "At the last 24h's rate Claude runs dry \(dryIn.map { Format.when(now.addingTimeInterval(Double($0) * 3600), now: now) } ?? "this week"). A new sub gives at most about \(Int(Runway.capPerHour)) points an hour for its first ~\(Runway.capDays) days.",
+                 key: "alert.buy.\(min(buy, 6))")
         } else if buy == 0 {
             defaults.set(0, forKey: "alert.buy")
         }
@@ -133,7 +198,8 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
                 let at = now.addingTimeInterval(Double(h) * 3600)
                 let left = fleet.open.count
                 post("Claude runs dry \(h == 0 ? "now" : "at " + Format.time(at))",
-                     "At the last 24h's rate every account is full for \(runway.dryHours.count)h this week. \(left) of \(fleet.subs.count) have room now.")
+                     "At the last 24h's rate every account is full for \(runway.dryHours.count)h this week. \(left) of \(fleet.subs.count) have room now.",
+                     key: "alert.dry")
             }
         } else if dryIn.map({ $0 >= 24 }) ?? true {
             defaults.set(false, forKey: "alert.dry")
@@ -143,8 +209,25 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
             let key = "alert.devin." + ISO8601DateFormatter().string(from: reset)
             if !defaults.bool(forKey: key) {
                 defaults.set(true, forKey: key)
-                post("Devin is at \(Int(devin.weekUsed))% for the week", "Resets \(Format.when(reset, now: now)). PR reviews draw on this quota.")
+                post("Devin is at \(Int(devin.weekUsed))% for the week", "Resets \(Format.when(reset, now: now)). PR reviews draw on this quota.",
+                     key: key)
             }
+        }
+    }
+
+    /// Lead sessions on Fable, which is for plans and second attempts as subagents. On 2026-12-10 a `/model`
+    /// pick left Laptop's default on Fable for six hours, 20 sessions started on it, and nothing said so.
+    /// Fires once when a lead turns up, and re-arms when none is left; an unknown count changes nothing.
+    func fableLeads(_ n: Int?) {
+        guard let n else { return }
+        let key = "alert.fable-leads"
+        if n == 0 {
+            defaults.removeObject(forKey: key)
+        } else if !defaults.bool(forKey: key) {
+            defaults.set(true, forKey: key)
+            post("\(n) lead session\(n == 1 ? " is" : "s are") on Fable",
+                 "Leads run on Opus; Fable costs twice as much per token. Check ~/.claude/settings.json's model on each Mac, and /model opus in those sessions.",
+                 key: key)
         }
     }
 
@@ -158,18 +241,30 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         case .fire:
             guard !defaults.bool(forKey: key), let text = MemoryAlert.text(mac, name: name) else { return }
             defaults.set(true, forKey: key)
-            post(text.title, text.body)
+            post(text.title, text.body, key: key)
         case .clear: defaults.removeObject(forKey: key)
         case .hold: break
         }
     }
 
-    /// Disk guard still short after cleanup, or another disk guard problem: once per spell, re-armed once the
-    /// disk is 10 GiB over the floor with the mirror fine, so a disk hovering at the floor doesn't repeat it.
-    /// Separately, the live reading under 30 GB fires at once, even while a long disk guard run leaves its
-    /// status stale; it re-arms over 40 GB. reap.py beeped Basso for that until 2026-11-25.
+
+    /// Disk guard still short after cleanup, or another disk guard problem: once, then again each day it lasts
+    /// (`DiskAlert.repeatAfter`), re-armed once the disk is 10 GiB over the floor with the mirror fine, so a disk
+    /// hovering at the floor doesn't repeat it sooner. Separately, the live reading under 30 GB fires at once,
+    /// even while a long disk guard run leaves its status stale; it re-arms over 40 GB. reap.py beeped Basso
+    /// for that until 2026-11-25.
     func disk(_ mac: MacsReading.Mac, name: String, now: Double) {
-        once("alert.disk." + name, DiskAlert.state(mac, now: now)) { DiskAlert.text(mac, name: name) }
+        let key = "alert.disk." + name
+        switch DiskAlert.state(mac, now: now) {
+        case .fire:
+            // A Bool from before the daily repeat reads as 1, so it counts as long since sent.
+            guard DiskAlert.due(lastSent: defaults.double(forKey: key), now: now),
+                  let text = DiskAlert.text(mac, name: name) else { break }
+            defaults.set(now, forKey: key)
+            post(text.title, text.body, key: key)
+        case .clear: defaults.removeObject(forKey: key)
+        case .hold: break
+        }
         once("alert.diskcritical." + name, DiskAlert.criticalState(mac)) { DiskAlert.criticalText(mac, name: name) }
     }
 
@@ -178,7 +273,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         case .fire:
             guard !defaults.bool(forKey: key), let text = text() else { return }
             defaults.set(true, forKey: key)
-            post(text.title, text.body)
+            post(text.title, text.body, key: key)
         case .clear: defaults.removeObject(forKey: key)
         case .hold: break
         }
@@ -193,7 +288,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
                 guard !defaults.bool(forKey: key) else { continue }
                 defaults.set(true, forKey: key)
                 let t = HealthAlert.text(c, name: name)
-                post(t.title, t.body)
+                post(t.title, t.body, key: key)
             } else if c.ok == true {
                 defaults.removeObject(forKey: key)
             }
@@ -212,28 +307,70 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         let category = Self.batteryCategory(mark: mark, installed: [Self.powerTool, Self.powerRule].allSatisfy(FileManager.default.fileExists(atPath:)))
         post("\(max(1, Int(minutesLeft.rounded()))) minutes of battery left",
              "\(pct)% at \(Int(drawW.rounded())) W. Plug in, or move heavy work to another Mac." + (mark == 2 ? " macOS will sleep soon." : ""),
-             category: category)
+             key: "alert.battery.\(mark)", category: category)
     }
 
-    private func post(_ title: String, _ body: String, category: String? = nil, id: String? = nil) {
-        let ask = !asked
-        asked = true
-        Self.deliver(title, body, category: category, ask: ask, id: id)
+    /// This Mac's name when hosts.json knows it and it isn't the daily Mac; nil on the daily Mac or an unknown one.
+    private var elsewhere: String? { here.flatMap { $0.role == "daily" ? nil : $0.name } }
+
+    /// One account's expired login on one Mac, the same key from every Mac's Fleet whatever cswap calls the account
+    /// there: alert.login.<account>.<Mac> (loginAccount). It is the alert's key and its "already told" flag.
+    nonisolated static func loginKey(_ sub: Sub, on mac: String) -> String {
+        "alert.login.\(loginAccount(sub)).\(mac)"
     }
 
-    private static func deliver(_ title: String, _ body: String, category: String?, ask: Bool = false, id: String? = nil) {
-        // Only the installed Fleet on the daily Mac posts, so Fleet Dev, its snapshots and the workers' copies never double up.
-        guard Archive.live else { return }
-        let center = UNUserNotificationCenter.current()
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        if let category { content.categoryIdentifier = category }
-        let request = UNNotificationRequest(identifier: id ?? UUID().uuidString, content: content, trigger: nil)
-        Task {
-            if ask { _ = try? await center.requestAuthorization(options: [.alert, .sound]) }
-            try? await center.add(request)
+    /// The account in a login's key: the first 16 hex digits of SHA-256 of its email (RemoteLogins matches Macs by
+    /// email), else of its cswap name. The email itself stays off the outbox.
+    nonisolated static func loginAccount(_ sub: Sub) -> String {
+        let account = sub.email.map { "email:" + $0.lowercased() } ?? "name:" + sub.name
+        return SHA256.hash(data: Data(account.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// This Mac's own login flag for the account.
+    private func ownLoginKey(_ sub: Sub) -> String { Self.loginKey(sub, on: here?.name ?? "") }
+
+    /// The flags from before loginKey, under the cswap name: alert.login.<name> for this Mac's login and
+    /// alert.login.<name>.<Mac> for another's. One still set moves to its new key, while that Mac's login is still out,
+    /// and then every old one goes, so an old flag can't be carried over months later.
+    private func moveLoginFlags(_ sub: Sub) {
+        let old = "alert.login." + sub.name
+        if defaults.bool(forKey: old) { defaults.set(true, forKey: ownLoginKey(sub)) }
+        for mac in sub.loginExpiredOn where defaults.bool(forKey: old + "." + mac) {
+            defaults.set(true, forKey: Self.loginKey(sub, on: mac))
         }
+        defaults.removeObject(forKey: old)
+        // A cswap name that is the account's own 16 digits would make the old flags the new ones.
+        guard sub.name != Self.loginAccount(sub) else { return }
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(old + ".") { defaults.removeObject(forKey: key) }
+    }
+
+    nonisolated static func loginTitle(_ sub: Sub, on mac: String) -> String { "\(sub.label)'s Claude login expired on \(mac)" }
+    nonisolated static func loginBody(on mac: String) -> String {
+        "Sessions there can't use it. On \(mac), log in with Claude Code, then run cswap add."
+    }
+
+    /// A category's button by its short name (Raised.action).
+    nonisolated static func action(_ category: String?) -> String? {
+        switch category {
+        case lowPowerCategory: "low-power"
+        case checkInCategory: "check-in"
+        default: nil
+        }
+    }
+
+    /// key: Raised.key. id: the notification's id, so a later one replaces it; a new one each time when nil. The banner
+    /// goes first, and the outbox only queues the alert (AlertOutbox.Writer), so neither waits on the file.
+    private func post(_ title: String, _ body: String, key: String, category: String? = nil, id: String? = nil) {
+        if posts {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            if let category { content.categoryIdentifier = category }
+            let ask = !asked
+            asked = true
+            poster(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: content, trigger: nil), ask)
+        }
+        outbox?(Raised(key: key, title: title, body: body, action: Self.action(category)))
     }
 }
 
@@ -242,6 +379,12 @@ nonisolated enum DiskAlert {
     /// A run older than this says nothing about the disk now (it runs every 30 minutes).
     static let freshFor: Double = 2 * 3600
     static let rearmAbove: Double = 10
+    /// While a Mac stays short, the notification repeats this often. Once per spell let Atlas sit near its floor
+    /// from 2026-11-30 to 2026-12-10 on one notification.
+    static let repeatAfter: Double = 24 * 3600
+
+    /// Whether a short disk's notification is due, given when it was last sent (0 for never).
+    static func due(lastSent: Double, now: Double) -> Bool { lastSent <= 0 || now - lastSent >= repeatAfter }
 
     static func fresh(_ g: MacsReading.DiskGuard, now: Double) -> Bool { g.ts.map { now - $0 < freshFor } ?? false }
 

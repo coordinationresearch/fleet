@@ -3,7 +3,11 @@ import Foundation
 /// Reads the tools and files Quotas is built on. CodexBar and cswap do the
 /// signing in and fetching; Quotas only reads what they print.
 enum Readers {
+    #if os(macOS)
     static let home = FileManager.default.homeDirectoryForCurrentUser
+    #else
+    static let home = URL(fileURLWithPath: NSHomeDirectory())
+    #endif
     /// FLEET_CODEXBAR points somewhere else, such as the made-up one the release's screenshots read.
     static var codexbar: String {
         ProcessInfo.processInfo.environment["FLEET_CODEXBAR"]
@@ -32,28 +36,81 @@ enum Readers {
         folders.contains { FileManager.default.isExecutableFile(atPath: $0 + "/usr/bin/python3") }
     }
 
-    /// Runs a command and returns its stdout, or nil if it fails or runs past `timeout`.
+    /// Runs a command and returns its stdout, or nil if it fails or runs past `timeout`. iOS runs no commands, so
+    /// there it's always nil.
     static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120) async -> Data? {
-        if path == "/usr/bin/python3", !pythonReady() { return nil }
-        return await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: path)
-            p.arguments = args
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-            p.environment = env
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            do { try p.run() } catch { return nil }
-            let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            timer.cancel()
-            return p.terminationStatus == 0 && !data.isEmpty ? data : nil
-        }.value
+        guard case .output(let data) = await capture(path, args, timeout: timeout) else { return nil }
+        return data
     }
+
+    /// What a command came to: what it printed, a failure (it didn't start, exited with an error or printed nothing), or
+    /// why it was stopped.
+    enum Captured: Equatable, Sendable {
+        case output(Data), failed, timedOut, tooBig
+    }
+
+    /// Runs a command as `run` does and says why when there's no output. It always comes back: past `timeout`, or past
+    /// `limit` bytes, the command gets SIGTERM, then SIGKILL `grace` seconds later, and nothing more is read, so neither a
+    /// command that ignores SIGTERM nor a child of its own that still holds stdout keeps the caller waiting.
+    static func capture(_ path: String, _ args: [String], timeout: TimeInterval = 120, limit: Int = .max,
+                        grace: TimeInterval = 5) async -> Captured {
+        #if os(macOS)
+        if path == "/usr/bin/python3", !pythonReady() { return .failed }
+        return await Task.detached { wait(path, args, timeout: timeout, limit: limit, grace: grace) }.value
+        #else
+        return .failed
+        #endif
+    }
+
+    #if os(macOS)
+    private static func wait(_ path: String, _ args: [String], timeout: TimeInterval, limit: Int, grace: TimeInterval) -> Captured {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        do { try p.run() } catch { return .failed }
+        defer { try? out.fileHandleForReading.close() }
+        // This clock stops while the Mac sleeps, so a nap mid-call doesn't use up its time.
+        let deadline = DispatchTime.now() + timeout
+        let (data, stopped) = read(out.fileHandleForReading.fileDescriptor, until: deadline, limit: limit)
+        if stopped == nil, exited.wait(timeout: deadline) == .success {
+            return p.terminationStatus == 0 && !data.isEmpty ? .output(data) : .failed
+        }
+        if p.isRunning { p.terminate() }
+        if exited.wait(timeout: .now() + grace) == .timedOut {
+            kill(p.processIdentifier, SIGKILL)
+            // Only a process stuck in the kernel outlives that; Process still reaps it whenever it goes.
+            _ = exited.wait(timeout: .now() + grace)
+        }
+        return stopped ?? .timedOut
+    }
+
+    /// The pipe's bytes to its end, or what was read and why it stopped: `deadline` passed, or more than `limit` came.
+    private static func read(_ fd: Int32, until deadline: DispatchTime, limit: Int) -> (Data, Captured?) {
+        var data = Data(), buf = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let now = DispatchTime.now()
+            guard now < deadline else { return (data, .timedOut) }
+            let ms = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, Int32(clamping: ms))
+            if ready == 0 || (ready < 0 && (errno == EINTR || errno == EAGAIN)) { continue }
+            guard ready > 0 else { return (data, nil) }
+            let n = buf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if n < 0, errno == EINTR || errno == EAGAIN { continue }
+            guard n > 0 else { return (data, nil) }
+            data.append(contentsOf: buf[0..<n])
+            if data.count > limit { return (data, .tooBig) }
+        }
+    }
+    #endif
 
     /// Every Claude account claude-swap holds. Without claude-swap, or with no account in it, the one CodexBar reads.
     static func claude(now: Date, on: Set<Sub.Kind>) async -> [Sub]? {
@@ -269,14 +326,28 @@ enum Archive {
     static let macs = history.appendingPathComponent("macs")
     static let pipeline = history.appendingPathComponent("pipeline")
 
-    /// Appends one JSON line, creating the file and its folder when they're missing.
-    static func append(_ line: Data, to url: URL) {
+    /// Appends one JSON line, creating the file and its folder when they're missing. Another process may rename a merged
+    /// copy over the file meanwhile, so after each write this checks that the name still points at the file it wrote, and
+    /// writes again when it doesn't. A line can land twice that way, never go missing. `wrote` runs between the write and
+    /// the check, for the tests.
+    static func append(_ line: Data, to url: URL, wrote: (() -> Void)? = nil) {
         let data = line + Data("\n".utf8)
-        if let h = try? FileHandle(forWritingTo: url) {
-            h.seekToEndOfFile(); h.write(data); try? h.close()
-        } else {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? data.write(to: url)
+        func opened() -> Int32 { open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644) }
+        for _ in 0..<3 {
+            var fd = opened()
+            if fd < 0 {
+                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                fd = opened()
+            }
+            guard fd >= 0 else { return }
+            let h = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            let whole: Void? = try? h.write(contentsOf: data)
+            var written = stat(), named = stat()
+            let known = fstat(fd, &written) == 0
+            close(fd)
+            guard whole != nil, known else { return }
+            wrote?()
+            if stat(url.path, &named) == 0, named.st_ino == written.st_ino, named.st_dev == written.st_dev { return }
         }
     }
 

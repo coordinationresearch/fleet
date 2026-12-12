@@ -14,7 +14,12 @@ final class UsageStore {
     private(set) var spendHistory: [Day] = []
     /// Sessions started per hour for the last 7 days: [day][hour].
     private(set) var updatedAt: Date?
+    /// Each provider's last good read. `updatedAt` moves when any of them answers, and a provider that failed keeps its
+    /// last reading, so this says how old each one's numbers are.
+    private(set) var readAt: [Sub.Kind: Date] = [:]
     private(set) var spendUpdatedAt: Date?
+    /// The last spend read got nothing from CodexBar: `days` and `spendHistory` are the read before, from `spendUpdatedAt`.
+    private(set) var spendFailed = false
     private(set) var refreshing = false
     private(set) var problem: String?
 
@@ -57,10 +62,15 @@ final class UsageStore {
     private(set) var version = 0
     var all: [Sub] { claude + others }
 
+    /// The window picked in the Burn row, which the runway, Pace and the menu bar read.
+    var pickedMinutes: Int { UserDefaults.standard.object(forKey: "runwayMinutes") as? Int ?? TimeRange.d1.minutes }
+    /// Points an hour over that window, and the window it read: the next longer one while failed reads darken it.
+    var pickedRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: pickedMinutes) }
+
     /// The runway's hourly use for the next week: the `minutes` window's rate, spread over the hours the way
     /// last week used it. Before cswap's log loads, Fleet's own last 24 hours, flat.
     func runwayRates(minutes: Int, now: Date) -> [Double] {
-        guard let level = burn?.perHour[minutes] else { return [fleet.lastDay / 24] }
+        guard let burn, let level = burn.perHour[burn.rateWindow(minutes)] else { return [fleet.lastDay / 24] }
         return Runway.rates(steps: burnSteps, level: level, now: now)
     }
     var today: Day? { days.last }
@@ -148,6 +158,7 @@ final class UsageStore {
         if !on.contains(.claude) { claude = [] }
         var read = Set(fresh.map(\.kind))
         if claudeSubs != nil { read.insert(.claude) }
+        for kind in read { readAt[kind] = now }
         var inUse = Set(Sub.Kind.allCases.filter { history.known($0, now: now) > 0 })
         if hasCswap { inUse.insert(.claude) }
         let missing = Self.unread(read: read, on: on, inUse: inUse).map { kind -> String in
@@ -162,7 +173,9 @@ final class UsageStore {
             curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
             version += 1
             let steps = burnLog.read(now: now)
-            burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first)
+            let lastHour = burnLog.lastHour(now: now)
+            claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; return s }
+            burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
             burnSteps = steps
             // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.
             let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
@@ -190,22 +203,42 @@ final class UsageStore {
         }
     }
 
+
     private(set) var spendLoading = false
+
+    /// When any Fleet on this Mac last started a spend read: the installed one, Fleet Dev and snapshots share it.
+    static let spendStarted = Readers.home.appendingPathComponent("Library/Caches/fleet/spend-read-started")
+    nonisolated static let spendEvery: TimeInterval = 15 * 60
+
+    /// Whether a spend read may start: none started on this Mac in the last 15 minutes. A read takes 40 to 70% of a
+    /// core for minutes, and on 2026-12-10 each of 58 installs relaunched Fleet on all three Macs and started two.
+    nonisolated static func spendDue(lastStart: Date?, now: Date) -> Bool {
+        guard let lastStart else { return true }
+        return now.timeIntervalSince(lastStart) >= spendEvery || lastStart > now
+    }
 
     func refreshSpend() async {
         // One read at a time: a 30-day read can outlast the 5-minute timer.
         guard !spendLoading else { return }
+        let last = (try? Self.spendStarted.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        guard Self.spendDue(lastStart: last, now: .now) else { return }
+        // Never two at once on this Mac, whichever Fleet started the other. One a quit Fleet left running still
+        // fills CodexBar's scan cache, so it finishes rather than being stopped and started again.
+        if await Readers.run("/usr/bin/pgrep", ["-f", "codexbar cost --json"], timeout: 10) != nil { return }
         spendLoading = true
         defer { spendLoading = false }
-        // A Fleet that quit mid-read (every install's pkill) leaves its codexbar read running under
-        // launchd at full CPU for up to 20 minutes; stop those before starting another.
-        _ = await Readers.run("/usr/bin/pkill", ["-P", "1", "-f", "codexbar cost --json --provider both"], timeout: 10)
+        try? FileManager.default.createDirectory(at: Self.spendStarted.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data().write(to: Self.spendStarted)
         let cal = Calendar.current
         let start = cal.date(byAdding: .day, value: -29, to: cal.startOfDay(for: .now))!
+        let cached = days.contains { $0.claude > 0 || $0.codex > 0 }
         fill(start: start, spend: nil)
-        // 14 days comes back in a few minutes; 30 days can take far longer, so it fills in after.
-        for n in [14, 30] {
+        var read = false
+        defer { spendFailed = !read }
+        // 14 days comes back in a few minutes; 30 days can take far longer, so with nothing cached 14 fills in first.
+        for n in cached ? [30] : [14, 30] {
             guard let spend = await Readers.spend(days: n) else { continue }
+            read = true
             fill(start: start, spend: spend)
             if !spend.isEmpty, let data = try? JSONEncoder().encode(days) {
                 try? data.write(to: Self.spendCache)
@@ -259,5 +292,79 @@ final class UsageStore {
             for (k, v) in days { out[k] = (v["claude"] ?? 0, v["codex"] ?? 0) }
         }
         return out
+    }
+}
+
+extension UsageStore {
+    /// What the Quotas popover and item read, as one value: `state` takes it, `apply` shows it in another copy of the
+    /// popover. A stored property in neither this nor `localOnly` fails a
+    /// test, so nothing the popover shows can be left out of it. Each source is dated inside it: each provider's last
+    /// good read in `readAt`, spend in `spendUpdatedAt`, and the leaderboard, GitHub Actions, OpenAI's review summary
+    /// and spend-down's line in their own `at`.
+    struct State: Codable, Equatable {
+        var claude: [Sub]
+        var others: [Sub]
+        var days: [Day]
+        var spendHistory: [Day]
+        var updatedAt: Date?
+        var readAt: [Sub.Kind: Date]
+        var spendUpdatedAt: Date?
+        var spendFailed: Bool
+        var problem: String?
+        var expected: Bars
+        var fleet: Fleet
+        var weeks: [WeekNeed]
+        var unused: [String: UnusedDay]
+        var pointsUsed14d: Points
+        var burn: Burn?
+        var burnSteps: [Burn.Step]
+        var band: Band?
+        var pastLeft: [Runway.Point]
+        var curves: [String: [UsagePoint]]
+    }
+
+    /// `expected` and `pointsUsed14d`, which the store keeps as tuples.
+    struct Bars: Codable, Equatable { var claude: Int; var others: Int }
+    struct Points: Codable, Equatable { var claude: Double; var codex: Double }
+
+    /// What reads and writes on this Mac (the timer, the samples behind the curves, cswap's log, the other Macs'
+    /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws.
+    static let localOnly: Set<String> = {
+        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "version"]
+        return names
+    }()
+
+    var state: State {
+        State(claude: claude, others: others, days: days, spendHistory: spendHistory, updatedAt: updatedAt, readAt: readAt,
+              spendUpdatedAt: spendUpdatedAt, spendFailed: spendFailed, problem: problem,
+              expected: Bars(claude: expected.claude, others: expected.others), fleet: fleet, weeks: weeks, unused: unused,
+              pointsUsed14d: Points(claude: pointsUsed14d.claude, codex: pointsUsed14d.codex), burn: burn, burnSteps: burnSteps,
+              band: band, pastLeft: pastLeft, curves: curves)
+    }
+
+    /// Shows a reading taken elsewhere. It reads, records and alerts nothing. `version` moves when anything changed, so
+    /// the charts that skip redraws draw it.
+    func apply(_ s: State) {
+        guard s != state else { return }
+        claude = s.claude
+        others = s.others
+        days = s.days
+        spendHistory = s.spendHistory
+        updatedAt = s.updatedAt
+        readAt = s.readAt
+        spendUpdatedAt = s.spendUpdatedAt
+        spendFailed = s.spendFailed
+        problem = s.problem
+        expected = (s.expected.claude, s.expected.others)
+        if fleet != s.fleet { rolling { fleet = s.fleet } }
+        weeks = s.weeks
+        unused = s.unused
+        pointsUsed14d = (s.pointsUsed14d.claude, s.pointsUsed14d.codex)
+        burn = s.burn
+        burnSteps = s.burnSteps
+        band = s.band
+        pastLeft = s.pastLeft
+        curves = s.curves
+        version += 1
     }
 }

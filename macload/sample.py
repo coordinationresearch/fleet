@@ -53,6 +53,7 @@ import hostload  # noqa: E402
 LOG_DIR = os.environ.get("MAC_LOAD_SAMPLE_DIR") or os.path.join(HERE, "logs", "load")
 TICKS = os.path.join(hostload.STATE, "sample-ticks.json")
 RATES = os.path.join(hostload.STATE, "sample-rates.json")
+SPEED_SEEN = os.path.join(hostload.STATE, "sample-speedtest.json")
 DATA_VOLUME = "/System/Volumes/Data"
 REMOTE_PY = "/usr/bin/python3"
 # mac-load's folder, relative to home: the source the sampler, heavy and the hooks run from.
@@ -206,8 +207,37 @@ def extras(now):
             out.update(lid_fields(batt, clamshell(), adrafinil_holds()))
     except Exception:  # noqa: BLE001 - the load record comes first
         pass
+    out.update(wifi_fields())
     out.update(macmon_sample())
     return out
+
+
+def wifi_fields(path=None, link=None, result=None):
+    """The Wi-Fi signal (dBm) and link rate (Mbps) while joined, and a speed test's down and up (bits per second) in
+    the one record after it ran, so each test is counted once. Added 2026-12-11; never raises."""
+    out = {}
+    try:
+        import collect
+        w = link if link is not None else collect.wifi_link()
+        if w and w.get("joined"):
+            out["wifi_rssi"], out["wifi_tx"] = w.get("rssi"), w.get("tx_mbps")
+        t = result if result is not None else collect.speedtest_result()
+        if t and not t.get("error") and t.get("down_bps") is not None:
+            path = path or SPEED_SEEN
+            try:
+                with open(path) as f:
+                    seen = json.load(f).get("t") or 0
+            except (OSError, ValueError, AttributeError):
+                seen = 0
+            if t["t"] > seen:
+                out["speed_down"], out["speed_up"] = t["down_bps"], t.get("up_bps")
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path + ".tmp", "w") as f:
+                    json.dump({"t": t["t"]}, f)
+                os.replace(path + ".tmp", path)
+    except Exception:  # noqa: BLE001 - the load record comes first
+        pass
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def gpu_percent():

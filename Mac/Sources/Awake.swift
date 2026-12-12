@@ -3,7 +3,7 @@ import Foundation
 /// Adrafinil's state from `adrafinil status --json`. Adrafinil keeps a Mac awake with the lid closed while an agent
 /// turn works; Fleet's hooks (`hooks/adrafinil.sh`) acquire and release its holds. The Battery popover's Lid row and
 /// the wake nudge read it. About 30 ms a read with its daemon up.
-struct AwakeState: Decodable, Equatable, Sendable {
+struct AwakeState: Codable, Equatable, Sendable {
     var isBlocking: Bool
     var helperConnected: Bool
     var lidClosed: Bool
@@ -20,8 +20,10 @@ struct AwakeState: Decodable, Equatable, Sendable {
     static let app = URL(fileURLWithPath: "/Applications/Adrafinil.app")
     static let config = Readers.home.appendingPathComponent("Library/Application Support/Adrafinil/config.json")
 
+    /// `assertions` is Adrafinil's list of holds. Encoding writes `holds` and `cutoutCelsius` instead, which Adrafinil's
+    /// status doesn't print, so a state written out reads back the same.
     private enum CodingKeys: String, CodingKey {
-        case isBlocking, helperConnected, lidClosed, paused, cpuTemperatureCelsius, warnings, assertions
+        case isBlocking, helperConnected, lidClosed, paused, cpuTemperatureCelsius, warnings, assertions, holds, cutoutCelsius
     }
 
     private struct Hold: Decodable {}
@@ -46,7 +48,20 @@ struct AwakeState: Decodable, Equatable, Sendable {
         paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
         cpuTemperatureCelsius = try c.decodeIfPresent(Double.self, forKey: .cpuTemperatureCelsius)
         warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
-        holds = try c.decodeIfPresent([Hold].self, forKey: .assertions)?.count ?? 0
+        holds = try c.decodeIfPresent(Int.self, forKey: .holds) ?? c.decodeIfPresent([Hold].self, forKey: .assertions)?.count ?? 0
+        cutoutCelsius = try c.decodeIfPresent(Double.self, forKey: .cutoutCelsius) ?? AwakeState.defaultCutout
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(isBlocking, forKey: .isBlocking)
+        try c.encode(helperConnected, forKey: .helperConnected)
+        try c.encode(lidClosed, forKey: .lidClosed)
+        try c.encode(paused, forKey: .paused)
+        try c.encode(cpuTemperatureCelsius, forKey: .cpuTemperatureCelsius)
+        try c.encode(warnings, forKey: .warnings)
+        try c.encode(holds, forKey: .holds)
+        try c.encode(cutoutCelsius, forKey: .cutoutCelsius)
     }
 
     static func parse(_ status: Data, config: Data?) -> AwakeState? {

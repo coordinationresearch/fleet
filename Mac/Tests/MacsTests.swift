@@ -45,6 +45,19 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(b[1].mem, 60)
     }
 
+    /// The signal averages like any field; a speed test is in only the one record after it ran.
+    func testWifiAndSpeedTestBuckets() {
+        let text = """
+        {"ts": 7200, "wifi_rssi": -70}
+        {"ts": 7260, "wifi_rssi": -60, "speed_down": 300000000, "speed_up": 100000000}
+        {"ts": 7320}
+        """
+        let b = LoadHistory.buckets(LoadHistory.parse(text), size: 60)
+        XCTAssertEqual(b.map { $0.values[.wifiRssi] }, [-70, -60, nil])
+        XCTAssertEqual(b.map { $0.values[.speedDown] }, [nil, 300_000_000, nil])
+        XCTAssertEqual(b[1].values[.speedUp], 100_000_000)
+    }
+
 
     func testArchiveLineDropsHistoriesAndPutsTimeFirst() throws {
         let json = Data(#"{"macs":[{"key":"Laptop"}],"histories":{"Laptop":[[1,2,3,4]]}}"#.utf8)
@@ -83,6 +96,10 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(p.readings?.power?.adapter_w, 140)
         XCTAssertEqual(p.readings?.sensors?.thermal, "nominal")
         XCTAssertNotNil(p.readings?.network?.down_bps)
+        XCTAssertEqual(p.readings?.network?.wifi?.band, "6")
+        XCTAssertEqual(p.readings?.network?.wifi?.level, 1, "−71 dBm through Wi-Fi is weak")
+        XCTAssertEqual(r.macs[1].readings?.network?.wifi?.level, 0, "Wi-Fi off the default route doesn't color")
+        XCTAssertEqual(p.readings?.network?.speedtest?.rpm, 239)
         XCTAssertNotNil(p.readings?.disk?.read_mbps)
         XCTAssertFalse(p.placements == nil || p.mem_groups == nil || p.pressure == nil)
         XCTAssertEqual(r.histories?.keys.sorted(), ["Laptop", "Server"])
@@ -157,11 +174,11 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(MacsItemController.levelColor(0), .labelColor)
         XCTAssertEqual(MacsItemController.levelColor(1), .barAmber)
         XCTAssertEqual(MacsItemController.levelColor(2), .systemRed)
-        XCTAssertEqual(MacsItemController.loadText(4.3), "4.3")
-        XCTAssertEqual(MacsItemController.loadText(12.4), "12")
+        XCTAssertEqual(MacsItem.loadText(4.3), "4.3")
+        XCTAssertEqual(MacsItem.loadText(12.4), "12")
         XCTAssertEqual(MacsItemController.freeText(18.4), "18")
-        XCTAssertEqual(MacsItemController.hostColor("teal"), .systemTeal)
-        XCTAssertEqual(MacsItemController.hostColor("nope"), .systemGray)
+        XCTAssertEqual(MacsItem.hostColor("teal"), .systemTeal)
+        XCTAssertEqual(MacsItem.hostColor("nope"), .systemGray)
     }
 
 
