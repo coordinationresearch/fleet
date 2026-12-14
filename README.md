@@ -16,6 +16,8 @@ The numbers in these pictures are made up. `scripts/test.sh`, then `scripts/scre
 
 Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery.
 
+How I run my own agents around it – the turn-ending rules, the hooks that enforce them, how I measure what my agents wait on, and the code: [Chappy's Dev Fleet](https://chappyasel.notion.site/fleet).
+
 ## Requirements
 
 - macOS 15 on Apple silicon. To build it yourself, Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).

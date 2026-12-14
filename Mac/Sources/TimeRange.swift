@@ -111,3 +111,46 @@ struct RangeTiles: View {
         .padding(.horizontal, -4)
     }
 }
+
+/// The bars a Pipeline chart that follows the picked range draws: 10-minute slots for 2h, clock hours for 24h, and a
+/// day each from 7d, 90 at most (user, 2026-12-13: Leverage and the waiting charts kept 7 days to 6 weeks whatever
+/// the range).
+enum RangeGrain: Equatable {
+    case slot, hour, day
+
+    init(_ range: TimeRange) { self = range <= .h2 ? .slot : range <= .d1 ? .hour : .day }
+
+    static func count(_ range: TimeRange) -> Int {
+        switch RangeGrain(range) {
+        case .slot: Int(range.minutes / 10)
+        case .hour: Int(range.hours)
+        case .day: min(range.days, 90)
+        }
+    }
+
+    /// The axis label for a bar starting at `start`: "1:40", "3 PM", "Thu" for a week's days, "Dec 4" for longer.
+    static func label(_ start: Date, _ range: TimeRange) -> String {
+        switch RangeGrain(range) {
+        case .slot: start.formatted(.dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
+        case .hour: start.formatted(.dateTime.hour())
+        case .day: range <= .d7 ? start.formatted(.dateTime.weekday(.abbreviated)) : start.formatted(.dateTime.month(.abbreviated).day())
+        }
+    }
+
+    /// Every how many bars an axis label fits at the popover's width.
+    static func labelEvery(_ range: TimeRange) -> Int {
+        switch RangeGrain(range) {
+        case .slot: 3
+        case .hour: 6
+        case .day: range <= .d7 ? 1 : range <= .d30 ? 7 : 21
+        }
+    }
+
+    /// The local midnight of a yyyy-MM-dd day.
+    static func day(_ iso: String) -> Date? {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: iso)
+    }
+}

@@ -82,6 +82,20 @@ final class QuotasTests: XCTestCase {
         XCTAssertTrue(subs[2].unstarted)
     }
 
+    func testAnUnaliasedAccountNeverTakesAnotherAccountsAlias() throws {
+        let json = """
+        {"accounts": [
+          {"number": 12, "alias": "dev", "email": "dev@example.net"},
+          {"number": 14, "email": "dev@example.org"},
+          {"number": 15, "email": "solo@example.com"},
+          {"number": 16, "alias": "dev@example.com", "email": "x@example.com"},
+          {"number": 17, "email": "dev@example.com"}
+        ]}
+        """
+        let subs = try Parse.claudeSubs(cswap: Data(json.utf8), now: now)
+        XCTAssertEqual(subs.map(\.name), ["dev", "dev@example.org", "solo", "dev@example.com", "account 17"])
+    }
+
     func testFableLimitReadsFromScoped() throws {
         let json = """
         {"accounts": [
@@ -1007,5 +1021,11 @@ final class QuotasTests: XCTestCase {
         XCTAssertFalse(UsageStore.spendDue(lastStart: now.addingTimeInterval(-14 * 60), now: now))
         XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(-15 * 60), now: now))
         XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(3600), now: now), "a clock set back doesn't stop reads")
+    }
+
+    func testRunwayTopFitsTheHighestLine() {
+        XCTAssertEqual(InsightsSections.top(peak: 1050, full: 1900), 1134, accuracy: 0.01, "headroom over the peak, not every sub full")
+        XCTAssertEqual(InsightsSections.top(peak: 1850, full: 1900), 1900, "never above every sub full")
+        XCTAssertEqual(InsightsSections.top(peak: 0, full: 1400), 100, "an empty fleet keeps a visible scale")
     }
 }

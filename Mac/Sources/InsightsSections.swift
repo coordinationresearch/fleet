@@ -44,19 +44,20 @@ struct InsightsSections: View, Equatable {
         let base = Runway.project(subs: fleet.subs, rates: rates, extraSubs: 0, now: now)
         let plus = Runway.project(subs: fleet.subs, rates: rates, extraSubs: extra, now: now)
         let needs = Runway.extraNeeded(subs: fleet.subs, rates: rates, now: now)
-        let past = store.pastLeft
+        let past = store.pastLeft.filter { $0.hour >= -Self.pastHours }
         // A new segment wherever the samples skip an hour, so a gap stays open.
         let segment = Self.segments(past)
         // Each past hour's pace, colored as the burn tiles are; without cswap's log, plain blue.
         let pace = store.burnSteps.isEmpty ? [:] : Runway.pace(steps: store.burnSteps, subs: fleet.subs.count, now: now)
         let pieces = Self.pieces(past, segment: segment)
-        let top = Double(max(1, fleet.subs.count + extra) * 100)
         let weakest = base.weakest(extraNeeded: needs)
         let resets = resetHours(fleet)
         // Left at each hour if the fleet ran at the floor: where the projection sits above it at a reset, points expire.
         let floorLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.floor], extraSubs: 0, now: now) }
         // Left at each hour at the ceiling, the menu bar's 1×: it reaches 0 at the leanest reset.
         let ceilingLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.ceiling], extraSubs: 0, now: now) }
+        let lines = [past, base.points, extra > 0 ? plus.points : [], floorLine?.points ?? [], ceilingLine?.points ?? []]
+        let top = Self.top(peak: lines.joined().map(\.left).max() ?? 0, full: Double(max(1, fleet.subs.count + extra) * 100))
         let picker = Menu("\(fleet.subs.count) + \(extra) subs") {
             ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
         }
@@ -113,21 +114,20 @@ struct InsightsSections: View, Equatable {
                         .symbolSize(40).foregroundStyle(Color.primary)
                 }
             }
-            .chartXScale(domain: -Runway.hours...Runway.hours)
-            // Each sub holds 100% of its week, so the top is every sub full.
-            .chartYScale(domain: 0...Double(max(1, fleet.subs.count + extra) * 100))
+            .chartXScale(domain: -Self.pastHours...Runway.hours)
+            .chartYScale(domain: 0...top)
             .chartXAxis {
-                // A grid line every day; a label every other day, so two weeks fit the width.
-                AxisMarks(values: Array(stride(from: -Runway.hours, through: Runway.hours, by: 24))) { _ in
+                // A grid line every day; a label every other day, one on now, so ten days fit the width.
+                AxisMarks(values: Array(stride(from: -Self.pastHours, through: Runway.hours, by: 24))) { _ in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Color.secondary.opacity(0.25))
                 }
-                AxisMarks(values: Array(stride(from: -Runway.hours + 24, through: Runway.hours - 24, by: 48))) { v in
+                AxisMarks(values: Array(stride(from: -Self.pastHours + 24, through: Runway.hours - 24, by: 48))) { v in
                     AxisValueLabel {
                         if let h = v.as(Int.self) { Text(h == 0 ? "now" : Format.weekday(now.addingTimeInterval(Double(h) * 3600))) }
                     }
                 }
             }
-            .chartYAxis { AxisMarks(position: .leading, values: YScale(peak: Double(max(1, fleet.subs.count + extra) * 100)).ticks.filter { $0 <= Double(max(1, fleet.subs.count + extra) * 100) }) }
+            .chartYAxis { AxisMarks(position: .leading, values: YScale(peak: top).ticks.filter { $0 <= top }) }
             .frame(height: 110)
             Text(runwayLine(base, plus, needs: needs, weakest: weakest)).font(.callout)
             HStack(spacing: 6) {
@@ -149,6 +149,12 @@ struct InsightsSections: View, Equatable {
             .font(.caption)
         }
     }
+
+    /// Hours of history before now: enough to see the recent trend, so the week ahead gets most of the width.
+    static let pastHours = 3 * 24
+
+    /// The y-axis top: the highest line plus a little headroom, never above every sub full.
+    static func top(peak: Double, full: Double) -> Double { min(full, max(peak * 1.08, 100)) }
 
     /// Each past hour's segment number, starting a new one after every skipped hour.
     private static func segments(_ points: [Runway.Point]) -> [Int: Int] {

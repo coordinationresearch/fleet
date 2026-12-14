@@ -133,6 +133,12 @@ STATE = os.path.expanduser("~/.local/state/mac-load")
 # heavy's slot locks, slot1.lock and up. In your home, not the shared /tmp, where another account
 # could make the folder first and plant a lock name that links to one of your files.
 SLOT_DIR = os.path.join(STATE, "heavy-slots")
+# The land queue's reserved slot in SLOT_DIR (heavy's Slots): one job at a time from a land queue (heavy's land_job) may
+# hold it once every numbered slot is held, and no other job ever takes it. slot_holders counts it as a job running.
+LAND_SLOT = "slotland.lock"
+# True while this process's heavy runs a land-queue job: room() then counts a Mac whose numbered slots are full but whose
+# land slot is free (its reading's land_free) as room for one, so the choice of Mac sees the reserved slot too.
+LAND = [False]
 TICKS = os.path.join(STATE, "cpu-ticks.json")
 POWER = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick); readers use power_reading
 CACHE = os.path.join(STATE, "remote-load.json")
@@ -797,16 +803,17 @@ def slots_in_use(folder=SLOT_DIR, recent=RECENT):
     return used, fresh
 
 
-def slot_holders(folder=SLOT_DIR, recent=RECENT):
+def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None):
     """[(pid, fresh)] for each held slot: the pid heavy wrote in the lock file (None when unreadable),
-    and whether it took the slot in the last `recent` seconds."""
+    and whether it took the slot in the last `recent` seconds. names, a list, gets each held slot's file name, from the
+    same pass, so a reading's land_free always agrees with its slots_used."""
     out = []
     try:
-        names = os.listdir(folder)
+        files = os.listdir(folder)
     except OSError:
         return out
     now = time.time()
-    for name in names:
+    for name in files:
         if not (name.startswith("slot") and name.endswith(".lock")):
             continue
         path = os.path.join(folder, name)
@@ -825,6 +832,8 @@ def slot_holders(folder=SLOT_DIR, recent=RECENT):
             except OSError:
                 pid, fresh = None, False
             out.append((pid, fresh))
+            if names is not None:
+                names.append(name)
         finally:
             os.close(fd)
     return out
@@ -1101,7 +1110,9 @@ def resources(mac=None, slot_dir=None, power=True):
     cores = os.cpu_count() or 1
     cpu = cpu_sample()
     idle = cpu["idle"]
-    holders = slot_holders(slot_dir or SLOT_DIR)
+    held_names = []
+    holders = slot_holders(slot_dir or SLOT_DIR, names=held_names)
+    land_free = LAND_SLOT not in held_names
     try:
         rows = process_rows()
     except (subprocess.SubprocessError, OSError):
@@ -1111,7 +1122,8 @@ def resources(mac=None, slot_dir=None, power=True):
            "cpu_busy": round(1.0 - idle, 3) if idle is not None else None, "cpu_saturated": cpu["saturated"],
            "slots_used": len(holders),
            "slots_recent": sum(1 for _, fresh in holders if fresh),
-           "slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": booted_simulators()}
+           "slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": booted_simulators(),
+           "land_free": land_free}
     if rows is not None:
         cpus = [tree_cpu(rows, pid) if pid else 0.0 for pid, _ in holders]
         out["slot_weights"] = [round(job_weight(c, fresh), 2) for c, (_, fresh) in zip(cpus, holders)]
@@ -1262,9 +1274,19 @@ def choose(here_per_core, there_per_core, here_held=False, there_held=False):
 def room(r, fallback=False):
     """How many more heavy jobs a reading's Mac takes now. A reading from a copy of this file older than
     2026-11-19 has no slot math; it counts as room for one while under BUSY. With fallback (every Mac fails a
-    memory gate, all_over), a gated Mac running no job has room for one, as every Mac did before 2026-12-10."""
+    memory gate, all_over), a gated Mac running no job has room for one, as every Mac did before 2026-12-10.
+    For a land-queue job (LAND), a Mac with no room whose land slot is free has room for one, unless a memory gate
+    or the daily Mac's load closes it."""
     if not r:
         return 0
+    found = slot_room(r, fallback)
+    if found < 1 and LAND[0] and r.get("land_free") and not gated(r) and not r.get("daily_busy"):
+        return 1
+    return found
+
+
+def slot_room(r, fallback=False):
+    """room() for any job: the slot math's room, without the land slot."""
     if fallback and gated(r) and not r.get("jobs") and not r.get("daily_busy"):
         return max(1, r.get("room") or 0)
     if r.get("room") is not None:

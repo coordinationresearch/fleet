@@ -160,6 +160,15 @@ struct MiniBars: View {
 }
 
 extension MiniBars {
+    /// At most `bars` of a line's points, evenly spaced and the newest kept, for a header whose values are rates
+    /// that don't add up.
+    static func sampled(_ values: [Double], bars: Int = 24) -> [Double] {
+        guard values.count > bars else { return values }
+        guard bars > 1 else { return values.suffix(1) }
+        let step = Double(values.count - 1) / Double(bars - 1)
+        return (0..<bars).map { values[Int((Double($0) * step).rounded())] }
+    }
+
     /// Sums a run into at most `bars` groups, newest kept whole, so a header covers its whole span.
     static func binned(_ values: [Double], bars: Int = 24) -> [Double] {
         guard values.count > bars else { return values }

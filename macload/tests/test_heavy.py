@@ -698,6 +698,189 @@ class Locks(unittest.TestCase):
         self.assertFalse(heavy.is_locked(lock.path))
 
 
+class LandQueue(unittest.TestCase):
+    """A land queue's check goes first in line, and may take one reserved slot."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.said = []
+        heavy.hostload.LAND[0] = False
+
+    def tearDown(self):
+        heavy.hostload.LAND[0] = False
+        shutil.rmtree(self.folder, ignore_errors=True)
+
+    def slots(self, count=1, land=False):
+        return heavy.Slots(count, self.folder, held=list, saver=lambda: None, out=self.said.append, land=land)
+
+    def markers(self):
+        return sorted(n for n in os.listdir(self.folder) if n.endswith(".wait"))
+
+    def test_a_land_job_takes_the_reserved_slot_when_every_slot_is_held(self):
+        self.assertEqual(self.slots().take(), 1)
+        land = self.slots(land=True)
+        self.assertEqual(land.take(), 2)
+        self.assertTrue(land.reserved)
+        self.assertEqual(heavy.shown_count(land), 2)
+        self.assertTrue(heavy.is_locked(os.path.join(self.folder, heavy.hostload.LAND_SLOT)))
+        self.assertIn("reserved land-queue slot", self.said[-1])
+        self.assertEqual(self.markers(), [])
+
+    def test_a_land_job_with_a_free_slot_takes_it_quietly(self):
+        land = self.slots(count=2, land=True)
+        self.assertEqual(land.take(), 1)
+        self.assertFalse(land.reserved)
+        self.assertEqual(self.said, [])
+
+    def test_a_regular_job_never_takes_the_reserved_slot(self):
+        held = self.slots()
+        self.assertEqual(held.take(), 1)
+        regular = self.slots()
+        self.assertIsNone(regular.take())
+        self.assertFalse(heavy.is_locked(os.path.join(self.folder, heavy.hostload.LAND_SLOT)))
+        held.release()
+        self.assertEqual(regular.take(), 1)
+
+    def test_only_one_land_job_holds_the_reserved_slot(self):
+        self.slots().take()
+        first, second = self.slots(land=True), self.slots(land=True)
+        self.assertEqual(first.take(), 2)
+        self.assertIsNone(second.take())
+        self.assertIn("land-queue slot are held", second.why)
+        self.assertEqual(len(self.markers()), 1, "the second waits with a marker")
+        first.release()
+        self.assertEqual(second.take(), 2)
+        self.assertEqual(self.markers(), [])
+
+    def test_a_regular_job_yields_to_a_live_land_marker(self):
+        held, land_held = self.slots(), self.slots(land=True)
+        held.take()
+        land_held.take()  # the reserved slot
+        waiting = self.slots(land=True)
+        self.assertIsNone(waiting.take())
+        held.release()
+        regular = self.slots()
+        self.assertIsNone(regular.take(), "slot 1 is free, but a land job waits for it")
+        self.assertIn("yielding to a land-queue job", regular.why)
+        self.assertIn(f"pid {os.getpid()}", regular.why)
+        self.assertEqual(waiting.take(), 1)
+        self.assertIn("goes ahead of every other job waiting here, into slot 1", self.said[-1])
+        land_held.release()
+        self.assertIsNone(regular.take(), "both numbered slots... the one slot is the land job's now")
+        waiting.release()
+        self.assertEqual(regular.take(), 1)
+
+    def test_a_land_marker_leaves_spare_slots_to_others(self):
+        held = [self.slots(count=3), self.slots(count=3), self.slots(count=3), self.slots(count=3, land=True)]
+        for slots in held:
+            self.assertIsNotNone(slots.take())
+        waiting = self.slots(count=3, land=True)
+        self.assertIsNone(waiting.take())
+        held[0].release()
+        held[1].release()
+        regular = self.slots(count=3)
+        self.assertIsNotNone(regular.take(), "two slots free and one land job waiting: one is left for others")
+        self.assertIsNone(self.slots(count=3).take(), "the last free slot is the land job's")
+        self.assertIsNotNone(waiting.take())
+
+    def test_a_land_job_keeps_its_place_through_an_exclusive_hold(self):
+        hold = [{"pid": 1, "what": "quick-add-bench", "exclusive": True}]
+        self.assertTrue(heavy.hostload.exclusive(hold[0]))
+        land = heavy.Slots(1, self.folder, held=lambda: hold, saver=lambda: None, out=self.said.append, land=True)
+        self.assertIsNone(land.take())
+        self.assertEqual(len(self.markers()), 1)
+        hold.clear()
+        regular = self.slots()
+        self.assertIsNone(regular.take(), "the hold ended, and the land job that waited through it goes first")
+        self.assertEqual(land.take(), 1)
+
+    def test_a_memory_gate_keeps_the_land_slot_shut(self):
+        self.slots().take()
+        count = lambda: 1  # noqa: E731
+        count.gate = "swap at 37 GB, over 25% of its 64 GB of RAM"
+        land = heavy.Slots(count, self.folder, held=list, saver=lambda: None, out=self.said.append, land=True)
+        self.assertIsNone(land.take())
+        self.assertIn("memory gate", land.why)
+        self.assertEqual(len(self.markers()), 1, "it still goes first once a slot frees")
+        count.gate = None
+        self.assertEqual(land.take(), 2)
+
+    def test_a_reading_counts_the_land_slot_in_one_pass(self):
+        self.slots().take()
+        self.slots(land=True).take()
+        names = []
+        self.assertEqual(len(heavy.hostload.slot_holders(self.folder, names=names)), 2)
+        self.assertEqual(sorted(names), ["slot1.lock", heavy.hostload.LAND_SLOT])
+
+    def test_a_regular_job_ignores_a_stale_marker(self):
+        stale = os.path.join(self.folder, f"land-{time.time_ns():020d}-99999.wait")
+        with open(stale, "w") as f:
+            f.write("99999")
+        regular = self.slots()
+        self.assertEqual(regular.take(), 1)
+        self.assertFalse(os.path.exists(stale), "a marker whose job is gone is removed")
+
+    def test_a_killed_land_job_leaves_a_stale_marker(self):
+        path = os.path.join(self.folder, f"land-{time.time_ns():020d}-1.wait")
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, time\n"
+            f"fd = os.open({path!r}, os.O_RDWR | os.O_CREAT)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)\n")],
+            stdout=subprocess.PIPE, text=True)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        regular = self.slots()
+        self.assertIsNone(regular.take())
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+        self.assertEqual(regular.take(), 1)
+
+    def test_two_land_jobs_go_in_marker_order(self):
+        held, reserved = self.slots(), self.slots(land=True)
+        held.take()
+        reserved.take()
+        first, second = self.slots(land=True), self.slots(land=True)
+        self.assertIsNone(first.take())
+        self.assertIsNone(second.take())
+        self.assertEqual(len(self.markers()), 2)
+        held.release()
+        self.assertIsNone(second.take(), "the later land job waits for the earlier one")
+        self.assertIn("1 earlier land-queue job go first", second.why)
+        self.assertEqual(first.take(), 1)
+        reserved.release()
+        self.assertEqual(second.take(), 2)
+        self.assertTrue(second.reserved)
+
+    def test_a_land_job_that_moves_leaves_the_line(self):
+        self.slots().take()
+        self.slots(land=True).take()
+        land = self.slots(land=True)
+        self.assertIsNone(land.take())
+        self.assertEqual(len(self.markers()), 1)
+        where, _found, _said, _clock, _calls = run_place("auto", [snap("there", mine=15.0, theirs=0.4)], land)
+        self.assertEqual(where, "there")
+        self.assertEqual(self.markers(), [])
+
+    def test_the_count_leaves_out_the_land_slot(self):
+        saved = heavy.hostload.resources
+        heavy.hostload.resources = lambda *_a: {"slots_used": 2, "land_free": False, "room_any": 0}
+        try:
+            self.assertEqual(heavy.slot_count("Server", {})(), 1, "one numbered slot held, one land job")
+        finally:
+            heavy.hostload.resources = saved
+
+    def test_routing_counts_a_free_land_slot_for_a_land_job(self):
+        full = {"per_core": 1.0, "room": 0, "land_free": True}
+        self.assertEqual(heavy.hostload.room(full), 0)
+        heavy.hostload.LAND[0] = True
+        self.assertEqual(heavy.hostload.room(full), 1)
+        self.assertEqual(heavy.hostload.room(dict(full, land_free=False)), 0)
+        self.assertEqual(heavy.hostload.room(dict(full, daily_busy=True)), 0)
+        self.assertEqual(heavy.hostload.room({"per_core": 1.0, "room": 0}), 0, "a copy without the reading")
+
+
+
+
 def gone(pattern, within=5.0):
     deadline = time.monotonic() + within
     while time.monotonic() < deadline:

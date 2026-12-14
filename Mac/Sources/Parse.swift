@@ -31,7 +31,13 @@ enum Parse {
 
     static func claudeSubs(cswap data: Data, now: Date) throws -> [Sub] {
         let list = try JSONDecoder().decode(CswapList.self, from: data)
+        let aliases = Set(list.accounts.compactMap(\.alias))
         return list.accounts.map { a in
+            // An account without an alias goes by its email's local part, else the whole email, else its slot:
+            // the first that no account's alias already has (dev@example.org beside "dev", 2026-12-13).
+            let fallback = a.email.flatMap { email in
+                [email.components(separatedBy: "@").first ?? email, email].first { !aliases.contains($0) }
+            }
             // An account whose login expired has no current usage. Its last reading
             // still holds until that week resets: it can't be used in the meantime.
             let stale = a.usage == nil && a.lastGoodUsage != nil
@@ -46,7 +52,7 @@ enum Parse {
                 extras.append(stale ? "Login expired · last reading" : "Login expired")
             }
             return Sub(
-                name: a.alias ?? a.email?.components(separatedBy: "@").first ?? "account \(a.number)",
+                name: a.alias ?? fallback ?? "account \(a.number)",
                 kind: .claude,
                 active: a.active ?? false,
                 weekUsed: week?.pct ?? 0,

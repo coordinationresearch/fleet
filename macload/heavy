@@ -220,6 +220,15 @@ def local_reason(command):
 
 
 
+# ---------------------------------------------------------------- the land queue
+
+
+
+def land_job(command, cwd=None, env=None, tmp=None):
+    """Why the command is a land queue's check, which goes first in line for a slot (Slots), as a few words, or None."""
+    return None
+
+
 # ---------------------------------------------------------------- slots
 
 class FileLock:
@@ -293,6 +302,34 @@ def hold_age(seconds):
     return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
 
 
+LAND_WAIT = re.compile(r"land-(\d+)-(\d+)\.wait")
+
+
+def land_waiting(folder, mine=None):
+    """[(name, pid, since)] for each land-queue job waiting for a slot in folder, oldest first: a marker file
+    land-<ns>-<pid>.wait whose flock its job holds. A marker whose job is gone (its flock is free) is stale: it is
+    removed and doesn't count. mine, this job's own marker's name, counts as live. Call it under take.lock, which
+    every marker's creation holds too, so a marker never goes between its creation and its flock."""
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return found
+    for name in names:
+        match = LAND_WAIT.fullmatch(name)
+        if not match:
+            continue
+        path = os.path.join(folder, name)
+        if name != mine and not held_elsewhere(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            continue
+        found.append((name, int(match.group(2)), int(match.group(1)) / 1e9))
+    return found
+
+
 class Slots:
     """This Mac's slots. A plain UI hold leaves them as they are: builds run beside it at nice 10 (user,
     2026-12-08). While an exclusive hold (a pixel or timing capture, hostload.exclusive) holds the Mac, every slot
@@ -303,9 +340,14 @@ class Slots:
 
     count is a number, or a function that returns one at each try: hostload's slot math, which grows and
     shrinks with this Mac's free cores and memory. Tries take a lock in the slot folder in turn, so two
-    heavies starting together see each other's slot."""
+    heavies starting together see each other's slot.
 
-    def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None, ui=False):
+    A land-queue job (land, hostload.LAND unless given) goes first: while it waits it keeps a marker in the slot
+    folder (land_waiting), and no other job takes a free slot while a live marker exists. Land jobs go among
+    themselves in marker order. When every numbered slot is held, a land job may take the land slot
+    (hostload.LAND_SLOT), which only one land job holds at a time and no other job ever takes."""
+
+    def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None, ui=False, land=None):
         self.counter = count if callable(count) else (lambda: count)
         self.count = None if callable(count) else count
         self.folder = folder
@@ -315,6 +357,8 @@ class Slots:
         self.why, self.saving = None, None
         self.offscreen, self.out, self.told = offscreen, out, False
         self.ui = ui
+        self.land = hostload.LAND[0] if land is None else land
+        self.marker, self.reserved = None, False
 
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
@@ -330,6 +374,8 @@ class Slots:
             hold_why = f"{hostload.hold_text(shown)} holds this Mac{age}"
             if not self.offscreen and blocking:
                 self.why = hold_why  # Notes's land reads this line as written
+                if self.land:
+                    self.queue_in_turn()  # its place in line holds through the hold
                 return None
             beside = not self.offscreen
             if not beside and not self.told:
@@ -345,6 +391,24 @@ class Slots:
             files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
             top = max([self.count] + [int(n[4:-5]) for n in files])
             busy = [i for i in range(1, top + 1) if held_elsewhere(os.path.join(self.folder, f"slot{i}.lock"))]
+            mine = os.path.basename(self.marker.path) if self.marker else None
+            waiting = land_waiting(self.folder, mine)
+            free = self.count - len(busy)
+            if self.land:
+                # Earlier land jobs get the free slots first, and the land slot.
+                ahead = [w for w in waiting if mine is None or w[0] < mine]
+                if ahead and free <= len(ahead):
+                    self.why = f"{len(ahead)} earlier land-queue job{'s' if len(ahead) > 1 else ''} go first"
+                    self.queue()
+                    return None
+                if free <= 0:
+                    return self.take_land(max(self.count, len(busy)))
+            elif waiting and free <= len(waiting):
+                _name, pid, since = waiting[0]
+                more = f" and {len(waiting) - 1} more" if len(waiting) > 1 else ""
+                self.why = (f"yielding to a land-queue job (pid {pid}{more}) waiting here for "
+                            f"{hold_age(time.time() - since)}, which goes first")
+                return None
             if len(busy) >= self.count:
                 return None
             if beside and not self.told:
@@ -356,16 +420,83 @@ class Slots:
                 lock = FileLock(os.path.join(self.folder, f"slot{i}.lock"))
                 if lock.take():
                     self.mine, self.number = lock, i
+                    if self.marker:
+                        self.out(f"this land-queue job goes ahead of every other job waiting here, into slot {i}.")
+                    self.unqueue()
                     return i
             return None
         finally:
             turn.release()
 
+    def take_land(self, top):
+        """take() for a land job when every numbered slot is held: the land slot, or None (queued) when another land
+        job holds it. Its number is top + 1, one past the numbered slots."""
+        gate = getattr(self.counter, "gate", None)
+        if gate:
+            # A Mac its memory gate closes starts nothing new, the land slot included.
+            self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, and its memory gate ({gate}) keeps its land-queue slot shut"
+            self.queue()
+            return None
+        lock = FileLock(os.path.join(self.folder, hostload.LAND_SLOT))
+        if not lock.take():
+            self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots and its land-queue slot are held"
+            self.queue()
+            return None
+        self.mine, self.number, self.reserved = lock, top + 1, True
+        self.out(f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, so this land-queue job takes "
+                 "its reserved land-queue slot.")
+        self.unqueue()
+        return self.number
+
+    def here_mac(self):
+        if self.here is None:
+            self.here = hostload.this_mac() or ""
+        return self.here or None
+
+    def queue_in_turn(self):
+        """queue() from outside take()'s turn: it takes take.lock first."""
+        if self.marker:
+            return
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        turn = FileLock(os.path.join(self.folder, "take.lock"))
+        while not turn.take():
+            time.sleep(0.05)
+        try:
+            self.queue()
+        finally:
+            turn.release()
+
+    def queue(self):
+        """This land job's marker in the slot folder (land_waiting), made once, under take.lock."""
+        if self.marker:
+            return
+        lock = FileLock(os.path.join(self.folder, f"land-{time.time_ns():020d}-{os.getpid()}.wait"))
+        if lock.take():
+            self.marker = lock
+
+    def unqueue(self):
+        """Removes this job's marker, while it still holds its flock, so no reader takes it for stale in between."""
+        if self.marker:
+            try:
+                os.unlink(self.marker.path)
+            except OSError:
+                pass
+            self.marker.release()
+            self.marker = None
+
 
     def release(self):
         if self.mine:
             self.mine.release()
-        self.mine, self.number = None, None
+        self.mine, self.number, self.reserved = None, None, False
+        self.unqueue()
+
+
+
+def shown_count(slots):
+    """The slot count a started line names, which Notes's land reads as "slot N of M": the land slot counts as one
+    past the numbered slots."""
+    return slots.number if getattr(slots, "reserved", False) else slots.count
 
 
 
@@ -384,7 +515,9 @@ def slot_count(mac, env=None):
     def computed():
         try:
             r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
-            used = r.get("slots_used", 0)
+            computed.gate = r.get("mem_gate")  # Slots reads it: a gated Mac's land slot stays shut too
+            # The land slot is outside the count: its job fills the slot math's load, but never a numbered slot.
+            used = r.get("slots_used", 0) - (0 if r.get("land_free", True) else 1)
             if r.get("mem_gate"):
                 # A gated Mac starts nothing new, but one job at a time when GATE_OPEN says
                 # the run has nowhere else to go.
@@ -395,7 +528,9 @@ def slot_count(mac, env=None):
                 return max(1, used + r["room"])
             return max(1, r["slots"] - r.get("slots_untracked", 0))
         except Exception:  # noqa: BLE001
+            computed.gate = None
             return DEFAULT_SLOTS
+    computed.gate = None
     return computed
 
 
@@ -478,6 +613,14 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     worker worth waiting for (busy) doesn't end the wait. movable(), when given, says whether this command can move
     at all (a project projects.py knows); one that can't doesn't wait."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
+    result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable)
+    if result[0] != "here":
+        getattr(slots, "unqueue", lambda: None)()  # a land job that goes elsewhere keeps no place in line here
+    return result
+
+
+def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable):
+    """place() without its cleanup."""
     snap = snapshot(True)
     GATE_OPEN[0] = bool(snap.get("all_over", True))
     if announce:
@@ -595,7 +738,7 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
 
 def run_here(command, slot, slots, here_mac):
     PLACED.update(where="here", at=time.monotonic())
-    say(f"slot {slot} of {slots.count} on {mac_name(here_mac)}, at nice 10.")
+    say(f"slot {slot} of {shown_count(slots)} on {mac_name(here_mac)}, at nice 10.")
     started = time.monotonic()
     done, stopped = threading.Event(), []
     on_start = None
@@ -788,7 +931,7 @@ def offload(info, there_mac, command):
              "local_files": info["local_files"], "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
              "node_setup": info["config"].get("node_setup", ""),
              "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
-             "kept": projects.kept_mirror(info["config"], info["top"])}
+             "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0]}
     return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
 
@@ -1173,6 +1316,8 @@ def serve_run(serve, command):
     mirror = os.path.join(os.path.expanduser("~"), serve["mirror"])
     cache = os.path.join(os.path.expanduser("~"), serve["cache"])
     mirror_lock = FileLock(mirror + ".flock")
+    # A land-queue job the sender recognized goes first here too (Slots), and so does one its command marks.
+    hostload.LAND[0] = bool(serve.get("land") or land_job(command, cwd="/"))
     slots = Slots(slot_count(here))
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
@@ -1205,7 +1350,7 @@ def serve_run(serve, command):
         watch.check()
         # The sender reads this line as "the command started": a failure before it runs the command there.
         shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
-        say(f"started on {mac_name(here)} in ~/{shown}, slot {slots.number} of {slots.count}, "
+        say(f"started on {mac_name(here)} in ~/{shown}, slot {slots.number} of {shown_count(slots)}, "
             f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core).")
         env = dict(os.environ, MAC_LOAD_OFFLOADED="1")
         try:
@@ -1247,6 +1392,8 @@ def main(argv):
     offloaded = os.environ.get("MAC_LOAD_OFFLOADED") == "1"
     if mode != "auto":
         PLACED["why"] = f"--{mode}"
+    if serve is None:
+        hostload.LAND[0] = bool(land_job(command))
     if serve is not None:
         return serve_run(serve, command)
     here_mac = hostload.this_mac()

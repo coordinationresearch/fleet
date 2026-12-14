@@ -152,6 +152,14 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
             let key = ownLoginKey(sub)
             if sub.needsLogin, !defaults.bool(forKey: key) {
                 defaults.set(true, forKey: key)
+                #if os(macOS) && !FLEET_PUBLIC
+                if Archive.live, posts, let slot = sub.slot, let email = sub.email,
+                   let script = Bundle.main.path(forResource: "relogin", ofType: "sh") {
+                    Task {
+                        _ = await Readers.run("/bin/zsh", [script, String(slot), email], timeout: 2100)
+                    }
+                }
+                #endif
                 if let mac = elsewhere {
                     post(Self.loginTitle(sub, on: mac), Self.loginBody(on: mac), key: key)
                 } else {
