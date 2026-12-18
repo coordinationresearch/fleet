@@ -23,7 +23,7 @@ A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the s
 ~/.config/fleet/disk-guard.json can set "floor_gib" (a number) and "repos" (a list of globs for your repos).
 
 Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
-Log: ~/.local/state/disk-guard/disk-guard.jsonl
+Log: ~/.local/state/disk-guard/disk-guard.jsonl (moves to disk-guard.jsonl.1 past LOG_CAP)
 """
 import glob, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
 import argparse
@@ -32,6 +32,8 @@ HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local", "state", "disk-guard")
 LOG = os.path.join(STATE, "disk-guard.jsonl")
 STATUS = os.path.join(STATE, "status.json")
+AGENT_LOG = os.path.join(STATE, "agent.log")  # launchd's copy of this script's output
+LOG_CAP = 20 << 20          # a log over this keeps its last LOG_CAP bytes in <name>.1 and starts again
 CONFIG = os.path.join(HOME, ".config", "fleet", "disk-guard.json")  # optional: settings()
 DATA = "/System/Volumes/Data"
 
@@ -73,6 +75,44 @@ TEMP_KEEP_DAYS = 3
 
 def gib_free():
     return shutil.disk_usage(DATA).free / (1 << 30)
+
+
+def cap_log(path, cap=LOG_CAP):
+    """Once path passes cap, its last cap bytes, from a line's start, replace path.1 and path starts again empty. Only
+    this run writes either log (the lock), and agent.log is its own stdout, so those handles move to the new end."""
+    if DRY:
+        return
+    try:
+        size = os.path.getsize(path)
+        if size <= cap:
+            return
+        with open(path, "rb") as f:
+            f.seek(size - cap)
+            tail = f.read(cap)
+        tmp = path + ".1.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(tail[tail.find(b"\n") + 1:])
+            os.replace(tmp, path + ".1")
+        except OSError:  # a full disk: the old lines go, so the log still shrinks (every delete is remove_entry's)
+            for gone in (tmp, path + ".1"):
+                try:
+                    os.truncate(gone, 0)
+                except OSError:
+                    pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.truncate(path, 0)
+        st = os.stat(path)
+        for fd in (1, 2):
+            try:
+                mine = os.fstat(fd)
+                if (mine.st_dev, mine.st_ino) == (st.st_dev, st.st_ino):
+                    os.lseek(fd, 0, os.SEEK_END)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def log(event, **kw):
@@ -198,8 +238,9 @@ def remove_entry(name, parent_fd, path, dev, check=None):
 _deleted = [0]  # bytes of files remove() unlinked in its current call
 
 
-def remove(path, home=None, want_dir=None, check=None):
-    """Delete path if it is on home's filesystem (the home folder's by default). True when it is gone.
+def remove(path, home=None, want_dir=None, check=None, link_ok=False):
+    """Delete path if it is on home's filesystem (the home folder's by default). True when it is gone. With link_ok, a
+    path that is a symlink is unlinked, never followed (Homebrew's cache and the temp folder hold them).
     Logs each path it deleted anything from, with the bytes freed, so a run's losses can be read back."""
     if DRY:
         log("would_delete", path=path)
@@ -207,14 +248,14 @@ def remove(path, home=None, want_dir=None, check=None):
     _deleted[0] = 0
     gone = False
     try:
-        gone = _remove(path, home, want_dir, check)
+        gone = _remove(path, home, want_dir, check, link_ok)
     finally:
         if gone or _deleted[0]:
             log("deleted", path=path, bytes=_deleted[0], complete=gone)
     return gone
 
 
-def _remove(path, home, want_dir, check):
+def _remove(path, home, want_dir, check, link_ok=False):
     try:
         path, dev = check_root(path, home or HOME)
         parent_fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -223,7 +264,7 @@ def _remove(path, home, want_dir, check):
                 raise Refused("on another filesystem")
             name = os.path.basename(path)
             mode = lstat(name, parent_fd).st_mode
-            if stat.S_ISLNK(mode) or (want_dir is not None and stat.S_ISDIR(mode) != want_dir):
+            if (stat.S_ISLNK(mode) and not link_ok) or (want_dir is not None and stat.S_ISDIR(mode) != want_dir):
                 raise Refused("a symlink, or not the kind of file expected")
             return remove_entry(name, parent_fd, path, dev, check)
         finally:
@@ -338,7 +379,7 @@ def remove_old(path, cutoff, reuse=0):
         # A folder's own times move as its entries go, so only what isn't a folder is aged here.
         if not stat.S_ISDIR(st.st_mode) and max(st.st_mtime, st.st_ctime) >= cutoff:
             raise Refused(f"{entry} changed")
-    return remove(path, check=check)
+    return remove(path, check=check, link_ok=True)
 
 
 def last_touched(path, deep=True):
@@ -631,20 +672,43 @@ def pushed(wt):
         return False
 
 
+def worktree_folders(repo):
+    """[(folder, its entries)] that may hold a repo's stale worktrees: .claude/worktrees, and .scratch/worktrees, where
+    Notes's cloud lane puts its cloud-<slug> ones since 2026-12-14. Only those names count there: .scratch
+    is otherwise a session's own. A hidden name never counts, as the `*` glob these replaced skipped it."""
+    out = []
+    for place, prefix in ((".claude", ""), (".scratch", "cloud-")):
+        root = os.path.join(repo, place, "worktrees")
+        # A folder that links elsewhere is swept under its own path, or sits on a drive, which stays as it is.
+        # scan_safe refused it each run: 468 lines on Atlas for quotas' .claude, which links to Fleet's.
+        try:
+            canonical(root)
+        except Refused:
+            continue
+        if os.path.isdir(root):
+            out.append((root, [e for e in scan_safe(root) if e.name.startswith(prefix) and not e.name.startswith(".")]))
+    return out
+
+
 def prune_agent_worktrees(stale_hours):
     now = time.time()
     seen = set()
     removed = 0
     for pat in REPO_GLOBS:
         for repo in glob.glob(os.path.expanduser(pat)):
-            wt_root = os.path.join(repo, ".claude", "worktrees")
-            if not os.path.isdir(wt_root) or os.path.realpath(wt_root) in seen:
-                continue
-            seen.add(os.path.realpath(wt_root))
-            for e in scan_safe(wt_root):
+            entries = []
+            for wt_root, found in worktree_folders(repo):
+                if os.path.realpath(wt_root) not in seen:
+                    seen.add(os.path.realpath(wt_root))
+                    entries += found
+            for e in entries:
                 if not e.is_dir(follow_symlinks=False):
                     continue
                 path = e.path
+                # A folder with no .git of its own is no worktree, and git would answer for the repo around it. Nothing
+                # can snapshot it, so it stays, without a skip line each run (Ember logged 10,800 for four of them).
+                if not os.path.lexists(os.path.join(path, ".git")):
+                    continue
                 # Cheapest first: the quick read, then the git checks, and the deep walk only for a worktree that
                 # may go. Walking every worktree first, about 1,170 of them on the daily Mac, kept every run going
                 # about 40 minutes at most of a core, so a run started as soon as the last ended.
@@ -748,7 +812,7 @@ def clear_caches():
     for p in CACHE_PATHS:
         for e in scan_safe(os.path.expanduser(p)):
             if not busy(e.path, OPEN_REUSE_SECONDS):  # a package manager can be mid-install
-                remove(e.path)
+                remove(e.path, link_ok=True)
     # Temp entries with nothing newer than TEMP_KEEP_DAYS inside (test runs leave thousands of fixtures)
     tmp = user_temp()
     if tmp:
@@ -776,6 +840,8 @@ def clear_caches():
             subprocess.run(["/usr/bin/xcrun", "simctl", "delete", "unavailable"], capture_output=True, timeout=300)
         except (OSError, subprocess.SubprocessError):
             pass
+
+
 
 
 BUILD_DIRS = {".build", "DerivedData", "node_modules", ".next", "Index.noindex", "ModuleCache.noindex",
@@ -876,7 +942,7 @@ def drop_idle_worktree_builds():
     dropped = 0
     for pat in REPO_GLOBS:
         for repo in glob.glob(os.path.expanduser(pat)):
-            for wt in glob.glob(os.path.join(repo, ".claude", "worktrees", "*")):
+            for wt in [e.path for _, found in worktree_folders(repo) for e in found]:
                 real = os.path.realpath(wt)
                 if real in seen or not os.path.isdir(wt) or os.path.islink(wt):
                     continue
@@ -1019,6 +1085,8 @@ def main():
     if lock is None:
         print("another run holds the lock", flush=True)
         return
+    for path in (LOG, AGENT_LOG):
+        cap_log(path)
     start = gib_free()
     watchdog(start)
     if start < FLOOR_GIB:

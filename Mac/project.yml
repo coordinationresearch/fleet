@@ -28,6 +28,7 @@ targets:
     sources:
       - Sources
       - Resources
+      - Icon/AppIcon.icon
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet

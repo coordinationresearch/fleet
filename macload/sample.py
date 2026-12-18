@@ -179,7 +179,9 @@ def lid_fields(batt, closed, holds):
     """A laptop's lid and battery facts for the closed-lid summary (--closed): lid_closed, on_battery, batt_pct,
     load_w (the whole system's draw, SystemLoad), and Adrafinil's held and awake_helper. Unread ones are left out."""
     tele = batt.get("PowerTelemetryData") or {}
-    out = {"on_battery": not batt.get("ExternalConnected"), "batt_pct": batt.get("CurrentCapacity")}
+    out = {}
+    if batt.get("BatteryInstalled") is not False:  # a Mac Studio's entry has no battery, only its watts
+        out = {"on_battery": not batt.get("ExternalConnected"), "batt_pct": batt.get("CurrentCapacity")}
     if tele.get("SystemLoad") is not None:
         out["load_w"] = round(tele["SystemLoad"] / 1000.0, 1)
     if closed is not None:

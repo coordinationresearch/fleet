@@ -14,9 +14,9 @@ struct SaverState: Codable, Equatable, Sendable {
     /// The Check-in move's outcome, which saver records: "moving", "done" (every session moved and no agent is left
     /// on this Mac), "partial", or nil before any move. Only "done" lets Fleet say the lid can close.
     var move: String? = nil
-    /// The battery source's power mode is Low while the Mac is on a charger, so Out starts when it's unplugged
-    /// (`saver out` on a charger). Nil from an older saver.py, or off the daily Mac.
-    var out_armed: Bool? = nil
+    /// Whether Low Power Mode is on now. Out doesn't follow it since 2026-12-16, so Out can run at full power; nil
+    /// while pmset is unread, or from an older saver.py.
+    var low_power: Bool? = nil
     /// The adapter's watts, nil on battery or from an older saver.py.
     var adapter_w: Double? = nil
     /// Seconds until Out ends by itself, while it sits on a real charger (saver.py's auto_end_tick); else nil.
@@ -40,6 +40,11 @@ struct SaverState: Codable, Equatable, Sendable {
     /// `saver out` and `saver off`, which the mode row's Go out and End out run.
     static func command(_ verb: String, script: URL = script) -> (URL, [String]) {
         (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, verb])
+    }
+
+    /// `saver power low|high`, the Out banner's Full power and Low power: both sources' power mode, with Out left on.
+    static func powerCommand(low: Bool, script: URL = script) -> (URL, [String]) {
+        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "power", low ? "low" : "high"])
     }
 
     /// macOS's own answer when saver's power reading is stale: true on battery.

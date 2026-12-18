@@ -19,14 +19,21 @@ enum ChargeLimit {
     static let standard = 80
 
     #if os(macOS)
-    private static let client: NSObject? = {
+    /// PowerUI's client. Tests pass their own object to `read`, `gauging` and `set`, which call it as they call this.
+    static let client: NSObject? = {
         guard dlopen("/System/Library/PrivateFrameworks/PowerUI.framework/Versions/A/PowerUI", RTLD_NOW) != nil,
               let cls = NSClassFromString("PowerUISmartChargeClient") as? NSObject.Type else { return nil }
         let alloc = cls.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject
         return alloc?.perform(NSSelectorFromString("initWithClientName:"), with: "fleet")?.takeUnretainedValue() as? NSObject
     }()
 
-    private static func imp<T>(_ name: String, _: T.Type) -> (NSObject, Selector, T)? {
+    /// PowerUI's error out-params are `NSError **` (autoreleasing, +0): each call's type takes them as
+    /// `AutoreleasingUnsafeMutablePointer`. As `UnsafeMutablePointer<NSError?>`, Swift took the error as its own and
+    /// released it, and the autorelease pool released it again: Fleet crashed at launch on Forge, the
+    /// first Mac with no charge limit, where `smartChargingUIState:...withError:` answers with an error (code 4).
+    typealias ErrorOut = AutoreleasingUnsafeMutablePointer<NSError?>
+
+    private static func imp<T>(_ name: String, _: T.Type, on client: NSObject?) -> (NSObject, Selector, T)? {
         guard let c = client else { return nil }
         let sel = NSSelectorFromString(name)
         guard c.responds(to: sel), let m = c.method(for: sel) else { return nil }
@@ -34,13 +41,15 @@ enum ChargeLimit {
     }
 
     /// The limit in percent while one is on, 100 while charging goes to full, nil where macOS has no charge limit.
-    static func read() -> Int? {
+    static func read() -> Int? { read(on: client) }
+
+    static func read(on client: NSObject?) -> Int? {
         typealias Supported = @convention(c) (AnyObject, Selector) -> Bool
-        typealias Limit = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSError?>?) -> UInt8
-        typealias Enabled = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSError?>?) -> UInt64
-        guard let (c, s, supported) = imp("isMCLSupported", Supported.self), supported(c, s),
-              let (_, ls, limit) = imp("getMCLLimitWithError:", Limit.self),
-              let (_, es, enabled) = imp("isMCLCurrentlyEnabled:", Enabled.self) else { return nil }
+        typealias Limit = @convention(c) (AnyObject, Selector, ErrorOut?) -> UInt8
+        typealias Enabled = @convention(c) (AnyObject, Selector, ErrorOut?) -> UInt64
+        guard let (c, s, supported) = imp("isMCLSupported", Supported.self, on: client), supported(c, s),
+              let (_, ls, limit) = imp("getMCLLimitWithError:", Limit.self, on: client),
+              let (_, es, enabled) = imp("isMCLCurrentlyEnabled:", Enabled.self, on: client) else { return nil }
         var error: NSError?
         let on = enabled(c, es, &error)
         guard error == nil else { return nil }
@@ -52,11 +61,13 @@ enum ChargeLimit {
     /// Whether macOS is charging to full past the limit to recalibrate the battery gauge, as it does after the
     /// battery runs flat (its log: "Battery mitigations are in place, MCL will be ignored"; Nova at 98% on
     /// 2026-12-10 after dying twice overnight). PowerUI names the state, so this compares the name, not its number (18).
-    static func gauging() -> Bool {
+    static func gauging() -> Bool { gauging(on: client) }
+
+    static func gauging(on client: NSObject?) -> Bool {
         typealias State = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt64>,
-                                          UnsafeMutablePointer<ObjCBool>, UnsafeMutablePointer<NSError?>?) -> Bool
+                                          UnsafeMutablePointer<ObjCBool>, ErrorOut?) -> Bool
         typealias Name = @convention(c) (AnyClass, Selector, UInt64) -> NSString?
-        guard let (c, s, read) = imp("smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:", State.self),
+        guard let (c, s, read) = imp("smartChargingUIState:chargeLimit:chargingOverrideAllowed:withError:", State.self, on: client),
               let utils = NSClassFromString("PowerUISmartChargeUtilities") else { return false }
         let ns = NSSelectorFromString("stringForSmartChargingUIState:")
         guard let m = class_getClassMethod(utils, ns) else { return false }
@@ -67,17 +78,20 @@ enum ChargeLimit {
 
     /// Sets the limit; 100 turns it off so the battery charges to full. Says how far macOS took it.
     @discardableResult
-    static func set(_ pct: Int) -> ChargeWrite {
-        typealias SetLimit = @convention(c) (AnyObject, Selector, UInt8, UnsafeMutablePointer<NSError?>?) -> Bool
-        typealias Toggle = @convention(c) (AnyObject, Selector, UnsafeMutablePointer<NSError?>?) -> Bool
+    static func set(_ pct: Int) -> ChargeWrite { set(pct, on: client) }
+
+    @discardableResult
+    static func set(_ pct: Int, on client: NSObject?) -> ChargeWrite {
+        typealias SetLimit = @convention(c) (AnyObject, Selector, UInt8, ErrorOut?) -> Bool
+        typealias Toggle = @convention(c) (AnyObject, Selector, ErrorOut?) -> Bool
         if pct >= 100 {
-            guard let (c, s, disable) = imp("disableMCL:", Toggle.self) else { return .refused }
+            guard let (c, s, disable) = imp("disableMCL:", Toggle.self, on: client) else { return .refused }
             return steps(pct, setLimit: { _ in false }, enable: { false }, disable: {
                 var error: NSError?
                 return disable(c, s, &error) && error == nil
             })
         }
-        guard let (c, s, setLimit) = imp("setMCLLimit:error:", SetLimit.self), let (_, es, enable) = imp("enableMCL:", Toggle.self) else {
+        guard let (c, s, setLimit) = imp("setMCLLimit:error:", SetLimit.self, on: client), let (_, es, enable) = imp("enableMCL:", Toggle.self, on: client) else {
             return .refused
         }
         return steps(pct, setLimit: { pct in

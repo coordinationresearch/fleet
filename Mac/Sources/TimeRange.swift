@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The time ranges every graph in Fleet picks from, with one set of labels in one order: 30m, 2h, 12h, 24h,
-/// 7d, 30d, 90d, 6mo. Every picker offers `picks`.
+/// The time ranges every graph in Fleet picks from, with one set of labels in one order: 10m, 30m, 2h, 12h, 24h,
+/// 7d, 30d, 90d, 6mo. Every picker offers `picks`, and Macs and Battery `live`.
 enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
-    case m30 = 30, h2 = 120, h12 = 720, d1 = 1440, d7 = 10080, d30 = 43200, d90 = 129_600, d182 = 262_080
+    case m10 = 10, m30 = 30, h2 = 120, h12 = 720, d1 = 1440, d7 = 10080, d30 = 43200, d90 = 129_600, d182 = 262_080
 
     static func < (a: TimeRange, b: TimeRange) -> Bool { a.rawValue < b.rawValue }
 
@@ -16,6 +16,7 @@ enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
 
     var label: String {
         switch self {
+        case .m10: "10m"
         case .m30: "30m"
         case .h2: "2h"
         case .h12: "12h"
@@ -32,6 +33,25 @@ enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
     /// live.py's buckets.
     static let picks: [TimeRange] = [.h2, .d1, .d7, .d30, .d90]
 
+    /// What Macs and Battery offer: the last 10 minutes from Fleet's own readings, seconds apart, then `picks` (the
+    /// user, 2026-12-14: "basically live"). The other pickers' sources are a minute apart or slower.
+    static let live: [TimeRange] = [.m10] + picks
+
+    /// The mean of points by the time each covers: until the next one, at most a minute (a minute record's span), and
+    /// the last until `end`, at least 10 seconds. So the 10m range's minute records after a restart weigh as much as the
+    /// six 10-second readings that cover the same minute.
+    static func timeMean(_ points: [(t: Double, v: Double)], end: Double) -> Double? {
+        let p = points.sorted { $0.t < $1.t }
+        guard !p.isEmpty else { return nil }
+        var sum = 0.0, total = 0.0
+        for (i, x) in p.enumerated() {
+            let w = i + 1 < p.count ? min(p[i + 1].t - x.t, 60) : min(max(end - x.t, 10), 60)
+            sum += x.v * w
+            total += w
+        }
+        return total > 0 ? sum / total : nil
+    }
+
     /// The pick nearest `minutes`, so a range saved before 2026-12-01 (30m, 12h, 6mo) lands on one still offered.
     static func pick(_ minutes: Int) -> TimeRange {
         picks.min { abs(log(Double($0.minutes) / Double(max(minutes, 1)))) < abs(log(Double($1.minutes) / Double(max(minutes, 1)))) }!
@@ -39,8 +59,8 @@ enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
 
     /// Moves each saved range that's no longer offered to the nearest pick, once at launch.
     static func migrateSaved(_ defaults: UserDefaults = .standard) {
-        for key in ["runwayMinutes", "macsGraphMinutes", "batteryGraphMinutes", "pipelineRange"] {
-            guard let v = defaults.object(forKey: key) as? Int, !picks.contains(where: { $0.minutes == v }) else { continue }
+        for (key, offered) in [("runwayMinutes", picks), ("macsGraphMinutes", live), ("batteryGraphMinutes", live), ("pipelineRange", picks)] {
+            guard let v = defaults.object(forKey: key) as? Int, !offered.contains(where: { $0.minutes == v }) else { continue }
             defaults.set(pick(v).minutes, forKey: key)
         }
     }

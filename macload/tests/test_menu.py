@@ -391,14 +391,6 @@ class Fans(unittest.TestCase):
 
 
 class LowDiskMenu(unittest.TestCase):
-    def setUp(self):
-        self.d = tempfile.mkdtemp()
-        self.path = os.path.join(self.d, "notified.json")
-        self.started = []
-
-    def start(self, argv, **kw):
-        self.started.append(argv)
-
     def data(self, free_gb):
         return {"disk": {"free": free_gb * 1e9, "total": 1000e9},
                 "low_disk": {"ts": 1795000000, "derived_data": ["a", "b"], "derived_data_gb": 1.25}}
@@ -413,17 +405,6 @@ class LowDiskMenu(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             menu.disk_battery_rows(self.data(80), always_battery=False)
         self.assertNotIn("Low disk", out.getvalue())
-
-    def test_notifies_once_a_day_per_mac(self):
-        self.assertTrue(menu.notify_low_disk("Worker", self.data(42), self.path, "2026-11-20", self.start))
-        self.assertFalse(menu.notify_low_disk("Worker", self.data(41), self.path, "2026-11-20", self.start))
-        self.assertTrue(menu.notify_low_disk("Laptop", self.data(30), self.path, "2026-11-20", self.start))
-        self.assertTrue(menu.notify_low_disk("Worker", self.data(40), self.path, "2026-11-21", self.start))
-        self.assertFalse(menu.notify_low_disk("Worker", self.data(60), self.path, "2026-11-22", self.start))
-        self.assertFalse(menu.notify_low_disk("Worker", None, self.path, "2026-11-22", self.start))
-        self.assertEqual(len(self.started), 3)
-        self.assertEqual(self.started[0][:2], ["/usr/bin/osascript", "-e"])
-        self.assertIn('with title "Worker disk under 50 GB"', self.started[0][2])
 
 
 if __name__ == "__main__":

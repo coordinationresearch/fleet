@@ -10,11 +10,25 @@ struct PopoverView: View {
     @Bindable var store: UsageStore
     /// Pipeline's live reading, for the spend-now card.
     var live: LiveStore?
+    /// Spend a land, under spend now: the app passes it in, since its reading is Pipeline's.
+    var spendALand: AnyView? = nil
     /// False for snapshots, which draw the whole sheet at full height.
     var scrolls = true
     @State private var selected: String?
-    /// Sections clicked closed, by title's first word; each starts open.
-    @State private var closed: Set<String> = []
+    /// Sections clicked away from how they start, by title's first word. Claude's accounts start closed, since its
+    /// header's bars and summary already say what's in it; the rest start open.
+    @State private var flipped: Set<String> = PopoverView.startFlipped
+    /// Sections a snapshot draws flipped from how they start, since an offscreen draw can't click.
+    nonisolated(unsafe) static var startFlipped: Set<String> = []
+    @Environment(\.cardsOpen) private var cardsOpen
+    /// Claude's and Other's rows start closed, and Dev costs too; with no Claude,
+    /// the one Accounts section starts open.
+    private func isOpen(_ key: String) -> Bool { (!["Claude", "Other", "Dev"].contains(key) || cardsOpen) != flipped.contains(key) }
+    /// Opens the section holding `id`, so a row the keys select or a curve something asks for has a row to show from.
+    private func reveal(_ id: String) {
+        let key = store.claude.contains { $0.id == id } ? "Claude" : store.claude.isEmpty ? "Accounts" : "Other"
+        if !isOpen(key) { flipped.formSymmetricDifference([key]) }
+    }
     /// The sub whose curve pops out beside the sheet: the hovered row, or the one Return opened.
     @State private var expanded: String?
     @State private var hovered: String?
@@ -23,9 +37,10 @@ struct PopoverView: View {
     @State private var day: String?
     @State private var contentHeight: CGFloat = 600
 
-    init(store: UsageStore, live: LiveStore? = nil, scrolls: Bool = true, initialExpanded: String? = nil) {
+    init(store: UsageStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil) {
         self.store = store
         self.live = live
+        self.spendALand = spendALand
         self.scrolls = scrolls
         _selected = State(initialValue: initialExpanded)
         _expanded = State(initialValue: initialExpanded)
@@ -48,7 +63,9 @@ struct PopoverView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(14)
-            if let live { LiveSpend(live: live, days: store.spendHistory, burn: store.burn).padding(.horizontal, 10) }
+            if let live { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band).padding(.horizontal, 10) }
+            // What that spend bought: dollars a land and its split by phase.
+            if let spendALand { spendALand.padding(.horizontal, 10) }
             // Pace between spend now and the runway.
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
             if let band = store.band, let rate = store.pickedRate {
@@ -98,13 +115,17 @@ struct PopoverView: View {
         .onAppear {
             focused = true
             if selected == nil { selected = store.all.first(where: \.active)?.id ?? store.all.first?.id }
+            if let expanded { reveal(expanded) }
         }
         .task {
             // A demo screenshot on the phone opens the active account's curve once the screen has read its parts.
             guard demoPanel == "sub" else { return }
             try? await Task.sleep(for: .seconds(2))
             hovered = store.all.first(where: \.active)?.id ?? store.all.first?.id
+            if let hovered { reveal(hovered) }
         }
+        // Claude's accounts arriving rename Accounts to Other, which starts closed: a curve open on Codex or Devin keeps its row.
+        .onChange(of: store.claude.isEmpty) { if let shown { reveal(shown) } }
         .onKeyPress(keys: [.downArrow, .upArrow, .leftArrow, .rightArrow, "j", "k", "h", "l", "+", "=", "-", .return, .space, .escape, "r"], phases: .down) { press in
             handle(press)
         }
@@ -137,23 +158,39 @@ struct PopoverView: View {
                 // One account has no "how many subs" to answer, so the headline is what's left on it.
                 LeftLine(sub: fleet.subs[0])
                 if let burn = store.burn {
-                    BurnRow(burn: burn, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
+                    BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             } else {
                 // This week first; the sub count sits on the quiet line under it (user, 2026-12-10: "12 of 9 subs needed"
                 // beside "Drop 1" read as clutter, and the 24h tile already gives that rate). Each sub's room is in the rows.
-                HeroLine(value: "\(fleet.percentLeft)%", label: "left this week") {
-                    Text(Self.dry(runway.dryHours.first)).font(Theme.heroLabel.weight(.semibold))
-                        .foregroundStyle(runway.dryHours.isEmpty ? Theme.green : Theme.red).lineLimit(1)
+                // How far past even pace, then what's left: "+22% over pace · 24% left" (user, 2026-12-13: "24% left"
+                // alone gave no basis for good or bad).
+                if let over = fleet.overPace {
+                    HeroLine(value: Format.signed(over), valueColor: Self.color(Fleet.zone(overPace: over)),
+                             label: "\(over > 0 ? "over pace" : over < 0 ? "under pace" : "on pace") · \(fleet.percentLeft)% left") { dryChip(runway) }
+                } else {
+                    HeroLine(value: "\(fleet.percentLeft)%", label: "left this week") { dryChip(runway) }
                 }
                 AdviceLine(weeks: store.weeks, advice: store.advice, have: fleet.subs.count,
                            buy: Runway.buyNow(subs: fleet.subs, rates: store.runwayRates(minutes: TimeRange.d1.minutes, now: .now), now: .now),
                            lastDay: store.burn == nil ? fleet.lastDay : nil)
                 if let burn = store.burn {
-                    BurnRow(burn: burn, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
+                    BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             }
         }
+    }
+
+    private func dryChip(_ runway: Runway) -> some View {
+        Text(Self.dry(runway.dryHours.first)).font(Theme.heroLabel.weight(.semibold))
+            .foregroundStyle(runway.dryHours.isEmpty ? Theme.green : Theme.red).lineLimit(1)
+    }
+
+    /// A band zone's color for a signed number: red over, green at or under, so a minus reads green (user,
+    /// 2026-12-14). Until then under the floor was amber, which the number, read against the ceiling, never showed;
+    /// the Pace section still marks the floor, and spend-down fills the gap under it.
+    static func color(_ zone: Band.Zone) -> Color {
+        zone == .over ? Theme.red : Theme.green
     }
 
     /// When the runway first runs dry, `hour` hours from now: within 48 hours how long until, further off when
@@ -191,40 +228,89 @@ struct PopoverView: View {
 
     // MARK: rows
 
-    /// An account section's header summary, in the rows' own words: the accounts' average weekly room left, Fable's, and how many are spent or
-    /// need a login, so a closed section still says what's in it. Amber while a login has expired.
-    static func summary(_ subs: [Sub]) -> String {
-        // Codex and Devin each say their own week: an average across different limits means nothing.
+    /// An account section's header summary. For Claude, the two things the headline doesn't say: how many
+    /// accounts cswap can still switch to, and when the next one comes back, then any expired login, on this Mac or another.
+    static func summary(_ subs: [Sub], now: Date = .now, login: Bool = true) -> String {
+        // Codex and Devin each say their own week: an average across different limits means nothing. Accounts of one
+        // kind share its kind's name, their weeks joined in row order ("Codex 78% + 100%"), so a second Codex account doesn't
+        // push OpenAI's and the billed words out of the header.
         if !subs.contains(where: { $0.kind == .claude }) {
-            return subs.map { "\($0.label) \($0.needsLogin ? "login" : "\(Int((100 - $0.weekUsed).rounded()))% left")" }
-                .joined(separator: " · ")
+            func week(_ s: Sub) -> String { s.needsLogin ? "login" : "\(Int((100 - s.weekUsed).rounded()))%" }
+            var kinds: [Sub.Kind] = []
+            for s in subs where !kinds.contains(s.kind) { kinds.append(s.kind) }
+            return kinds.map { kind in
+                let same = subs.filter { $0.kind == kind }
+                let name = kind.rawValue.prefix(1).uppercased() + kind.rawValue.dropFirst()
+                return "\(name) " + same.map(week).joined(separator: " + ")
+            }.joined(separator: " · ")
         }
         let readable = subs.filter { !$0.needsLogin }
-        let avg = readable.isEmpty ? 0 : readable.reduce(0) { $0 + $1.weekUsed } / Double(readable.count)
-        let spent = readable.filter { $0.weekUsed >= 99 }.count, login = subs.count - readable.count
-        // Fable's own limit, averaged the same way over the accounts that report one.
-        let fables = readable.compactMap(\.fableUsed)
-        let fable = fables.isEmpty ? nil : "Fable \(Int((100 - fables.reduce(0, +) / Double(fables.count)).rounded()))% left"
-        return ["\(Int((100 - avg).rounded()))% left avg", fable, spent > 0 ? "\(spent) spent" : nil, login > 0 ? "\(login) login" : nil]
-            .compactMap { $0 }.joined(separator: " · ")
+        // Room is under cswap's 97% switch line: past it, cswap moves new sessions off the account.
+        let full = readable.filter { $0.weekUsed >= Self.switchLine }
+        // The next reset that adds room: a full account's, or with none full, any account's.
+        let resets = (full.isEmpty ? readable : full).compactMap(\.weekReset).filter { $0 > now }
+        let next = resets.min().map { "next reset \(Format.until($0, now: now))" }
+        return ["\(readable.count - full.count) with room", next, login ? loginNote(subs) : nil].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static let switchLine = 97.0
+
+
+    /// The account whose login expired, here or on another Mac: "Test A login", or "2 logins". Short, so the header keeps it
+    /// whole; `loginWhere` names the Macs for its tooltip.
+    static func loginNote(_ subs: [Sub]) -> String? {
+        let dead = subs.filter { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
+        guard let one = dead.first else { return nil }
+        return dead.count > 1 ? "\(dead.count) logins" : "\(one.label) login"
+    }
+
+    /// Each expired login and where: "Test A: here, Nova".
+    static func loginWhere(_ subs: [Sub]) -> String {
+        subs.filter { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
+            .map { "\($0.label): " + (($0.needsLogin ? ["here"] : []) + $0.loginExpiredOn).joined(separator: ", ") }
+            .joined(separator: "; ")
     }
 
     private func section(_ title: String, _ subs: [Sub], openAI: Bool = false) -> some View {
-        let key = String(title.prefix { $0 != " " }), open = !closed.contains(key)
-        let room: [Double] = [], roomColors: [Color] = [], words: [String] = []
+        let key = String(title.prefix { $0 != " " }), open = isOpen(key)
+        let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
         return VStack(alignment: .leading, spacing: 0) {
-            Button { if open { closed.insert(key) } else { closed.remove(key) } } label: {
+            Button { if flipped.contains(key) { flipped.remove(key) } else { flipped.insert(key) } } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     SectionTitle(title)
                     FoldChevron(open: open)
                     Spacer(minLength: 8)
                     // Open, the rows show each account, so the header shows nothing more.
                     if !open {
-                        // One bar per account, its height the room left, colored as the row's dot.
-                        MiniBars(values: subs.map { $0.needsLogin ? 0 : max(0, 100 - $0.weekUsed) } + room,
-                                 colors: subs.map { $0.needsLogin ? Theme.amber : Theme.color($0.status) } + roomColors, peak: 100)
-                        Text(((subs.isEmpty ? [] : [Self.summary(subs)]) + words).joined(separator: " · ")).font(.caption).monospacedDigit().lineLimit(1)
-                            .foregroundStyle(subs.contains(where: \.needsLogin) ? Theme.amber : .secondary)
+                        let dead = subs.contains { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
+                        if key == "Claude" || key == "Other" {
+                            // Drawn as the menu bar item draws them: red used over green left. Claude's sort
+                            // by room; Other's keep the rows' order, as the menu bar keeps Codex and Devin.
+                            AccountBars(subs: subs + openAIBar, sorted: key == "Claude")
+                        } else {
+                            // One bar per account, its height the room left, colored as the row's dot.
+                            MiniBars(values: subs.map { $0.needsLogin ? 0 : max(0, 100 - $0.weekUsed) } + room,
+                                     colors: subs.map { $0.needsLogin ? Theme.amber : Theme.color($0.status) } + roomColors, peak: 100)
+                        }
+                        // The login note sits apart and keeps its width, so a narrow header cuts the counts before it.
+                        // Only the note is amber: the counts stay grey beside it.
+                        let note = key == "Claude" ? Self.loginNote(subs) : nil
+                        HStack(spacing: 0) {
+                            // Longest first, so a narrow header drops its last parts whole rather than ending in an ellipsis.
+                            let parts = (subs.isEmpty ? [] : [Self.summary(subs, login: note == nil)]) + words
+                            ViewThatFits(in: .horizontal) {
+                                ForEach(Array(stride(from: parts.count, through: min(1, parts.count), by: -1)), id: \.self) { n in
+                                    // The shortest keeps the old truncation, so a header too narrow for even its first part still fits.
+                                    Text(parts.prefix(n).joined(separator: " · ")).lineLimit(1).fixedSize(horizontal: n > min(1, parts.count), vertical: false)
+                                }
+                            }
+                            .font(.caption).monospacedDigit()
+                            .foregroundStyle(dead && note == nil ? Theme.amber : .secondary)
+                            if let note {
+                                Text(" · " + note).font(.caption).lineLimit(1).fixedSize().layoutPriority(1)
+                                    .foregroundStyle(Theme.amber).tip(Self.loginWhere(subs))
+                            }
+                        }
                     }
                 }
                 .contentShape(Rectangle())
@@ -258,7 +344,10 @@ struct PopoverView: View {
         .padding(.bottom, 6)
     }
 
-    /// Name and trailing columns sized to the widest entry, so the bars take the rest.
+
+    /// Name and trailing columns sized to the widest entry in the Claude and Other folds, so the bars take the rest.
+    /// Dev costs sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
+    /// sub's text, and shared columns took that from every Claude bar.
     private var widths: SubRow.Widths {
         let name = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .medium)
         let trail = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .semibold)
@@ -269,18 +358,19 @@ struct PopoverView: View {
             trailing: ((store.all.map { w(SubRow.trailingText($0), trail) } + extraTrail).max() ?? 90) + 2)
     }
 
+
     // MARK: keys
 
     private func handle(_ press: KeyPress) -> KeyPress.Result {
         let ids = store.all.map(\.id)
-        let i = selected.flatMap { ids.firstIndex(of: $0) } ?? 0
+        let i = selected.flatMap { ids.firstIndex(of: $0) }
         if press.modifiers.contains(.command) {
             if press.key == "r" { Task { await store.refreshUsage(); await store.refreshSpend() }; return .handled }
             return .ignored
         }
         switch press.key {
-        case .downArrow, "j": move(to: min(ids.count - 1, i + 1), ids)
-        case .upArrow, "k": move(to: max(0, i - 1), ids)
+        case .downArrow, "j": move(to: i.map { min(ids.count - 1, $0 + 1) } ?? 0, ids)
+        case .upArrow, "k": move(to: i.map { max(0, $0 - 1) } ?? 0, ids)
         case "+", "=": extra = min(5, extraBinding.wrappedValue + 1)
         case "-": extra = max(0, extraBinding.wrappedValue - 1)
         case .leftArrow, "h", .rightArrow, "l":
@@ -289,7 +379,10 @@ struct PopoverView: View {
             let at = day.flatMap { keys.firstIndex(of: $0) } ?? keys.count - 1
             let step = (press.key == .leftArrow || press.key == "h") ? -1 : 1
             day = keys[min(keys.count - 1, max(0, at + step))]
-        case .return, .space: expanded = expanded == selected ? nil : selected
+        case .return, .space:
+            guard let selected else { return .ignored }
+            reveal(selected)
+            expanded = expanded == selected ? nil : selected
         case .escape:
             if expanded == nil { return .ignored }
             expanded = nil
@@ -302,6 +395,7 @@ struct PopoverView: View {
         guard ids.indices.contains(i) else { return }
         let wasOpen = expanded != nil
         selected = ids[i]
+        reveal(ids[i])
         if wasOpen { expanded = ids[i] }
     }
 }
@@ -310,7 +404,12 @@ struct PopoverView: View {
 struct LeftLine: View {
     var sub: Sub
     var body: some View {
-        let name: String = sub.kind == .claude ? "Claude" : sub.label
+        // A Codex row's label is its login's short name ("Personal"), so the headline puts the service before it.
+        let name: String = switch sub.kind {
+        case .claude: "Claude"
+        case .codex: sub.label == "Codex" ? "Codex" : "Codex \(sub.label)"
+        case .devin: sub.label
+        }
         HeroLine(value: "\(Int(sub.left.rounded()))%", valueColor: Theme.color(sub.status), label: "of \(name) left this week") {
             if let reset = sub.weekReset { Text("resets \(Format.when(reset))").foregroundStyle(.secondary) }
         }
@@ -322,6 +421,9 @@ struct LeftLine: View {
 /// the spend and runway cards below show.
 struct BurnRow: View {
     var burn: Burn
+    /// With a band, each tile reads its window against the ceiling in the band's colors, so the picked tile says what
+    /// the menu bar says. Without one, against what the subs sustain.
+    var band: Band? = nil
     var picked: Int? = nil
     var pick: (Int) -> Void = { _ in }
 
@@ -337,7 +439,12 @@ struct BurnRow: View {
             guard burn.covers(m) else {
                 return RangeTile(range: range, value: "–", fill: 0, color: Theme.unused, mark: 0.5)
             }
-            return RangeTile(range: range, value: String(format: "%.1f×", r), valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5)
+            // The menu bar's own test (QuotasItem.pace), so the tiles fall back only when it shows no number.
+            if let band, band.floor > 0.05 {
+                let perHour = burn.perHour[m] ?? 0, r = band.ratio(perHour), c = PopoverView.color(band.zone(perHour))
+                return RangeTile(range: range, value: Format.vsTarget(r), valueColor: c, fill: min(r, 2) / 2, color: c, mark: 0.5)
+            }
+            return RangeTile(range: range, value: Format.vsTarget(r), valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5)
         }, picked: picked, pick: pick)
         .tip(burn.stopped.map { "cswap's log stopped \(Format.day($0)) \(Format.time($0))" }
               ?? burn.dark.map { "cswap's usage reads failing since \(Format.time($0))" } ?? "")
@@ -489,7 +596,7 @@ struct SubRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 10) {
-                Circle().fill(sub.needsLogin || !sub.loginExpiredOn.isEmpty ? Theme.amber : Theme.color(sub.status)).frame(width: 8, height: 8)
+                ServiceIcon(sub.kind, tint: sub.needsLogin || !sub.loginExpiredOn.isEmpty ? Theme.amber : .secondary)
                     .tip(sub.needsLogin ? "Login expired" : sub.loginExpiredOn.isEmpty ? "" : "Login expired on " + sub.loginExpiredOn.joined(separator: ", "))
                 HStack(spacing: 4) {
                     Text(sub.label).fontWeight(.medium).lineLimit(1)
@@ -508,7 +615,7 @@ struct SubRow: View {
                         .contentShape(Rectangle())
                         .onTapGesture(perform: onTap)
                 }
-                .padding(.leading, 18)
+                .padding(.leading, ServiceIcon.indent)
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 5)
@@ -544,6 +651,36 @@ struct SubRow: View {
         } else {
             (Text("\(Int(sub.left))%").fontWeight(.semibold) + Text(" left · \(Self.resetText(sub))").foregroundStyle(.secondary))
         }
+    }
+}
+
+/// The closed Claude header's bars, as the menu bar item draws its accounts: one per account, most room first, red for the
+/// week used over green for what's left, and a tick at even pace. An account that needs a login has no reading, so it's an empty track.
+struct AccountBars: View {
+    var subs: [Sub]
+    var sorted = true
+    static let height: CGFloat = 13
+    var body: some View {
+        let h = Self.height
+        HStack(alignment: .bottom, spacing: 1) {
+            ForEach(sorted ? subs.sorted { ($0.needsLogin ? -1 : $0.left) > ($1.needsLogin ? -1 : $1.left) } : subs) { sub in
+                ZStack(alignment: .bottom) {
+                    Rectangle().fill(sub.needsLogin || sub.weekUsed < 0 ? Theme.track : Theme.red)
+                    if !sub.needsLogin, sub.weekUsed >= 0, sub.left > 0.5 {
+                        Rectangle().fill(Theme.green).frame(height: max(2, h * sub.left / 100))
+                    }
+                }
+                .frame(width: 3, height: h)
+                .clipShape(RoundedRectangle(cornerRadius: 1))
+                .overlay(alignment: .top) {
+                    if let pace = sub.pace, !sub.needsLogin, sub.weekUsed >= 0 {
+                        Rectangle().fill(.primary).frame(width: 4, height: 1).offset(y: h * (100 - min(100, max(0, pace))) / 100 - 0.5)
+                    }
+                }
+            }
+        }
+        .frame(height: h)
+        .accessibilityHidden(true)
     }
 }
 
@@ -614,7 +751,8 @@ struct SubDetail: View {
     }
 
     private var lines: [String] {
-        var out: [String] = []
+        // The full email first: the short names stop saying which account is which once there are a dozen.
+        var out: [String] = sub.email.map { [$0] } ?? []
         if let s = sub.sessionUsed { out.append("Session \(Int(s))%" + (sub.sessionReset.map { " · resets \(Format.time($0))" } ?? "")) }
         if let f = sub.fableUsed { out.append("Fable \(Int(f))%" + (sub.fableReset.map { " · resets \(Format.when($0))" } ?? "")) }
         if let reset = sub.weekReset {

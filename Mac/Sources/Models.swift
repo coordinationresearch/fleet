@@ -34,14 +34,21 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
         guard balance == nil else { return self }
         var s = self
         s.balance = 0
-        s.extras.append(kind == .devin ? "\(Format.money(0)) extra usage left" : "0 credits")
+        s.extras.append(emptyBalanceLine)
         return s
     }
-    /// The name as shown: capitalized, and all capitals for a short one, such as an acronym.
+    /// The line a balance at zero shows, which `UsageStore.spendLine` drops once nothing was spent in 7 days.
+    var emptyBalanceLine: String { kind == .devin ? "\(Format.money(0)) extra usage left" : "0 credits" }
+    /// The name as shown: capitalized, and all capitals for a short one, such as an acronym. A dashed name is who,
+    /// then where: "dev-xy" shows as "Dev XY", the first word a name and only the rest read as acronyms.
     /// `name` stays as cswap and the history key it.
     var label: String {
-        if let spelled = Self.spellings[name] { return spelled }
-        return name.count <= 3 ? name.uppercased() : name.prefix(1).uppercased() + name.dropFirst()
+        return name.split(separator: "-").enumerated().map { i, word in
+            let w = String(word)
+            if let spelled = Self.spellings[w] { return spelled }
+            let acronym = w.count <= 3 && (i > 0 || !name.contains("-"))
+            return acronym ? w.uppercased() : w.prefix(1).uppercased() + w.dropFirst()
+        }.joined(separator: " ")
     }
     /// Names cswap lowercases that are written another way.
     static let spellings = ["openai": "OpenAI"]
@@ -51,6 +58,10 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     /// cswap's slot number and email, for logging the account back in.
     var slot: Int?
     var email: String?
+    /// When this sub's own read last answered, for a sub read apart from the rest of its kind, such as a second Codex
+    /// account: a failed read keeps its last reading, so this says how old that is. Nil for the others, which
+    /// `UsageStore.readAt` dates by kind.
+    var readAt: Date?
     /// No weekly window yet: it starts with the account's first message.
     var unstarted: Bool { weekReset == nil && weekUsed <= 0 && !needsLogin }
     /// The service's own usage page, which a click on the row opens. claude.ai shows the account the browser is signed in as.
@@ -118,6 +129,21 @@ struct Fleet: Equatable, Sendable, Codable {
     var open: [Sub] { subs.filter { !$0.isFull } }
     /// Percent of this week's capacity still left across the subs.
     var percentLeft: Int { capacity > 0 ? Int((subs.reduce(0) { $0 + $1.left } / capacity * 100).rounded()) : 0 }
+    /// How far the week's spending runs past even pace, the pace ticks on the bars, as a percent of the subs' week:
+    /// +22 means 22% more spent than spreading each sub evenly over its window would have, -8 that 8% less. The menu
+    /// bar's and the header's first number, so it reads against a target of 0 (user, 2026-12-13: "24%" gave no basis
+    /// for good or bad). Nil until a readable sub has a pace.
+    var overPace: Int? {
+        let paced = subs.filter { $0.pace != nil && !$0.needsLogin }
+        guard !paced.isEmpty else { return nil }
+        let over = paced.reduce(0) { $0 + $1.weekUsed - ($1.pace ?? 0) } / Double(paced.count)
+        // A provider's pace outside 0...100 would trap Int(); no real distance passes ±100.
+        guard over.isFinite else { return nil }
+        return Int(min(max(over, -100), 100).rounded())
+    }
+    /// Where `overPace` sits, in the band's words: more than 5% past even pace runs dry early, more than 5% short of it
+    /// leaves points to expire.
+    static func zone(overPace: Int) -> Band.Zone { overPace > 5 ? .over : overPace < -5 ? .under : .inside }
     var burnPerHour: Double { burnPerDay / 24 }
     /// Subs it would take to cover the last 24 hours' usage every day: one sub gives 100/7 points a day.
     var subsNeeded: Double { lastDay / (100 / 7) }

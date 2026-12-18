@@ -27,13 +27,16 @@ enum Advice: Equatable, Sendable {
 enum Need {
     struct Sample: Sendable { var reset: Date; var point: UsagePoint }
 
-    /// Groups samples into windows by reset time. Readings of one window can
-    /// disagree on the reset by a minute or so, so anything within 3 hours is one window.
+    /// Whether two reset times are one window's. Readings of one window differ by up to a minute, and accounts reset
+    /// as little as an hour apart: matching within 3 hours drew one account's line on another's card.
+    static func sameWindow(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) < 300 }
+
+    /// Groups samples into windows by reset time.
     static func windows(_ samples: [Sample]) -> [UsageWindow] {
         var groups: [(reset: Date, points: [UsagePoint])] = []
         for s in samples.sorted(by: { $0.reset < $1.reset }) {
             guard s.point.at < s.reset, s.point.at >= s.reset.addingTimeInterval(-Sub.week) else { continue }
-            if let last = groups.indices.last, s.reset.timeIntervalSince(groups[last].reset) < 3 * 3600 {
+            if let last = groups.indices.last, sameWindow(s.reset, groups[last].reset) {
                 groups[last].points.append(s.point)
             } else {
                 groups.append((s.reset, [s.point]))

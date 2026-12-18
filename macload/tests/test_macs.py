@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -18,6 +20,10 @@ menu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(menu)
 import collect  # noqa: E402
 import hostload  # noqa: E402
+# resources() here is the real one: its shared process table and saver read go to scratch files, never
+# ~/.local/state/mac-load.
+hostload.PROCS = os.path.join(tempfile.mkdtemp(), "process-table.json")
+hostload.SAVER_NOW = os.path.join(tempfile.mkdtemp(), "saver-now.json")
 
 GIB = 1024 ** 3
 
@@ -127,6 +133,22 @@ class CollectParsers(unittest.TestCase):
                          (True, 62, None, None))
         desk = collect.parse_smart_battery({})
         self.assertEqual((desk["has_battery"], desk["on_battery"], desk["adapter_deficit"]), (False, False, None))
+
+    def test_mac_studio_battery_entry_reads_as_none(self):
+        """A Mac Studio's ioreg has AppleSmartBattery with BatteryInstalled false and 0%, and live watts in
+        (Forge, 2026-12-16): no battery, but the watts stay."""
+        import plistlib
+        studio = {"BatteryInstalled": False, "CurrentCapacity": 0, "ExternalConnected": True, "IsCharging": False,
+                  "PowerTelemetryData": {"SystemLoad": 12814, "SystemPowerIn": 12814}}
+        for entry, has in ((studio, False), (dict(SMART_AC, BatteryInstalled=True), True)):
+            done = subprocess.CompletedProcess([], 0, stdout=plistlib.dumps([entry]))
+            with mock.patch.object(collect.subprocess, "run", return_value=done):
+                p = collect.power_state()
+                self.assertEqual(p["has_battery"], has)
+                self.assertEqual(p["battery_pct"] is not None, has)
+                self.assertIsNotNone(p["sys_in_w"])
+        p = collect.parse_smart_battery(studio)
+        self.assertEqual((p["on_battery"], p["charging"], p["sys_in_w"], p["sys_load_w"]), (False, None, 12.8, 12.8))
 
     def test_build_readings_shape(self):
         before = {"t": 100.0, "ticks": [100, 50, 800, 50], "net": (1000, 2000), "disk": (0, 0)}
@@ -340,7 +362,7 @@ class HoldLast(unittest.TestCase):
                 mock.patch.object(menu, "remote_collect") as start, \
                 mock.patch.object(menu, "worker_result", return_value=({"cores": 18}, None)):
             menu.patient_main("B", self.path)
-            self.assertEqual(start.call_args, mock.call("b", connect=60))
+            self.assertEqual(start.call_args, mock.call("b", connect=60, wait=menu.PATIENT_SECS))
             with open(os.path.join(os.path.dirname(self.path), "patient-B.lock"), "w") as f:
                 menu.fcntl.flock(f, menu.fcntl.LOCK_EX)
                 menu.patient_main("B", self.path)
@@ -691,6 +713,14 @@ class PowerRouting(unittest.TestCase):
         self.assertEqual(hostload.choose_among(mine, {"Server": mac(0.2, room=4), "Atlas": mac(1.0, room=1)}), ("there", "Atlas"))
         self.assertEqual(hostload.refusals(mine, {"Server": mac(0.2, room=4)}, "here", None)["Server"], "takes no builds (hosts.json)")
 
+    @mock.patch.dict(hostload.MACS, {"Server": dict(hostload.MACS["Server"], signs=False)})
+    def test_a_mac_that_cant_sign_takes_no_signed_build(self):
+        # "signs": false keeps only HEAVY_SIGNS runs (Fleet's Release, Fleet Guard) off a Mac with no Developer ID key.
+        self.assertTrue(hostload.takes_builds("Server"))
+        with mock.patch.dict(os.environ, {"HEAVY_SIGNS": "1"}):
+            self.assertFalse(hostload.takes_builds("Server"))
+            self.assertTrue(hostload.takes_builds("Atlas"))
+
     def test_a_plain_hold_takes_builds_and_an_exclusive_one_none(self):
         mine = mac(1.0, room=0)
         phone = [{"pid": 9, "what": "phone-shot", "since": 1.0}]
@@ -704,7 +734,7 @@ class PowerRouting(unittest.TestCase):
         marked = [{"pid": 9, "what": "phone-shot", "since": 1.0, "exclusive": True}]
         self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(0.5, room=4, held=marked, jobs=0)}), ("here", None))
 
-    @mock.patch.dict(hostload.MACS, {"Server": dict(hostload.MACS["Server"], extra_job_gb=16)})  # Ember's, to 2026-12-10
+    @mock.patch.dict(hostload.MACS, {"Server": dict(hostload.MACS["Server"], extra_job_gb=16)})  # Ember's, to 2026-12-10 and since 12-15
     def test_a_small_worker_takes_a_second_job_only_with_16_gb_free(self):
         def room(gb, jobs, fresh=0):
             return hostload.slot_math({"cores": 10, "free_cores": 8.0, "free_gb": gb, "slots_used": jobs,
@@ -897,6 +927,76 @@ class ThermalReads(unittest.TestCase):
         self.assertIsNone(hostload.power_busy({"thermal": None, "on_battery": False}))
 
 
+class SharedConnection(unittest.TestCase):
+    """A read that finds no shared connection opens one, and only a caller that can wait reads again (2026-12-17)."""
+    OUT = "{ 1.0 2.0 3.0 }\n18\n"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.up, self.opens, self.probes = False, 0, 0
+        for target, name, value in ((hostload, "STATE", self.dir), (hostload, "CACHE", os.path.join(self.dir, "c")),
+                                    (hostload, "CONNECT_WAIT", [0.0]), (hostload.subprocess, "run", self.run_ssh),
+                                    (hostload, "connect", self.connect), (hostload.time, "sleep", self.sleep)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.dict(hostload.MACS, {"b": {"ssh": "b"}})
+        p.start()
+        self.addCleanup(p.stop)
+        self.opens_after = 2
+
+    def run_ssh(self, argv, **_):
+        if "check" in argv:
+            return mock.Mock(returncode=0 if self.up else 255)
+        self.probes += 1
+        if not self.up:
+            raise subprocess.TimeoutExpired(argv, 3)
+        return mock.Mock(returncode=0, stdout=self.OUT)
+
+    def connect(self, mac):
+        self.opens += 1
+
+    def sleep(self, _):
+        self.opens_after -= 1
+        self.up = self.opens_after <= 0
+
+    def test_a_hook_opens_a_connection_and_does_not_wait(self):
+        self.assertIsNone(hostload.remote_load("b", use_cache=False))
+        self.assertEqual((self.opens, self.probes, self.opens_after), (1, 1, 2))
+
+    def test_heavy_waits_for_the_connection_and_reads_again(self):
+        hostload.CONNECT_WAIT[0] = 5.0
+        self.assertEqual(hostload.remote_load("b", use_cache=False)["cores"], 18)
+        self.assertEqual((self.opens, self.probes), (1, 2))
+
+    def test_a_mac_that_stayed_silent_gets_no_second_wait(self):
+        hostload.CONNECT_WAIT[0], self.opens_after = 0.01, 10**9
+        self.assertIsNone(hostload.remote_load("b", use_cache=False))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "silent-b")))
+        hostload.CONNECT_WAIT[0] = 60.0
+        with mock.patch.object(hostload.time, "sleep", side_effect=AssertionError("waited again")):
+            self.assertIsNone(hostload.remote_load("b", use_cache=False))
+
+    def test_a_connection_that_closes_before_the_read_is_opened_again(self):
+        hostload.CONNECT_WAIT[0] = 5.0
+        checks = []
+
+        def run_ssh(argv, **kw):
+            if "check" in argv:
+                checks.append(1)
+                return mock.Mock(returncode=0 if len(checks) == 1 or self.up else 255)
+            return self.run_ssh(argv, **kw)
+        with mock.patch.object(hostload.subprocess, "run", run_ssh):
+            self.assertEqual(hostload.remote_load("b", use_cache=False)["cores"], 18)
+        self.assertEqual((self.opens, self.probes), (1, 2))
+
+    def test_an_open_connection_is_left_alone(self):
+        self.up = True
+        self.assertEqual(hostload.remote_load("b", use_cache=False)["cores"], 18)
+        self.assertEqual((self.opens, self.probes), (0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -918,3 +1018,149 @@ class SwapGrowth(unittest.TestCase):
 
     def test_no_log(self):
         self.assertEqual(collect.swap_growth(GIB, folder="/nonexistent"), {"swap_5m": None, "swap_15m": None})
+
+
+# The far Mac's side of a remote read: a script that sleeps far past any deadline with a child beside it, as a stuck
+# collect.py does with macmon, and writes both pids where the test can see them.
+SLOW = """import os, subprocess, sys, time
+child = subprocess.Popen(["/bin/sleep", "60"])
+with open(%r, "w") as f:
+    f.write("%%d %%d" %% (os.getpid(), child.pid))
+time.sleep(60)
+"""
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class RemoteDeadline(unittest.TestCase):
+    """A remote read the caller gave up on stops on the far Mac too. Killing the local ssh, multiplexed or not,
+    doesn't stop the command there: sshd signals nothing to a command without a pty, so it ran until it ended. On
+    2026-12-15 about 760 Macs-item reads on the daily Mac, each up to ~35 minutes, used up its pipe memory."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.pids = os.path.join(self.dir, "pids")
+        self.targets = []
+        p = mock.patch.object(hostload, "CONNECT_WAIT", [0.0])  # heavy's main() in an earlier test leaves it at 12
+        p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        for p in self.targets:
+            try:
+                os.killpg(p.pid, 9)
+            except OSError:
+                pass
+            p.wait()
+        try:
+            with open(self.pids) as f:
+                for pid in map(int, f.read().split()):
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+        except (OSError, ValueError):
+            pass
+
+    def sent(self, argv, alias):
+        """The command the far Mac's shell runs: ssh joins the words after the alias with spaces."""
+        return " ".join(argv[argv.index(alias) + 1:])
+
+    def run_there(self, command, stdin=b"", home=None):
+        """Runs command as sshd runs one without a pty: its own session, pipes for stdin, stdout and stderr. The
+        caller has given up, so nothing reads the output."""
+        env = dict(os.environ, HOME=home) if home else None
+        p = subprocess.Popen(["/bin/zsh", "-fc", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True, env=env)
+        self.targets.append(p)
+        p.stdin.write(stdin)
+        p.stdin.close()
+        return p
+
+    def started_pids(self, target):
+        """The far side's pids once it wrote them, or [] when the watchdog stopped it first (on a loaded Mac
+        python's start can take longer than the deadline): then nothing of it is left."""
+        until = time.time() + 60
+        while time.time() < until:
+            try:
+                with open(self.pids) as f:
+                    pids = [int(x) for x in f.read().split()]
+                if len(pids) == 2:
+                    return pids
+            except (OSError, ValueError):
+                pass
+            if target.poll() is not None:
+                self.assertEqual(target.returncode, 124, "the far side ended before it started, not at its deadline")
+                return []
+            time.sleep(0.05)
+        self.fail("the far side never started")
+
+    def assert_stops_by(self, secs, target):
+        pids = self.started_pids(target)
+        until = time.time() + secs + 3
+        while time.time() < until and any(map(alive, pids)):
+            time.sleep(0.1)
+        self.assertEqual([p for p in pids if alive(p)], [], "the read and its child outlived the caller")
+
+    def test_a_macs_read_stops_at_its_deadline(self):
+        with mock.patch.object(menu, "REMOTE_TIMEOUT", 2.0), mock.patch.object(menu.subprocess, "Popen") as popen:
+            menu.remote_collect("b")
+        target = self.run_there(self.sent(popen.call_args[0][0], "b"), (SLOW % self.pids).encode())
+        self.assert_stops_by(hostload.remote_deadline(2.0), target)
+
+    def test_a_worker_read_stops_at_its_deadline(self):
+        with mock.patch.object(menu, "WORKER_TIMEOUT", 2.0), mock.patch.object(menu.subprocess, "Popen") as popen:
+            menu.worker_collect()
+        target = self.run_there(self.sent(popen.call_args[0][0], menu.WORKER), (SLOW % self.pids).encode())
+        self.assert_stops_by(hostload.remote_deadline(2.0), target)
+
+    def test_a_probe_stops_at_its_deadline(self):
+        home = os.path.join(self.dir, "home")
+        os.makedirs(os.path.join(home, hostload.MACLOAD_REL))
+        with open(os.path.join(home, hostload.MACLOAD_REL, "hostload.py"), "w") as f:
+            f.write(SLOW % self.pids)
+        run = mock.Mock(return_value=mock.Mock(stdout="", returncode=0))
+        with mock.patch.object(hostload, "SSH_TIMEOUT", 2.0), mock.patch.object(hostload.subprocess, "run", run), \
+                mock.patch.dict(hostload.MACS, {"b": {"ssh": "b"}}):
+            hostload.remote_load("b", use_cache=False)
+        target = self.run_there(self.sent(run.call_args[0][0], "b"), home=home)
+        self.assert_stops_by(hostload.remote_deadline(2.0), target)
+
+    @mock.patch.object(hostload, "connect", mock.Mock())
+    def test_a_probe_that_failed_is_no_reading(self):
+        out = "{ 1.0 2.0 3.0 }\n18\n"
+        with mock.patch.object(hostload.subprocess, "run", return_value=mock.Mock(stdout=out, returncode=124)), \
+                mock.patch.dict(hostload.MACS, {"b": {"ssh": "b"}}):
+            self.assertIsNone(hostload.remote_load("b", use_cache=False))
+        with mock.patch.object(hostload.subprocess, "run", return_value=mock.Mock(stdout=out, returncode=0)), \
+                mock.patch.dict(hostload.MACS, {"b": {"ssh": "b"}}), mock.patch.object(hostload, "CACHE", self.pids):
+            self.assertEqual(hostload.remote_load("b", use_cache=False)["cores"], 18)
+
+    def test_every_macs_read_stops_at_its_own_wait(self):
+        with mock.patch.object(menu, "remote_collect", return_value=mock.Mock()) as start, \
+                mock.patch.object(menu, "worker_result", return_value=({}, None)):
+            menu.read_macs([dict(MAC, key="B", ssh="b", here=False)], timeout=20)
+        self.assertEqual(start.call_args, mock.call("b", wait=20))
+
+    def test_a_read_in_time_passes_through(self):
+        p = self.run_there(hostload.bounded(30, "/usr/bin/python3 - a 'b c'"),
+                           b"import sys; print(sys.argv[1:]); sys.exit(3)\n")
+        out = p.stdout.read()
+        self.assertEqual((out.decode().strip(), p.wait(timeout=30)), ("['a', 'b c']", 3))
+
+    def test_a_helper_left_behind_stops_with_its_read(self):
+        script = (SLOW % self.pids).replace("time.sleep(60)", "os._exit(0)")
+        p = self.run_there(hostload.bounded(30, "/usr/bin/python3 -"), script.encode())
+        self.assertEqual(p.wait(timeout=30), 0)
+        self.assert_stops_by(0, p)
+
+    def test_the_deadline_outlasts_the_callers_wait(self):
+        self.assertGreater(hostload.remote_deadline(menu.REMOTE_TIMEOUT), menu.REMOTE_TIMEOUT)
+        self.assertGreater(hostload.remote_deadline(4.5), 4.5)

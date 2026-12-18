@@ -29,12 +29,17 @@ import projects  # noqa: E402
 
 # The live battery saver mode never reaches these tests, so they pass on the daily Mac in Out or Check-in mode too.
 # The Saver tests below fake a mode, and HostloadSaver calls the real reader through REAL_SAVER_STATE.
+heavy.hostload.BUILDERS = {}  # nor do builders.json's rented Macs: Builders below names its own
 REAL_SAVER_STATE = heavy.hostload.saver_state
 REAL_SNAPSHOT = heavy.hostload.snapshot
 REAL_LOCAL_SNAPSHOT = heavy.local_snapshot
-heavy.hostload.saver_state = lambda mac=None: None
+heavy.hostload.saver_state = lambda mac=None, **_kw: None
 # The reader's memory of the last clean mode goes to a scratch file, never ~/.local/state/mac-load.
 heavy.hostload.SAVER_LAST = os.path.join(tempfile.mkdtemp(), "saver-last.json")
+# The shared process table and saver read go to scratch files too, and so do those of every heavy these tests start.
+heavy.hostload.PROCS = os.environ["MAC_LOAD_PROCS"] = os.path.join(tempfile.mkdtemp(), "process-table.json")
+heavy.hostload.SAVER_NOW = os.environ["MAC_LOAD_SAVER_NOW"] = os.path.join(tempfile.mkdtemp(), "saver-now.json")
+heavy.EXPRESS_DIR = tempfile.mkdtemp()  # the express slot's history: a scratch folder, never ~/.local/state/mac-load
 
 
 def snap(choice, mine=5.2, theirs=0.4, here="Server"):
@@ -60,6 +65,15 @@ class Arguments(unittest.TestCase):
 
 
 class HealthRefusal(unittest.TestCase):
+    def test_a_mac_with_nobody_logged_in_to_its_screen_takes_no_builds(self):
+        h = heavy.hostload.with_screen(None, console_uid=0)
+        self.assertEqual(heavy.hostload.health_stops({"health": h}, "builds"), ["screen"])
+        kept = heavy.hostload.with_screen({"stops": ["ui"], "failing": ["disk (5 GB)"], "stopping": {"disk": ["ui"]}},
+                                          console_uid=0)
+        self.assertEqual((kept["failing"], kept["stops"]), (["disk (5 GB)", "screen (nobody is logged in)"],
+                                                            ["builds", "ui"]))
+        self.assertIsNone(heavy.hostload.with_screen(None, console_uid=501))
+
     def test_a_mac_whose_health_stops_builds_is_refused(self):
         sick = {"per_core": 0.2, "held": [], "room": 4,
                 "health": {"stops": ["builds"], "stopping": {"Disk": ["builds"]}}}
@@ -1021,11 +1035,16 @@ class BusyByCpu(unittest.TestCase):
 class Groups(unittest.TestCase):
     def test_term_to_heavy_stops_the_whole_group_here(self):
         mark = f"sleep 31{os.getpid() % 1000:03d}"
-        logs = tempfile.mkdtemp()  # a real heavy run logs its placement; keep it out of the real archive
-        self.addCleanup(shutil.rmtree, logs, True)
+        # A real heavy logs its placement, keeps an express history and a saver read, and takes a slot: all in scratch
+        # folders, never the real archive, ~/.local/state/mac-load or this Mac's slots.
+        logs, express, slots = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (logs, express, slots):
+            self.addCleanup(shutil.rmtree, folder, True)
         runner = subprocess.Popen([sys.executable, os.path.join(ROOT, "heavy"), "--here", "--", "sh", "-c",
                                    f"{mark} & {mark}.5; wait"], stderr=subprocess.PIPE, text=True,
-                                  env=dict(os.environ, HEAVY_SLOTS="9", MAC_LOAD_PLACEMENTS=logs))
+                                  env=dict(os.environ, HEAVY_SLOTS="9", MAC_LOAD_PLACEMENTS=logs,
+                                           MAC_LOAD_EXPRESS=express, MAC_LOAD_SLOT_DIR=slots,
+                                           MAC_LOAD_SAVER_LAST=heavy.hostload.SAVER_LAST))
         for line in runner.stderr:
             if "slot" in line:
                 break
@@ -1080,6 +1099,34 @@ class Snapshot(unittest.TestCase):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(text)
+
+    def test_the_base_is_where_the_branch_left_main_as_this_mac_sees_main(self):
+        first = heavy.git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-qb", "work")
+        self.write("b.txt", "two\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "second")
+        self.write("c.txt", "uncommitted\n")
+        commit, changed = heavy.snapshot_commit(self.repo)
+        self.assertTrue(changed)
+        self.assertEqual(heavy.sender_base(self.repo, commit), first)
+
+    def test_a_repository_with_no_main_has_no_base(self):
+        git(self.repo, "branch", "-m", "main", "trunk")
+        commit, _ = heavy.snapshot_commit(self.repo)
+        self.assertEqual(heavy.sender_base(self.repo, commit), "")
+        self.assertEqual(heavy.sender_base(os.path.join(self.repo, "missing"), commit), "")
+
+    def test_a_sent_command_gets_the_senders_base_and_nothing_else_by_that_name(self):
+        base = "ab" * 20
+        env = heavy.offloaded_env({"base": base}, {"PATH": "/bin", "MAC_LOAD_BASE": "inherited"})
+        self.assertEqual(env, {"PATH": "/bin", "MAC_LOAD_OFFLOADED": "1", "MAC_LOAD_BASE": base})
+        for bad in ("", "HEAD", "main", base[:39], base + "0" * 25, base.upper(), base + "\n", "$(id)" + base[5:],
+                    None, 7, [base], {"base": base}):
+            env = heavy.offloaded_env({"base": bad}, {"MAC_LOAD_BASE": "inherited"})
+            self.assertEqual(env, {"MAC_LOAD_OFFLOADED": "1"}, repr(bad))
+        self.assertEqual(heavy.offloaded_env({}, {"MAC_LOAD_BASE": "inherited"}), {"MAC_LOAD_OFFLOADED": "1"})
+        self.assertEqual(heavy.offloaded_env({"base": "cd" * 32}, {})["MAC_LOAD_BASE"], "cd" * 32)  # a SHA-256 repo
 
     def test_captures_the_worktree_and_leaves_index_head_and_stash(self):
         self.write("a.txt", "two\n")                  # unstaged change
@@ -1366,6 +1413,7 @@ class PlacementLog(unittest.TestCase):
                 self.assertEqual(len(f.readlines()), 1000)
 
 
+
     def test_logs_the_wait_before_the_command_started(self):
         heavy.PLACED["where"] = "here"
         self.assertEqual(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None, waited=42.6)["waited"], 43)
@@ -1407,6 +1455,76 @@ class PlacementLog(unittest.TestCase):
                 kept = [json.loads(line)["i"] for line in f]
             self.assertEqual(kept[-1], 9)
             self.assertLessEqual(len(kept), 4)
+
+    def test_the_row_carries_ran_lane_verdict_and_moved(self):
+        heavy.PLACED.update(where="here", ran=25.37, lane="express", verdict="short", moved=20.04, why="express")
+        entry = heavy.placement(["--", "make", "check"], 0, 26, 1, "Laptop", None, waited=0.2)
+        self.assertEqual({k: entry[k] for k in ("ran", "lane", "verdict", "moved", "why", "waited")},
+                         {"ran": 25.4, "lane": "express", "verdict": "short", "moved": 20.0, "why": "express",
+                          "waited": 0})
+
+    def test_a_run_outside_express_adds_only_ran(self):
+        heavy.PLACED.update(where="here", ran=3.21)
+        entry = heavy.placement(["--", "make", "check"], 0, 9, 1, "Laptop", None)
+        self.assertEqual(entry["ran"], 3.2)
+        self.assertFalse({"lane", "verdict", "moved"} & set(entry))
+        heavy.PLACED.clear()
+        heavy.PLACED["where"] = "there"
+        self.assertNotIn("ran", heavy.placement(["--", "make", "check"], 0, 9, 1, "Laptop", None))
+
+    def test_an_offload_records_its_mac_mirror_and_whether_the_mirror_was_new(self):
+        heavy.PLACED.update(where="there", to="Atlas", slug="fix-bar-1a2b", mirror="new")
+        entry = heavy.placement(["--", "scripts/mac.sh", "test"], 0, 600, 1, "Laptop", {"project": "fleet"})
+        self.assertEqual({k: entry[k] for k in ("to", "slug", "mirror")},
+                         {"to": "Atlas", "slug": "fix-bar-1a2b", "mirror": "new"})
+        # An offload that never started and ran here instead carries no mirror.
+        heavy.PLACED.update(where="here", to="Atlas", slug="fix-bar-1a2b", mirror="new")
+        self.assertFalse({"to", "slug", "mirror"} & set(heavy.placement(["--", "make", "check"], 0, 9, 1, "Laptop", None)))
+
+
+class MirrorState(unittest.TestCase):
+    """A run on another Mac says whether its mirror was new (a cold build) or reused, so the placement log can
+    price the cold builds (2026-12-14)."""
+
+    def setUp(self):
+        heavy.PLACED.clear()
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.addCleanup(heavy.PLACED.clear)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.dir, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def test_check_out_says_new_then_reused(self):
+        src = os.path.join(self.dir, "src")
+        os.makedirs(src)
+        self.git("init", "-q", cwd=src)
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "a", cwd=src)
+        commit = self.git("rev-parse", "HEAD", cwd=src)
+        self.git("clone", "-q", "--bare", src, os.path.join(self.dir, "cache.git"))
+        home = os.path.expanduser("~")
+        serve = {"cache": os.path.relpath(os.path.join(self.dir, "cache.git"), home), "commit": commit}
+        mirror = os.path.join(self.dir, "mirror")
+        self.assertEqual(heavy.check_out(serve, mirror), "new")
+        self.assertEqual(heavy.check_out(serve, mirror), "reused")
+
+    def test_started_mirror_reads_the_started_line(self):
+        self.assertEqual(heavy.started_mirror(b"heavy: started on Atlas in ~/x, slot 1 of 2, at nice 10 "
+                                              b"(Atlas is at 2.0 per core), in a new mirror."), "new")
+        self.assertEqual(heavy.started_mirror(b"heavy: started on Atlas in ~/x, in its mirror from before."),
+                         "reused")
+        self.assertIsNone(heavy.started_mirror(b"heavy: started on Atlas in ~/x, slot 1 of 2, at nice 10."))
+        # A folder named like the suffix doesn't decide: only how the line ends does.
+        self.assertEqual(heavy.started_mirror(b"heavy: started on Atlas in ~/x/, in a new mirror./y, "
+                                              b"in its mirror from before.\n"), "reused")
+
+    def test_stream_reads_a_started_line_split_across_writes(self):
+        script = ("printf 'heavy: started on Atlas in ~/m, ' >&2; sleep 0.2; "
+                  "printf 'in its mirror from before.\\n' >&2; exit 0")
+        with mock.patch.object(heavy, "say"):
+            self.assertEqual(heavy.stream(["sh", "-c", script], b"{}\n", "Atlas", "m"), 0)
+        self.assertEqual(heavy.PLACED.get("mirror"), "reused")
 
 
 TEST_MACS = {
@@ -1598,3 +1716,1573 @@ class PortableBuildsAgain(unittest.TestCase):
         theirs["Server"] = math("Server", ram_gb=32.0, free_gb=11.0, cores=10)
         theirs["Laptop"] = self.portable(per_core=2.5)
         self.assertEqual(self.hostload.choose_among(reading(per_core=9.0, room=0, jobs=4), theirs), ("there", "Server"))
+
+
+PS_AX = ("    1     0   0.1 01:00:00 /sbin/launchd\n"
+         "  500     1  80.0      00:10 npm run typecheck\n"
+         "  501   500  90.0      00:09 node tsc --noEmit\n")
+
+
+class FakePs:
+    """subprocess.run for hostload's two ps reads: canned rows, each call recorded. ax or x set to an exception
+    makes that ps fail; delay makes ps -ax take that long."""
+
+    def __init__(self, ax=None, x=None, delay=0.0):
+        self.calls, self.ax, self.x, self.delay = [], ax, x, delay
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        if argv[:2] == ["/bin/ps", "-ax"]:
+            if self.ax:
+                raise self.ax
+            time.sleep(self.delay)
+            return subprocess.CompletedProcess(argv, 0, PS_AX, "")
+        if argv[:2] == ["/bin/ps", "-x"]:
+            if self.x:
+                raise self.x
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected command {argv}")
+
+    def count(self):
+        return len(self.calls)
+
+
+class SharedProcessTable(unittest.TestCase):
+    """One process table for every heavy waiting on this Mac (docs/plans/heavy-express.md, D18 to D22): with 38
+    waiters each running its own two ps every 7 s, heavy's polling took 0.75 of 18 cores on 2026-12-14."""
+    hostload = heavy.hostload
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "process-table.json")
+        self.lock = os.path.join(self.dir, "process-table.lock")
+
+    def tearDown(self):
+        os.chmod(self.dir, 0o700)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def write(self, ts, rows=((7, 1, 12.5),), **extra):
+        table = dict({"v": 1, "ts": ts, "rows": [list(r) for r in rows], "untracked": [], "sims": []}, **extra)
+        with open(self.path, "w") as f:
+            json.dump(table, f)
+        return table
+
+    def table(self, ps, **kw):
+        with mock.patch.object(self.hostload.subprocess, "run", ps):
+            return self.hostload.process_table(path=self.path, **kw)
+
+    def on_disk(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def hold_lock(self):
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def test_a_fresh_table_is_reused_without_running_ps(self):
+        self.write(time.time() - 1)
+        ps = FakePs()
+        found = self.table(ps)
+        self.assertEqual((ps.count(), found["rows"]), (0, [[7, 1, 12.5]]))
+
+    def test_a_table_older_than_the_limit_is_read_again(self):
+        old = time.time() - self.hostload.PROCS_MAX_AGE - 1
+        self.write(old)
+        ps = FakePs()
+        found = self.table(ps)
+        self.assertEqual(ps.count(), 2, "ps -ax and ps -x")
+        self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501])
+        self.assertEqual([j["pid"] for j in found["untracked"]], [500])
+        self.assertGreater(self.on_disk()["ts"], old)
+        self.assertEqual(self.on_disk()["rows"], found["rows"])
+
+    def test_the_age_counts_from_before_the_read(self):
+        before = time.time()
+        found = self.table(FakePs(delay=0.3))
+        self.assertLess(found["ts"] - before, 0.1, "stamped before ps -ax ran")
+        self.assertEqual(self.on_disk()["ts"], found["ts"])
+
+    def test_a_table_from_the_future_is_not_used(self):
+        self.write(time.time() + 3)
+        ps = FakePs()
+        self.table(ps)
+        self.assertEqual(ps.count(), 2)
+
+    def test_an_unreadable_or_half_written_file_is_read_again(self):
+        now = time.time()
+        bad = ["garbage", '{"v": 1, "ts": ', json.dumps({"v": 2, "ts": now, "rows": [], "untracked": [], "sims": []}),
+               json.dumps({"v": 1, "ts": now, "rows": "x", "untracked": [], "sims": []}),
+               json.dumps({"v": 1, "ts": now, "rows": [[1, 2]], "untracked": [], "sims": []}),
+               json.dumps({"v": 1, "ts": "now", "rows": [], "untracked": [], "sims": []}),
+               json.dumps({"v": 1, "ts": now, "rows": [], "untracked": {}, "sims": []}),
+               json.dumps([1, 2, 3])]
+        for text in bad:
+            with open(self.path, "w") as f:
+                f.write(text)
+            ps = FakePs()
+            found = self.table(ps)
+            self.assertEqual(ps.count(), 2, text)
+            self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501], text)
+            self.assertEqual(self.on_disk()["v"], 1, text)
+        os.remove(self.path)
+        os.mkdir(self.path)
+        ps = FakePs()
+        found = self.table(ps)
+        self.assertEqual((ps.count(), [r[0] for r in found["rows"]]), (2, [1, 500, 501]), "a folder at the path")
+
+    def test_a_table_with_a_malformed_entry_is_read_again(self):
+        job = {"pid": 500, "cmd": "npm run typecheck", "cpu": 170.0, "secs": 10}
+        sim = {"udid": "0A1B2C3D-0000-4000-8000-00000000ABCD", "name": "iPhone 17", "hours": 1.5, "pid": 77}
+        self.write(time.time(), untracked=[job, dict(job, secs=None)], sims=[sim])
+        ps = FakePs()
+        self.assertEqual(self.table(ps)["untracked"][0], job)
+        self.assertEqual(ps.count(), 0, "whole entries are reused")
+        bad = [{"untracked": [{}]}, {"untracked": [dict(job, cpu="170")]}, {"untracked": [dict(job, cpu=None)]},
+               {"untracked": [dict(job, pid="500")]}, {"untracked": [dict(job, cmd=None)]},
+               {"untracked": [dict(job, secs="10")]}, {"sims": [dict(sim, hours="1")]},
+               {"sims": [{k: v for k, v in sim.items() if k != "name"}]}, {"sims": [dict(sim, pid=None)]},
+               {"sims": [dict(sim, udid=7)]}]
+        for extra in bad:
+            self.write(time.time(), **extra)
+            ps = FakePs()
+            found = self.table(ps)
+            self.assertEqual(ps.count(), 2, extra)
+            self.assertEqual([j["pid"] for j in found["untracked"]], [500], extra)
+            self.assertEqual(self.on_disk()["rows"], found["rows"], extra)
+
+    def test_a_malformed_shared_table_never_opens_the_memory_gate(self):
+        self.write(time.time(), untracked=[{"pid": 500}])
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        gated = {"ram_gb": 64.0, "swap_gb": 30.0, "free_gb": 30.0}
+        with mock.patch.object(self.hostload, "PROCS", self.path), \
+                mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                mock.patch.object(self.hostload, "memory", return_value=gated), \
+                mock.patch.object(self.hostload.subprocess, "run", FakePs()), \
+                mock.patch.object(heavy, "SLOT_DIR", slots):
+            count = heavy.slot_count("NoSuchMac", env={})
+            count()
+        self.assertIn("swap", count.gate or "")
+
+    def out_of_range_tables(self):
+        """Raw texts of tables whose only fault is a number json reads but no reader can use: infinity, NaN, an
+        integer too big for a float, a boolean, and an infinite cpu in a row."""
+        job = '{"pid": 500, "cmd": "npm run typecheck", "cpu": %s, "secs": 10}'
+        table = '{"v": 1, "ts": %r, "rows": [%s], "untracked": [%s], "sims": []}'
+        now = time.time()
+        return [table % (now, "[7, 1, 12.5]", job % value) for value in ("1e999", "-1e999", "NaN", "9" * 400, "true")] \
+            + [table % (now, "[7, 1, 1e999]", ""), table % (now, "[7, 1, 12.5], [8, true, 3.0]", "")]
+
+    def test_a_table_with_a_number_out_of_range_is_read_again(self):
+        for text in self.out_of_range_tables():
+            with open(self.path, "w") as f:
+                f.write(text)
+            ps = FakePs()
+            found = self.table(ps)
+            self.assertEqual(ps.count(), 2, text[:120])
+            self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501], text[:120])
+
+    def test_a_table_stamped_with_an_integer_too_big_for_a_float_is_read_again(self):
+        with open(self.path, "w") as f:
+            f.write('{"v": 1, "ts": %s, "rows": [[7, 1, 12.5]], "untracked": [], "sims": []}' % ("9" * 400))
+        ps = FakePs()
+        found = self.table(ps)
+        self.assertEqual((ps.count(), [r[0] for r in found["rows"]]), (2, [1, 500, 501]))
+        self.assertLess(abs(self.on_disk()["ts"] - time.time()), 60)
+
+    def test_a_table_with_a_number_out_of_range_never_opens_the_memory_gate(self):
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        gated = {"ram_gb": 64.0, "swap_gb": 30.0, "free_gb": 30.0}
+        for text in self.out_of_range_tables():
+            with open(self.path, "w") as f:
+                f.write(text)
+            with mock.patch.object(self.hostload, "PROCS", self.path), \
+                    mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                    mock.patch.object(self.hostload, "memory", return_value=gated), \
+                    mock.patch.object(self.hostload.subprocess, "run", FakePs()), \
+                    mock.patch.object(heavy, "SLOT_DIR", slots):
+                count = heavy.slot_count("NoSuchMac", env={})
+                count()
+            self.assertIn("swap", count.gate or "", text[:120])
+
+    def test_resources_falls_back_to_its_own_reading_when_the_shared_one_fails(self):
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        poisoned = {"v": 1, "ts": time.time(), "rows": [[7, 1, 12.5]], "sims": [],
+                    "untracked": [{"pid": 9, "cmd": "x", "cpu": float("inf"), "secs": None}]}
+        ps = FakePs()
+        with mock.patch.object(self.hostload, "PROCS", self.path), \
+                mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                mock.patch.object(self.hostload, "_table_file", return_value=poisoned), \
+                mock.patch.object(self.hostload, "memory", return_value={"free_gb": 12.3}) as memory, \
+                mock.patch.object(self.hostload.subprocess, "run", ps):
+            r = self.hostload.resources(next(iter(self.hostload.MACS)), slots, False)
+        self.assertEqual(ps.count(), 2, "this call's own ps")
+        self.assertEqual([j["pid"] for j in r["untracked"]], [500])
+        self.assertEqual((memory.call_count, r["free_gb"]), (1, 12.3))
+        self.assertFalse(os.path.exists(self.path), "its own reading is never written")
+
+    def test_a_dead_refresher_leaves_the_old_file_and_no_lock(self):
+        old = self.write(time.time() - 60)
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, sys, time\n"
+            "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "open(sys.argv[2], 'w').write('{\"v\": 1, \"ts\": ')\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(60)\n"), self.lock, self.path + ".tmp"], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "locked")
+            holder.kill()
+            holder.wait()
+        finally:
+            holder.stdout.close()
+        self.assertEqual(self.on_disk(), old, "a refresher that dies mid-write never touches the table")
+        import fcntl
+        fd = os.open(self.lock, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if the dead refresher still held it
+        finally:
+            os.close(fd)
+        ps = FakePs()
+        started = time.monotonic()
+        found = self.table(ps)
+        self.assertLess(time.monotonic() - started, 0.5, "no wait for a dead refresher")
+        self.assertEqual((ps.count(), self.on_disk()["rows"]), (2, found["rows"]))
+
+    def test_a_reader_waits_for_a_live_refresher_then_reads_for_itself(self):
+        old = self.write(time.time() - 60)
+        fd = self.hold_lock()
+        try:
+            ps = FakePs()
+            started = time.monotonic()
+            with mock.patch.object(self.hostload, "PROCS_WAIT", 0.3):
+                found = self.table(ps)
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        finally:
+            os.close(fd)
+        self.assertEqual((ps.count(), [r[0] for r in found["rows"]]), (2, [1, 500, 501]))
+        self.assertEqual(self.on_disk(), old, "a reader without the lock writes nothing")
+
+    def test_a_reader_uses_what_a_refresher_finished_while_it_waited(self):
+        self.write(time.time() - 60)
+        fd = self.hold_lock()
+
+        def refresh():
+            time.sleep(0.15)
+            self.write(time.time(), rows=((9, 1, 40.0),))
+            os.close(fd)
+        import threading
+        thread = threading.Thread(target=refresh)
+        thread.start()
+        ps = FakePs()
+        found = self.table(ps)
+        thread.join()
+        self.assertEqual((ps.count(), found["rows"]), (0, [[9, 1, 40.0]]))
+
+    def test_a_failed_ps_is_not_shared(self):
+        ps = FakePs(ax=subprocess.TimeoutExpired("ps", 3))
+        found = self.table(ps)
+        self.assertEqual((found["rows"], found["untracked"]), (None, []))
+        self.assertFalse(os.path.exists(self.path))
+        ps = FakePs(ax=OSError("fork"))
+        self.assertIsNone(self.table(ps)["rows"])
+        self.assertFalse(os.path.exists(self.path))
+        ps = FakePs(x=subprocess.TimeoutExpired("ps", 3))
+        found = self.table(ps)
+        self.assertEqual(([r[0] for r in found["rows"]], found["sims"]), ([1, 500, 501], []))
+        self.assertFalse(os.path.exists(self.path), "a table without its simulators isn't shared either")
+
+    def test_a_ps_that_exits_nonzero_or_lists_nothing_is_not_shared(self):
+        sim_line = "  77 01:30:00 /Library/Developer/CoreSimulator/launchd_sim /x/CoreSimulator/Devices/" \
+                   "0A1B2C3D-0000-4000-8000-00000000ABCD/data/launchd_sim.plist\n"
+
+        def ps(ax=(0, PS_AX), x=(0, sim_line)):
+            def run(argv, **_kw):
+                code, out = ax if argv[:2] == ["/bin/ps", "-ax"] else x
+                return subprocess.CompletedProcess(argv, code, out, "")
+            return run
+        for ax in ((1, PS_AX), (1, ""), (0, ""), (0, "garbage\n")):
+            found = self.table(ps(ax=ax))
+            self.assertEqual((found["rows"], found["untracked"]), (None, []), ax)
+            self.assertFalse(os.path.exists(self.path), ax)
+        found = self.table(ps(x=(1, sim_line)))
+        self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501])
+        self.assertFalse(os.path.exists(self.path), "a ps -x that failed isn't shared either")
+        self.assertEqual(len(self.table(ps())["sims"]), 1)
+        self.assertTrue(os.path.exists(self.path), "a clean read is")
+        with mock.patch.object(self.hostload.subprocess, "run", ps(ax=(1, PS_AX), x=(1, sim_line))):
+            self.assertEqual([r["pid"] for r in self.hostload.process_rows()], [1, 500, 501],
+                             "process_rows keeps what it gave its other callers")
+            self.assertEqual(len(self.hostload.booted_simulators()), 1, "and so does booted_simulators")
+
+    def test_a_write_that_fails_still_returns_the_reading(self):
+        open(self.lock, "w").close()
+        os.chmod(self.dir, 0o500)
+        found = self.table(FakePs())
+        self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501])
+        os.chmod(self.dir, 0o700)
+        self.assertFalse(os.path.exists(self.path))
+        blocked = os.path.join(self.dir, "file")
+        open(blocked, "w").close()
+        with mock.patch.object(self.hostload.subprocess, "run", FakePs()):
+            found = self.hostload.process_table(path=os.path.join(blocked, "process-table.json"))
+        self.assertEqual([r[0] for r in found["rows"]], [1, 500, 501], "no folder for the lock")
+
+    def test_resources_reads_slots_and_memory_live(self):
+        self.write(time.time(), rows=())
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        lock = heavy.FileLock(os.path.join(slots, "slot1.lock"))
+        self.assertTrue(lock.take())
+        ps = FakePs()
+        try:
+            with mock.patch.object(self.hostload, "PROCS", self.path), \
+                    mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                    mock.patch.object(self.hostload, "memory", return_value={"free_gb": 12.3}) as memory, \
+                    mock.patch.object(self.hostload.subprocess, "run", ps):
+                r = self.hostload.resources(next(iter(self.hostload.MACS)), slots, False)
+        finally:
+            lock.release()
+        self.assertEqual(ps.count(), 0)
+        self.assertEqual((r["slots_used"], r["slot_weights"]), (1, [1.0]),
+                         "a slot taken after the table was read counts as a whole job")
+        self.assertEqual((memory.call_count, r["free_gb"]), (1, 12.3))
+
+    def test_twenty_readings_run_ps_twice(self):
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        real = subprocess.run
+        with mock.patch.object(self.hostload, "PROCS", self.path), \
+                mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                mock.patch.object(self.hostload.subprocess, "run", wraps=real) as run:
+            started = time.monotonic()
+            for _ in range(20):
+                self.hostload.resources(None, slots, False)
+            self.assertLess(time.monotonic() - started, self.hostload.PROCS_MAX_AGE)
+        ps = [c[0][0][:2] for c in run.call_args_list if c[0][0][0] == "/bin/ps"]
+        self.assertEqual(sorted(ps), [["/bin/ps", "-ax"], ["/bin/ps", "-x"]])
+
+    def test_max_age_zero_always_reads(self):
+        fresh = self.write(time.time())
+        ps = FakePs()
+        found = self.table(ps, max_age=0)
+        self.assertEqual((ps.count(), [r[0] for r in found["rows"]]), (2, [1, 500, 501]))
+        self.assertEqual(self.on_disk(), fresh, "and never writes")
+        os.remove(self.path)
+        self.table(FakePs(), max_age=0)
+        self.assertFalse(os.path.exists(self.path))
+
+
+class SharedSaver(unittest.TestCase):
+    """The battery saver read on the daily Mac: heavy's polls reuse a clean read up to SAVER_SHARED old (D23), and
+    this_mac's scutil runs once a process (D18)."""
+    hostload = heavy.hostload
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        self.hostload.DESK[0] = None
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_this_mac_runs_scutil_once_a_process(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "NoSuchMac-1\n", "")
+        saved = list(self.hostload._LOCAL_NAME)
+        self.hostload._LOCAL_NAME.clear()
+        try:
+            with mock.patch.object(self.hostload.subprocess, "run", run):
+                found = [self.hostload.this_mac() for _ in range(3)]
+            self.assertEqual(len(found), 3)
+            self.assertEqual(len([c for c in calls if "scutil" in c[0]]), 1)
+        finally:
+            self.hostload._LOCAL_NAME[:] = saved
+
+    def test_a_shared_stamp_too_big_for_a_float_is_nothing_usable_and_is_written_over(self):
+        path = os.path.join(self.dir, "saver-now.json")
+        with mock.patch.object(self.hostload, "SAVER_NOW", path):
+            with open(path, "w") as f:
+                f.write('{"ts": %s, "state": null}' % ("9" * 400))
+            self.assertIsNone(self.hostload.shared_saver(time.time(), self.hostload.SAVER_SHARED))
+            began = time.time()
+            self.hostload.share_saver(None, began)
+            with open(path) as f:
+                self.assertEqual(json.load(f), {"ts": began, "state": None})
+
+    def test_a_remembered_stamp_too_big_for_a_float_is_nothing_remembered(self):
+        path = os.path.join(self.dir, "saver-last.json")
+        with mock.patch.object(self.hostload, "SAVER_LAST", path):
+            with open(path, "w") as f:
+                f.write('{"ts": %s, "mode": "%s"}' % ("9" * 400, sorted(self.hostload.SAVER_MODES)[0]))
+            self.assertIsNone(self.hostload.recall_saver(time.time()))
+
+    def test_a_newer_read_waits_a_moment_for_a_writer_to_finish(self):
+        import fcntl
+        import threading
+        path = os.path.join(self.dir, "saver-now.json")
+        now = time.time()
+        with mock.patch.object(self.hostload, "SAVER_NOW", path):
+            self.hostload.share_saver(None, now)
+            fd = os.open(os.path.join(self.dir, "saver-now.lock"), os.O_RDWR)
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)  # another read is being written
+            releaser = threading.Timer(0.05, fcntl.flock, (fd, fcntl.LOCK_UN))
+            releaser.start()
+            self.addCleanup(releaser.cancel)
+            self.hostload.share_saver({"mode": "out"}, now + 1)
+            with open(path) as f:
+                self.assertEqual(json.load(f), {"ts": now + 1, "state": {"mode": "out"}}, "shared once it let go")
+            fcntl.flock(fd, fcntl.LOCK_EX)  # a writer that stopped mid-write
+            began = time.monotonic()
+            self.hostload.share_saver(None, now + 2)
+            self.assertLess(time.monotonic() - began, self.hostload.SAVER_LOCK_WAIT + 0.15, "it gives up")
+            with open(path) as f:
+                self.assertEqual(json.load(f)["ts"], now + 1, "and shares nothing")
+
+
+# ---------------------------------------------------------------- the express slot
+
+import io  # noqa: E402
+import threading  # noqa: E402
+
+REAL_MEMORY = heavy.hostload.memory
+REAL_EXPRESS_LOAD = heavy.express_load
+q = shlex.quote
+
+
+def runs(*secs, t0=1000.0, code=0, peak=100):
+    """Runs of the given lengths, one second apart from t0."""
+    return [[t0 + i, s, code, peak] for i, s in enumerate(secs)]
+
+
+def history(shape_runs=(), files=None, marks=(), shape=("/scratch/repo/.git", ".", "make check")):
+    return {"v": 1, "key": list(shape), "runs": [list(r) for r in shape_runs],
+            "files": {name: [list(r) for r in entries] for name, entries in (files or {}).items()},
+            "open": [list(m) for m in marks]}
+
+
+def seed(key, n=3, secs=0.05, folder=None):
+    """n passing runs of key in the store, the newest a second ago."""
+    for i in range(n):
+        heavy.express_note(key, [time.time() - n + i, secs, 0, 50], folder=folder)
+
+
+def open_gates(test, memory=None, load=1.0):
+    """Express's memory and load gates, which read the live Mac otherwise, set for one test."""
+    for target, name, value in ((heavy.hostload, "memory", lambda: dict(memory or {})),
+                                (heavy, "express_load", lambda: load)):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
+class GateSlots:
+    """What Express reads from a run's Slots: the battery saver mode and the UI holds."""
+
+    def __init__(self, saving=None, held=()):
+        self.saver = lambda: saving
+        self.held = lambda: list(held)
+
+
+class ExpressKey(unittest.TestCase):
+    """A command's history is kept per repository, folder and shape, shared by every worktree."""
+
+    def setUp(self):
+        self.root = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.repo = os.path.join(self.root, "repo")
+        os.makedirs(os.path.join(self.repo, "pkg"))
+        git(self.repo, "init", "-q", "-b", "main")
+        with open(os.path.join(self.repo, "README"), "w") as f:
+            f.write("x\n")
+        git(self.repo, "add", "README")
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one")
+        self.tree = os.path.join(self.root, "tree")
+        git(self.repo, "worktree", "add", "-q", "-b", "side", self.tree)
+
+    def key(self, command, cwd=None):
+        return heavy.express_key(command, cwd or self.repo)
+
+    def test_two_worktrees_of_one_repo_share_a_key(self):
+        command = ["node", "--test", os.path.join(self.repo, "scripts", "a.test.mjs"), "--out", self.repo + "/out"]
+        no_process = AssertionError("express_key ran a process")
+        with mock.patch.object(heavy.subprocess, "run", side_effect=no_process), \
+                mock.patch.object(heavy.subprocess, "Popen", side_effect=no_process):
+            main = self.key(command)
+            side = self.key([word.replace(self.repo, self.tree) for word in command], self.tree)
+        self.assertEqual(main, side)
+        self.assertEqual(main["shape"], [os.path.join(self.repo, ".git"), ".", "node --test <files> --out <top>/out"])
+        self.assertEqual(main["files"], ["scripts/a.test.mjs"])
+        self.assertEqual(heavy.git_folders(self.tree), (self.tree, os.path.join(self.repo, ".git")))
+
+    def test_the_text_keeps_where_one_word_ends_and_the_next_begins(self):
+        three = self.key('python3 -c "import time; time.sleep(60)"')
+        four = self.key('python3 -c "import time;" "time.sleep(60)"')
+        self.assertNotEqual(three["shape"], four["shape"])
+        self.assertNotEqual(heavy.express_path(three), heavy.express_path(four))
+        self.assertNotEqual(self.key(["tool", "a b"])["shape"], self.key(["tool", "a", "b"])["shape"])
+        self.assertNotEqual(self.key(["tool", ""])["shape"], self.key(["tool"])["shape"])
+        self.assertNotEqual(self.key(["tool", "a'b"])["shape"], self.key(["tool", "'a'\"'\"'b'"])["shape"])
+        self.assertEqual(self.key(["make", "check"])["shape"][2], "make check")
+
+    def test_a_test_file_has_one_name_however_it_is_spelled(self):
+        full = os.path.join(self.repo, "tests", "a.test.ts")
+        for word in ("tests/a.test.ts", "./tests/a.test.ts", full):
+            self.assertEqual(self.key(["npx", "tsx", "--test", word])["files"], ["tests/a.test.ts"], word)
+        pkg = os.path.join(self.repo, "pkg")
+        for word in ("x.test.ts", "./x.test.ts", os.path.join(pkg, "x.test.ts")):
+            self.assertEqual(self.key(["npx", "tsx", "--test", word], pkg)["files"], ["pkg/x.test.ts"], word)
+        self.assertEqual(self.key(["runner", "/elsewhere/b.test.ts"])["files"], ["/elsewhere/b.test.ts"])
+        self.assertEqual(self.key(["pytest", full[:-len("a.test.ts")] + "test_c.py::C::test_one"])["files"],
+                         ["tests/test_c.py::C::test_one"])
+        outside = os.path.join(self.root, "loose")
+        os.makedirs(outside)
+        self.assertEqual(heavy.express_key(["runner", "./sub/../a.test.ts"], outside)["files"], ["a.test.ts"])
+
+    def test_test_files_collapse_in_the_shape_and_are_listed(self):
+        two = self.key(["npx", "tsx", "--test", "tests/b.test.ts", "./tests/a.test.ts", "--reporter", "dot"])
+        self.assertEqual(two["shape"][2], "npx tsx --test <files> --reporter dot")
+        self.assertEqual(two["files"], ["tests/a.test.ts", "tests/b.test.ts"])
+        one = self.key(["npx", "tsx", "--test", "tests/c.spec.mjs", "--reporter", "dot"])
+        self.assertEqual(one["shape"], two["shape"])
+        self.assertEqual(one["files"], ["tests/c.spec.mjs"])
+        python = self.key(["python3", "-m", "pytest", "tests/test_alpha.py::Alpha::test_one", "lib/beta_test.py", "-q"])
+        self.assertEqual(python["shape"][2], "python3 -m pytest <files> -q")
+        self.assertEqual(python["files"], ["lib/beta_test.py", "tests/test_alpha.py::Alpha::test_one"])
+        self.assertEqual(self.key(["runner", "Tests/KitTests/ParserTests.swift"])["files"],
+                         ["Tests/KitTests/ParserTests.swift"])
+        self.assertEqual(self.key(["make", "check"]), {"shape": [os.path.join(self.repo, ".git"), ".", "make check"],
+                                                      "files": []})
+
+    def test_name_patterns_collapse(self):
+        one = self.key(["npm", "test", "--", "--test-name-pattern", "alpha"])
+        self.assertEqual(one, self.key(["npm", "test", "--", "--test-name-pattern", "beta gamma"]))
+        self.assertEqual(one["shape"][2], "npm test -- --test-name-pattern <pat>")
+        for flag in ("--grep", "--testNamePattern"):
+            self.assertEqual(self.key(["runner", flag, "some name", "x.test.ts"])["shape"][2],
+                             f"runner {flag} <pat> <files>")
+        self.assertEqual(self.key(["runner", "--grep=only this"])["shape"][2], "runner --grep=<pat>")
+        for runner, flag in (("pytest", "-k"), ("/usr/bin/py.test", "-k"), ("jest", "-t"), ("vitest", "-t"),
+                             ("swift", "--filter"), ("dotnet", "--filter")):
+            self.assertEqual(self.key([runner, "run", flag, "some name", "x.test.ts"])["shape"][2],
+                             f"{runner} run {flag} <pat> <files>")
+
+    def test_a_short_flag_is_a_pattern_only_after_its_runner(self):
+        self.assertNotEqual(self.key("make -k lint")["shape"], self.key("make -k build")["shape"])
+        self.assertNotEqual(self.key("pnpm --filter web build")["shape"], self.key("pnpm --filter api build")["shape"])
+        self.assertEqual(self.key("make -k pytest")["shape"][2], "make -k pytest", "the runner comes after the flag")
+        one = self.key('python3 -m pytest -k "a or b" -q')
+        self.assertEqual(one, self.key("python3 -m pytest -k c -q"))
+        self.assertEqual(one["shape"][2], "python3 -m pytest -k <pat> -q")
+        self.assertEqual(self.key("npx jest -t x")["shape"][2], "npx jest -t <pat>")
+        self.assertEqual(self.key("xcrun swift test --filter X")["shape"][2], "xcrun swift test --filter <pat>")
+        self.assertEqual(self.key("swift test --filter A")["shape"][2], "swift test --filter <pat>")
+        self.assertEqual(self.key("swift test --filter=B")["shape"][2], "swift test --filter=<pat>")
+        self.assertEqual(self.key("/usr/bin/swift test --filter=X")["shape"][2], "/usr/bin/swift test --filter=<pat>")
+
+    def test_nice_and_the_worktree_path_are_left_out(self):
+        plain = self.key(["make", "check"])
+        for nice in (["nice"], ["nice", "-n", "10"], ["nice", "-5"], ["nice", "-n10"]):
+            self.assertEqual(self.key(nice + ["make", "check"]), plain, nice)
+        self.assertEqual(self.key(["make", "-C", self.repo, "check"])["shape"][2], "make -C <top> check")
+
+    def test_another_folder_of_the_repo_is_another_key(self):
+        top, pkg = self.key(["make", "check"]), self.key(["make", "check"], os.path.join(self.repo, "pkg"))
+        self.assertEqual((top["shape"][1], pkg["shape"][1]), (".", "pkg"))
+        self.assertNotEqual(heavy.express_path(top), heavy.express_path(pkg))
+
+    def test_a_folder_outside_any_repo_keys_by_its_path(self):
+        outside = os.path.join(self.root, "loose")
+        os.makedirs(outside)
+        self.assertEqual(heavy.git_folders(outside), (None, None))
+        self.assertEqual(heavy.express_key(["make", "check"], outside)["shape"], [outside, ".", "make check"])
+
+
+class ExpressVerdict(unittest.TestCase):
+    """Three passes under 20 s let a command in; one long run puts it back in the normal queue."""
+    now = 5000.0
+
+    def verdict(self, shape_runs, files=None, marks=(), named=()):
+        return heavy.express_verdict(history(shape_runs, files, marks), list(named), self.now)
+
+    def test_three_short_passes_make_a_command_short(self):
+        self.assertEqual(self.verdict(runs(2, 3, 19.9)), "short")
+        self.assertEqual(self.verdict(runs(2, 3)), "new")
+        self.assertEqual(heavy.express_verdict(None, [], self.now), "new")
+
+    def test_one_long_run_takes_it_off_and_three_short_runs_bring_it_back(self):
+        self.assertEqual(self.verdict(runs(2, 20, 2)), "long")
+        self.assertEqual(self.verdict(runs(25, 2, 2)), "long")
+        self.assertEqual(self.verdict(runs(25, 2, 2, 2)), "short")
+        with tempfile.TemporaryDirectory() as folder:
+            key = {"shape": ["/scratch/repo/.git", ".", "make check"], "files": []}
+            t = time.time() - 100
+
+            def note(secs):
+                nonlocal t
+                t += 1
+                heavy.express_note(key, [t, secs, 0, 50], folder=folder)
+                return heavy.express_verdict(heavy.express_read(key, folder), [], time.time())
+            self.assertEqual([note(s) for s in (2, 2, 2, 25, 2, 2, 2)], ["new", "new", "short", "long", "long", "long",
+                                                                        "short"])
+
+    def test_a_failure_under_the_limit_is_no_evidence(self):
+        self.assertIsNone(heavy.express_outcome(5.0, 1))
+        self.assertIsNone(heavy.express_outcome(19.9, 128 + signal.SIGTERM))
+        failed = [[1001.5, 5.0, 1, 100]]
+        self.assertEqual(self.verdict(runs(2, 2) + failed + runs(2, t0=1002)), "short", "it doesn't reset the window")
+        self.assertEqual(self.verdict(runs(2) + failed + runs(2, t0=1002)), "new", "nor count in it")
+
+    def test_a_failure_or_kill_past_the_limit_counts_as_long(self):
+        for code in (1, 128 + signal.SIGTERM, 128 + signal.SIGKILL):
+            entry = heavy.express_outcome(25.0, code, now=2000.0)
+            self.assertEqual(entry[:3], [1975.0, 25.0, code])
+            self.assertEqual(self.verdict(runs(2, 2) + [entry]), "long", code)
+
+    def test_a_peak_over_the_line_takes_it_off(self):
+        self.assertEqual(self.verdict(runs(2, 2) + runs(2, t0=1500, peak=heavy.EXPRESS_PEAK_MB)), "big")
+        self.assertEqual(self.verdict(runs(2, 2) + runs(2, t0=1500, peak=heavy.EXPRESS_PEAK_MB - 1)), "short")
+        self.assertIsInstance(heavy.express_outcome(1.0, 0)[3], int)
+
+    def test_a_named_file_with_a_long_run_vetoes_a_short_shape(self):
+        files = {"a.test.ts": runs(30, 2, 2), "b.test.ts": runs(2, 2, 2)}
+        self.assertEqual(self.verdict(runs(2, 2, 2, t0=2000), files, named=["a.test.ts", "b.test.ts"]), "long")
+        self.assertEqual(self.verdict(runs(2, 2, 2, t0=2000), files, named=["b.test.ts"]), "short")
+
+    def test_a_named_file_with_a_big_run_vetoes_a_short_shape(self):
+        shape = runs(2, 2, 2, t0=2000)
+        files = {"a": runs(10, t0=1000, peak=3000), "b": runs(2, 2, 2)}
+        self.assertEqual(self.verdict(shape, files, named=["a"]), "big")
+        self.assertEqual(self.verdict(shape, files, named=["a", "b"]), "big")
+        self.assertEqual(self.verdict(shape, files, named=["b"]), "short")
+        self.assertEqual(self.verdict(shape, files), "short")
+        files["a"] += runs(2, 2, 2, t0=3000)
+        self.assertEqual(self.verdict(shape, files, named=["a"]), "short", "three later small runs clear it")
+
+    def test_known_short_files_pass_when_the_shape_has_a_long_run(self):
+        files = {"a.test.ts": runs(2, 2, 2), "b.test.ts": runs(3, 3, 3)}
+        self.assertEqual(self.verdict(runs(2, 90, 2), files, named=["a.test.ts", "b.test.ts"]), "short")
+        self.assertEqual(self.verdict(runs(2, 90, 2), files), "long", "a command with no test files goes by its shape")
+
+    def test_one_unknown_file_leaves_it_to_the_shape(self):
+        files = {"a.test.ts": runs(2, 2, 2), "c.test.ts": runs(2)}
+        self.assertEqual(self.verdict(runs(2, 90, 2), files, named=["a.test.ts", "b.test.ts"]), "long")
+        self.assertEqual(self.verdict(runs(2, 2, 2), files, named=["a.test.ts", "b.test.ts"]), "short")
+        self.assertEqual(self.verdict(runs(2, 90, 2), files, named=["a.test.ts", "c.test.ts"]), "long")
+
+    def test_an_open_run_past_the_limit_counts_as_long(self):
+        young = [4242, self.now - 5, ["a.test.ts"]]
+        self.assertEqual(self.verdict(runs(2, 2, 2), marks=[young]), "short", "5 s in says nothing yet")
+        old = [4242, self.now - heavy.EXPRESS_LIMIT, ["a.test.ts"]]
+        self.assertEqual(self.verdict(runs(2, 2, 2), marks=[old]), "long")
+        files = {"a.test.ts": runs(2, 2, 2), "b.test.ts": runs(2, 2, 2)}
+        self.assertEqual(self.verdict(runs(2, 2, 2), files, [old], named=["a.test.ts"]), "long")
+        self.assertEqual(self.verdict(runs(2, 2, 2), files, [old], named=["b.test.ts"]), "short",
+                         "the open run named a.test.ts, and b.test.ts's own runs are short")
+
+
+class ExpressFinishOrder(unittest.TestCase):
+    """A history keeps runs in the order they finished, never by their start times."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.key = {"shape": ["/scratch/repo/.git", ".", "make check"], "files": ["a.test.ts"]}
+        self.now = time.time()
+
+    def note(self, t, secs):
+        return heavy.express_note(self.key, [t, secs, 0, 50], folder=self.folder)
+
+    def verdict(self, files=()):
+        return heavy.express_verdict(heavy.express_read(self.key, self.folder), list(files), time.time())
+
+    def test_a_long_run_that_started_before_three_short_ones_still_counts(self):
+        for i in range(3):
+            self.note(self.now - 50 + i, 2)
+        self.note(self.now - 60, 45)  # started first, finished last
+        self.assertEqual(self.verdict(), "long")
+        self.assertEqual(self.verdict(["a.test.ts"]), "long")
+        self.assertEqual([e[1] for e in heavy.express_read(self.key, self.folder)["runs"]], [2, 2, 45])
+
+    def test_an_open_mark_counts_after_short_runs_that_started_later(self):
+        mark = [os.getpid(), self.now - 30, ["a.test.ts"]]
+        record = history(runs(2, 2, 2, t0=self.now - 25), {"a.test.ts": runs(2, 2, 2, t0=self.now - 25)}, [mark])
+        self.assertEqual(heavy.express_verdict(record, [], self.now), "long")
+        self.assertEqual(heavy.express_verdict(record, ["a.test.ts"], self.now), "long")
+
+    def test_a_backward_clock_step_never_drops_a_long_run(self):
+        for i in range(3):
+            self.note(self.now - 10 + i, 2)
+        # The clock stepped back a minute: the long run's start reads before the three short ones.
+        self.note(self.now - 7 - 60 - 30, 30)
+        self.assertEqual(self.verdict(), "long")
+
+    def test_a_file_is_kept_while_any_of_its_runs_started_recently(self):
+        self.note(self.now, 2)  # started today
+        self.note(self.now - heavy.EXPRESS_FILE_KEEP - 86400, 45)  # started 15 days ago, finished last
+        files = heavy.express_read(self.key, self.folder)["files"]
+        self.assertEqual([e[1] for e in files.get("a.test.ts", [])], [2, 45])
+        self.assertEqual(self.verdict(["a.test.ts"]), "long", "the file's long run still vetoes express")
+
+
+class ExpressStore(unittest.TestCase):
+    """One JSON file per shape, written under a lock, its open marks settled by the next writer."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.key = {"shape": ["/scratch/repo/.git", ".", "npx tsx --test <files>"], "files": ["a.test.ts"]}
+        self.t = time.time() - 1000
+
+    def note(self, secs, key=None, code=0):
+        self.t += 1
+        return heavy.express_note(key or self.key, [self.t, secs, code, 50], folder=self.folder)
+
+    def read(self, key=None):
+        return heavy.express_read(key or self.key, self.folder)
+
+    def test_update_keeps_three_runs_a_key(self):
+        for secs in (1, 2, 3, 4, 5):
+            self.note(secs)
+        self.assertEqual([e[1] for e in self.read()["runs"]], [3, 4, 5])
+        self.assertEqual([e[1] for e in self.read()["files"]["a.test.ts"]], [3, 4, 5])
+        self.assertIsNone(self.read(dict(self.key, shape=self.key["shape"][:2] + ["make check"])))
+        self.assertEqual([n for n in os.listdir(self.folder) if n.endswith(".json")],
+                         [os.path.basename(heavy.express_path(self.key))])
+
+    def test_a_multi_file_run_marks_every_file(self):
+        key = dict(self.key, files=["a.test.ts", "b.test.ts"])
+        self.note(2, key)
+        self.assertEqual(sorted(self.read(key)["files"]), ["a.test.ts", "b.test.ts"])
+        self.assertEqual(len(self.read(key)["runs"]), 1)
+
+    def test_two_writers_lose_no_run(self):
+        script = (
+            "import importlib.machinery, importlib.util, sys, time\n"
+            f"loader = importlib.machinery.SourceFileLoader('heavy', {os.path.join(ROOT, 'heavy')!r})\n"
+            "spec = importlib.util.spec_from_loader('heavy', loader)\n"
+            "heavy = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(heavy)\n"
+            "tag, folder, shape = sys.argv[1], sys.argv[2], sys.argv[3:]\n"
+            "for i in range(15):\n"
+            "    key = {'shape': shape, 'files': [f'{tag}{i}.test.ts']}\n"
+            "    if heavy.express_note(key, [time.time(), 1.0, 0, 50], folder=folder) is None:\n"
+            "        sys.exit('lost a write')\n")
+        env = dict(os.environ, MAC_LOAD_EXPRESS=self.folder)
+        writers = [subprocess.Popen([sys.executable, "-c", script, tag, self.folder, *self.key["shape"]], env=env)
+                   for tag in ("left", "right")]
+        self.assertEqual([w.wait(timeout=60) for w in writers], [0, 0])
+        files = self.read(dict(self.key, files=[]))["files"]
+        self.assertEqual(sorted(files), sorted(f"{tag}{i}.test.ts" for tag in ("left", "right") for i in range(15)))
+
+    def test_a_corrupt_file_reads_as_no_history_and_is_rewritten(self):
+        path = heavy.express_path(self.key, self.folder)
+        for junk in ("not json", '{"v": 1, "key": ', json.dumps({"v": 2}),
+                     json.dumps({"v": 1, "key": self.key["shape"], "runs": "x", "files": {}, "open": []}),
+                     json.dumps({"v": 1, "key": ["another", ".", "shape"], "runs": [], "files": {}, "open": []})):
+            with open(path, "w") as f:
+                f.write(junk)
+            self.assertIsNone(self.read(), junk)
+            self.assertEqual(heavy.express_verdict(self.read(), [], time.time()), "new")
+            self.note(2)
+            self.assertEqual(len(self.read()["runs"]), 1, junk)
+
+    def test_old_files_and_file_entries_are_pruned(self):
+        now = time.time()
+        stale, recent, other = (os.path.join(self.folder, name) for name in ("0" * 20 + ".json", "1" * 20 + ".json",
+                                                                             "notes.txt"))
+        for path, age in ((stale, heavy.EXPRESS_KEEP + 60), (recent, heavy.EXPRESS_KEEP - 3600),
+                          (other, heavy.EXPRESS_KEEP + 60)):
+            with open(path, "w") as f:
+                f.write("{}")
+            os.utime(path, (now - age, now - age))
+        old_t = now - heavy.EXPRESS_FILE_KEEP - 60
+        with open(heavy.express_path(self.key, self.folder), "w") as f:
+            json.dump(history(runs(2, t0=old_t), {"gone.test.ts": runs(2, t0=old_t), "a.test.ts": runs(2, t0=now - 60)},
+                              shape=self.key["shape"]), f)
+        self.note(2)
+        self.assertEqual(sorted(self.read()["files"]), ["a.test.ts"], "an entry unused for 14 days goes")
+        self.assertTrue(os.path.exists(stale), "only a writer that makes a new file prunes the folder")
+        self.note(2, dict(self.key, shape=["/scratch/other/.git", ".", "make check"]))
+        self.assertEqual([os.path.exists(p) for p in (stale, recent, other)], [False, True, True])
+
+    def test_a_prune_removes_only_histories(self):
+        now = time.time()
+        names = ("a" * 20 + ".json", "notes.json", "settings.json", "a" * 21 + ".json",
+                 "a" * 20 + ".json.tmp")
+        for name in names:
+            path = os.path.join(self.folder, name)
+            with open(path, "w") as f:
+                f.write("{}")
+            os.utime(path, (now - heavy.EXPRESS_KEEP - 60,) * 2)
+        heavy.express_prune(self.folder, now)
+        self.assertEqual(sorted(os.listdir(self.folder)), sorted(names[1:]), "another's old .json files stay")
+
+    def test_a_dead_runs_open_mark_becomes_a_long_run(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        now = time.time()
+        live = [os.getpid(), now - 2, ["a.test.ts"]]
+        marks = [[dead.pid, now - 3, ["a.test.ts"]], live, [os.getpid(), now - heavy.EXPRESS_OPEN_KEEP - 1, []]]
+        with open(heavy.express_path(self.key, self.folder), "w") as f:
+            json.dump(history(runs(1, t0=now - 100), marks=marks, shape=self.key["shape"]), f)
+        after = heavy.express_update(self.key, lambda _record: None, self.folder)
+        self.assertEqual(after["open"], [live])
+        settled = [e for e in after["runs"] if e[2] is None]
+        self.assertEqual(len(settled), 2)
+        self.assertTrue(all(e[1] >= heavy.EXPRESS_LIMIT for e in settled))
+        self.assertEqual(len(after["files"]["a.test.ts"]), 1)
+        self.assertEqual(heavy.express_verdict(after, ["a.test.ts"], now), "long")
+
+
+DEEP = "[" * 100000 + "]" * 100000
+
+
+class HostileFiles(unittest.TestCase):
+    """A file another process writes reads as nothing usable, whatever it holds, and the next write heals it: four
+    rounds of review each found one more kind of content (a wrong type, an infinity, a 400-digit integer, nesting past
+    the decoder's recursion limit) that escaped a reader and stopped heavy before it placed its command."""
+    hostload = heavy.hostload
+    PAYLOADS = {
+        "empty": "", "not json": "not json", "null": "null", "list": "[]", "string": '"text"', "object": "{}",
+        "ts true": '{"ts": true}', "ts text": '{"ts": "soon"}', "ts NaN": '{"ts": NaN}', "ts 1e999": '{"ts": 1e999}',
+        "ts 400 digits": '{"ts": %s}' % ("9" * 400),
+        "keys null": json.dumps(dict.fromkeys(("v", "ts", "state", "mode", "why", "rows", "untracked", "sims", "key",
+                                               "runs", "files", "open"))),
+        "mode with ts text": json.dumps({"mode": sorted(heavy.hostload.SAVER_MODES)[0], "ts": "soon"}),
+        "deep": DEEP, "ts deep": '{"ts": %s}' % DEEP}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        for name, value in (("SAVER_NOW", "saver-now.json"), ("SAVER_LAST", "saver-last.json")):
+            patcher = mock.patch.object(self.hostload, name, os.path.join(self.dir, value))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def each(self, path):
+        """Each payload's name, once its text is written to path."""
+        for name, text in self.PAYLOADS.items():
+            with open(path, "w") as f:
+                f.write(text)
+            yield name
+
+    def whole(self, path):
+        with open(path) as f:
+            return json.load(f)
+
+    def test_the_shared_saver_read(self):
+        for name in self.each(self.hostload.SAVER_NOW):
+            with self.subTest(payload=name):
+                self.assertIsNone(self.hostload.shared_saver(time.time(), self.hostload.SAVER_SHARED))
+                began = time.time()
+                self.hostload.share_saver(None, began)
+                self.assertEqual(self.whole(self.hostload.SAVER_NOW), {"ts": began, "state": None})
+
+    def test_the_remembered_saver_mode(self):
+        mode = sorted(self.hostload.SAVER_MODES)[0]
+        for name in self.each(self.hostload.SAVER_LAST):
+            with self.subTest(payload=name):
+                self.assertIsNone(self.hostload.recall_saver(time.time()))
+                now = time.time()
+                self.hostload.remember_saver({"mode": mode, "why": "w"}, now)
+                self.assertEqual(self.whole(self.hostload.SAVER_LAST), {"mode": mode, "why": "w", "ts": now})
+
+    def test_the_shared_process_table(self):
+        path = os.path.join(self.dir, "process-table.json")
+        for name in self.each(path):
+            with self.subTest(payload=name):
+                ps = FakePs()
+                with mock.patch.object(self.hostload.subprocess, "run", ps):
+                    found = self.hostload.process_table(path=path)
+                self.assertEqual((ps.count(), [r[0] for r in found["rows"]]), (2, [1, 500, 501]), "read again")
+                self.assertIsNotNone(self.hostload._table_file(path, time.time(), self.hostload.PROCS_MAX_AGE))
+
+    def test_the_express_history(self):
+        key = {"shape": ["/scratch/repo/.git", ".", "make check"], "files": ["a.test.ts"]}
+        for name in self.each(heavy.express_path(key, self.dir)):
+            with self.subTest(payload=name):
+                self.assertIsNone(heavy.express_read(key, self.dir))
+                self.assertIsNotNone(heavy.express_note(key, [time.time(), 1.0, 0, 50], folder=self.dir))
+                self.assertEqual(len(heavy.express_read(key, self.dir)["runs"]), 1, "a whole history again")
+
+
+
+
+class ExpressLock(unittest.TestCase):
+    """One job at a time, outside the slot count, shut by the gates a slot honors."""
+
+    def setUp(self):
+        self.folder, self.store = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (self.folder, self.store):
+            self.addCleanup(shutil.rmtree, folder, True)
+        open_gates(self)
+        self.key = {"shape": [self.store, ".", "make check"], "files": []}
+        seed(self.key, folder=self.store)
+        self.lock = os.path.join(self.folder, heavy.EXPRESS_LOCK)
+
+    def express(self, slots=None):
+        express = heavy.Express(self.key, folder=self.folder, store=self.store, slots=slots or GateSlots(),
+                                out=lambda _text: None)
+        self.addCleanup(express.release)
+        return express
+
+    def test_one_job_at_a_time(self):
+        first, second = self.express(), self.express()
+        self.assertTrue(first.take())
+        self.assertTrue(first.take(), "a holder taking it again keeps it")
+        self.assertFalse(second.take())
+        first.close(1.0, 0)
+        first.release()
+        self.assertTrue(second.take())
+        self.assertEqual([m[1] for m in heavy.express_read(self.key, self.store)["open"]], [second.mark[1]])
+
+    def test_a_killed_holder_frees_it(self):
+        holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, time\n"
+            f"fd = os.open({self.lock!r}, os.O_RDWR | os.O_CREAT)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(60)\n")],
+            stdout=subprocess.PIPE, text=True)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        self.assertFalse(self.express().take())
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+        self.assertTrue(self.express().take())
+
+    def test_it_is_not_a_slot(self):
+        self.assertTrue(self.express().take())
+        self.assertTrue(heavy.held_elsewhere(self.lock))
+        self.assertEqual(heavy.hostload.slot_holders(self.folder), [])
+        self.assertEqual(heavy.hostload.slots_in_use(self.folder), (0, 0))
+        slots = heavy.Slots(1, self.folder, held=list, out=lambda _text: None)
+        self.addCleanup(slots.release)
+        self.assertEqual(slots.take(), 1)
+        slots.release()
+        with mock.patch.object(heavy.hostload, "memory", REAL_MEMORY), \
+                mock.patch.object(heavy.hostload, "cpu_sample", lambda *_a, **_k: {"idle": 0.5, "saturated": False}):
+            self.assertEqual(heavy.hostload.resources(None, self.folder, False)["slots_used"], 0)
+
+
+    def test_closed_under_an_exclusive_hold_and_open_beside_a_plain_one(self):
+        plain = {"pid": 4242, "what": "a screen capture", "since": time.time()}
+        closed = self.express(GateSlots(held=[dict(plain, exclusive=True)]))
+        self.assertFalse(closed.take())
+        self.assertEqual(closed.why, "an exclusive UI hold")
+        self.assertTrue(self.express(GateSlots(held=[plain])).take())
+
+    def test_closed_by_the_memory_gate(self):
+        with mock.patch.object(heavy.hostload, "memory", lambda: {"ram_gb": 64.0, "swap_gb": 30.0, "free_gb": 30.0}):
+            gated = self.express()
+            self.assertFalse(gated.take())
+        self.assertIn("memory gate", gated.why)
+        self.assertTrue(self.express().take())
+
+    def test_closed_at_runaway_load_and_open_at_four_per_core(self):
+        with mock.patch.object(heavy, "express_load", lambda: heavy.hostload.RUNAWAY):
+            self.assertFalse(self.express().take())
+        with mock.patch.object(heavy, "express_load", lambda: 4.0):
+            self.assertTrue(self.express().take())
+
+    def test_the_verdict_is_checked_again_under_the_store_lock(self):
+        stale = heavy.express_read(self.key, self.store)
+        heavy.express_note(self.key, [time.time(), 30.0, 0, 50], folder=self.store)  # a run that ended long since
+        with mock.patch.object(heavy, "express_read", lambda _key, _folder=None: stale):
+            self.assertFalse(self.express().take())
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        self.assertEqual(heavy.express_read(self.key, self.store)["open"], [])
+
+    def test_a_store_that_cannot_be_written_gives_no_express(self):
+        os.chmod(self.store, 0o500)
+        self.addCleanup(os.chmod, self.store, 0o700)
+        express = self.express()
+        self.assertEqual(express.verdict(), "short")
+        self.assertFalse(express.take())
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+
+
+class FakeExpress:
+    def __init__(self, free_after=None):
+        self.tries, self.free_after = 0, free_after
+
+    def take(self):
+        self.tries += 1
+        return self.free_after is not None and self.tries > self.free_after
+
+
+def run_place_express(mode, snaps, slots, express):
+    clock, said, queue = Clock(), [], list(snaps)
+
+    def snapshot(_use_cache):
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+    result = heavy.place(mode, snapshot, slots, sleep=clock.sleep, clock=clock, jitter=lambda: 2.0, out=said.append,
+                         express=express)
+    return result, said, clock
+
+
+class ExpressPlacing(unittest.TestCase):
+    """A waiter stands in both lines: the slot tries go on exactly as before, and express is tried between them."""
+
+    def setUp(self):
+        heavy.PLACED.clear()
+
+    def tearDown(self):
+        heavy.PLACED.clear()
+
+    def test_a_waiter_takes_express_when_it_frees(self):
+        express = FakeExpress(free_after=2)
+        (where, found), _said, clock = run_place_express("auto", [snap("busy")], FakeSlots(free_after=99), express)
+        self.assertEqual((where, found), ("express", express))
+        self.assertEqual(clock.sleeps, [heavy.POLL, heavy.POLL])
+        self.assertEqual(heavy.PLACED["why"], "express")
+
+    def test_it_never_waits_past_a_free_slot(self):
+        daily = snap("wait", mine=0.5, theirs=0.8, here="Laptop")
+        cases = [("auto", [snap("busy")], 3), ("auto", [snap("here", mine=0.5, theirs=9.0)], 0),
+                 ("here", [dict(snap("busy"), theirs=None)], 5), ("auto", [snap("busy"), snap("there"), snap("busy")], 4),
+                 ("auto", [snap("busy"), snap("busy"), snap("there"), snap("there")], 99), ("auto", [daily], 0)]
+        for mode, snaps, free_after in cases:
+            heavy.PLACED.clear()
+            where, found, said, clock, _calls = run_place(mode, snaps, FakeSlots(free_after=free_after))
+            heavy.PLACED.clear()
+            express = FakeExpress()
+            (where_x, found_x), said_x, clock_x = run_place_express(mode, snaps, FakeSlots(free_after=free_after), express)
+            self.assertEqual((where_x, found_x, said_x, clock_x.sleeps), (where, found, said, clock.sleeps), (mode, snaps))
+            if clock.sleeps:
+                self.assertGreater(express.tries, 0, "express was tried while it waited")
+
+    def test_a_job_waiting_for_a_worker_takes_express(self):
+        slots, express = FakeSlots(), FakeExpress(free_after=1)
+        (where, _found), _said, clock = run_place_express("auto", [snap("wait", mine=0.5, theirs=0.8, here="Laptop")],
+                                                          slots, express)
+        self.assertEqual((where, slots.tries, clock.now), ("express", 0, heavy.POLL))
+
+    def test_express_goes_before_a_move_mid_wait(self):
+        express = FakeExpress(free_after=1)
+        (where, _found), said, _clock = run_place_express("auto", [snap("busy"), snap("there"), snap("there")],
+                                                          FakeSlots(free_after=99), express)
+        self.assertEqual((where, express.tries), ("express", 2))
+        self.assertFalse(any("moves to" in line for line in said), said)
+
+    def test_a_land_job_that_goes_express_leaves_its_marker(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        for name in ("slot1.lock", heavy.hostload.LAND_SLOT):
+            other = heavy.FileLock(os.path.join(folder, name))
+            self.assertTrue(other.take())
+            self.addCleanup(other.release)
+        slots = heavy.Slots(1, folder, held=list, out=lambda _text: None, land=True)
+        seen = []
+        express = FakeExpress()
+        express.take = lambda: seen.append(sorted(os.listdir(folder))) or True
+        local = {"here": None, "other": None, "choice": "here", "mine": {"per_core": 1.0}, "theirs": None,
+                 "all_over": True}
+        clock = Clock()
+
+        def sleep(seconds):
+            self.assertLess(len(clock.sleeps), 100, "express never came")
+            clock.sleep(seconds)
+        where, _found = heavy.place("here", lambda _c: local, slots, sleep=sleep, clock=clock, jitter=lambda: 0.0,
+                                    out=lambda _text: None, announce=False, express=express)
+        self.assertEqual(where, "express")
+        self.assertTrue(any(heavy.LAND_WAIT.fullmatch(n) for n in seen[0]), seen)
+        self.assertFalse(any(heavy.LAND_WAIT.fullmatch(n) for n in os.listdir(folder)))
+
+
+class ExpressInMain(Patched):
+    """main() with a command whose last three runs here were short."""
+
+    def setUp(self):
+        super().setUp()
+        heavy.PLACED.clear()
+        self.addCleanup(heavy.PLACED.clear)
+        self.folder, self.work = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (self.folder, self.work):
+            self.addCleanup(shutil.rmtree, folder, True)
+        self.said = []
+        for target, name, value in ((heavy, "SLOT_DIR", self.folder), (heavy, "say", self.said.append)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        open_gates(self)
+        self.file = os.path.join(self.work, "ran")
+        self.command = ["sh", "-c", f"echo once >> {q(self.file)}"]
+        seed(heavy.express_key(self.command, os.getcwd()))
+        self.snapshots = []
+        inner = heavy.hostload.snapshot
+        heavy.hostload.snapshot = lambda use_cache=True: self.snapshots.append(use_cache) or inner(use_cache)
+        real_local = heavy.local_snapshot
+        local = mock.patch.object(heavy, "local_snapshot", lambda *a: self.snapshots.append("local") or real_local(*a))
+        local.start()
+        self.addCleanup(local.stop)
+
+    def test_a_short_command_runs_in_express_before_any_reading(self):
+        self.assertEqual(heavy.main(["--", *self.command]), 0)
+        self.assertEqual((self.modes, self.ran, self.moved, self.snapshots), ([], [], [], []))
+        self.assertEqual(read(self.file), "once\n")
+        self.assertEqual((heavy.PLACED["lane"], heavy.PLACED["why"], heavy.PLACED["verdict"]), ("express", "express", "short"))
+        self.assertFalse(heavy.held_elsewhere(os.path.join(self.folder, heavy.EXPRESS_LOCK)))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, "take.lock")), "it took no take.lock")
+        self.assertRegex("heavy: " + self.said[0], r"^heavy: slot \d+ of \d+ \(express\)")
+
+    def test_there_never_uses_express(self):
+        heavy.main(["--there", "--", *self.command])
+        self.assertEqual(len(self.moved), 1)
+        self.assertFalse(os.path.exists(self.file))
+        self.assertFalse({"key", "lane"} & set(heavy.PLACED))
+
+    def test_ui_commands_and_desk_tests_never_use_express(self):
+        ui = ["npx", "electron", "--smoke", self.file]
+        seed(heavy.express_key(ui, os.getcwd()))
+        heavy.main(["--here", "--", *ui])
+        self.assertEqual(self.ran, [ui])
+        self.addCleanup(heavy.hostload.DESK.__setitem__, 0, None)
+        heavy.hostload.DESK[0] = lambda: None
+        heavy.main(["--here", "--", *self.command])
+        self.assertEqual(self.ran, [ui, self.command])
+        self.assertFalse(os.path.exists(self.file))
+        self.assertFalse({"key", "lane"} & set(heavy.PLACED))
+
+    def test_an_offloaded_or_served_run_never_uses_express(self):
+        os.environ["MAC_LOAD_OFFLOADED"] = "1"
+        self.addCleanup(os.environ.pop, "MAC_LOAD_OFFLOADED", None)
+        heavy.main(["--", *self.command])
+        self.assertEqual(self.ran, [self.command])
+        self.assertFalse(os.path.exists(self.file))
+        self.assertIsNone(heavy.express_for(self.command, "here", {"proto": heavy.PROTOCOL}, False, None))
+        self.assertIsNone(heavy.express_for(self.command, "auto", None, True, None))
+        self.assertIsNotNone(heavy.express_for(self.command, "auto", None, False, None))
+
+    def test_express_busy_falls_through_to_place_with_express_passed(self):
+        holder = heavy.FileLock(os.path.join(self.folder, heavy.EXPRESS_LOCK))
+        self.assertTrue(holder.take())
+        self.addCleanup(holder.release)
+        given, inner = [], heavy.place
+        heavy.place = lambda mode, snapshot, slots, **kw: given.append(kw) or inner(mode, snapshot, slots, **kw)
+        heavy.main(["--", *self.command])
+        self.assertIsInstance(given[0]["express"], heavy.Express)
+        self.assertEqual(len(self.moved), 1)
+        self.assertEqual(heavy.PLACED["verdict"], "short")
+        self.assertNotIn("lane", heavy.PLACED)
+
+
+
+class FileLockPidWrite(unittest.TestCase):
+    """A FileLock whose pid write fails gives its flock back and raises, as a lock it couldn't open does."""
+
+    def test_a_failed_pid_write_leaves_no_lock_held(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        for name in ("write", "ftruncate"):
+            path = os.path.join(folder, f"{name}.lock")
+            lock = heavy.FileLock(path)
+            with mock.patch.object(heavy.os, name, side_effect=OSError(28, "No space left on device")):
+                with self.assertRaises(OSError):
+                    lock.take()
+            self.assertFalse(lock.held, name)
+            self.assertFalse(heavy.held_elsewhere(path), name)
+            other = heavy.FileLock(path)
+            self.assertTrue(other.take(), name)
+            other.release()
+
+
+class ExpressNeverStopsARun(Patched):
+    """A bad history file or an error anywhere in express code leaves the run as it was before express: it runs in a
+    numbered slot."""
+
+    def setUp(self):
+        super().setUp()
+        heavy.PLACED.clear()
+        self.addCleanup(heavy.PLACED.clear)
+        self.folder, self.store = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (self.folder, self.store):
+            self.addCleanup(shutil.rmtree, folder, True)
+        for target, name, value in ((heavy, "SLOT_DIR", self.folder), (heavy, "EXPRESS_DIR", self.store),
+                                    (heavy, "say", lambda _text: None)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        open_gates(self)
+        self.command = ["sh", "-c", "true"]
+        self.key = heavy.express_key(self.command, os.getcwd())
+
+    def write(self, entries):
+        with open(heavy.express_path(self.key, self.store), "w") as f:
+            json.dump(history(entries, shape=self.key["shape"]), f)
+
+    def test_a_string_peak_or_code_reads_as_no_history_and_the_command_runs(self):
+        now = time.time()
+        for bad in ([[now - 3, 1.0, 0, "big"]] * 3, [[now - 3, 1.0, "0", 50]] * 3, [[now - 3, 1.0, 0.5, 50]] * 3):
+            self.write(bad)
+            self.assertIsNone(heavy.express_read(self.key, self.store), bad)
+            del self.ran[:]
+            self.assertEqual(heavy.main(["--here", "--", *self.command]), 0, bad)
+            self.assertEqual(self.ran, [self.command], bad)
+            self.assertEqual(heavy.PLACED["verdict"], "new")
+        self.write([[now - 3, 1.0, None, None], [now - 2, 1.0, 0, 12.5]])
+        self.assertIsNotNone(heavy.express_read(self.key, self.store), "None and a float are whole")
+
+    def test_a_boolean_in_a_history_reads_as_no_history_and_the_command_runs(self):
+        now = time.time()
+        for bad in ([[now - 3, 1.0, False, False]] * 3, [[now - 3, 1.0, 0, False]] * 3,
+                    [[now - 3, False, 0, 50]] * 3, [[True, 1.0, 0, 50]] * 3):
+            self.write(bad)
+            self.assertIsNone(heavy.express_read(self.key, self.store), bad)
+            del self.ran[:]
+            self.assertEqual(heavy.main(["--here", "--", *self.command]), 0, bad)
+            self.assertEqual(self.ran, [self.command], bad)
+            self.assertEqual(heavy.PLACED["verdict"], "new", bad)
+
+    def test_a_number_out_of_range_reads_as_no_history_and_the_next_run_writes_it_whole(self):
+        now, huge = time.time(), 10 ** 400
+        good = [[now - 3, 1.0, 0, 50]] * 3
+        bad = [history([[huge, 1.0, 0, 50]] * 3, shape=self.key["shape"]),
+               history(good, files={"a.test.ts": [[now - 3, huge, 0, 50]]}, shape=self.key["shape"]),
+               history(good, marks=[[4242, huge, []]], shape=self.key["shape"]),
+               history(good, marks=[[True, now - 3, []]], shape=self.key["shape"]),
+               history(good, marks=[[2 ** 31, now - 3, []]], shape=self.key["shape"]),
+               history(good, marks=[[4242, now - 3, [["a.test.ts"]]]], shape=self.key["shape"]),
+               history([[now - 3, 1.0, huge, 50]] * 3, shape=self.key["shape"]),
+               history([[now - 3, 1.0, 0, float("inf")]] * 3, shape=self.key["shape"])]
+        for record in bad:
+            with open(heavy.express_path(self.key, self.store), "w") as f:
+                json.dump(record, f)
+            self.assertIsNone(heavy.express_read(self.key, self.store), record)
+            del self.ran[:]
+            self.assertEqual(heavy.main(["--here", "--", *self.command]), 0, record)
+            self.assertEqual(self.ran, [self.command], record)
+            self.assertEqual(heavy.PLACED["verdict"], "new", record)
+            self.assertIsNotNone(heavy.express_note(self.key, [time.time(), 1.0, 0, 50], folder=self.store), record)
+            whole = heavy.express_read(self.key, self.store)
+            self.assertEqual((len(whole["runs"]), whole["open"]), (1, []), record)
+        self.write([[-1e11 + 1, 1.0, 0, 50], [1e11 - 1, 1.0, -3, 0.5]])
+        self.assertIsNotNone(heavy.express_read(self.key, self.store), "inside the range is whole")
+
+    def test_an_error_in_the_verdict_or_the_gates_runs_the_command_in_a_slot(self):
+        seed(self.key, folder=self.store)
+        with mock.patch.object(heavy, "express_verdict", side_effect=TypeError("bad history")):
+            self.assertEqual(heavy.main(["--here", "--", *self.command]), 0)
+        self.assertEqual(self.ran, [self.command])
+        self.assertNotIn("key", heavy.PLACED)
+        with mock.patch.object(heavy.hostload, "memory", side_effect=RuntimeError("vm_stat")):
+            self.assertEqual(heavy.main(["--here", "--", *self.command]), 0)
+        self.assertEqual(self.ran, [self.command] * 2)
+        self.assertFalse(heavy.held_elsewhere(os.path.join(self.folder, heavy.EXPRESS_LOCK)))
+
+    def test_an_error_after_the_lock_gives_it_back(self):
+        seed(self.key, folder=self.store)
+        express = heavy.Express(self.key, folder=self.folder, store=self.store, slots=GateSlots(), out=lambda _t: None)
+        with mock.patch.object(heavy, "express_update", side_effect=ValueError("odd")):
+            self.assertFalse(express.take())
+        self.assertFalse(heavy.held_elsewhere(os.path.join(self.folder, heavy.EXPRESS_LOCK)))
+        self.assertTrue(express.take())
+        express.release()
+
+    def test_a_waiter_whose_express_errs_still_gets_its_slot(self):
+        seed(self.key, folder=self.store)
+        broken = GateSlots()
+        broken.held = mock.Mock(side_effect=RuntimeError("ps"))
+        express = heavy.Express(self.key, folder=self.folder, store=self.store, slots=broken, out=lambda _t: None)
+        with mock.patch.object(heavy, "place", self.saved["place"]):  # the real place, not Patched's
+            (where, found), _said, clock = run_place_express("auto", [snap("busy")], FakeSlots(free_after=2), express)
+        self.assertEqual((where, found, clock.sleeps), ("here", 1, [heavy.POLL, heavy.POLL, 2.0]))
+
+    def test_a_history_write_that_errs_after_a_numbered_run_keeps_its_exit_code(self):
+        heavy.PLACED["key"] = self.key
+        slots = heavy.Slots(1, self.folder, held=list)
+        with mock.patch.object(heavy, "express_note", side_effect=TypeError("odd")):
+            code = self.saved["run_here"](["sh", "-c", "exit 3"], slots.take(), slots, "Server")
+        self.assertEqual(code, 3)
+        self.assertFalse(heavy.held_elsewhere(os.path.join(self.folder, "slot1.lock")))
+
+
+class ExpressRun(unittest.TestCase):
+    """run_express with real sh -c children, EXPRESS_LIMIT at 0.5 s."""
+    limit = 0.5
+
+    def setUp(self):
+        heavy.PLACED.clear()
+        self.addCleanup(heavy.PLACED.clear)
+        self.folder, self.store, self.work = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
+        for folder in (self.folder, self.store, self.work):
+            self.addCleanup(shutil.rmtree, folder, True)
+        self.err = io.StringIO()
+        for target, name, value in ((heavy, "EXPRESS_LIMIT", self.limit), (heavy, "POLL", 0.05),
+                                    (heavy, "EXPRESS_DIR", self.store), (sys, "stderr", self.err)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        open_gates(self)
+        self.count, self.stop = os.path.join(self.work, "count"), os.path.join(self.work, "stop")
+        self.lock, self.slot1 = os.path.join(self.folder, heavy.EXPRESS_LOCK), os.path.join(self.folder, "slot1.lock")
+        self.addCleanup(lambda: open(self.stop, "w").close())  # a failed test's waiting child still ends
+
+    def command(self, wait=False):
+        # It also ends once the folder is gone: a failed test's cleanup can remove the stop file before the child sees it.
+        loop = f"while [ ! -e {q(self.stop)} ] && [ -d {q(self.work)} ]; do sleep 0.02; done; " if wait else ""
+        return ["sh", "-c", f"echo run >> {q(self.count)}; {loop}true"]
+
+    def start(self, tag="x"):
+        key = {"shape": [self.work, ".", f"sh -c {tag}"], "files": ["a.test.ts"]}
+        seed(key, folder=self.store)
+        slots = heavy.Slots(1, self.folder, held=list)
+        express = heavy.Express(key, folder=self.folder, store=self.store, slots=slots)
+        self.assertTrue(express.take())
+        return key, slots, express
+
+    def in_thread(self, command, express, slots):
+        result = []
+        thread = threading.Thread(target=lambda: result.append(heavy.run_express(command, express, slots, "Server")),
+                                  daemon=True)
+        thread.start()
+        return thread, result
+
+    def until(self, check, within=10.0):
+        end = time.monotonic() + within
+        while not check():
+            self.assertLess(time.monotonic(), end, "timed out")
+            time.sleep(0.02)
+
+    def lines(self):
+        return ["heavy: " + line if not line.startswith("heavy: ") else line for line in self.err.getvalue().splitlines()]
+
+    def test_the_started_line_matches_the_slot_line_callers_wait_for(self):
+        _key, slots, express = self.start()
+        heavy.run_express(self.command(), express, slots, "Server")
+        lines = self.err.getvalue().splitlines()
+        self.assertRegex(lines[0], r"^heavy: slot \d+ of \d+ ")
+        self.assertEqual(lines[0], f"heavy: slot 1 of 1 (express) on {heavy.mac_name('Server')}, at nice 10: this "
+                                   "command's last 3 runs each took under 0.5 s.")
+
+    def test_a_short_run_records_itself_and_frees_the_lock(self):
+        key, slots, express = self.start()
+        self.assertEqual(heavy.run_express(self.command(), express, slots, "Server"), 0)
+        record = heavy.express_read(key, self.store)
+        self.assertEqual(record["open"], [])
+        self.assertEqual((len(record["runs"]), record["runs"][-1][2]), (3, 0))
+        self.assertLess(record["runs"][-1][1], self.limit)
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        self.assertEqual((heavy.PLACED["lane"], heavy.PLACED["where"]), ("express", "here"))
+        self.assertNotIn("moved", heavy.PLACED)
+        self.assertLess(heavy.PLACED["ran"], self.limit)
+
+    def test_a_run_past_the_limit_takes_a_numbered_slot_and_frees_express(self):
+        key, slots, express = self.start()
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: "moved" in heavy.PLACED)
+        self.assertTrue(heavy.held_elsewhere(self.slot1))
+        self.assertEqual(read(self.slot1), str(os.getpid()))
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertFalse(heavy.held_elsewhere(self.slot1) or heavy.held_elsewhere(self.lock))
+        last = heavy.express_read(key, self.store)["runs"][-1]
+        self.assertGreaterEqual(last[1], self.limit)
+        self.assertGreaterEqual(heavy.PLACED["moved"], self.limit)
+        moved = [line for line in self.err.getvalue().splitlines() if "express slot is free" in line]
+        self.assertEqual(moved, ["heavy: past 0.5 s, so this run is now in slot 1 of 1 and the express slot is free."])
+        self.assertNotRegex(moved[0], r"^heavy: slot")
+        self.assertEqual(heavy.express_verdict(heavy.express_read(key, self.store), key["files"], time.time()), "long")
+
+    def test_past_the_limit_with_no_free_slot_it_keeps_express_to_the_end(self):
+        other = heavy.FileLock(self.slot1)
+        self.assertTrue(other.take())
+        self.addCleanup(other.release)
+        key, slots, express = self.start()
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: "keeps the express slot" in self.err.getvalue())
+        time.sleep(0.3)  # a few more tries for a slot
+        self.assertTrue(heavy.held_elsewhere(self.lock))
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        self.assertNotIn("moved", heavy.PLACED)
+        self.assertGreaterEqual(heavy.express_read(key, self.store)["runs"][-1][1], self.limit)
+        self.assertFalse(any(line.startswith("heavy: slot") for line in self.err.getvalue().splitlines()[1:]))
+
+    def test_the_command_runs_once(self):
+        for case in ("short", "moved", "kept"):
+            for path in (self.count, self.stop):
+                if os.path.exists(path):
+                    os.unlink(path)
+            heavy.PLACED.clear()
+            other = heavy.FileLock(self.slot1)
+            if case == "kept":
+                self.assertTrue(other.take())
+            _key, slots, express = self.start(case)
+            thread, result = self.in_thread(self.command(wait=case != "short"), express, slots)
+            if case != "short":
+                self.until(lambda: "moved" in heavy.PLACED if case == "moved" else
+                           self.err.getvalue().count("keeps the express slot") == 1)
+                open(self.stop, "w").close()
+            thread.join(10)
+            other.release()
+            self.assertEqual((case, result, read(self.count)), (case, [0], "run\n"))
+
+    def test_a_term_signal_ends_the_child_and_closes_the_mark(self):
+        key, slots, express = self.start()
+        began = os.path.join(self.work, "began")
+
+        def term():
+            self.until(lambda: os.path.exists(began))
+            time.sleep(self.limit + 0.2)
+            os.kill(os.getpid(), signal.SIGTERM)
+        threading.Thread(target=term, daemon=True).start()
+        code = heavy.run_express(["sh", "-c", f"touch {q(began)}; sleep 30; true"], express, slots, "Server")
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        record = heavy.express_read(key, self.store)
+        self.assertEqual(record["open"], [])
+        self.assertEqual(record["runs"][-1][2], 128 + signal.SIGTERM)
+        self.assertGreaterEqual(record["runs"][-1][1], self.limit)
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+
+    def test_a_killed_heavy_leaves_an_open_mark_that_reads_long(self):
+        gate = heavy.hostload.mem_gate(REAL_MEMORY())
+        if gate or REAL_EXPRESS_LOAD() >= heavy.hostload.RUNAWAY:
+            self.skipTest(f"express is shut on this Mac now: {gate or 'runaway load'}")
+        logs, holds, pidfile = tempfile.mkdtemp(), tempfile.mkdtemp(), os.path.join(self.work, "pid")
+        for folder in (logs, holds):
+            self.addCleanup(shutil.rmtree, folder, True)
+        command = ["sh", "-c", f"echo $$ > {q(pidfile)}; exec sleep 30"]
+        key = heavy.express_key(command, self.work)
+        seed(key, folder=self.store)
+        env = dict(os.environ, MAC_LOAD_EXPRESS=self.store, MAC_LOAD_SLOT_DIR=self.folder, MAC_LOAD_PLACEMENTS=logs,
+                   MAC_LOAD_HOLD_DIR=holds, HEAVY_SLOTS="9", MAC_LOAD_SAVER_LAST=heavy.hostload.SAVER_LAST)
+        runner = subprocess.Popen([sys.executable, os.path.join(ROOT, "heavy"), "--here", "--", *command],
+                                  cwd=self.work, env=env, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: runner.poll() is None and runner.kill())
+        said = []
+        for line in runner.stderr:
+            said.append(line)
+            if "slot" in line:
+                break
+        self.assertIn("(express)", said[-1], said)
+        self.until(lambda: os.path.exists(pidfile) and read(pidfile).strip())
+        child = int(read(pidfile))
+        self.addCleanup(lambda: subprocess.run(["kill", "-9", str(child)], capture_output=True))
+        runner.kill()
+        runner.wait()
+        self.assertFalse(heavy.held_elsewhere(self.lock), "the kernel frees a killed holder's lock")
+        record = heavy.express_read(key, self.store)
+        self.assertEqual([m[0] for m in record["open"]], [runner.pid])
+        t = record["open"][0][1]
+        with mock.patch.object(heavy, "EXPRESS_LIMIT", 20.0):
+            self.assertEqual(heavy.express_verdict(record, key["files"], t + 20.0), "long")
+            settled = heavy.express_update(key, lambda _record: None, self.store)
+            self.assertEqual(settled["open"], [])
+            self.assertEqual(heavy.express_verdict(settled, key["files"], time.time()), "long",
+                             "the next writer turns a dead run's mark into a long run")
+
+    def test_a_watcher_that_cannot_start_leaves_the_run_in_express_to_its_end(self):
+        key, slots, express = self.start()
+
+        class NoThread(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+        began = time.monotonic()
+        with mock.patch.object(heavy.threading, "Thread", NoThread):
+            code = heavy.run_express(["sh", "-c", f"echo run >> {q(self.count)}; sleep 0.8; exit 4"], express, slots,
+                                     "Server")
+        self.assertEqual(code, 4, "the command's own exit code, not 127")
+        self.assertGreaterEqual(time.monotonic() - began, 0.8, "heavy waited for the command")
+        self.assertEqual(read(self.count), "run\n")
+        self.assertNotIn("moved", heavy.PLACED)
+        self.assertEqual(heavy.express_read(key, self.store)["runs"][-1][2], 4)
+        self.assertFalse(heavy.held_elsewhere(self.lock) or heavy.held_elsewhere(self.slot1))
+
+    def test_a_slot_try_that_fails_after_taking_a_slot_counts_as_moved(self):
+        key = {"shape": [self.work, ".", "sh -c land"], "files": ["a.test.ts"]}
+        seed(key, folder=self.store)
+
+        def out(_line):
+            raise OSError("stderr closed")
+        slots = heavy.Slots(1, self.folder, held=list, out=out, land=True)
+        slots.queue()  # a land-queue job waiting here, so its take announces the slot it took
+        self.assertIsNotNone(slots.marker)
+        express = heavy.Express(key, folder=self.folder, store=self.store, slots=slots)
+        self.assertTrue(express.take())
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: "moved" in heavy.PLACED)
+        time.sleep(0.3)  # a watcher that missed the move would try again every POLL
+        land = os.path.join(self.folder, heavy.hostload.LAND_SLOT)
+        self.assertEqual((heavy.held_elsewhere(self.slot1), heavy.held_elsewhere(land)), (True, False),
+                         "exactly one slot lock is held")
+        self.assertFalse(heavy.held_elsewhere(self.lock), "express is free")
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertFalse(heavy.held_elsewhere(self.slot1) or heavy.held_elsewhere(land), "run_express gave it back")
+
+    def test_run_child_waits_for_the_command_when_on_start_fails(self):
+        done = os.path.join(self.work, "done")
+
+        def on_start(_child):
+            raise RuntimeError("can't start new thread")
+        with self.assertRaises(RuntimeError):
+            heavy.run_child(["sh", "-c", f"sleep 0.3; touch {q(done)}"], on_start=on_start)
+        self.assertTrue(os.path.exists(done), "the command ended before run_child gave up")
+
+    def test_run_child_cleans_up_the_group_when_on_start_fails(self):
+        pidfile = os.path.join(self.work, "left")
+        mark = f"sleep 32{os.getpid() % 1000:03d}"  # a descendant that ignores TERM, left in the group
+
+        def on_start(_child):
+            raise RuntimeError("can't start new thread")
+
+        def term():
+            self.until(lambda: os.path.exists(pidfile) and read(pidfile).strip())
+            os.kill(os.getpid(), signal.SIGTERM)  # run_child forwards it to the group
+        threading.Thread(target=term, daemon=True).start()
+        self.addCleanup(lambda: subprocess.run(["pkill", "-9", "-f", mark], capture_output=True))
+        with self.assertRaises(RuntimeError):
+            heavy.run_child(["sh", "-c", f"(trap '' TERM; exec {mark}) & echo $! > {q(pidfile)}; "
+                                         f"while [ -d {q(self.work)} ]; do sleep 0.02; done"], on_start=on_start)
+        self.assertTrue(gone(mark, within=2.0), "the group got its SIGKILL before the error came out")
+
+    def test_the_end_of_a_run_never_waits_on_a_watcher_stuck_taking_a_slot(self):
+        turn = heavy.FileLock(os.path.join(self.folder, "take.lock"))
+        self.assertTrue(turn.take())  # another heavy's slot try holds take.lock
+        self.addCleanup(turn.release)
+        _key, slots, express = self.start()
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: [t for t in threading.enumerate() if getattr(t, "_target", None) is heavy.express_watch])
+        watcher = [t for t in threading.enumerate() if getattr(t, "_target", None) is heavy.express_watch][0]
+        time.sleep(self.limit + 0.3)  # the watcher is in Slots.take, waiting for take.lock
+        ended = time.monotonic()
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertLess(time.monotonic() - ended, 2.0, "the exit code came within about a second")
+        self.assertFalse(heavy.held_elsewhere(self.lock), "express is free")
+        self.assertTrue(watcher.is_alive())
+        turn.release()  # the watcher's try goes on, takes slot 1, sees the run ended, and gives it back
+        watcher.join(10)
+        self.assertFalse(watcher.is_alive())
+        self.assertFalse(heavy.held_elsewhere(self.slot1), "the watcher gave back the slot it took after the end")
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        self.assertNotIn("moved", heavy.PLACED)
+
+    def test_a_normal_run_records_its_length_for_the_next_verdict(self):
+        key = {"shape": [self.work, ".", "npx tsx --test <files>"], "files": ["a.test.ts"]}
+        heavy.PLACED["key"] = key
+
+        def run(command):
+            slots = heavy.Slots(1, self.folder, held=list)
+            code = heavy.run_here(command, slots.take(), slots, "Server")
+            return heavy.express_verdict(heavy.express_read(key, self.store), key["files"], time.time()), code
+        self.assertEqual([run(["sh", "-c", "true"]) for _ in range(3)], [("new", 0), ("new", 0), ("short", 0)])
+        self.assertEqual(run(["sh", "-c", "exit 3"]), ("short", 3), "a quick failure says nothing")
+        self.assertEqual(run(["sh", "-c", "sleep 0.6"]), ("long", 0))
+        self.assertEqual(sorted(heavy.express_read(key, self.store)["files"]), ["a.test.ts"])
+        self.assertGreaterEqual(heavy.PLACED["ran"], 0.6)
+
+

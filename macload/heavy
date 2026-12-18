@@ -24,6 +24,14 @@ or beyond the newest 8 per project, and takes no work with under 30 GiB free.
 
 A Mac's room is hostload.slot_math: its slots grow with free cores and shrink with free memory,
 between min_slots and max_slots in hosts.json. HEAVY_SLOTS fixes this Mac's count.
+Waiting runs share one ps reading under 5 s old (hostload.process_table).
+
+The express slot: one more slot here, beside the numbered ones, takes a command whose last 3 runs here
+to finish each passed in under 20 s with a peak under 1,500 MB, one job at a time, before heavy reads any other Mac
+(--here and auto; never --there, an offload, a UI command or a desk test). It is shut under an exclusive
+UI hold, by the memory gate and at 10 per core. A run that passes 20 s is never stopped: it waits for a
+numbered slot like any job and gives express back once it holds one. Histories live in
+~/.local/state/mac-load/express (express_key, express_verdict).
 
 Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
 link to the other Mac dropped mid-run.
@@ -78,7 +86,8 @@ LOCAL_COMMANDS = ()
 XCODEBUILD = r"\bxcodebuild\b"
 SLOTS_SETTING = "HEAVY_SLOTS"  # the old gate's override, which orchestrator merge checks set to 3
 REFUSED = ()
-SLOT_DIR = hostload.SLOT_DIR
+# MAC_LOAD_SLOT_DIR moves this heavy's slot folder, express.lock included, for tests that run a real heavy.
+SLOT_DIR = os.environ.get("MAC_LOAD_SLOT_DIR") or hostload.SLOT_DIR
 DEFAULT_SLOTS = 2
 # Whether this run may start on a Mac that fails a memory gate (hostload.mem_gate) when nothing of heavy's runs there:
 # only when every Mac fails one (the snapshot's all_over) or the run can't go anywhere else (--here, a run that
@@ -174,6 +183,14 @@ def as_text(command):
     return command if isinstance(command, str) else " ".join(command)
 
 
+def shell_text(command):
+    """A command as a shell would read it, for projects.moves: a string, or a list's one word, as given (heavy hands
+    those to a shell), and a longer list with each word quoted as it needs, so a `|` inside an argument isn't a pipe."""
+    if isinstance(command, str):
+        return command
+    return command[0] if len(command) == 1 else shlex.join(command)
+
+
 
 
 def refused(command):
@@ -250,8 +267,12 @@ class FileLock:
         except OSError:
             os.close(fd)
             return False
-        os.ftruncate(fd, 0)
-        os.write(fd, str(os.getpid()).encode())
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode())
+        except BaseException:
+            os.close(fd)  # a lock nobody stores would be held until the process exits
+            raise
         self.fd = fd
         return True
 
@@ -602,7 +623,7 @@ def first_line(mode, snap):
 
 
 def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=None, out=say, announce=True,
-          check=None, give_up=None, movable=None):
+          check=None, give_up=None, movable=None, express=None):
     """Where the command goes: ("here", slot number) once a slot is held, or ("there", snapshot).
     In auto mode every try re-reads the load and moves there when the choice becomes there. check, given the
     first snapshot, may return True to stop before any slot is taken: ("refused", snapshot). give_up, given each
@@ -611,15 +632,18 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     here for up to hostload.DAILY_WAIT, while it keeps reading the load, and moves once a worker has room. Then, or
     once the daily Mac itself has room (a choice of here), it takes a slot here as usual; a later read with no
     worker worth waiting for (busy) doesn't end the wait. movable(), when given, says whether this command can move
-    at all (a project projects.py knows); one that can't doesn't wait."""
+    at all (a project projects.py knows); one that can't doesn't wait.
+    express, the run's Express (express_for), is tried after each try for a slot that fails, while it waits for a
+    worker too, and before a move mid-wait: ("express", express) once it holds it. The tries and sleeps for a slot
+    are the same with it as without it."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
-    result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable)
+    result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express)
     if result[0] != "here":
         getattr(slots, "unqueue", lambda: None)()  # a land job that goes elsewhere keeps no place in line here
     return result
 
 
-def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable):
+def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express=None):
     """place() without its cleanup."""
     snap = snapshot(True)
     GATE_OPEN[0] = bool(snap.get("all_over", True))
@@ -632,6 +656,8 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
     can_move = mode == "auto" and snap["here"] is not None and snap["other"] is not None
     if can_move and snap["choice"] == "there":
         return "there", snap
+    if can_move:
+        note_refusals(snap)
     started = last = clock()
     holding = can_move and snap["choice"] == "wait" and (movable is None or movable())
     stuck, expired = can_move and snap["choice"] == "wait" and not holding, False
@@ -650,6 +676,9 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             PLACED.setdefault("why", "waited for a worker" if expired else "can't move" if stuck or not can_move
                               else f"choice {snap['choice']}")
             return "here", slot
+        if express is not None and express.take():
+            PLACED.setdefault("why", "express")
+            return "express", express
         if not waited and not holding and not (getattr(slots, "saving", None) and announce):
             why = getattr(slots, "why", None)
             out(f"{why}; waiting." if why else f"all {slots.count} of {mac_name(snap['here'])}'s slots are held; waiting.")
@@ -658,10 +687,14 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
         if can_move:
             snap = snapshot(True)
             GATE_OPEN[0] = bool(snap.get("all_over", True))
+            note_refusals(snap)
             if snap["choice"] == "there":
                 sleep(jitter())
                 snap = snapshot(True)
                 if snap["choice"] == "there":
+                    if express is not None and express.take():
+                        PLACED.setdefault("why", "express")
+                        return "express", express
                     out(f"{loads(snap)}, so this moves to {mac_name(snap['other'])}.")
                     return "there", snap
             # Only room here ends the wait early. A worker that misses one 3-second SSH read or a health check
@@ -686,6 +719,31 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             out("; ".join(parts) + ".")
 
 
+def refusal_kind(phrase):
+    """A refusal phrase (hostload.refusal) without its numbers and details, for counting: "overloaded", "held by
+    wm-ab-sample-bench", "failing its health check: Tailscale", "no free slot"."""
+    phrase = str(phrase)
+    if phrase.startswith("failing its health check"):
+        return phrase
+    if re.match(r"\d+ of \d+ slots free|no free slot", phrase):
+        return "no free slot"
+    phrase = re.split(r" \(| for \d|: ", phrase, maxsplit=1)[0]
+    return re.sub(r"\d+(?:\.\d+)?", "N", phrase)[:60]
+
+
+def note_refusals(snap, placed=None):
+    """Counts one poll of each other Mac's refusal (snap["refused"]) in PLACED["refusals"], {Mac label: {kind:
+    polls}}, so the placement log says which Mac refused a waiting run and why (2026-12-14: the log had only the
+    wait, and nothing said whether Ember was down, full or held)."""
+    placed = PLACED if placed is None else placed
+    for mac, phrase in (snap.get("refused") or {}).items():
+        if not phrase or str(phrase).startswith("not needed"):
+            continue
+        counts = placed.setdefault("refusals", {}).setdefault(hostload.mac_label(mac), {})
+        kind = refusal_kind(phrase)
+        counts[kind] = counts.get(kind, 0) + 1
+
+
 
 
 def local_snapshot(_cache=True):
@@ -704,7 +762,9 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
     """Runs argv in a process group of its own to the end, and returns its exit code, 128 + the
     signal when a signal ended it. TERM, HUP, and INT sent to heavy go to the whole group, and once
     the child exits after one, whatever it left in the group gets SIGKILL. A SIGKILLed heavy can't
-    pass anything on, so then the group outlives it."""
+    pass anything on, so then the group outlives it. When on_start raises, the child runs to its end
+    the same way, signals and the group's cleanup included, and the error is raised after, so no
+    caller frees a slot while the command it started, or anything it left, still runs."""
     signalled = []
 
     def forward(signum, _frame):
@@ -720,8 +780,12 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
             previous[sig] = signal.signal(sig, forward)
     try:
         child = subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True, stdout=stdout, stdin=stdin, stderr=stderr)
+        failed = None
         if on_start:
-            on_start(child)
+            try:
+                on_start(child)
+            except BaseException as error:  # raised below, once the child and its group are done
+                failed = error
         if signalled:  # a signal that came before the child existed
             os.killpg(child.pid, signalled[0])
         code = child.wait()
@@ -730,6 +794,8 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
                 os.killpg(child.pid, signal.SIGKILL)
             except OSError:
                 pass
+        if failed is not None:
+            raise failed
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -749,11 +815,532 @@ def run_here(command, slot, slots, here_mac):
     finally:
         done.set()
         slots.release()
+    PLACED["ran"] = time.monotonic() - started
+    if PLACED.get("key"):  # the history the express slot reads (express_for)
+        try:
+            express_note(PLACED["key"], express_outcome(PLACED["ran"], code))
+        except Exception:  # noqa: BLE001 - a history that can't be written never changes a run's exit code
+            pass
     if stopped:
         say(f"stopped after {duration(time.monotonic() - started)}: {saver_text(stopped[0], here_mac)}. "
             f"{saver_until(stopped[0], here_mac)}")
         return SAVER_EXIT
     say(f"exit {code} on {mac_name(here_mac)}, after {duration(time.monotonic() - started)}.")
+    return code
+
+
+# ---------------------------------------------------------------- the express slot
+
+# One more slot beside the numbered ones, for a command whose last EXPRESS_RUNS runs here each passed in under
+# EXPRESS_LIMIT seconds with a peak under EXPRESS_PEAK_MB. One job at a time holds it (EXPRESS_LOCK in the slot
+# folder), and nothing is ever killed or run again: a run that passes the limit queues for a numbered slot like any
+# waiter and gives express back once it holds one (express_watch).
+EXPRESS_LIMIT = 20.0
+EXPRESS_RUNS = 3
+EXPRESS_PEAK_MB = 1500
+# slot_holders, slots_in_use and Slots.take count only slot*.lock, so holding this takes no slot and changes no count.
+EXPRESS_LOCK = "express.lock"
+# Each command's history, one JSON file per shape (express_update). MAC_LOAD_EXPRESS moves it, and so does
+# MAC_LOAD_PLACEMENTS, for tests that run a real heavy.
+EXPRESS_DIR = os.environ.get("MAC_LOAD_EXPRESS") or (
+    os.path.join(os.environ["MAC_LOAD_PLACEMENTS"], "express") if os.environ.get("MAC_LOAD_PLACEMENTS")
+    else os.path.join(hostload.STATE, "express"))
+EXPRESS_KEEP = 30 * 86400       # seconds a shape's file stays untouched before a writer that makes a new one removes it
+EXPRESS_FILE_KEEP = 14 * 86400  # seconds a test file's entry stays after its last run
+EXPRESS_OPEN_KEEP = 86400       # seconds an open mark stays open while its pid still runs
+EXPRESS_TEST_FILE = re.compile(r"(?:\.(?:test|spec)\.[cm]?[jt]sx?|(?:^|/)test_\w+\.py|_test\.py|Tests?\.swift)(?:::\S*)?$")
+EXPRESS_PATTERNS = ("--test-name-pattern", "--testNamePattern", "--grep")  # a test-name pattern in any command
+# A test-name pattern only once a word naming that runner came earlier: make's -k and pnpm's --filter are no pattern.
+EXPRESS_RUNNER_PATTERNS = {"pytest": ("-k",), "py.test": ("-k",), "jest": ("-t",), "vitest": ("-t",),
+                           "swift": ("--filter",), "dotnet": ("--filter",)}
+
+
+def git_folders(cwd):
+    """(top, common): the top folder of the git worktree cwd is in, and the real path of its repository's common git
+    folder, which every worktree of the repository shares. Read from the .git entries, a worktree's gitdir: line and
+    its commondir file, with no git process. (None, None) outside any worktree."""
+    here = os.path.realpath(cwd)
+    while True:
+        dot = os.path.join(here, ".git")
+        if os.path.isdir(dot):
+            return here, os.path.realpath(dot)
+        if os.path.isfile(dot):
+            try:
+                with open(dot) as f:
+                    text = f.read().strip()
+            except OSError:
+                text = ""
+            if text.startswith("gitdir:"):
+                gitdir = os.path.realpath(os.path.join(here, text[len("gitdir:"):].strip()))
+                try:
+                    with open(os.path.join(gitdir, "commondir")) as f:
+                        return here, os.path.realpath(os.path.join(gitdir, f.read().strip()))
+                except OSError:
+                    return here, gitdir
+        parent = os.path.dirname(here)
+        if parent == here:
+            return None, None
+        here = parent
+
+
+def express_key(command, cwd):
+    """{"shape": [repo, folder, text], "files": [test files]}, what the express slot keeps a command's history by.
+    repo is the repository's common git folder, so every worktree of it shares one history, and folder is cwd from
+    the worktree's top. text is the command with a leading nice left out, the worktree's path as <top>, each run of
+    test-file words as <files>, and a test-name pattern as <pat>: the value of an EXPRESS_PATTERNS flag, or of an
+    EXPRESS_RUNNER_PATTERNS flag once a word whose basename is that runner came before it (any other flag's value
+    stays, so make -k lint and make -k build keep histories of their own). Its words are joined by spaces with a
+    word that is empty or holds whitespace, a quote or a backslash written as shlex.quote gives it, so word
+    boundaries survive.
+    files lists the test files, each keeping a history of its own too, by one name however it was spelled: from the
+    worktree's top, or as given when it is outside the worktree. Outside a repository, repo is cwd itself and a
+    relative file is named as given, normalized."""
+    top, common = git_folders(cwd)
+    here = os.path.realpath(cwd)
+    repo, folder = (common, os.path.relpath(here, top)) if top else (here, ".")
+    words = shlex.split(command) if isinstance(command, str) else list(command)
+    if words[:1] == ["nice"]:
+        words = words[1:]
+        if words[:1] == ["-n"]:
+            words = words[2:]
+        elif words and re.fullmatch(r"-n?-?\d+", words[0]):
+            words = words[1:]
+    text, files, pattern, flags = [], set(), False, set(EXPRESS_PATTERNS)
+    for word in words:
+        if pattern:
+            text.append("<pat>")
+            pattern = False
+            continue
+        flag, equals, _value = word.partition("=")
+        if flag in flags:
+            text.append(f"{flag}=<pat>" if equals else word)
+            pattern = not equals
+            continue
+        if top:
+            word = word.replace(top, "<top>")
+        if not word.startswith("-") and EXPRESS_TEST_FILE.search(word):
+            if word.startswith("<top>/"):
+                word = word[len("<top>/"):]
+            elif not os.path.isabs(word) and top:
+                word = os.path.join(folder, word)
+            files.add(os.path.normpath(word))
+            if text[-1:] != ["<files>"]:
+                text.append("<files>")
+            continue
+        flags.update(EXPRESS_RUNNER_PATTERNS.get(os.path.basename(word), ()))
+        text.append(word)
+    text = " ".join(shlex.quote(w) if not w or re.search(r"[\s'\"\\]", w) else w for w in text)
+    return {"shape": [repo, folder, text], "files": sorted(files)}
+
+
+def express_path(key, folder=None):
+    digest = hashlib.sha1(json.dumps(key["shape"]).encode()).hexdigest()[:20]
+    return os.path.join(folder or EXPRESS_DIR, digest + ".json")
+
+
+def express_number(v, kinds=(int, float), low=-1e11, high=1e11):
+    """Whether v is one of kinds, not a bool (which Python counts as an int), strictly between low and high: false
+    for NaN, both infinities and an integer too big for a float, which json reads but the clock arithmetic can't
+    take, so a history holding one reads as none and the next write starts it over."""
+    return isinstance(v, kinds) and not isinstance(v, bool) and low < v < high
+
+
+def express_entries(entries):
+    """Whether entries is a list of runs, each [t, secs, code, peak_mb] with t and secs numbers, code None or an
+    integer, and peak_mb None or a number, each in express_number's range."""
+    return isinstance(entries, list) and all(
+        isinstance(e, list) and len(e) == 4 and all(express_number(v) for v in e[:2])
+        and (e[2] is None or express_number(e[2], int)) and (e[3] is None or express_number(e[3]))
+        for e in entries)
+
+
+def express_valid(record, key):
+    """Whether record is a whole history for key: a file another key's hash landed on, or one cut short, isn't.
+    An open mark is [pid, start, [file names]], its pid one os.kill takes (a positive 32-bit int)."""
+    if not (isinstance(record, dict) and record.get("v") == 1 and record.get("key") == key["shape"]):
+        return False
+    files, marks = record.get("files"), record.get("open")
+    return express_entries(record.get("runs")) and isinstance(files, dict) and \
+        all(express_entries(v) for v in files.values()) and isinstance(marks, list) and \
+        all(isinstance(m, list) and len(m) == 3 and express_number(m[0], int, 0, 2 ** 31) and express_number(m[1])
+            and isinstance(m[2], list) and all(isinstance(name, str) for name in m[2]) for m in marks)
+
+
+def express_read(key, folder=None):
+    """The command's history, read with no lock, or None when there is none or it doesn't read whole."""
+    try:
+        with open(express_path(key, folder)) as f:
+            record = json.load(f)
+    except Exception:  # noqa: BLE001 - whatever another process left there is no history
+        return None
+    return record if express_valid(record, key) else None
+
+
+def express_short(entry):
+    _t, secs, code, peak = entry
+    return code == 0 and secs < EXPRESS_LIMIT and (peak is None or peak < EXPRESS_PEAK_MB)
+
+
+def express_window(entries, opened, now):
+    """The last EXPRESS_RUNS counting runs to finish: a pass, or any run of EXPRESS_LIMIT seconds or more. entries
+    are in the order they were written, which is the order the runs finished; start times never order them, since
+    a long run starts before short ones that finish first, and the wall clock can step back. An open mark that old
+    counts as a long run after every finished one, since its run hasn't finished."""
+    counting = [e for e in entries if e[2] == 0 or e[1] >= EXPRESS_LIMIT]
+    counting += [[t, max(EXPRESS_LIMIT, now - t), None, None] for t in opened if now - t >= EXPRESS_LIMIT]
+    return counting[-EXPRESS_RUNS:]
+
+
+def express_verdict(record, files, now):
+    """"short" when the command may take the express slot, else why not: "long" (a run of EXPRESS_LIMIT or more in
+    the window that decides), "big" (a peak of EXPRESS_PEAK_MB or more), or "new" (fewer than EXPRESS_RUNS runs).
+    A named file with a long run in its last EXPRESS_RUNS vetoes it, and then one with a peak of EXPRESS_PEAK_MB or
+    more there. Otherwise it is short when the shape's last runs are all short, or when every named file's are."""
+    if not record:
+        return "new"
+    marks = record.get("open") or []
+    shape = express_window(record["runs"], [m[1] for m in marks], now)
+    windows = [express_window(record["files"].get(f, []), [m[1] for m in marks if f in m[2]], now) for f in files]
+
+    def long(window):
+        return any(e[1] >= EXPRESS_LIMIT for e in window)
+
+    def proven(window):
+        return len(window) >= EXPRESS_RUNS and all(express_short(e) for e in window)
+
+    if any(long(w) for w in windows):
+        return "long"
+    if any(e[3] is not None and e[3] >= EXPRESS_PEAK_MB for w in windows for e in w):
+        return "big"
+    if proven(shape) or (windows and all(proven(w) for w in windows)):
+        return "short"
+    if long(shape):
+        return "long"
+    if any(not express_short(e) for w in [shape] + windows for e in w):
+        return "big"
+    return "new"
+
+
+def express_outcome(ran, code, now=None):
+    """The run's entry for the history, [start, secs, code, peak_mb], or None for a failure under EXPRESS_LIMIT,
+    which says nothing about the command's length. A failure or a signal at the limit or past it counts as long.
+    The peak is ru_maxrss of heavy's children."""
+    if code != 0 and ran < EXPRESS_LIMIT:
+        return None
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS, KB on Linux
+    if sys.platform != "darwin":
+        peak *= 1024
+    now = time.time() if now is None else now
+    return [round(now - ran, 3), round(ran, 1), code, round(peak / 1048576)]
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def express_settle(record, now):
+    """Turns each open mark whose heavy is gone, or that is EXPRESS_OPEN_KEEP old, into a long run: a heavy killed
+    mid-run records nothing, and an unknown outcome must never read as short."""
+    kept = []
+    for mark in record["open"]:
+        pid, t, files = mark
+        if now - t < EXPRESS_OPEN_KEEP and pid_alive(pid):
+            kept.append(mark)
+            continue
+        entry = [t, round(max(EXPRESS_LIMIT, now - t), 1), None, None]
+        record["runs"].append(entry)
+        for name in files:
+            record["files"].setdefault(name, []).append(list(entry))
+    record["open"] = kept
+
+
+def express_trim(record, now):
+    """Keeps the last EXPRESS_RUNS runs to finish of the shape and of each file (the order they were written in), and
+    drops a file whose newest start among those is EXPRESS_FILE_KEEP ago: the last written can have started first."""
+    record["runs"] = record["runs"][-EXPRESS_RUNS:]
+    files = {}
+    for name, entries in record["files"].items():
+        entries = entries[-EXPRESS_RUNS:]
+        if entries and now - max(e[0] for e in entries) < EXPRESS_FILE_KEEP:
+            files[name] = entries
+    record["files"] = files
+
+
+def express_prune(folder, now):
+    """Removes the histories no run has touched for EXPRESS_KEEP: only files named as express_path names them, so
+    another's files in the folder stay."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        if not re.fullmatch(r"[0-9a-f]{20}\.json", name):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            if now - os.path.getmtime(path) >= EXPRESS_KEEP:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+def express_update(key, change, folder=None, wait=2.0, now=None):
+    """Reads the command's history under write.lock in the store, settles its open marks (express_settle), calls
+    change(record), and writes it back through a .tmp file and os.replace. change returns False to write nothing.
+    Making a new file removes the histories untouched for EXPRESS_KEEP. The record as written, or None when the lock
+    didn't come within wait seconds, change declined, or the write failed."""
+    folder = folder or EXPRESS_DIR
+    path = express_path(key, folder)
+    lock = FileLock(os.path.join(folder, "write.lock"))
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        end = time.monotonic() + wait
+        while not lock.take():
+            if time.monotonic() >= end:
+                return None
+            time.sleep(0.02)
+    except OSError:
+        return None
+    try:
+        now = time.time() if now is None else now
+        new = not os.path.exists(path)
+        try:
+            with open(path) as f:
+                record = json.load(f)
+        except Exception:  # noqa: BLE001 - whatever another process left there is written over
+            record = None
+        if not express_valid(record, key):
+            record = {"v": 1, "key": key["shape"], "runs": [], "files": {}, "open": []}
+        express_settle(record, now)
+        if change(record) is False:
+            return None
+        express_trim(record, now)
+        with open(path + ".tmp", "w") as f:
+            json.dump(record, f, separators=(",", ":"))
+        os.replace(path + ".tmp", path)
+        if new:
+            express_prune(folder, now)
+        return record
+    except OSError:
+        return None
+    finally:
+        lock.release()
+
+
+def express_note(key, entry, mark=None, folder=None):
+    """Records a run's entry (express_outcome) for the shape and each of its files, and closes its open mark."""
+    if entry is None and mark is None:
+        return None
+
+    def note(record):
+        if mark is not None:
+            record["open"] = [m for m in record["open"] if m[:2] != mark[:2]]
+        if entry is not None:
+            record["runs"].append(list(entry))
+            for name in key["files"]:
+                record["files"].setdefault(name, []).append(list(entry))
+    return express_update(key, note, folder)
+
+
+def express_load():
+    one, five, _ = os.getloadavg()
+    return hostload.per_core(one, five, os.cpu_count() or 1)
+
+
+class Express:
+    """The express slot for one command (key, from express_key). take() holds it only when the command's history
+    says short, no gate closes it here, the lock in the slot folder is free, and its open mark is written, in that
+    order; a step that fails gives back what the steps before it took. slots, the run's Slots, gives the battery
+    saver read and the UI holds through getattr: the public copy's Slots has no saver."""
+
+    def __init__(self, key, folder=None, store=None, slots=None, out=say):
+        self.key, self.folder, self.store, self.slots, self.out = key, folder or SLOT_DIR, store, slots, out
+        self.lock, self.mark, self.why = None, None, None
+        # guard orders express_watch's slot tries against run_express's end; taking is True during a try.
+        self.guard, self.taking = threading.RLock(), False
+
+    def verdict(self, now=None):
+        return express_verdict(express_read(self.key, self.store), self.key["files"], time.time() if now is None else now)
+
+    def closed(self):
+        """Why express is shut on this Mac now, or None: a battery saver mode, an exclusive UI hold by another process
+        tree, the memory gate, or hostload.RUNAWAY per core. A plain hold leaves it open, as it leaves slots."""
+        saver = getattr(self.slots, "saver", None)
+        if callable(saver) and saver():
+            return "a battery saver mode"
+        held = getattr(self.slots, "held", None)
+        if callable(held) and any(hostload.exclusive(h) for h in held() or ()):
+            return "an exclusive UI hold"
+        gate = hostload.mem_gate(hostload.memory())
+        if gate:
+            return f"the memory gate ({gate})"
+        load = express_load()
+        if load >= hostload.RUNAWAY:
+            return f"{load:.1f} per core"
+        return None
+
+    def take(self):
+        """Whether this run holds express now. Any error in it reads as no, with nothing held, so the run waits for
+        a numbered slot as it did before express."""
+        if self.lock is not None:
+            return True
+        lock = FileLock(os.path.join(self.folder, EXPRESS_LOCK))
+        try:
+            if self.verdict() != "short":
+                return False
+            self.why = self.closed()
+            if self.why:
+                return False
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            if not lock.take():
+                return False
+            mark = [os.getpid(), round(time.time(), 3), self.key["files"]]
+
+            def opened(record):
+                # Again under the store's lock: a run of the same command may have ended long since the read above.
+                if express_verdict(record, self.key["files"], mark[1]) != "short":
+                    return False
+                record["open"].append(mark)
+            if express_update(self.key, opened, self.store) is not None:
+                self.lock, self.mark = lock, mark
+                return True
+        except Exception:  # noqa: BLE001 - express is an extra lane; an error in it never stops a run
+            pass
+        lock.release()
+        return False
+
+    def close(self, ran, code):
+        """Replaces the open mark with the run's outcome. An error leaves the mark, which the next writer settles as a
+        long run once this heavy is gone."""
+        try:
+            express_note(self.key, express_outcome(ran, code), self.mark, self.store)
+        except Exception:  # noqa: BLE001 - a history that can't be written never stops a run
+            pass
+        self.mark = None
+
+    def drop(self):
+        """Gives back a take whose command never started: its open mark goes with no entry, since such a run says
+        nothing about the command's length, and the lock with it."""
+        try:
+            express_note(self.key, None, self.mark, self.store)
+        except Exception:  # noqa: BLE001 - a mark left behind is settled as long once this heavy is gone
+            pass
+        self.mark = None
+        self.release()
+
+    def release(self):
+        with self.guard:
+            if self.lock is not None:
+                self.lock.release()
+                self.lock = None
+
+    @property
+    def held(self):
+        return self.lock is not None
+
+
+def express_for(command, mode, serve, offloaded, slots, here_mac=None):
+    """The run's Express, or None for a command that never uses it: --there, the other Mac's side of an offload or
+    an offloaded run, a UI command, a desk test, or a cwd it can't key, and None after any error, so the run goes on
+    as it did before express. Puts the key and the verdict in PLACED."""
+    if mode == "there" or serve is not None or offloaded or drives_ui(command) or getattr(hostload, "DESK", [None])[0]:
+        return None
+    try:
+        key = express_key(command, os.getcwd())
+        express = Express(key, slots=slots)
+        PLACED["key"], PLACED["verdict"] = key, express.verdict()
+    except Exception:  # noqa: BLE001 - express is an extra lane; an error in it never stops a run
+        return None
+    return express
+
+
+def express_watch(done, express, slots, started, clock=time.monotonic):
+    """Until done is set: once the run is EXPRESS_LIMIT seconds in, try for a numbered slot every POLL seconds, as
+    any waiter does, land-queue jobs going first, and give express back once one is held. The run never stops or
+    starts again. PLACED["moved"] says when it moved.
+    A try (Slots.take) can wait on take.lock past the run's end, and run_express doesn't wait for it: it leaves
+    slots alone while express.taking says a try is under way. So a try that returns after done is set gives back
+    whatever it took itself, a slot or a land job's place in line, under express.guard."""
+    if done.wait(max(0.0, EXPRESS_LIMIT - (clock() - started))):
+        return
+    told = False
+    while True:
+        with express.guard:
+            if done.is_set():
+                return
+            express.taking = True
+        try:
+            number = slots.take()
+        except Exception:  # noqa: BLE001 - the next try comes after POLL, as for any waiter
+            # The run held no numbered slot before this try, so a number now means the try took one before it failed
+            # (a land job's announcement, say): count it as taken, or the next try would take a second.
+            number = getattr(slots, "number", None)
+        with express.guard:
+            express.taking = False
+            if done.is_set():
+                slots.release()
+                return
+            if number is not None:
+                PLACED["moved"] = clock() - started
+                express.release()
+        if number is not None:
+            express.out(f"{'this run' if told else f'past {EXPRESS_LIMIT:g} s, so this run'} is now in slot {number} "
+                        f"of {shown_count(slots)} and the express slot is free.")
+            return
+        if not told:
+            told = True
+            why = getattr(slots, "why", None)
+            express.out(f"past {EXPRESS_LIMIT:g} s, so this run waits for a numbered slot like any job"
+                        f"{f' ({why})' if why else ''}, and keeps the express slot until it has one.")
+        if done.wait(POLL):
+            return
+
+
+def run_express(command, express, slots, here_mac):
+    """run_here for a command that holds the express slot: the started line, the command at nice 10 with
+    express_watch beside it, then its outcome into the history and every slot given back."""
+    PLACED.update(where="here", at=time.monotonic(), lane="express")
+    PLACED.setdefault("why", "express")
+    try:
+        say(f"slot 1 of 1 (express) on {mac_name(here_mac)}, at nice 10: this command's last {EXPRESS_RUNS} runs each "
+            f"took under {EXPRESS_LIMIT:g} s.")
+    except BaseException:
+        express.drop()
+        raise
+    started = time.monotonic()
+    done, watchers = threading.Event(), []
+
+    def on_start(_child):
+        watcher = threading.Thread(target=express_watch, args=(done, express, slots, started), daemon=True)
+        try:
+            watcher.start()
+        except RuntimeError:
+            return  # no thread to spare: the run keeps express to its end
+        watchers.append(watcher)
+    code = 127
+    try:
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start)
+    except OSError:
+        pass
+    finally:
+        ran = time.monotonic() - started
+        done.set()
+        for watcher in watchers:
+            watcher.join(1.0)  # a watcher still in a slot try gives back what it takes itself (express_watch)
+        PLACED["ran"] = ran
+        express.close(ran, code)
+        with express.guard:
+            if not express.taking:
+                slots.release()
+        express.release()
+    say(f"exit {code} on {mac_name(here_mac)}, after {duration(ran)}.")
     return code
 
 
@@ -867,6 +1454,31 @@ def node_prefix(major):
             f'if [[ "$("$d/node" --version 2>/dev/null)" == v{major}.* ]]; then PATH=$d:$PATH; break; fi; done\n')
 
 
+BASE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def sender_base(top, commit):
+    """The commit where this branch left main, as this Mac sees main, or "" when it can't say. The other Mac's own
+    main may be weeks behind, and a command there that asks what the branch changed since main would count every
+    commit landed since as the branch's. It reads MAC_LOAD_BASE instead (offloaded_env)."""
+    try:
+        base = git(top, "merge-base", commit, "main", check=False, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return base if BASE.fullmatch(base) else ""
+
+
+def offloaded_env(serve, environ=None):
+    """The environment of a command another Mac sent: MAC_LOAD_OFFLOADED=1, and MAC_LOAD_BASE when the sender said
+    where its branch left main. Only a commit id passes, and a MAC_LOAD_BASE this shell inherited never does."""
+    env = dict(os.environ if environ is None else environ, MAC_LOAD_OFFLOADED="1")
+    env.pop("MAC_LOAD_BASE", None)
+    base = serve.get("base")
+    if isinstance(base, str) and BASE.fullmatch(base):
+        env["MAC_LOAD_BASE"] = base
+    return env
+
+
 def remote_script(command, serve, node="", heavy=REMOTE_HEAVY):
     """The zsh the other Mac runs: its own heavy, --here, under MAC_LOAD_OFFLOADED=1."""
     parts = ["--here", "--serve", json.dumps(serve, separators=(",", ":")), "--", *command]
@@ -884,7 +1496,8 @@ def offload(info, there_mac, command):
     alias = hostload.MACS[there_mac]["ssh"]
     name = mac_name(there_mac)
     project, slug = info["project"], info["slug"]
-    PLACED.update(where="there", at=time.monotonic())
+    PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=slug)
+    PLACED.pop("started_there", None)
     if not info["config"]:
         # With no prepare step, an offloaded npm test fails with 127 after the started line, which
         # would read as the command's own result.
@@ -913,8 +1526,13 @@ def offload(info, there_mac, command):
     if found.get("proto") != PROTOCOL:
         raise OffloadError(f"{name}'s heavy speaks version {found.get('proto')}, this one {PROTOCOL}; copy it over")
     env = dict(os.environ, GIT_SSH_COMMAND=" ".join(shlex.quote(p) for p in [*SSH, *SSH_SHARED]))
-    push = subprocess.run(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}",
-                           f"{commit}:refs/offload/{slug}"], capture_output=True, text=True, env=env,
+    # The branch's Mac's origin/main goes too: the cache's own is from its clone, and a check that diffs against
+    # origin/main (Notes's typecheck) failed or read a stale main on a worker.
+    refs = [f"{commit}:refs/offload/{slug}"]
+    if git(info["top"], "rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}", check=False):
+        refs.append("+refs/remotes/origin/main:refs/remotes/origin/main")
+    push = subprocess.run(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}", *refs],
+                          capture_output=True, text=True, env=env,
                           timeout=600, stdin=subprocess.DEVNULL)
     if push.returncode != 0:
         last = (push.stderr.strip().splitlines() or [f"exit {push.returncode}"])[-1]
@@ -931,7 +1549,8 @@ def offload(info, there_mac, command):
              "local_files": info["local_files"], "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
              "node_setup": info["config"].get("node_setup", ""),
              "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
-             "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0]}
+             "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
+             "base": sender_base(info["top"], commit)}
     return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
 
@@ -941,7 +1560,7 @@ def stream(argv, first, name, mirror):
     when heavy is stopped, is what stops the command on the other Mac."""
     started = time.monotonic()
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    seen = {"started": False}
+    seen = {"started": False, "line": False}
     done = threading.Event()
 
     def pump():
@@ -953,10 +1572,20 @@ def stream(argv, first, name, mirror):
                 return
             out.write(chunk)
             out.flush()
-            if not seen["started"]:
-                tail = (tail + chunk)[-4096:]
-                if MARKER in tail:
+            if not seen["line"]:
+                # Until the marker shows, the last 4 KB; after it, the started line from the marker on.
+                tail = tail + chunk if seen["started"] else (tail + chunk)[-4096:]
+                at = tail.find(MARKER)
+                if at >= 0:
                     seen["started"] = True
+                    if "started_there" not in PLACED:
+                        PLACED["started_there"] = time.monotonic()
+                    tail = tail[at:]
+                    if b"\n" in tail or len(tail) > 4096:
+                        seen["line"] = True
+                        state = started_mirror(tail.split(b"\n", 1)[0])
+                        if state:
+                            PLACED["mirror"] = state
 
     def beat():
         while not done.wait(HEARTBEAT):
@@ -1188,7 +1817,22 @@ def work_folder(mirror, rel):
     return path
 
 
+MIRROR_STATES = {b", in a new mirror.": "new", b", in its mirror from before.": "reused"}
+
+
+def started_mirror(line):
+    """"new" or "reused" from how the other Mac's started line (serve_run) ends, so a folder name in it can't
+    decide; None from a heavy that doesn't say."""
+    line = line.rstrip()
+    for words, state in MIRROR_STATES.items():
+        if line.endswith(words):
+            return state
+    return None
+
+
 def check_out(serve, mirror):
+    """Moves the mirror to the commit, or makes it. "reused" when the mirror was there and moved, so its build
+    folders stay; "new" when it was made, so the build starts cold."""
     cache = os.path.join(os.path.expanduser("~"), serve["cache"])
     commit = serve["commit"]
     quiet = {"capture_output": True, "text": True, "stdin": subprocess.DEVNULL}
@@ -1204,7 +1848,7 @@ def check_out(serve, mirror):
                        # Never -x: ignored node_modules and build folders stay, so the next build is warm.
                        ["git", "-C", mirror, "clean", "-fdq"]])
         if problem is None:
-            return
+            return "reused"
         say(f"the mirror wouldn't move ({problem}); making it again, so this build starts cold.")
     shutil.rmtree(mirror, ignore_errors=True)
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
@@ -1212,6 +1856,7 @@ def check_out(serve, mirror):
     problem = run([["git", "-C", cache, "worktree", "add", "--detach", "--force", "--quiet", mirror, commit]])
     if problem:
         raise OffloadError(problem)
+    return "new"
 
 
 def place_local_files(serve, mirror, sent):
@@ -1340,7 +1985,7 @@ def serve_run(serve, command):
         problem = space_problem(os.path.expanduser("~"))
         if problem:
             raise OffloadError(problem)
-        check_out(serve, mirror)
+        state = check_out(serve, mirror)
         place_local_files(serve, mirror, sent)
         folder = work_folder(mirror, serve.get("cwd", "."))
         if slots.take() is None:
@@ -1351,8 +1996,9 @@ def serve_run(serve, command):
         # The sender reads this line as "the command started": a failure before it runs the command there.
         shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
         say(f"started on {mac_name(here)} in ~/{shown}, slot {slots.number} of {shown_count(slots)}, "
-            f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core).")
-        env = dict(os.environ, MAC_LOAD_OFFLOADED="1")
+            f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
+            + ("in a new mirror." if state == "new" else "in its mirror from before."))
+        env = offloaded_env(serve)
         try:
             code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
                              on_start=watch.adopt)
@@ -1384,6 +2030,10 @@ def main(argv):
     if not command:
         print(USAGE, file=sys.stderr)
         return 2
+    if serve is not None or os.environ.get("MAC_LOAD_OFFLOADED"):
+        hostload.add_builders()  # a builds-only Mac finds its own slots
+    elif hostload.BUILDERS and mode != "here":
+        hostload.add_builders((safe_repo_info(os.getcwd()) or {}).get("project") or "", command)
     name = refused(command)
     if name:
         say(f"run {name} directly; it waits on its own lock, and a slot held through that wait blocks "
@@ -1394,6 +2044,8 @@ def main(argv):
         PLACED["why"] = f"--{mode}"
     if serve is None:
         hostload.LAND[0] = bool(land_job(command))
+        if mode != "here":
+            hostload.CONNECT_WAIT[0] = hostload.CONNECT_SECS
     if serve is not None:
         return serve_run(serve, command)
     here_mac = hostload.this_mac()
@@ -1413,21 +2065,33 @@ def main(argv):
         PLACED["why"] = "local: " + local_kind(command)
         mode, announce = "here", False
     slots = Slots(slot_count(here_mac), ui=bool(drives_ui(command)))
+    # The express slot first: a command proven short reads no other Mac and takes no take.lock.
+    express = express_for(command, mode, serve, offloaded, slots, here_mac)
+    if express is not None and express.take():
+        return run_express(command, express, slots, here_mac)
     snapshot = hostload.snapshot if mode == "auto" else local_snapshot
     saver_on = None
 
     def run_here_after_wait():
-        where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on)
+        where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on, express=express)
+        if where == "express":
+            return run_express(command, express, slots, here_mac)
         return run_here(command, slot, slots, here_mac)
     def movable():
-        """Whether offload could take this command: a repository projects.py knows (offload's StayHere otherwise)."""
-        return bool((safe_repo_info(os.getcwd()) or {}).get("config"))
+        """Whether offload could take this command: a repository projects.py knows, and a command its moves allows
+        (offload's StayHere otherwise)."""
+        info = safe_repo_info(os.getcwd()) or {}
+        config = info.get("config")
+        return bool(config)
     try:
-        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on, movable=movable)
+        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on, movable=movable,
+                             express=express)
     except KeyboardInterrupt:
         return 130
     if where == "refused":
         return 2
+    if where == "express":
+        return run_express(command, express, slots, here_mac)
     if where == "here":
         return run_here(command, found, slots, here_mac)
     # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
@@ -1472,7 +2136,20 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
             "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
             "waited": None if waited is None else round(waited), "why": PLACED.get("why"),
-            **({"actions": PLACED["actions"]} if PLACED.get("actions") else {})}
+            **({"actions": PLACED["actions"]} if PLACED.get("actions") else {}),
+            # An offload's Mac, and the seconds from sending it to its started line there: the copy, the prepare
+            # step and the wait for a slot on that Mac, which waited (the wait here) leaves out.
+            **({"to": hostload.mac_label(PLACED["to"])} if where == "there" and PLACED.get("to") else {}),
+            **({"queued": round(PLACED["started_there"] - PLACED["at"])}
+               if where == "there" and PLACED.get("started_there") and PLACED.get("at") else {}),
+            # Each other Mac's reasons for refusing the run while it waited, in polls (note_refusals).
+            **({"refused": PLACED["refusals"]} if PLACED.get("refusals") else {}),
+            # The express slot (run_express): seconds the command ran here, its lane, express_verdict's verdict, and
+            # the seconds into the run it took a numbered slot. An offload (offload): its mirror's name, and whether
+            # that mirror was new (a cold build) or reused.
+            **{name: round(PLACED[name], 1) if name in ("ran", "moved") else PLACED[name]
+               for name in ("ran", "lane", "verdict", "moved") if PLACED.get(name) is not None},
+            **{name: PLACED[name] for name in ("slug", "mirror") if where == "there" and PLACED.get(name)}}
 
 
 def log_placement(entry, path=None, archive=None):

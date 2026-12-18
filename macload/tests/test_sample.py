@@ -11,6 +11,11 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
 import sample  # noqa: E402
+# The shared process table and saver read go to scratch files, here and in every script these tests start, never
+# ~/.local/state/mac-load.
+os.environ["MAC_LOAD_PROCS"] = os.path.join(tempfile.mkdtemp(), "process-table.json")
+os.environ["MAC_LOAD_SAVER_NOW"] = os.path.join(tempfile.mkdtemp(), "saver-now.json")
+sample.hostload.PROCS, sample.hostload.SAVER_NOW = os.environ["MAC_LOAD_PROCS"], os.environ["MAC_LOAD_SAVER_NOW"]
 
 
 def ts(day, hour, minute=0):
@@ -133,6 +138,11 @@ class Lid(unittest.TestCase):
                          {"on_battery": True, "batt_pct": 71, "load_w": 9.4, "lid_closed": True, "held": 3,
                           "awake_helper": True})
 
+    def test_a_mac_studio_keeps_its_watts_and_no_battery_facts(self):
+        studio = {"BatteryInstalled": False, "ExternalConnected": True, "CurrentCapacity": 0,
+                  "PowerTelemetryData": {"SystemLoad": 12814}}
+        self.assertEqual(sample.lid_fields(studio, None, None), {"load_w": 12.8})
+
     def test_unread_lid_and_no_adrafinil_are_left_out(self):
         self.assertEqual(sample.lid_fields({"ExternalConnected": True}, None, None), {"on_battery": False})
 
@@ -173,6 +183,9 @@ class Reading(unittest.TestCase):
             self.assertIn(key, r)
         self.assertEqual(len(r["load"]), 3)
         json.dumps(r)
+
+
+
 
 
 if __name__ == "__main__":

@@ -23,8 +23,17 @@ struct LiveReading: Decodable, Equatable, Sendable {
     var fable_min: [String: Double]? = nil
     var fable_buckets_min: [String: [Double]]? = nil
     var fable_covered_min: Int? = nil
-    /// Lead sessions (not subagents or headless runs) that wrote a Fable reply in the last 10 minutes.
-    var fable_leads: Int? = nil
+    /// This Mac's default model in ~/.claude/settings.json, which live.py puts back on Opus when a `/model` pick moved it.
+    var default_model: DefaultModel? = nil
+
+    struct DefaultModel: Decodable, Equatable, Sendable {
+        /// The default after the check; nil when settings.json names none.
+        var model: String?
+        /// The value live.py just replaced with Opus.
+        var reset_from: String? = nil
+        /// Why live.py couldn't read the default or put it back.
+        var error: String? = nil
+    }
 }
 
 /// Every Mac's readings merged minute by minute, with the cloud sessions building from fleet.py.
@@ -59,8 +68,15 @@ struct LiveSeries: Equatable, Sendable, Codable {
     var fableBuckets: [Int: [Double]] = [:]
     /// Hours every Mac's Fable ledger covers; nil when a Mac doesn't report one.
     var fableCoveredHours: Double? = nil
-    /// Lead sessions on Fable across the Macs; nil when a Mac doesn't report it.
-    var fableLeads: Int? = nil
+    /// Macs whose default model is off Opus and live.py couldn't put it back, or whose settings.json didn't read.
+    /// Optional so a phone app older than this field still decodes the feed.
+    var modelDrift: [ModelDrift]? = nil
+
+    struct ModelDrift: Equatable, Sendable, Codable {
+        var host: String
+        var model: String?
+        var error: String
+    }
     /// Fable's dollars over a window, or nil when a Mac's Fable ledger doesn't reach back over it.
     func fable(minutes: Int) -> Double? {
         guard let h = fableCoveredHours, h * 60 >= Double(min(minutes, Int(coveredHours * 60))) else { return nil }
@@ -173,7 +189,9 @@ struct LiveSeries: Equatable, Sendable, Codable {
             }
         }
         let fableCovered = readings.contains { $0.fable_covered_min == nil } ? nil : readings.compactMap(\.fable_covered_min).min()
-        let leads = readings.contains { $0.fable_leads == nil } ? nil : readings.compactMap(\.fable_leads).reduce(0, +)
+        let drift = readings.compactMap { r in
+            r.default_model.flatMap { d in d.error.map { ModelDrift(host: r.host, model: d.model, error: $0) } }
+        }
         let start = Date(timeIntervalSince1970: ref.start)
         let samples = cloud.sorted { $0.at < $1.at }
         let cloudRow = (0..<n).map { i -> Int in
@@ -186,7 +204,7 @@ struct LiveSeries: Equatable, Sendable, Codable {
                           usdBuckets: buckets, macs: macs.sorted { $0.host < $1.host },
                           perMac: perMac.sorted { $0.host < $1.host },
                           fableMinutes: fableHours, fableBuckets: fableBuckets,
-                          fableCoveredHours: fableCovered.map { Double($0) / 60 }, fableLeads: leads)
+                          fableCoveredHours: fableCovered.map { Double($0) / 60 }, modelDrift: drift.sorted { $0.host < $1.host })
     }
 }
 
@@ -229,8 +247,6 @@ final class LiveStore {
     @ObservationIgnored private var dayReadAt: Date?
     /// Claude subs counted for the pace; the Quotas item knows how many.
     @ObservationIgnored var subs: () -> Int = { 7 }
-    /// Called with each merged reading, for the lead-on-Fable alert.
-    @ObservationIgnored var onRead: (LiveSeries) -> Void = { _ in }
     @ObservationIgnored private var cloud: [(at: Date, n: Int)] = []
     @ObservationIgnored private let burn = BurnLog()
     @ObservationIgnored private var timer: Timer?
@@ -285,7 +301,6 @@ final class LiveStore {
             .compactMap { try? JSONDecoder().decode(LiveReading.self, from: $0) }
         guard let s = LiveSeries.merge(readings, cloud: cloud) else { return }
         readAt = .now
-        onRead(s)
         let p = LivePace.from(series: s, steps: burn.read(now: .now), subs: subs(), now: .now)
         rolling {
             if s != series { series = s }
@@ -350,7 +365,7 @@ extension LiveStore {
 
     /// What reads on this Mac (the timer, cswap's log, the cloud samples behind the series, the archive's place) and
     /// the hooks the app sets.
-    static let localOnly: Set<String> = ["dayReadAt", "subs", "onRead", "cloud", "burn", "timer", "reading", "archived"]
+    static let localOnly: Set<String> = ["dayReadAt", "subs", "cloud", "burn", "timer", "reading", "archived"]
 
     var state: State { State(series: series, pace: pace, day: day, readAt: readAt) }
 

@@ -8,6 +8,29 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import collect  # noqa: E402
 
 
+class Memguard(unittest.TestCase):
+    """collect.memguard_state is what Fleet's Memory section shows in place of memguard's notifications."""
+
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "memguard.json")
+            if text is not None:
+                with open(path, "w") as f:
+                    f.write(text)
+            return collect.memguard_state(path)
+
+    @unittest.skipUnless(hasattr(collect, "memguard_state"), "the public copy has no memguard")
+    def test_pauses_and_kills(self):
+        got = self.read(json.dumps({"paused": {"1": {"at": 50.0}, "2": {"at": 20.0}}, "swap": [],
+                                    "kills": [{"at": 5.0, "text": "node at 180 GB in app"}]}))
+        self.assertGreater(got.pop("at"), 0)
+        self.assertEqual(got, {"paused": 2, "paused_since": 20.0, "kills": [{"at": 5.0, "text": "node at 180 GB in app"}]})
+        got = self.read('{"paused": {}}')
+        self.assertEqual((got["paused"], got["paused_since"], got["kills"]), (0, None, []))
+        for text in (None, "not json", "[]", "{}", '{"paused": {"1": {"at": "unknown"}}}'):
+            self.assertIsNone(self.read(text), text)
+
+
 class Placements(unittest.TestCase):
     """collect.placements sums heavy's last hour for Fleet's Macs popover (2026-11-23)."""
 

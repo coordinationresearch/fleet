@@ -144,7 +144,7 @@ struct SessionsPanel: View {
 
     @ViewBuilder private var chart: some View {
         switch range {
-        case .m30, .h2:
+        case .m10, .m30, .h2:
             if let live { liveChart(live, minutes: range.minutes) } else { placeholder("Reading every Mac…") }
         case .h12, .d1:
             if day.isEmpty { placeholder("No archive yet: the installed Fleet writes one line a minute.") } else { dayChart(hours: range.hours) }

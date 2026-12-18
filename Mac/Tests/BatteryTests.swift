@@ -51,6 +51,18 @@ final class BatteryTests: XCTestCase {
         }
     }
 
+    /// A Mac Studio's AppleSmartBattery, as Forge reported it on 2026-12-15: no battery, every reading 0.
+    func testAMacStudioHasNoBattery() throws {
+        var b = try fixture().battery
+        XCTAssertTrue(BatteryReading.installed(b))
+        b["BatteryInstalled"] = false
+        b["CurrentCapacity"] = 0
+        XCTAssertFalse(BatteryReading.installed(b))
+        XCTAssertNil(BatteryReading.parse(battery: b, pack: nil))
+        b.removeValue(forKey: "BatteryInstalled")
+        XCTAssertTrue(BatteryReading.installed(b), "an entry without the key reads as a battery, as before")
+    }
+
     func testStates() throws {
         var b = try fixture().battery
         b["FullyCharged"] = false
@@ -320,6 +332,40 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(BatteryMath.topUsers([a, b, c]), [EnergyShare(n: "Xcode", w: 20), EnergyShare(n: "Paradev", w: 11)],
                        "averaged over the samples that name users")
         XCTAssertEqual(BatteryMath.topUsers([c]), [])
+    }
+
+    /// The 10-minute graphs take the SMC's draw, counted as drawW counts it; the minute log keeps macOS's own.
+    @MainActor
+    func testTenMinutesDrawsTheSMCsWatts() {
+        let smc = SMCPower(adapterIn: 120, system: 90, battery: -40)
+        XCTAssertEqual(smc.draw(external: true), 120)
+        XCTAssertEqual(smc.draw(external: false), 40)
+        XCTAssertEqual(SMCPower(adapterIn: 0, system: 90).draw(external: true), 90)
+        XCTAssertNil(SMCPower(adapterIn: 0).draw(external: true))
+        XCTAssertNil(SMCPower(system: 90).draw(external: false))
+
+        let store = BatteryStore(log: nil, archive: nil, alerts: nil, limits: nil, defaults: nil)
+        let r = reading(amps: -5)
+        XCTAssertNil(store.drawNow)
+        store.record(r, power: smc, now: Date(timeIntervalSince1970: 1000))
+        XCTAssertEqual(store.drawNow, 40)
+        XCTAssertEqual(store.day.last?.draw ?? 0, r.drawW, accuracy: 0.1)
+        // The open popover's 2-second readings average into one sample every 10 seconds.
+        for (i, w) in [20.0, 30, 40, 50, 60].enumerated() {
+            store.noteLive(r, power: SMCPower(battery: -w), now: Date(timeIntervalSince1970: 1010 + Double(i) * 2))
+        }
+        XCTAssertEqual(store.tenMinutes.map(\.draw), [40, 40])
+        XCTAssertEqual(store.tenMinutes.map(\.t), [1000, 1018])
+        XCTAssertEqual(store.asOf, Date(timeIntervalSince1970: 1018))
+        store.record(r, now: Date(timeIntervalSince1970: 1700))
+        XCTAssertEqual(store.tenMinutes.map(\.t), [1700], "older than 10 minutes drops out")
+        XCTAssertEqual(store.drawNow ?? 0, r.drawW, accuracy: 1e-9, "no SMC reading leaves macOS's")
+        // Plugged in while the popover is open: the whole reading, so the draw and the charger agree.
+        var plugged = r
+        plugged.external = true
+        store.recordOpen(plugged, power: smc, now: Date(timeIntervalSince1970: 1702))
+        XCTAssertEqual(store.reading?.external, true)
+        XCTAssertEqual(store.drawNow, 120)
     }
 
     @MainActor

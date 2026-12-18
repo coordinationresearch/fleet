@@ -135,13 +135,38 @@ struct MacsReading: Codable, Equatable {
     /// The health check's last run on that Mac (the repo's scripts/fleet-health, `~/.local/state/fleet-health/status.json`).
     /// A failing check's `stops` names the work it stops there: "sessions", "builds" or "ui".
     struct Health: Codable, Equatable {
-        struct Check: Codable, Equatable { var name: String; var ok: Bool?; var detail: String?; var stops: [String]? }
+        struct Check: Codable, Equatable {
+            var name: String
+            var ok: Bool?
+            var detail: String?
+            var stops: [String]?
+            /// What the check's script wants told (Alerts.scriptAlerts): nil when its state couldn't be read.
+            var alerts: [Alert]?
+        }
+        /// One problem a script reports: its id `[a-z0-9-]`, and when it began, which tells a problem that went and came
+        /// back while Fleet wasn't reading from one that stood all along.
+        struct Alert: Codable, Equatable { var id: String; var title: String; var body: String; var since: Double? }
         var time: Double?
         var checks: [Check]?
         var stops: [String]?
         var repairs: [String]?
         var versions: [String: String?]?
     }
+
+    /// What memguard holds and what it killed in the last day (collect.py's memguard_state); it posts no banner.
+    struct Memguard: Codable, Equatable {
+        struct Kill: Codable, Equatable { var at: Double; var text: String }
+        /// When memguard last wrote its state, every 15 s while it runs.
+        var at: Double
+        var paused: Int
+        var paused_since: Double?
+        var kills: [Kill]?
+
+        func stale(now: Double) -> Bool { now - at > 600 }
+        /// Kills less than a day old, newest first.
+        func recentKills(now: Double) -> [Kill] { (kills ?? []).filter { now - $0.at < 86400 }.sorted { $0.at > $1.at } }
+    }
+
 
     /// One hosts.json Mac. `name` is its label (Atlas), `color` a named color from hosts.json.
     struct Mac: Codable, Equatable {
@@ -200,6 +225,7 @@ struct MacsReading: Codable, Equatable {
         var power_tool: Bool?
         var disk_guard: DiskGuard?
         var health: Health?
+        var memguard: Memguard?
 
         var reachable: Bool { status != "unreachable" && per_core != nil }
         /// The top number's level: the entry's, or hostload's busy (2) and overloaded (4) marks.
@@ -256,12 +282,6 @@ struct MacsReading: Codable, Equatable {
         return out
     }
 
-    /// A Mac's cores over the biggest Mac's: how much work it can take next to the others. 1 when a count is missing.
-    static func coreShare(_ mac: Mac, _ macs: [Mac]) -> Double {
-        guard let cores = mac.cores, let most = macs.compactMap(\.cores).max(), most > 0 else { return 1 }
-        return Double(cores) / Double(most)
-    }
-
     func series(_ key: String, _ i: Int) -> [Double] {
         (histories?[key] ?? []).compactMap { $0.indices.contains(i) ? $0[i] : nil }
     }
@@ -309,11 +329,31 @@ final class MacsStore {
     private(set) var problem: String?
     private(set) var acting: String?
     private(set) var lastAction: String?
-    /// The Mac open in the popover, by key.
-    var selected: String?
+    /// The Mac open in the popover, by key. Picking one, even the same one, puts the land servers away.
+    var selected: String? {
+        didSet {
+        }
+    }
     /// Each Mac's averaged load for every range, from mac-load's minute records and hourly rollup, keyed by
     /// Mac and then by the range's minutes.
     private(set) var long: [String: [Int: [LoadHistory.Bucket]]] = [:]
+    /// When each Mac was last read fresh, in epoch seconds; the phone's copy comes with State.
+    @ObservationIgnored private(set) var liveAt: [String: Double] = [:]
+    /// When each Mac's entry in `reading` was last replaced, in epoch seconds: every Mac on a full read, one on a read
+    /// of the open Mac. Unlike `updatedAt`, a read of another Mac doesn't move it.
+    @ObservationIgnored private(set) var readAt: [String: Double] = [:]
+
+    /// Whether the popover shows this Mac's sections: it's selected, and the land servers aren't picked over it.
+    func shows(_ key: String) -> Bool {
+        return selected == key
+    }
+
+    /// When this Mac's entry was last replaced, or `updatedAt` before any read said.
+    func entryReadAt(_ key: String) -> Date? { readAt[key].map(Date.init(timeIntervalSince1970:)) ?? updatedAt }
+    /// Each Mac's last 10 minutes of Fleet's own readings, 10 seconds apart and 2 for the open Mac, and their buckets.
+    /// Every copy keeps its own, the phone's from the readings it's shown.
+    @ObservationIgnored private var liveRecords: [String: [LoadHistory.Record]] = [:]
+    private(set) var liveBuckets: [String: [LoadHistory.Bucket]] = [:]
     /// Each Mac's average CPU busy percent over each range, for the graph's range row.
     private(set) var cpuAverage: [String: [Int: Double]] = [:]
     /// Whole days each Mac's hourly rollup reaches back, for a range longer than its records.
@@ -407,6 +447,8 @@ final class MacsStore {
             let r = try JSONDecoder().decode(MacsReading.self, from: data).hereFirst()
             rolling { reading = r }
             updatedAt = .now
+            noteRead(r.macs, at: .now)
+            noteLive(r.macs, at: .now)
             problem = nil
             log?.add(data)
             if let groups = r.macs.first(where: { $0.here == true })?.energy_groups {
@@ -448,6 +490,40 @@ final class MacsStore {
               let only = try? JSONDecoder().decode(MacsReading.self, from: data), let r = reading else { return }
         rolling { reading = r.merging(only) }
         updatedAt = .now
+        noteRead(only.macs, at: .now)
+        noteLive(only.macs, at: .now)
+    }
+
+    /// Notes when each of these Macs' entries was replaced.
+    func noteRead(_ macs: [MacsReading.Mac], at now: Date) {
+        for mac in macs { readAt[mac.key] = now.timeIntervalSince1970 }
+    }
+
+    /// Keeps each Mac's reading for the 10-minute range. A time already kept adds nothing.
+    func noteLive(_ macs: [MacsReading.Mac], at now: Date) {
+        let t = now.timeIntervalSince1970
+        for mac in macs {
+            let kept = liveRecords[mac.key] ?? [], last = kept.last?.ts
+            guard last.map({ $0 < t }) ?? true, let record = LoadHistory.Record(mac, at: t, after: last) else { continue }
+            let rows = kept.filter { $0.ts > t - TimeRange.m10.seconds } + [record]
+            liveRecords[mac.key] = rows
+            liveAt[mac.key] = t
+            liveBuckets[mac.key] = LoadHistory.buckets(rows, size: LoadHistory.bucketSize(.m10))
+        }
+    }
+
+    /// A Mac's history over a range, for its charts; nil before any read.
+    func buckets(_ key: String, _ range: TimeRange) -> [LoadHistory.Bucket]? {
+        guard range == .m10, let live = liveBuckets[key] else { return long[key]?[range.minutes] }
+        return LoadHistory.filled(live, from: long[key]?[range.minutes] ?? [])
+    }
+
+    /// A Mac's average CPU busy percent over a range; nil before any read, and with no reading in the last 10 minutes.
+    func cpuBusy(_ key: String, _ range: TimeRange, now: Date = .now) -> Double? {
+        guard range == .m10 else { return cpuAverage[key]?[range.minutes] }
+        let vs = (buckets(key, range) ?? []).filter { $0.t >= now.addingTimeInterval(-range.seconds) }
+            .compactMap { b in b.cpu.map { (t: b.t.timeIntervalSince1970, v: $0) } }
+        return TimeRange.timeMean(vs, end: now.timeIntervalSince1970)
     }
 
     /// Reads a Mac's mac-load records, at most once a minute: the whole week every 30 minutes, and the last
@@ -531,9 +607,10 @@ final class MacsStore {
 
     /// How old a Mac's history for a range is once past its limit, and why its last read failed. The 30- and 90-day
     /// ranges draw the hourly rows, so their age is `hourlyAt`'s; the shorter ones are `longAt`'s. Nil while fresh,
-    /// before any read, and on the Mac, whose popover reads the history as it opens.
+    /// before any read, on the Mac, whose popover reads the history as it opens, and for 10 minutes, which each copy
+    /// draws from the readings it's shown: when those stop, the line does.
     func historyAge(_ key: String, range: TimeRange, now: Date = .now) -> (age: TimeInterval, why: String?)? {
-        guard remote else { return nil }
+        guard remote, range > .m10 else { return nil }
         let hourly = range > .d7
         guard let at = hourly ? hourlyAt[key] : longAt[key] else { return nil }
         let age = max(0, now.timeIntervalSince(at))
@@ -558,6 +635,7 @@ final class MacsStore {
         await act(.fans(mac: mac.key, mode: mode), host: actionHost(mac), label: "Fans \(mode)")
     }
 
+
     /// A process row's Stop: `menu.py act HOST stop PID START`. A start time that isn't a whole number an Int holds
     /// (the reading is JSON) runs nothing.
     func stop(_ mac: MacsReading.Mac, _ s: MacsReading.Stop) async {
@@ -580,22 +658,29 @@ final class MacsStore {
 
     /// One clicked action. Here it runs through `menu.py act`, which logs it; `host` is `actionHost`'s for the Mac it
     /// acts on. Elsewhere the runner answers the line.
-    private func act(_ control: Control, host: String?, label: String) async {
-        if case .here = controlRunner, remote { return }
+    @discardableResult
+    private func act(_ control: Control, host: String?, label: String) async -> ControlOutcome? {
+        if case .here = controlRunner, remote { return nil }
         acting = label
         defer { acting = nil }
-        let line: String
+        let outcome: ControlOutcome
         switch controlRunner {
         case .here:
-            guard let args = Self.actArguments(control, host: host) else { return }
-            let out = await Readers.run("/usr/bin/python3", ["-I", Self.menu, "act"] + args, timeout: 95)
-            line = out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
+            guard let args = Self.actArguments(control, host: host) else { return nil }
+            outcome = .ran(await Self.actLine(args))
         case .elsewhere(let run):
-            line = await run(control).line
+            outcome = await run(control)
         }
-        lastAction = "\(label): " + line
+        lastAction = "\(label): " + outcome.line
         await refresh()
+        return outcome
     }
+
+    private static func actLine(_ args: [String]) async -> String {
+        let out = await Readers.run("/usr/bin/python3", ["-I", menu, "act"] + args, timeout: 95)
+        return out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
+    }
+
 
     /// What `menu.py act` takes for one of the Macs item's controls: `powermode KEY MODE SOURCE`, which finds the Mac
     /// itself, and the others after `host`. Nil for any other control, or with no host to run it on.
@@ -620,6 +705,11 @@ extension MacsStore {
         var updatedAt: Date?
         var problem: String?
         var screenFailures: [String: String]
+        /// When each Mac was last read fresh, in epoch seconds: the phone adds a Mac's reading to its 10m range only
+        /// when this moves, since `updatedAt` also moves with every read of the open Mac alone.
+        var liveAt: [String: Double]? = nil
+        /// When each Mac's entry was last replaced (`MacsStore.readAt`), so another copy ages it the same way.
+        var readAt: [String: Double]? = nil
     }
 
     /// Every Mac's load history for every range, with when each Mac's was last read, when its hourly rows were, and why
@@ -633,20 +723,24 @@ extension MacsStore {
         var hourlyAt: [String: Date] = [:]
     }
 
-    /// What reads on this Mac (the timers, the records behind the history, the readers and the alerts), what one
+    /// What reads on this Mac (the timers, the records behind the history, the readers, the alerts and the presence
+    /// they read, `ownerPlace`), the last 10
+    /// minutes, which each copy keeps from the readings it's shown, what one
     /// popover picks (`selected`), a press's own progress and answer, which each copy keeps for its own presses, who
     /// runs them (`controlRunner`), and whether this copy is the phone's (`remote`, `screenLink`). `away` is its own
     /// store with its own state.
     static let localOnly: Set<String> = {
         var names: Set<String> = [
-            "acting", "lastAction", "selected", "away", "hourly", "records", "fullReadAt", "longReadAt", "screenCheckedAt",
+            "acting", "lastAction", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "screenCheckedAt",
             "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink",
             "controlRunner",
         ]
         return names
     }()
 
-    var state: State { State(reading: reading, updatedAt: updatedAt, problem: problem, screenFailures: screenFailures) }
+    var state: State {
+        State(reading: reading, updatedAt: updatedAt, problem: problem, screenFailures: screenFailures, liveAt: liveAt, readAt: readAt)
+    }
 
     var history: History {
         History(long: long, cpuAverage: cpuAverage, coveredDays: coveredDays, longAt: longAt, longProblems: longProblems, hourlyAt: hourlyAt)
@@ -654,8 +748,23 @@ extension MacsStore {
 
     /// Shows a reading taken elsewhere. It runs nothing.
     func apply(_ s: State) {
+        let before = reading?.macs ?? []
         if reading != s.reading { rolling { reading = s.reading } }
         updatedAt = s.updatedAt
+        // A copy from before readAt: each Mac at the copy's own read time.
+        readAt = s.readAt ?? Dictionary((s.reading?.macs ?? []).compactMap { m in
+            s.updatedAt.map { (m.key, $0.timeIntervalSince1970) }
+        }, uniquingKeysWith: { a, _ in a })
+        if let r = s.reading {
+            for mac in r.macs {
+                // Each Mac at its own read time; a copy from before liveAt, only when its reading changed.
+                if let at = s.liveAt?[mac.key] {
+                    noteLive([mac], at: Date(timeIntervalSince1970: at))
+                } else if s.liveAt == nil, let at = s.updatedAt, !before.contains(mac) {
+                    noteLive([mac], at: at)
+                }
+            }
+        }
         problem = s.problem
         if screenFailures != s.screenFailures { screenFailures = s.screenFailures }
         if selected == nil { selected = reading?.macs.first?.key }
@@ -718,8 +827,10 @@ struct PowerMode: Equatable {
         }
     }
 
-    /// The line beside the picker: which source it sets, and the other source's mode when that differs.
+    /// The line beside the picker: which source it sets, and the other source's mode when that differs. Empty on a
+    /// Mac with no battery (a Mac Studio's pmset has only "AC Power"), where there's no other source to name.
     var caption: String {
+        guard battery != nil || onBattery else { return "" }
         let now = onBattery ? "on battery" : "on charger"
         guard let o = other else { return now }
         return "\(now) · \(onBattery ? "charger" : "battery") \(Self.word(o))"

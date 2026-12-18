@@ -3,7 +3,7 @@ import Foundation
 /// Quota that went unused: the points of each weekly window still left when it reset, counted on the
 /// local day of the reset. A window whose last reading came more than a day before its reset is left
 /// out, since it may have kept climbing unseen. Claude's windows come from `Need.windows`, which keys
-/// a window by its reset alone, so two accounts resetting within 3 hours of each other count once.
+/// a window by its reset alone, so two accounts resetting at the same minute count once.
 enum Unused {
     static let maxGap: TimeInterval = 24 * 3600
 

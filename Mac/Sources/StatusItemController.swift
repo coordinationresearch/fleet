@@ -4,8 +4,8 @@ import Observation
 #endif
 import Foundation
 
-/// What the Quotas item draws, on every platform: which subs it draws as bars, its percent, and the pace multiple with
-/// its band.
+/// What the Quotas item draws, on every platform: which subs it draws as bars, how far past even pace they are, and the
+/// burn against the ceiling with its band.
 enum QuotasItem {
     /// The bars before the percent: the Claude subs, or the first of Codex and Devin when this Mac has no Claude; and
     /// the bars after it.
@@ -25,8 +25,8 @@ enum QuotasItem {
 }
 
 #if os(macOS)
-/// The menu bar item: a bar per sub for what's left this week, with the
-/// Claude fleet's percent left between the Claude subs and the other two.
+/// The menu bar item: a bar per sub for what's left this week, with the Claude fleet's distance from even pace and its
+/// burn against the ceiling between the Claude subs and the other two.
 @MainActor
 final class StatusItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -66,8 +66,9 @@ final class StatusItemController {
             return
         }
         let need = Int(fleet.subsNeeded.rounded(.up))
-        button.toolTip = "The last 24 hours would need \(need) subs; you have \(fleet.subs.count). \(fleet.open.count) have room."
-            + (Self.pace(store).map { " The last \(TimeRange(rawValue: store.pickedRate?.minutes ?? 0)?.label ?? "") burned \(String(format: "%.1f", $0.ratio))× the fastest pace that lasts the week." } ?? "")
+        let over = fleet.overPace.map { $0 == 0 ? "The week is on pace. " : "The week is \(abs($0)) percent \($0 > 0 ? "over" : "under") pace. " } ?? ""
+        button.toolTip = over + "The last 24 hours would need \(need) subs; you have \(fleet.subs.count). \(fleet.open.count) have room."
+            + (Self.pace(store).map { " The last \(TimeRange(rawValue: store.pickedRate?.minutes ?? 0)?.label ?? "") burned \(Format.vsTarget($0.ratio)) against the fastest pace that lasts the week." } ?? "")
         button.setAccessibilityLabel(button.toolTip)
         // The text reads to VoiceOver only: a hover tooltip on the menu bar got in the way.
         button.toolTip = nil
@@ -76,14 +77,19 @@ final class StatusItemController {
     /// QuotasItem.pace in its band's color: amber under the floor, green inside, red over the ceiling.
     static func pace(_ store: UsageStore) -> (ratio: Double, color: NSColor)? {
         QuotasItem.pace(store).map { p in
-            let color: NSColor = switch p.zone { case .under: .systemOrange; case .inside: .systemGreen; case .over: .systemRed }
-            return (p.ratio, color)
+            (p.ratio, color(p.zone))
         }
     }
 
+    /// A band zone's color in the menu bar, as the popover's: red over, green at or under.
+    nonisolated static func color(_ zone: Band.Zone) -> NSColor {
+        zone == .over ? .alertRed : .systemGreen
+    }
+
     /// Small bars, each filled to what's left this week with a white tick where even pace would be: the Claude
-    /// subs (two rows at half height past 6), then the percent left across them, then Codex and Devin. With no Claude here, Codex or Devin leads.
-    /// Until the first read it draws `expected` empty bars, at least one, and "–%".
+    /// subs (two rows at half height past 6), then how far past those ticks they are together ("+22%"), then the burn
+    /// against the ceiling ("+67%"), then Codex and Devin. Both numbers read against a target of 0.
+    /// With no Claude here, Codex or Devin leads. Until the first read it draws `expected` empty bars, at least one, and "–%".
     static func image(claude read: [Sub], others readOthers: [Sub], expected: (claude: Int, others: Int) = (0, 0),
                       burn: (ratio: Double, color: NSColor)? = nil) -> NSImage {
         let (real, realOthers) = QuotasItem.bars(claude: read, others: readOthers, expectedClaude: expected.claude)
@@ -91,14 +97,9 @@ final class StatusItemController {
         let blank = Sub(name: "", kind: .claude, weekUsed: -1)
         let claude = loading ? Array(repeating: blank, count: max(1, expected.claude)) : real
         let others = loading && realOthers.isEmpty ? Array(repeating: blank, count: expected.others) : realOthers
-        let leftPct = Fleet(subs: real).percentLeft
-        // The percent runs vertically, reading bottom to top, in rounded heavy type.
-        let base = NSFont.systemFont(ofSize: 9, weight: .heavy)
-        let rounded = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 9) } ?? base
-        let color = !loading && leftPct < 15 ? NSColor.systemOrange : NSColor.labelColor
-        // The % sign at two thirds size and 70% opacity, so the number stands out.
-        let small = rounded.fontDescriptor.withSize(6).withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: 6) } ?? rounded
-        let big = NSMutableAttributedString(string: loading ? "–" : "\(leftPct)", attributes: [.font: rounded, .foregroundColor: color])
+        // Codex or Devin leading on a Mac with no Claude keeps its percent left: the pace number is the Claude fleet's.
+        let over = loading || real.first?.kind != .claude ? nil : Fleet(subs: real).overPace
+        let barW: CGFloat = 3, gap: CGFloat = 1, barH: CGFloat = 16, h: CGFloat = 22, pad: CGFloat = 3
         // Faded inside a dynamic color: withAlphaComponent on labelColor fixes it to the app's
         // appearance, which drew the % white on a light menu bar.
         func faded(_ color: NSColor) -> NSColor {
@@ -108,15 +109,27 @@ final class StatusItemController {
                 return resolved.withAlphaComponent(resolved.alphaComponent * 0.7)
             }
         }
-        big.append(NSAttributedString(string: "%", attributes: [.font: small, .foregroundColor: faded(color)]))
-        // The last 4 hours' burn against the ceiling, colored by the band.
-        let burnText: NSAttributedString? = burn.map { b in
-            let r = b.ratio, c = b.color
-            let s = NSMutableAttributedString(string: String(format: "%.1f", r), attributes: [.font: rounded, .foregroundColor: c])
-            s.append(NSAttributedString(string: "×", attributes: [.font: small, .foregroundColor: faded(c)]))
-            return s
+        // A number running vertically, reading bottom to top, in rounded heavy type, with its % at two thirds size and
+        // 70% opacity so the number stands out. A long one ("+150%") steps down a size until it fits the bar's height.
+        func number(_ digits: String, _ color: NSColor) -> NSAttributedString {
+            var out = NSMutableAttributedString()
+            for size in [9.0, 8.0, 7.0] as [CGFloat] {
+                let base = NSFont.systemFont(ofSize: size, weight: .heavy)
+                let rounded = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
+                let small = NSFont(descriptor: rounded.fontDescriptor.withSize(size * 2 / 3), size: size * 2 / 3) ?? rounded
+                out = NSMutableAttributedString(string: digits, attributes: [.font: rounded, .foregroundColor: color])
+                out.append(NSAttributedString(string: "%", attributes: [.font: small, .foregroundColor: faded(color)]))
+                if out.size().width <= h - 1 { break }
+            }
+            return out
         }
-        let barW: CGFloat = 3, gap: CGFloat = 1, barH: CGFloat = 16, h: CGFloat = 22, pad: CGFloat = 3
+        func signed(_ p: Int) -> String { p > 0 ? "+\(p)" : p < 0 ? "\u{2212}\(-p)" : "0" }
+        // With no pace read yet, the percent left, amber under 15%, as before 2026-12-13.
+        let leftPct = Fleet(subs: real).percentLeft
+        let big = over.map { number(signed($0), color(Fleet.zone(overPace: $0))) }
+            ?? number(loading ? "–" : "\(leftPct)", !loading && leftPct < 15 ? .barAmber : .labelColor)
+        // The picked window's burn against the ceiling, colored by the band.
+        let burnText: NSAttributedString? = burn.map { b in number(signed(Format.percentOver(b.ratio)), b.color) }
         let textW = ceil(big.size().height)
         let burnW = burnText.map { ceil($0.size().height) } ?? 0
         func width(_ n: Int) -> CGFloat { CGFloat(n) * barW + CGFloat(max(0, n - 1)) * gap }
@@ -136,7 +149,7 @@ final class StatusItemController {
                     NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
                     return
                 }
-                NSColor.systemRed.setFill()
+                NSColor.alertRed.setFill()
                 NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
                 if sub.left > 0.5 {
                     NSColor.systemGreen.setFill()

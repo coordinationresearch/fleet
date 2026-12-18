@@ -12,6 +12,13 @@ final class UsageStore {
     private(set) var days: [Day] = []
     /// Every day's spend Fleet has: the archive's, then the last 30 days' from CodexBar, oldest first.
     private(set) var spendHistory: [Day] = []
+    /// Claude's spend each day from every Mac's transcripts, which the app hands in: CodexBar reads only this Mac's,
+    /// and on 2026-12-14 the 30-day Spend said less than half the transcripts' total. A day takes the larger.
+    private(set) var fleetClaude: [String: Double] = [:]
+    /// CodexBar's own days and history, before `fleetClaude`: `days` and `spendHistory` are always these merged with
+    /// it afresh, so a lower transcript reading replaces a higher one, and the spend cache keeps CodexBar's figures.
+    private var codexbarDays: [Day] = []
+    private var codexbarHistory: [Day] = []
     /// Sessions started per hour for the last 7 days: [day][hour].
     private(set) var updatedAt: Date?
     /// Each provider's last good read. `updatedAt` moves when any of them answers, and a provider that failed keeps its
@@ -32,6 +39,8 @@ final class UsageStore {
     private(set) var fleet = Fleet(subs: [])
     /// The last 4 weeks of Claude use counted in subs, newest first.
     private(set) var weeks: [WeekNeed] = []
+    /// This Mac's oldest Claude usage sample: before it, `weeks` reads no use, not none known.
+    private(set) var weeksSince: Date?
     var advice: Advice { Need.advice(weeks, have: claude.count) }
     private let alerts = Alerts()
     private let burnLog = BurnLog()
@@ -81,9 +90,13 @@ final class UsageStore {
     init() {
         expected = expectedBars(now: .now)
         if let data = try? Data(contentsOf: Self.spendCache), let saved = try? JSONDecoder().decode([Day].self, from: data) {
-            days = saved
+            codexbarDays = saved
             spendUpdatedAt = (try? Self.spendCache.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         }
+        // The 30d and 90d spend charts read spendHistory, and a read skipped within 15 minutes of the last one left it
+        // empty: on 2026-12-14 the chart drew nothing after each install until the next read, up to 30 minutes on.
+        codexbarHistory = Self.history(codexbarDays, archived: Self.archivedSpend())
+        remerge()
     }
 
     func start() {
@@ -107,14 +120,48 @@ final class UsageStore {
         Sub.Kind.allCases.filter { !read.contains($0) && on.contains($0) && inUse.contains($0) }
     }
 
+    /// "Couldn't read Codex, Codex Inc": each service `unread` names, and after its service each sub read apart from
+    /// it that didn't answer (the review Codex account), by its service and label. Nil when everything answered.
+    nonisolated static func problem(unread: [Sub.Kind], subs: [Sub] = [], cswap: Bool) -> String? {
+        let names = Sub.Kind.allCases.flatMap { kind -> [String] in
+            let service: String = switch kind { case .claude: cswap ? "cswap" : "Claude"; case .codex: "Codex"; case .devin: "Devin" }
+            return (unread.contains(kind) ? [service] : []) + subs.filter { $0.kind == kind }.map { "\(service) \($0.label)" }
+        }
+        return names.isEmpty ? nil : "Couldn't read " + names.joined(separator: ", ")
+    }
+
+
+    /// The Codex and Devin rows after a refresh, in `ids`' subs: each one's fresh reading, else its last good one, so a
+    /// failed read of one account never hides or replaces another of the same kind.
+    nonisolated static func others(_ ids: [String], fresh: [Sub], kept: [Sub]) -> [Sub] {
+        Sub.ordered(ids.compactMap { id in fresh.first { $0.id == id } ?? kept.first { $0.id == id } })
+    }
+
+    /// The rows a refresh records in history: Claude's when cswap answered, and each other row read this time. A kept row
+    /// still shows its last reading, but recorded at now it would archive an outage as reads that saw no change.
+    nonisolated static func recorded(claude: [Sub], claudeRead: Bool, others: [Sub], fresh: Set<String>) -> [Sub] {
+        (claudeRead ? claude : []) + others.filter { fresh.contains($0.id) }
+    }
+
+    /// `spendLine` on each sub read this refresh, whose ids are in `read`. A kept row already carries the line from the
+    /// refresh that read it, so it stays exactly as kept: adding another each refresh its read failed stacked copies.
+    static func spendLines(_ subs: [Sub], read: Set<String>, history: HistoryStore, now: Date) -> [Sub] {
+        subs.map { read.contains($0.id) ? spendLine($0, history: history, now: now) : $0 }
+    }
+
     /// Adds what Codex's credits or Devin's extra usage went down by in the last
-    /// 24 hours and 7 days, or how far back the readings go when that's less.
-    private func spendLine(_ sub: Sub, now: Date) -> Sub {
+    /// 24 hours and 7 days, or how far back the readings go when that's less. A balance at zero with nothing spent
+    /// in 7 days shows no line at all.
+    private static func spendLine(_ sub: Sub, history: HistoryStore, now: Date) -> Sub {
         guard sub.balance != nil, let day = history.balanceSpent(sub, since: now.addingTimeInterval(-86_400)),
               let week = history.balanceSpent(sub, since: now.addingTimeInterval(-Sub.week)) else { return sub }
         let money = sub.kind == .devin
         func fmt(_ v: Double) -> String { money ? Format.money(v) : Format.count(v) }
         var s = sub
+        if sub.balance == 0, week.spent == 0 {
+            s.extras.removeAll { $0 == sub.emptyBalanceLine }
+            return s
+        }
         let span = now.timeIntervalSince(day.from)
         if span < 3600 {
             s.extras.append("spend shows from \(Format.time(day.from.addingTimeInterval(3600)))")
@@ -143,33 +190,42 @@ final class UsageStore {
         let (claudeSubs, codex, devin) = await (c, x, d)
         // claude-swap reads Claude whatever CodexBar has on.
         let on = hasCswap ? turnedOn.union([.claude]) : turnedOn
+        // The Macs whose logins this refresh read, for the login alerts: a kept reading is shown, but never alerted on.
+        var answered: Set<String> = []
         if let claudeSubs {
             // Other Macs' logins, read at most every 5 minutes; a Mac that doesn't answer keeps its last reading.
             if now.timeIntervalSince(remoteReadAt) > 300 {
                 remoteReadAt = now
                 let fresh = await RemoteLogins.read(Host.others(Host.all()))
                 remote = fresh + remote.filter { old in !fresh.contains { $0.host == old.host } }
+                answered = Set(fresh.map(\.host.name))
             }
             claude = Sub.ordered(RemoteLogins.annotate(claudeSubs, with: remote))
         }
-        let fresh = [codex, devin].compactMap { $0 }.map { history.hadBalance($0) ? $0.withEmptyBalance() : $0 }
-        // Keep the last good reading for a provider that failed this time.
-        others = Sub.ordered([Sub.Kind.codex, .devin].filter { on.contains($0) }.compactMap { k in fresh.first { $0.kind == k } ?? others.first { $0.kind == k } })
+        // Each service's own read, which `readAt` dates by kind.
+        let services = [codex, devin].compactMap { $0 }
+        let apart: (ids: [String], fresh: [Sub], unread: [Sub]) = ([], [], [])
+        let fresh = (services + apart.fresh).map { history.hadBalance($0) ? $0.withEmptyBalance() : $0 }
+        let ids = [Sub.Kind.codex, .devin].filter { on.contains($0) }.map { Sub(name: $0.rawValue, kind: $0, weekUsed: 0).id } + apart.ids
+        // Keep the last good reading for a sub whose read failed this time.
+        others = Self.others(ids, fresh: fresh, kept: others)
         if !on.contains(.claude) { claude = [] }
-        var read = Set(fresh.map(\.kind))
+        var read = Set(services.map(\.kind))
         if claudeSubs != nil { read.insert(.claude) }
         for kind in read { readAt[kind] = now }
-        var inUse = Set(Sub.Kind.allCases.filter { history.known($0, now: now) > 0 })
+        // Codex and Devin are in use when their own read's sub has history: the review Codex account's samples say nothing
+        // about the default account, which a Mac with only the review login never reads.
+        var inUse = Set(Sub.Kind.allCases.filter { kind in
+            kind == .claude ? history.known(kind, now: now) > 0 : history.holds(Sub(name: kind.rawValue, kind: kind, weekUsed: 0).id, now: now)
+        })
         if hasCswap { inUse.insert(.claude) }
-        let missing = Self.unread(read: read, on: on, inUse: inUse).map { kind -> String in
-            switch kind { case .claude: hasCswap ? "cswap" : "Claude"; case .codex: "Codex"; case .devin: "Devin" }
-        }
-        problem = missing.isEmpty ? nil : "Couldn't read " + missing.joined(separator: ", ")
+        problem = Self.problem(unread: Self.unread(read: read, on: on, inUse: inUse), subs: apart.unread, cswap: hasCswap)
         if claudeSubs != nil || !fresh.isEmpty {
             updatedAt = now
-            history.record(all, at: now)
+            let answeredSubs = Self.recorded(claude: claude, claudeRead: claudeSubs != nil, others: others, fresh: Set(fresh.map(\.id)))
+            if !answeredSubs.isEmpty { history.record(answeredSubs, at: now) }
             expected = expectedBars(now: now)
-            others = others.map { spendLine($0, now: now) }
+            others = Self.spendLines(others, read: Set(fresh.map(\.id)), history: history, now: now)
             curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
             version += 1
             let steps = burnLog.read(now: now)
@@ -190,7 +246,9 @@ final class UsageStore {
                 lastDay: burn.map { ($0.perHour[TimeRange.d1.minutes] ?? 0) * 24 }
                     ?? claude.reduce(0) { $0 + history.consumed($1, since: now.addingTimeInterval(-24 * 3600), now: now) })
             rolling { fleet = next }
-            let claudeWindows = Need.windows(history.weeklySamples(.claude))
+            let claudeSamples = history.weeklySamples(.claude)
+            let claudeWindows = Need.windows(claudeSamples)
+            weeksSince = claudeSamples.map(\.point.at).min()
             let codexWindows = Need.windows(history.weeklySamples(.codex))
             weeks = Need.weeks(claudeWindows, now: now)
             let c = Unused.byDay(claudeWindows, now: now), x = Unused.byDay(codexWindows, now: now)
@@ -199,7 +257,9 @@ final class UsageStore {
             let since = Calendar.current.date(byAdding: .day, value: -13, to: Calendar.current.startOfDay(for: now))!
             pointsUsed14d = (Unused.used(claudeWindows, from: since, to: now), Unused.used(codexWindows, from: since, to: now))
             alerts.check(fleet: fleet, rates: runwayRates(minutes: TimeRange.d1.minutes, now: now),
-                         devin: others.first { $0.kind == .devin }, claude: claude, now: now)
+                         devin: others.first { $0.kind == .devin }, claude: claude,
+                         // When the readings came in, not when the refresh began: the login rule's clock starts here.
+                         logins: Alerts.LoginReads(own: claudeSubs != nil, macs: answered), now: .now)
         }
     }
 
@@ -240,7 +300,7 @@ final class UsageStore {
             guard let spend = await Readers.spend(days: n) else { continue }
             read = true
             fill(start: start, spend: spend)
-            if !spend.isEmpty, let data = try? JSONEncoder().encode(days) {
+            if !spend.isEmpty, let data = try? JSONEncoder().encode(codexbarDays) {
                 try? data.write(to: Self.spendCache)
                 if n == 30, Archive.live { Self.archiveSpend(spend, at: .now) }
             }
@@ -266,19 +326,68 @@ final class UsageStore {
             let date = cal.date(byAdding: .day, value: i, to: start)!
             let key = keyFmt.string(from: date)
             var day = Day(date: key)
-            if let v = spend?[key] { day.claude = v.claude; day.codex = v.codex } else if let old = days.first(where: { $0.date == key }) {
+            if let v = spend?[key] { day.claude = v.claude; day.codex = v.codex } else if let old = codexbarDays.first(where: { $0.date == key }) {
                 day.claude = old.claude; day.codex = old.codex
             }
             out.append(day)
         }
-        days = out
-        let archived = Self.archivedSpend()
-        spendHistory = (Set(archived.keys).union(out.map(\.date))).sorted().map { key in
-            if let d = out.first(where: { $0.date == key }), d.total > 0 || archived[key] == nil { return d }
+        codexbarDays = out
+        codexbarHistory = Self.history(out, archived: Self.archivedSpend())
+        remerge()
+        version += 1
+    }
+
+    private func remerge(now: Date = .now) {
+        days = Self.overlay(Self.window(codexbarDays, now: now), fleetClaude)
+        spendHistory = Self.overlay(codexbarHistory, fleetClaude, adding: true)
+    }
+
+    /// The 30 calendar days ending today, each CodexBar's row or an empty one, so a cache a day old still ends on today
+    /// and a transcript-only day in the window gets its row.
+    nonisolated static func window(_ days: [Day], now: Date, calendar: Calendar = .current) -> [Day] {
+        guard !days.isEmpty else { return days }
+        let f = DateFormatter()
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "yyyy-MM-dd"
+        let today = calendar.startOfDay(for: now)
+        let byDate = Dictionary(days.map { ($0.date, $0) }, uniquingKeysWith: { a, _ in a })
+        return (0..<30).reversed().compactMap { back in
+            calendar.date(byAdding: .day, value: -back, to: today).map { f.string(from: $0) }
+        }.map { byDate[$0] ?? Day(date: $0) }
+    }
+
+    /// Takes every Mac's Claude spend a day, keyed yyyy-MM-dd, for each day it's higher than CodexBar's.
+    func useFleetSpend(_ byDay: [String: Double]) {
+        guard byDay != fleetClaude else { return }
+        fleetClaude = byDay
+        remerge()
+        version += 1
+    }
+
+    /// The days with Claude's spend raised to `fleet`'s where that's higher, and with `adding`, a row for each day
+    /// only `fleet` has, oldest first, so the 90-day chart counts the days no CodexBar reading reached.
+    nonisolated static func overlay(_ days: [Day], _ fleet: [String: Double], adding: Bool = false) -> [Day] {
+        guard !fleet.isEmpty else { return days }
+        var out = days.map { d in
+            var d = d
+            if let f = fleet[d.date], f > d.claude { d.claude = f }
+            return d
+        }
+        guard adding else { return out }
+        let have = Set(days.map(\.date))
+        out += fleet.filter { !have.contains($0.key) }.map { var d = Day(date: $0.key); d.claude = $0.value; return d }
+        return out.sorted { $0.date < $1.date }
+    }
+
+    /// Every day's spend, oldest first: the last 30 days' read, with the archive's 30-day readings before it and
+    /// for any of those days the read has at 0.
+    nonisolated static func history(_ days: [Day], archived: [String: (claude: Double, codex: Double)]) -> [Day] {
+        (Set(archived.keys).union(days.map(\.date))).sorted().map { key in
+            if let d = days.first(where: { $0.date == key }), d.total > 0 || archived[key] == nil { return d }
             let v = archived[key]!
             return Day(date: key, claude: v.claude, codex: v.codex)
         }
-        version += 1
     }
 
     /// Each day's spend from the 30-day readings in fleet-spend.jsonl, the latest reading of each day, for the
@@ -314,6 +423,8 @@ extension UsageStore {
         var expected: Bars
         var fleet: Fleet
         var weeks: [WeekNeed]
+        /// Nil in a feed from before 2026-12-16, which leaves the leaderboard's ceiling out.
+        var weeksSince: Date? = nil
         var unused: [String: UnusedDay]
         var pointsUsed14d: Points
         var burn: Burn?
@@ -328,16 +439,18 @@ extension UsageStore {
     struct Points: Codable, Equatable { var claude: Double; var codex: Double }
 
     /// What reads and writes on this Mac (the timer, the samples behind the curves, cswap's log, the other Macs'
-    /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws.
+    /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws. `fleetClaude`
+    /// is already in the days the state carries. `devLedger` is your private money and never leaves this Mac.
     static let localOnly: Set<String> = {
-        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "version"]
+        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "version",
+                                  "fleetClaude", "codexbarDays", "codexbarHistory"]
         return names
     }()
 
     var state: State {
         State(claude: claude, others: others, days: days, spendHistory: spendHistory, updatedAt: updatedAt, readAt: readAt,
               spendUpdatedAt: spendUpdatedAt, spendFailed: spendFailed, problem: problem,
-              expected: Bars(claude: expected.claude, others: expected.others), fleet: fleet, weeks: weeks, unused: unused,
+              expected: Bars(claude: expected.claude, others: expected.others), fleet: fleet, weeks: weeks, weeksSince: weeksSince, unused: unused,
               pointsUsed14d: Points(claude: pointsUsed14d.claude, codex: pointsUsed14d.codex), burn: burn, burnSteps: burnSteps,
               band: band, pastLeft: pastLeft, curves: curves)
     }
@@ -348,6 +461,11 @@ extension UsageStore {
         guard s != state else { return }
         claude = s.claude
         others = s.others
+        // Another Mac's days are already merged with the transcripts' reading: shown as sent, until this Mac's own
+        // Leverage reading next hands its days in.
+        codexbarDays = s.days
+        codexbarHistory = s.spendHistory
+        fleetClaude = [:]
         days = s.days
         spendHistory = s.spendHistory
         updatedAt = s.updatedAt
@@ -358,6 +476,7 @@ extension UsageStore {
         expected = (s.expected.claude, s.expected.others)
         if fleet != s.fleet { rolling { fleet = s.fleet } }
         weeks = s.weeks
+        weeksSince = s.weeksSince
         unused = s.unused
         pointsUsed14d = (s.pointsUsed14d.claude, s.pointsUsed14d.codex)
         burn = s.burn

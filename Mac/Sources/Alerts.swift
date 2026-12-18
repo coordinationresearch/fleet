@@ -2,18 +2,18 @@ import CryptoKit
 import Foundation
 import UserNotifications
 
-/// Notifications for the two things worth interrupting for: every Claude
-/// account full within 12 hours at the last 24 hours' rate, and Devin past
-/// 80% of its week. Each fires once until it clears.
+/// Fleet's alerts. Each keeps its "already told" state in defaults and re-arms when it clears, but only the kinds that
+/// need your hands post a banner and reach the phone (`bannerKinds`, pinned-priority decision 13). The rest show
+/// in their menu bar items alone.
 @MainActor
 final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     /// One alert as this Fleet raised it, posted or not.
     struct Raised: Equatable, Sendable {
-        /// The alert's key, the same from every Mac's Fleet: alert.dry, alert.memory.<Mac>,
-        /// alert.login.<account hash>.<Mac> (loginKey). One Mac's Fleet writes each alert to the outbox
-        /// (AlertOutbox.swift): the daily Mac its battery, its nudges and the alerts about itself; the worker the quota
-        /// alerts and the alerts about the other Macs. The outbox's reader refuses an alert from the other Mac and takes
-        /// only the kinds of key it lists, so a new alert here needs its row there.
+        /// The alert's key, the same from every Mac's Fleet: alert.battery.30, alert.login.<account hash>.<Mac>
+        /// (loginKey). One Mac's Fleet writes each alert in `bannerKinds` to the outbox (AlertOutbox.swift): the daily
+        /// Mac its battery, its nudges and its own logins; the worker the other Macs' logins. The outbox's reader
+        /// refuses an alert from the other Mac and takes only the kinds of key it lists, so a new alert that banners
+        /// needs its row there.
         var key: String
         var title: String
         var body: String
@@ -22,8 +22,9 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     }
 
     typealias Outbox = @MainActor (Raised) -> Void
-    /// Adds one notification on this Mac; `ask` is true the first time this instance posts.
-    typealias Poster = @MainActor (_ request: UNNotificationRequest, _ ask: Bool) -> Void
+    /// Adds one notification on this Mac; `ask` is true the first time this instance posts. Calls `added` once macOS has
+    /// taken it.
+    typealias Poster = @MainActor (_ request: UNNotificationRequest, _ ask: Bool, _ added: @escaping @MainActor () -> Void) -> Void
 
     private let defaults: UserDefaults
     /// Only the installed Fleet on the daily Mac posts (Archive.live), so Fleet Dev, its snapshots and the workers'
@@ -32,9 +33,12 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     /// Gets every alert this Fleet raises, posted or not; nil for none.
     private let outbox: Outbox?
     private let poster: Poster
+    /// Gets the key of each banner macOS took, for the response log; nil for none.
+    private let delivered: ((String) -> Void)?
     /// This Mac's hosts.json entry. On a Mac that isn't the daily one nobody reads its notifications, so the alerts
     /// about this Mac alone (its login) name it.
     private let here: Host?
+    private let relogin: Relogin
     private var asked = false
 
     /// This Mac's hosts.json entry, read once.
@@ -45,21 +49,40 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         return nil
     }
 
-    static let center: Poster = { request, ask in
+    /// Adds each banner to the response log (docs/plans/alert-router.md, slice C1):
+    /// fleet-history/alerts/<day>.fleet.jsonl, kept forever. Only the installed Fleet on the daily Mac posts, and only
+    /// it writes.
+    static var liveDelivered: ((String) -> Void)? {
+        return nil
+    }
+
+    /// One banner's line. `kind` is the key's first two parts, so every Mac's login alert is one kind.
+    nonisolated static func deliveryLine(_ key: String, at: Date) -> Data? {
+        let kind = key.split(separator: ".").prefix(2).joined(separator: ".")
+        return try? JSONSerialization.data(withJSONObject: ["v": 1, "t": "sent", "at": at.timeIntervalSince1970,
+                                                            "channel": "banner", "kind": kind, "id": key] as [String: Any],
+                                           options: [.sortedKeys, .withoutEscapingSlashes])
+    }
+
+    static let center: Poster = { request, ask, added in
         let center = UNUserNotificationCenter.current()
         Task {
             if ask { _ = try? await center.requestAuthorization(options: [.alert, .sound]) }
-            try? await center.add(request)
+            guard (try? await center.add(request)) != nil else { return }
+            added()
         }
     }
 
     init(defaults: UserDefaults = .standard, posts: Bool = Archive.live, outbox: Outbox? = Alerts.liveOutbox,
-         poster: @escaping Poster = Alerts.center, here: Host? = Alerts.thisMac) {
+         poster: @escaping Poster = Alerts.center, here: Host? = Alerts.thisMac, relogin: @escaping Relogin = Alerts.liveRelogin,
+         delivered: ((String) -> Void)? = Alerts.liveDelivered) {
         self.defaults = defaults
         self.posts = posts
         self.outbox = outbox
         self.poster = poster
         self.here = here
+        self.relogin = relogin
+        self.delivered = delivered
         super.init()
         #if os(macOS)
         // The phone's copy of the stores makes one too (UsageStore's), and must leave the app's own notification
@@ -144,45 +167,30 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         [.banner, .sound]
     }
 
-    func check(fleet: Fleet, rates: [Double], devin: Sub?, claude: [Sub], now: Date) {
+    /// Which logins a check's readings are fresh for: this Mac's own when its Claude read worked this time, and each other
+    /// Mac that answered this time (RemoteLogins). Only those start, continue or clear a login's clock.
+    struct LoginReads: Equatable, Sendable {
+        var own: Bool
+        var macs: Set<String>
+    }
+
+    func check(fleet: Fleet, rates: [Double], devin: Sub?, claude: [Sub], logins: LoginReads, now: Date) {
         // Once per expiry: re-arms when the account reads again. Each flag has its alert's own key (loginKey), so the
-        // account under a new cswap name isn't told again.
+        // account under a new cswap name isn't told again. A Mac read stale this time (out of reach, a failed Claude read,
+        // a restart before its first reading) keeps its flags and clock as they are.
         for sub in claude { moveLoginFlags(sub) }
-        for sub in claude {
-            let key = ownLoginKey(sub)
-            if sub.needsLogin, !defaults.bool(forKey: key) {
-                defaults.set(true, forKey: key)
-                #if os(macOS) && !FLEET_PUBLIC
-                if Archive.live, posts, let slot = sub.slot, let email = sub.email,
-                   let script = Bundle.main.path(forResource: "relogin", ofType: "sh") {
-                    Task {
-                        _ = await Readers.run("/bin/zsh", [script, String(slot), email], timeout: 2100)
-                    }
-                }
-                #endif
-                if let mac = elsewhere {
-                    post(Self.loginTitle(sub, on: mac), Self.loginBody(on: mac), key: key)
-                } else {
-                    post("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Open Fleet and click Log in on its row.",
-                         key: key)
-                }
-            } else if !sub.needsLogin {
-                defaults.removeObject(forKey: key)
+        if logins.own {
+            for sub in claude {
+                let text = elsewhere.map { (Self.loginTitle(sub, on: $0), Self.loginBody(on: $0)) }
+                    ?? ("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Open Fleet and click Log in on its row.")
+                login(ownLoginKey(sub), sub, dead: sub.needsLogin, own: true, text: text, now: now)
             }
         }
         for sub in claude {
-            for mac in sub.loginExpiredOn {
-                let key = Self.loginKey(sub, on: mac)
-                if !defaults.bool(forKey: key) {
-                    defaults.set(true, forKey: key)
-                    post(Self.loginTitle(sub, on: mac), Self.loginBody(on: mac), key: key)
-                }
-            }
-            // Another Mac's flag re-arms once its login reads there again. This Mac's own flag shares the prefix and
-            // re-arms above, from this Mac's own reading.
-            let own = ownLoginKey(sub), prefix = "alert.login." + Self.loginAccount(sub) + "."
-            for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(prefix) && key != own {
-                if !sub.loginExpiredOn.contains(String(key.dropFirst(prefix.count))) { defaults.removeObject(forKey: key) }
+            // A Mac whose cswap lacks the account reads as not expired there.
+            for mac in logins.macs.sorted() where mac != here?.name {
+                login(Self.loginKey(sub, on: mac), sub, dead: sub.loginExpiredOn.contains(mac), own: false,
+                      text: (Self.loginTitle(sub, on: mac), Self.loginBody(on: mac)), now: now)
             }
         }
         guard !fleet.subs.isEmpty else { return }
@@ -223,23 +231,43 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Lead sessions on Fable, which is for plans and second attempts as subagents. On 2026-12-10 a `/model`
-    /// pick left Laptop's default on Fable for six hours, 20 sessions started on it, and nothing said so.
-    /// Fires once when a lead turns up, and re-arms when none is left; an unknown count changes nothing.
-    func fableLeads(_ n: Int?) {
-        guard let n else { return }
-        let key = "alert.fable-leads"
-        if n == 0 {
-            defaults.removeObject(forKey: key)
-        } else if !defaults.bool(forKey: key) {
-            defaults.set(true, forKey: key)
-            post("\(n) lead session\(n == 1 ? " is" : "s are") on Fable",
-                 "Leads run on Opus; Fable costs twice as much per token. Check ~/.claude/settings.json's model on each Mac, and /model opus in those sessions.",
-                 key: key)
-        }
+    // MARK: Logins relogin couldn't fix
+
+    /// A login banners once fresh readings have shown it dead this long: longer than relogin's own 35-minute limit, so
+    /// relogin has had its full try (pinned-priority decision 13).
+    nonisolated static let loginWait: TimeInterval = 40 * 60
+
+    /// Starts relogin for this Mac's own expired login, without waiting for it.
+    typealias Relogin = @MainActor (Sub) -> Void
+
+    /// relogin.sh in the installed Fleet; nothing in Fleet Dev, the public build, or for an account with no slot or email.
+    static let liveRelogin: Relogin = { sub in
     }
 
-    /// A Mac running out of memory: swap 90% full or macOS's pressure critical. Fires once, naming the
+    /// When fresh readings first showed the login under `key` (loginKey) dead, kept beside its flag so a restart keeps it.
+    nonisolated static func sinceKey(_ key: String) -> String { "alert.loginSince." + key.dropFirst("alert.login.".count) }
+
+    /// One fresh reading of one login. Dead starts its clock, and relogin for this Mac's own login on the daily Mac, then
+    /// tells once when the clock reaches `loginWait`; alive clears the flag and the clock, so the next expiry is told again.
+    private func login(_ key: String, _ sub: Sub, dead: Bool, own: Bool, text: (title: String, body: String), now: Date) {
+        let since = Self.sinceKey(key)
+        guard dead else {
+            defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: since)
+            return
+        }
+        guard !defaults.bool(forKey: key) else { return }
+        guard defaults.object(forKey: since) != nil else {
+            defaults.set(now.timeIntervalSince1970, forKey: since)
+            if own, posts { relogin(sub) }
+            return
+        }
+        guard now.timeIntervalSince1970 - defaults.double(forKey: since) >= Self.loginWait else { return }
+        defaults.set(true, forKey: key)
+        post(text.title, text.body, key: key)
+    }
+
+    /// A Mac running out of memory: swap 90% full or macOS's pressure critical. Posts nothing (`bannerKinds`). Fires once, naming the
     /// groups holding the most memory and any Linux checks heavy kept there this hour, and re-arms once
     /// swap is under 75% with pressure below critical.
     func memory(_ mac: MacsReading.Mac?, name: String) {
@@ -287,7 +315,8 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// One notification per check that newly fails in a way that stops work on that Mac, re-armed when it passes.
+    /// One alert per check that newly fails in a way that stops work on that Mac, re-armed when it passes. It posts
+    /// nothing (`bannerKinds`): the Macs item marks the Mac.
     func health(_ mac: MacsReading.Mac, name: String, now: Double) {
         guard let h = mac.health, HealthAlert.fresh(h, now: now) else { return }
         for c in h.checks ?? [] {
@@ -302,6 +331,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
             }
         }
     }
+
 
     /// This Mac's battery at 30, 10, 5 and 2 minutes left, each once per discharge (`BatteryAlarm`).
     /// The alarm's state is kept in defaults, so a restart mid-discharge doesn't repeat a mark.
@@ -366,21 +396,46 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// The alerts that need your hands: battery running out and Low Power failing to switch on, a Claude login
+    /// relogin couldn't fix, the wake and Check-in nudges, Out mode ending (pinned-priority decision 13), session watch
+    /// going blind and ParaDev upkeep's problems (docs/plans/alert-router.md). Only these
+    /// post a banner and reach the outbox, so the phone. Every other alert (Fable leads, the Macs' health, disk and
+    /// memory, the land servers, Devin, buying subs, Claude running dry) keeps its flags and shows only in its menu bar
+    /// item. A kind ending in a dot covers every key under it. The phone's push service takes these alone (AlertOutbox).
+    nonisolated static let bannerKinds = ["alert.battery.", "alert.low-power-failed", "alert.login.", wakeNudgeID,
+                                          "saver.check-in-done", "saver.out-ended", "alert.session-watch.", "alert.upkeep."]
+
+    nonisolated static func banners(_ key: String) -> Bool {
+        bannerKinds.contains { $0.hasSuffix(".") ? key.hasPrefix($0) : key == $0 }
+    }
+
+    /// The alerts that reach the outbox, so the phone while he's away, and post no banner on the daily Mac: a Mac's disk
+    /// running short while he's away (`diskAway`). Each ends in a dot and covers every key under it.
+    nonisolated static let phoneKinds: [String] = []
+
+    /// Whether the alert `key` reaches the outbox: the kinds that banner and the phone's alone.
+    nonisolated static func outboxes(_ key: String) -> Bool {
+        banners(key) || phoneKinds.contains { key.hasPrefix($0) }
+    }
+
     /// key: Raised.key. id: the notification's id, so a later one replaces it; a new one each time when nil. The banner
-    /// goes first, and the outbox only queues the alert (AlertOutbox.Writer), so neither waits on the file.
+    /// goes first, and the outbox only queues the alert (AlertOutbox.Writer), so neither waits on the file. A key
+    /// outside `bannerKinds` posts no banner, and one outside `phoneKinds` too writes nothing.
     private func post(_ title: String, _ body: String, key: String, category: String? = nil, id: String? = nil) {
-        if posts {
+        guard Self.outboxes(key) else { return }
+        if posts, Self.banners(key) {
             let content = UNMutableNotificationContent()
             content.title = title
             content.body = body
             if let category { content.categoryIdentifier = category }
             let ask = !asked
             asked = true
-            poster(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: content, trigger: nil), ask)
+            poster(UNNotificationRequest(identifier: id ?? UUID().uuidString, content: content, trigger: nil), ask) { [delivered] in delivered?(key) }
         }
         outbox?(Raised(key: key, title: title, body: body, action: Self.action(category)))
     }
 }
+
 
 /// When disk guard's last run is worth a notification, and what it says. Pure, for the tests.
 nonisolated enum DiskAlert {

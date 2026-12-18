@@ -1,7 +1,8 @@
 import Charts
 import SwiftUI
 
-/// The Macs popover: one compact status row per hosts.json Mac, then the selected Mac. Its controls come
+/// The Macs popover: one list of every machine (the hosts.json Macs, the rented Macs, the land servers as one row),
+/// then the picked one. A Mac's controls come
 /// first (fans, power mode, simulators), then a line of state chips (thermal, power, watchdog, locks), the
 /// history graph, and collapsible sections: CPU and Memory open; GPU, Sensors, Disk, Network, heavy jobs,
 /// heavy runs and the "Using" list closed, each header keeping numbers and a small graphic. Heavy jobs opens
@@ -17,7 +18,8 @@ struct MacsView: View {
     /// The Mac whose screen peek is open (ScreenPeek), and the wait before it opens.
     @State private var peeking: String?
     @State private var peekWait: Task<Void, Never>?
-    /// The history graph's range in minutes (TimeRange), read from mac-load's minute records and hourly rollup.
+    /// The popover's one range in minutes (TimeRange): the Mac's charts and the land servers' history both draw it
+    ///.
     @AppStorage("macsGraphMinutes") private var graphMinutes = TimeRange.h2.minutes
     @State private var contentHeight: CGFloat = 400
     @FocusState private var focused: Bool
@@ -47,55 +49,74 @@ struct MacsView: View {
         .focusEffectDisabled()
         .focused($focused)
         .onAppear { focused = true }
-        // 1, 2, … pick the Mac in that tile.
+        // 1, 2, … pick the machine in that row; a rented Mac's row has nothing to pick.
         .onKeyPress(characters: .decimalDigits, phases: .down) { press in
-            guard let n = Int(press.characters), n >= 1, let macs = store.reading?.macs, n <= macs.count else { return .ignored }
-            pick(macs[n - 1].key)
+            guard let n = Int(press.characters), n >= 1, let rows = store.reading.map(rows), n <= rows.count, let row = rows[n - 1] else { return .ignored }
+            pick(row)
             return .handled
         }
-        // The arrows pick the Mac before or after the picked one.
+        // The arrows pick the machine above or below the picked one.
         .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow], phases: .down) { press in
-            guard let macs = store.reading?.macs, !macs.isEmpty else { return .ignored }
-            let keys = macs.map(\.key)
+            guard let rows = store.reading.map({ rows($0).compactMap { $0 } }), !rows.isEmpty else { return .ignored }
             let step = press.key == .downArrow || press.key == .rightArrow ? 1 : -1
-            let next = keys.firstIndex { $0 == store.selected }.map { min(max($0 + step, 0), keys.count - 1) }
-                ?? (step > 0 ? 0 : keys.count - 1)
-            guard keys[next] != store.selected else { return .handled }
-            store.selected = keys[next]
-            Task { await store.refreshSelected() }
+            let next = rows.firstIndex(of: picked).map { min(max($0 + step, 0), rows.count - 1) } ?? (step > 0 ? 0 : rows.count - 1)
+            pick(rows[next])
             return .handled
         }
     }
 
-    /// A click picks the Mac; the second click of a double-click opens Screen Sharing to it (user, 2026-12-09:
-    /// "double clicking the tab / name opens the screen sharing"). Reading the click count keeps a single click
-    /// instant, where a count-2 gesture would hold every click back to wait for a second.
-    private func click(_ mac: MacsReading.Mac) {
-        if Platform.doubleClick, let share = store.screenShareURL(mac) {
-            Platform.open(share)
-        } else {
-            rolling { pick(mac.key) }
-        }
+    /// A row that can be picked: a Mac by its key, or the land servers.
+    private enum Row: Equatable { case mac(String), land }
+
+    /// The list's rows in order, nil for one with nothing to pick.
+    private func rows(_ m: MacsReading) -> [Row?] {
+        var out: [Row?] = m.macs.map { .mac($0.key) }
+        return out
     }
 
-    private func pick(_ key: String) {
-        guard store.selected != key else { return }
-        store.selected = key
-        Task { await store.refreshSelected() }
+    private var picksLand: Bool {
+        false
+    }
+
+    private var picked: Row { picksLand ? .land : .mac(store.selected ?? "") }
+
+    /// A click picks the Mac and, on the Mac, opens Screen Sharing to another Mac in the same click (user, 2026-12-15:
+    /// "I would love for all these to be one click"; from 2026-12-09 it took a double-click). The second click of a
+    /// double-click opens nothing more, so it doesn't start a second connection. On the phone a tap only picks: a long
+    /// press opens the peek there.
+    private func click(_ mac: MacsReading.Mac) {
+        rolling { pick(.mac(mac.key)) }
+        #if os(macOS)
+        if !Platform.doubleClick, let share = store.screenShareURL(mac) { Platform.open(share) }
+        #endif
+    }
+
+    private func pick(_ row: Row) {
+        guard row != picked else { return }
+        switch row {
+        case .mac(let key):
+            let same = store.selected == key
+            store.selected = key
+            if !same { Task { await store.refreshSelected() } }
+        case .land:
+            break   // the public build has no land servers, and a case needs a statement
+        }
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let m = store.reading, let mac = store.selected.flatMap(m.mac) ?? m.macs.first {
-                // The headline, tiles and folds every popover shares: the picked Mac's load, then one tile per Mac
-                // that picks it, as range tiles pick a range.
+                // The headline, then the list that picks what everything under it shows.
                 VStack(alignment: .leading, spacing: SectionTitle.below) {
                     hero(mac, m)
-                    HStack(spacing: 0) { ForEach(m.macs, id: \.key) { tile($0, m) } }.padding(.horizontal, -4)
-                    if mac.reachable { rangeRow(mac) }
+                    machines(m)
+                    if mac.reachable, !picksLand { rangeRow(mac) }
                 }
                 .padding(.horizontal, 14).padding(.top, 12)
-                detail(mac, m).padding(.horizontal, 14).padding(.top, SectionTitle.gap).padding(.bottom, 10)
+                Group {
+                    detail(mac, m).padding(.top, SectionTitle.gap)
+                }
+                .padding(.horizontal, 14).padding(.bottom, 10)
             } else {
                 Text(store.problem ?? store.reading?.error ?? "Reading the Macs…").foregroundStyle(.secondary).padding(14)
             }
@@ -105,7 +126,15 @@ struct MacsView: View {
 
 
 
-    // MARK: headline and tiles
+    // MARK: headline and list
+
+    /// Every machine in one list: your Macs, the rented Macs, then the land servers as one row.
+    private func machines(_ m: MacsReading) -> some View {
+        VStack(spacing: 0) {
+            ForEach(m.macs, id: \.key) { macRow($0, m) }
+        }
+        .padding(.horizontal, -4)
+    }
 
     private func hero(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
         let last = m.quiet?[mac.key]?.ts
@@ -124,66 +153,54 @@ struct MacsView: View {
     /// How long ago `ts` was.
     private static func since(_ ts: Double) -> String { ago(max(0, Date().timeIntervalSince1970 - ts)) }
 
-    /// One Mac's tile: its name over its load per core and free memory, and a load meter whose track is as long as
-    /// the Mac's share of the biggest Mac's cores, so a glance shows how much each Mac can take.
-    private func tile(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
-        let picked = store.selected == mac.key
+    /// One Mac's row. A quiet Mac keeps its last numbers, in grey and with their age, over an empty meter.
+    private func macRow(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
+        let on = !picksLand && store.selected == mac.key
         let off = !mac.reachable
-        // A quiet Mac keeps its last numbers, in grey and with their age, over an empty meter.
         let quiet = off ? m.quiet?[mac.key] : nil
         let shown = quiet?.entry ?? mac
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: mac.symbol ?? "desktopcomputer").font(.system(size: 9)).foregroundStyle(hostColor(mac).opacity(off ? 0.4 : 1))
-                Text(mac.name).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
-                if let b = mac.badge {
-                    Image(systemName: b == "throttling" ? "thermometer.high" : "bolt.fill")
-                        .font(.system(size: 9)).foregroundStyle(MacsReading.thermalLevel(mac.readings?.sensors?.thermal) >= 2 ? Theme.red : Theme.amber).tip(b)
-                }
-                if let age = mac.stale_s {
-                    Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(.secondary)
-                        .tip("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
-                }
-                if !off { healthMark(mac).fixedSize() }
-                if let ts = quiet?.ts {
-                    HStack(spacing: 3) {
-                        Image(systemName: "clock").font(.system(size: 9))
-                        Text(Self.since(ts)).font(.caption2).monospacedDigit()
-                    }
-                    .foregroundStyle(.secondary).fixedSize()
-                }
-            }
-            if !shown.reachable {
-                Text("no reading yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            } else {
-                HStack(spacing: 0) {
-                    Text(MacsItem.loadText(shown.per_core)).foregroundStyle(off ? .secondary : tint(shown.loadLevel))
-                    if let gb = shown.free_gb {
-                        Text(" · ").foregroundStyle(.tertiary)
-                        Text(String(format: "%.0f GB", gb)).foregroundStyle(off ? .secondary : shown.freeLevel > 0 ? color(shown.freeLevel) : .primary)
-                    }
-                }
-                .font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
-            }
-            LoadMeter(perCore: off ? 0 : mac.per_core ?? 0, share: MacsReading.coreShare(shown, m.macs))
+        return MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
+                          perCore: shown.reachable ? shown.per_core : nil, loadLevel: shown.loadLevel,
+                          freeGB: shown.reachable ? shown.free_gb : nil, freeLevel: shown.freeLevel,
+                          dim: off, picked: on) {
+            macStatus(mac, shown, quiet)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 4).padding(.vertical, 4)
-        .background(picked ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
-        .contentShape(Rectangle())
+        .machineRow(picked: on)
         .onTapGesture { click(mac) }
-        .tip(tileTip(mac, quiet))
+        .tip(rowTip(quiet))
     }
 
-    /// The tile's tooltip: why a quiet Mac is quiet, else its status. On the phone a long press on a Mac that answers
-    /// opens its screen peek instead, so the tip shows only where there's no peek.
-    private func tileTip(_ mac: MacsReading.Mac, _ quiet: MacsReading.Quiet?) -> String {
-        #if os(iOS)
-        if mac.reachable, store.peekURL(mac) != nil { return "" }
-        #endif
-        return quiet?.why ?? mac.status
+    /// A Mac's status, what's wrong first: its badge, a failed screen check, the guard's shield, a reading's age, then
+    /// its health at the edge.
+    @ViewBuilder
+    private func macStatus(_ mac: MacsReading.Mac, _ shown: MacsReading.Mac, _ quiet: MacsReading.Quiet?) -> some View {
+        if let b = mac.badge {
+            Image(systemName: b == "throttling" ? "thermometer.high" : "bolt.fill")
+                .font(.system(size: 9)).foregroundStyle(MacsReading.thermalLevel(mac.readings?.sensors?.thermal) >= 2 ? Theme.red : Theme.amber).tip(b)
+        }
+        if let age = mac.stale_s {
+            Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(.secondary)
+                .tip("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
+        }
+        if mac.reachable {
+            // One width for the check and the count, so the shields beside them line up.
+            healthMark(mac).fixedSize().frame(minWidth: 16 * widen, alignment: .trailing)
+        } else if let ts = quiet?.ts {
+            HStack(spacing: 3) {
+                Image(systemName: "clock").font(.system(size: 9))
+                Text(Self.since(ts))
+            }
+            .foregroundStyle(.secondary).fixedSize()
+        } else {
+            Text("no reading yet").foregroundStyle(.secondary)
+        }
     }
+
+
+
+    /// The row's tooltip: why a quiet Mac is quiet. A Mac that answers has none: its status word ("calm") hung over
+    /// the screen peek and said what the row's numbers already show.
+    private func rowTip(_ quiet: MacsReading.Quiet?) -> String { quiet?.why ?? "" }
 
 
     // MARK: one Mac
@@ -272,51 +289,63 @@ struct MacsView: View {
         openMac.flatMap { $0.reachable ? nil : store.reading?.quiet?[$0.key]?.ts } ?? Date().timeIntervalSince1970
     }
 
-    /// The range every section's chart draws, 2 hours to 90 days, and the picked Mac's average CPU busy over it.
-    /// Past 7 days the charts read mac-load's hourly rollup (`sample.py --hourly`), every 30 minutes.
+    /// The range every section's chart draws, 10 minutes to 90 days, as range tiles: each the picked Mac's average CPU
+    /// busy over that range, as the land servers' tiles give their utilization over the same pick.
+    /// 10 minutes draws Fleet's own readings, every 2 seconds for the open Mac. Past 7 days the charts read mac-load's hourly rollup (`sample.py --hourly`), every 30 minutes.
     /// One week of records, read every 30 minutes and topped up every minute, fills every range (user, 2026-11-27:
     /// a chart in every section, one picker for all of them).
     private func rangeRow(_ mac: MacsReading.Mac) -> some View {
         let tick = Int((store.updatedAt?.timeIntervalSince1970 ?? 0) / 60)
-        let avg = store.cpuAverage[mac.key]?[graphMinutes]
         let old = store.historyAge(mac.key, range: range)
-        return HStack(alignment: .center) {
-            if let avg {
-                let held = store.coveredDays[mac.key].flatMap { d in range.minutes > d * 1440 ? d : nil }
-                // Short beside eight ranges; the tooltip says it whole.
-                let percent = Int(avg.rounded())
-                let short: String = held.map { " · \($0)d" } ?? ""
-                let over: String = held.map { "the \($0) days of records so far" } ?? "the last \(range.label)"
-                Text("CPU \(percent)%\(short)").font(.caption).monospacedDigit()
-                    .foregroundStyle(old == nil ? Self.cpuTileColor(avg) : .secondary).lineLimit(1).fixedSize()
-                    .tip("CPU averaged \(percent)% over \(over).")
-            }
+        return VStack(alignment: .leading, spacing: 4) {
             // On the phone, history the feeding Mac stopped reading says how old it is (AGENTS.md, Item design).
             if let old {
                 Label(Self.old(old.age), systemImage: "clock").font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                    .lineLimit(1).fixedSize()
-                    .tip(old.why ?? "")
+                    .lineLimit(1).tip(old.why ?? "")
             }
-            Spacer(minLength: 8)
-            Picker("", selection: Binding(get: { graphMinutes }, set: { new in rolling { graphMinutes = new } })) {
-                ForEach(TimeRange.picks) { Text($0.label).tag($0.minutes) }
-            }
-            .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            RangeTiles(tiles: TimeRange.live.map { cpuTile(mac, $0, old: store.historyAge(mac.key, range: $0) != nil) }, picked: graphMinutes) { graphMinutes = $0 }
         }
         .task(id: "\(mac.key)/\(tick)") { await store.readLong(mac) }
+    }
+
+    /// One range's tile: `CPU 84%`, `20% · 2d` when the records reach back only 2 days (with `CPU` it cut off at 440 pt),
+    /// `…` before the first read.
+    private func cpuTile(_ mac: MacsReading.Mac, _ r: TimeRange, old: Bool) -> RangeTile {
+        guard let avg = store.cpuBusy(mac.key, r) else {
+            return RangeTile(range: r, value: "…", fill: 0, color: .secondary)
+        }
+        let held = store.coveredDays[mac.key].flatMap { d in r.minutes > d * 1440 ? d : nil }
+        let color = old ? Color.secondary : Self.cpuTileColor(avg)
+        return RangeTile(range: r, value: Self.cpuTileText(avg, held: held), valueColor: color, fill: avg / 100, color: color,
+                         tip: "\(mac.name)" + (held.map { ", \($0) days of records" } ?? ""))
+    }
+
+    /// The line the load per core chart is read against: the daily Mac's cap while its fresh reading says it's set
+    /// (Normal or Call, lifted or not), else a target of 2 per core, hostload's busy mark.
+    static func loadLimit(_ mac: MacsReading.Mac, extra: Double) -> TrendChart.Limit {
+        return .init(value: 2, name: "target")
+    }
+
+    static func capExtra(_ mac: MacsReading.Mac, collected: Date?) -> Double {
+        return 0
+    }
+
+    static func cpuTileText(_ avg: Double, held: Int?) -> String {
+        held.map { "\(Int(avg.rounded()))% · \($0)d" } ?? "CPU \(Int(avg.rounded()))%"
     }
 
     private var range: TimeRange { TimeRange(rawValue: graphMinutes) ?? .h2 }
 
     /// The picked Mac's history over the picked range, as one section's chart.
     @ViewBuilder
-    private func trend(_ lines: [TrendChart.Line], _ unit: TrendChart.Unit, height: CGFloat = 56, marks: [Double] = []) -> some View {
+    private func trend(_ lines: [TrendChart.Line], _ unit: TrendChart.Unit, height: CGFloat = 56, marks: [Double] = [],
+                       limit: TrendChart.Limit? = nil) -> some View {
         let key = store.selected ?? store.reading?.macs.first?.key
-        let buckets = key.flatMap { store.long[$0]?[graphMinutes] }
+        let buckets = key.flatMap { store.buckets($0, range) }
         // A quiet Mac's records can't be read now, so a chart Fleet hadn't read before it went quiet stays out.
         if buckets != nil || !showsLast {
             // History the phone's feed stopped refreshing fades and drops its colors, as a stale screen does.
-            let chart = TrendChart(buckets: buckets, range: range, lines: lines, unit: unit, marks: marks, height: height)
+            let chart = TrendChart(buckets: buckets, range: range, lines: lines, unit: unit, marks: marks, limit: limit, height: height)
             if key.flatMap({ store.historyAge($0, range: range) }) != nil {
                 chart.saturation(0).opacity(0.5)
             } else {
@@ -330,7 +359,7 @@ struct MacsView: View {
     private func hasHistory(_ m: LoadHistory.Metric) -> Bool {
         let key = store.selected ?? store.reading?.macs.first?.key
         let start = Date.now.addingTimeInterval(-range.seconds)
-        return (key.flatMap { store.long[$0]?[graphMinutes] } ?? []).contains { $0.t >= start && $0.values[m] != nil }
+        return (key.flatMap { store.buckets($0, range) } ?? []).contains { $0.t >= start && $0.values[m] != nil }
     }
 
     /// "40 s old", "12 min old", "3 h old", "2 d old", as the phone's stale cards say it.
@@ -439,17 +468,22 @@ struct MacsView: View {
 
     /// Fans, power mode and simulators, closed by default: settings change rarely, so the top keeps the
     /// readings.
+    @ViewBuilder
     private func controlsSection(_ mac: MacsReading.Mac) -> some View {
+        controlsFold(mac, now: .now)
+    }
+
+    private func controlsFold(_ mac: MacsReading.Mac, now: Date) -> some View {
         let fans = mac.fans.flatMap { f in f.installed == true ? "fans " + fanWord(f.mode ?? (f.pinned == true ? "pinned" : "auto")) : nil }
         let power = PowerMode.of(mac)?.current.map { PowerMode.word($0).lowercased() + " power" }
         let sims = (mac.sims ?? []).count
         var parts = [fans, power, sims > 0 ? "\(sims) sim\(sims == 1 ? "" : "s")" : nil]
         var opens = false
-        let summary = parts.compactMap { $0 }.joined(separator: " · ")
-        return section("Controls", summary: summary, opens: opens) {
+        return section("Controls", lines: Header.lines(parts.compactMap { $0 }.map { Text($0) }), opens: opens) {
             controls(mac)
         }
     }
+
 
     private func fanWord(_ mode: String) -> String {
         switch mode {
@@ -477,39 +511,47 @@ struct MacsView: View {
     /// as long as Fleet runs, across Macs and popover opens.
     private func isOpen(_ name: String, _ opens: Bool) -> Bool { Folds(toggled: toggled, expandAll: expandAll).isOpen(name, opens) }
 
-    private func section(_ name: String, summary: String, level: Int = 0, opens: Bool = false, accessory: AnyView? = nil,
-                         @ViewBuilder _ body: @escaping () -> some View) -> some View {
+    private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool = false,
+                         accessory: AnyView? = nil, @ViewBuilder _ body: @escaping () -> some View) -> some View {
         // A quiet Mac's last reading starts closed, whatever is open on the others.
         let id = showsLast ? "last " + name : name
-        return Fold(name: name, summary: summary, level: level, open: isOpen(id, opens && !showsLast), accessory: accessory, toggle: {
+        return Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(id, opens && !showsLast), accessory: accessory, toggle: {
             if toggled.contains(id) { toggled.remove(id) } else { toggled.insert(id) }
         }, content: body)
     }
 
-    private func spark(_ values: [Double], _ c: Color) -> AnyView? {
-        values.count > 1 ? AnyView(MiniSpark(values: values, color: c).frame(width: 40, height: 11)) : nil
+    private func spark(_ values: [Double], _ c: Color, heat: [TrendChart.Heat]? = nil) -> AnyView? {
+        values.count > 1 ? AnyView(MiniSpark(values: values, color: c, heat: heat).frame(width: 40, height: 11)) : nil
     }
 
     /// A summary sparkline from the open Mac's last 30 minutes of mac-load records: the metrics summed per minute,
     /// scaled from `floor` to `top`, or to the series' own peak when there's no fixed top (disk and network rates).
-    private func longSpark(_ metrics: [LoadHistory.Metric], _ c: Color, floor: Double = 0, top: Double? = nil) -> AnyView? {
+    private func longSpark(_ metrics: [LoadHistory.Metric], _ c: Color, floor: Double = 0, top: Double? = nil,
+                           heat: [TrendChart.Heat]? = nil) -> AnyView? {
         let key = store.selected ?? store.reading?.macs.first?.key
         let vs = (key.flatMap { store.long[$0]?[TimeRange.m30.rawValue] } ?? []).compactMap { b -> Double? in
             let xs = metrics.compactMap { b.values[$0] }
             return xs.isEmpty ? nil : xs.reduce(0, +)
         }
         let peak = top ?? vs.max() ?? 0
-        return peak > floor ? spark(vs.map { ($0 - floor) / (peak - floor) * 100 }, c) : nil
+        // Heat comes in the metric's units, so it's scaled as the values are.
+        let scaled = heat?.map { TrendChart.Heat(v: ($0.v - floor) / (peak - floor) * 100, color: $0.color) }
+        return peak > floor ? spark(vs.map { ($0 - floor) / (peak - floor) * 100 }, c, heat: scaled) : nil
     }
 
     @ViewBuilder
     private func cpu(_ mac: MacsReading.Mac, _ c: MacsReading.Readings.CPU?, _ m: MacsReading) -> some View {
         let pc = mac.per_core ?? 0
         let cpuColor = Color(nsColor: MacsItem.cpuColor)
-        section("CPU", summary: [c?.usage.map { "\(Int($0.rounded()))%" }, String(format: "%.1f/core", pc), mac.trend].compactMap { $0 }.joined(separator: " · "),
-                level: mac.loadLevel, accessory: spark(m.series(mac.key, 1), cpuColor)) {
-            trend([.init(metric: .cpu, name: "Busy", color: cpuColor, fill: true)], .percent)
-            trend([.init(metric: .perCore, name: "Load per core", color: Theme.amber)], .perCore, height: 40, marks: [2, 4])
+        let limit = Self.loadLimit(mac, extra: Self.capExtra(mac, collected: store.entryReadAt(mac.key)))
+        // Load per core leads, in its warning color: the level reads it, and the item's own number is it.
+        section("CPU", lines: Header.lines(([Header.num(String(format: "%.1f", pc), "per core", Header.ink(mac.loadLevel)),
+                                             c?.usage.map { Header.num("\(Int($0.rounded()))%", "busy") }, mac.trend.map { Text($0) }] as [Text?])
+                    .compactMap { $0 }),
+                level: mac.loadLevel, accessory: spark(m.series(mac.key, 1), cpuColor, heat: TrendChart.busyHeat)) {
+            trend([.init(metric: .cpu, name: "Busy", color: cpuColor, fill: true, heat: TrendChart.busyHeat)], .percent)
+            trend([.init(metric: .perCore, name: "Load per core", color: Theme.amber, fill: true, heat: TrendChart.loadHeat(limit.value))],
+                  .perCore, height: 40, limit: limit)
             if let c {
                 label("Time") {
                     Stacked(parts: [(c.user ?? 0, cpuColor), (c.system ?? 0, Theme.red.opacity(0.8))], total: 100)
@@ -572,10 +614,19 @@ struct MacsView: View {
         let swapUsed = mem?.swap_used ?? mac.swap?.used, swapTotal = mem?.swap_total ?? mac.swap?.total
         let pressure = mem?.pressure ?? mac.pressure.map { $0 >= 4 ? "critical" : $0 >= 2 ? "warning" : "normal" }
         let pLevel = pressure == "critical" ? 2 : pressure == "warning" ? 1 : 0
-        section("Memory", summary: [mac.free_gb.map { String(format: "%.1f GB available", $0) }, swapUsed.map { String(format: "swap %.1f", $0 / gib) }, pressure]
-            .compactMap { $0 }.joined(separator: " · "), level: max(mac.freeLevel, pLevel),
-                accessory: spark(m.series(mac.key, 3), Color(nsColor: MacsItem.memColor))) {
-            trend([.init(metric: .mem, name: "Used", color: Color(nsColor: MacsItem.memColor), fill: true)], .percent)
+        let kills = mac.memguard?.recentKills(now: Date.now.timeIntervalSince1970).count ?? 0
+        // Pressure only once it isn't normal, swap only once there is some: each says nothing until then.
+        let memHeat = (mem?.total).flatMap { TrendChart.memHeat(totalGB: $0 / gib) }
+        let swapGB = (swapUsed ?? 0) / gib, memWarnings = (pLevel > 0 ? 1 : 0) + (kills > 0 ? 1 : 0)
+        section("Memory", lines: Header.lines(([
+            mac.free_gb.map { Header.num(String(format: "%.1f GB", $0), "available", Header.ink(mac.freeLevel)) },
+            pLevel > 0 ? Text("pressure ") + Header.num(pressure ?? "", Header.ink(pLevel)) : nil,
+            kills > 0 ? Header.num("\(kills)", kills == 1 ? "kill" : "kills", Theme.amber) : nil,
+            swapGB >= 0.1 ? Header.num(String(format: "%.1f GB", swapGB), "swap") : nil] as [Text?]).compactMap { $0 }, keep: 1 + memWarnings),
+                level: max(mac.freeLevel, pLevel),
+                accessory: spark(m.series(mac.key, 3), TrendChart.memTan, heat: memHeat)) {
+            trend([.init(metric: .mem, name: "Used", color: TrendChart.memTan, fill: true, heat: memHeat)], .percent)
+            // Swap stays one color: macOS grows the swap file as it needs, so there's no fixed size to near.
             trend([.init(metric: .swap, name: "Swap", color: Theme.red)], .gb, height: 40)
             if let mem, let total = mem.total {
                 // What isn't used splits into cached files, which macOS drops on demand, and pages that are empty now.
@@ -624,13 +675,15 @@ struct MacsView: View {
         }
     }
 
+
     @ViewBuilder
     private func gpu(_ g: MacsReading.Readings.GPU?, spark values: [Double]) -> some View {
         if let g {
             let gpuColor = Color(nsColor: MacsItem.gpuColor)
-            section("GPU", summary: [g.util.map { "\(Int($0.rounded()))%" }, g.watts.map { String(format: "%.1f W", $0) }].compactMap { $0 }.joined(separator: " · "),
-                    accessory: spark(values, gpuColor)) {
-                trend([.init(metric: .gpu, name: "Active", color: gpuColor, fill: true)], .percent)
+            section("GPU", lines: Header.lines(([g.util.map { Header.num("\(Int($0.rounded()))%", "active") },
+                                                 g.watts.map { Header.num(String(format: "%.1f W", $0)) }] as [Text?]).compactMap { $0 }),
+                    accessory: spark(values, gpuColor, heat: TrendChart.gpuHeat)) {
+                trend([.init(metric: .gpu, name: "Active", color: gpuColor, fill: true, heat: TrendChart.gpuHeat)], .percent)
                 label("Active") {
                     Bar(value: g.util ?? 0, color: gpuColor)
                     trail {
@@ -651,12 +704,27 @@ struct MacsView: View {
         let tLevel = MacsReading.thermalLevel(thermal)
         let over = mac.badge == "over adapter"
         let batt = MacsReading.batteryNote(p)
-        section("Sensors", summary: [batt?.text, s?.cpu_temp.map { String(format: "%.0f°", $0) }, p?.sys_w.map { String(format: "%.0f W", $0) }, tLevel > 0 ? "throttling" : nil]
-            .compactMap { $0 }.joined(separator: " · "), level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0, batt?.level ?? 0),
-                accessory: longSpark([.cpuTemp], Theme.red, floor: 40, top: 105)) {
-            trend([.init(metric: .cpuTemp, name: "CPU", color: Theme.red), .init(metric: .gpuTemp, name: "GPU", color: Theme.amber)], .celsius)
+        // Warnings lead and stay however narrow the header, hot temperatures first: with every warning at once the
+        // line can still overflow, and then the cut takes the battery or the adapter, not a temperature. The GPU's
+        // temperature shows only when it's hot.
+        let cpuTemp = s?.cpu_temp.map { Header.num(String(format: "%.0f°", $0), "CPU", Header.ink(cpuHot)) }
+        let battText = batt.map { Text($0.text).foregroundStyle($0.level > 0 ? Header.ink($0.level) : .secondary) }
+        let warnings = ([cpuHot > 0 ? cpuTemp : nil,
+                         gpuHot > 0 ? s?.gpu_temp.map { Header.num(String(format: "%.0f°", $0), "GPU", Header.ink(gpuHot)) } : nil,
+                         tLevel > 0 ? Text("throttling").foregroundStyle(Header.ink(tLevel)) : nil,
+                         over ? Text("over adapter").foregroundStyle(Theme.amber) : nil,
+                         (batt?.level ?? 0) > 0 ? battText : nil] as [Text?]).compactMap { $0 }
+        let routine = ([(batt?.level ?? 0) > 0 ? nil : battText, cpuHot > 0 ? nil : cpuTemp,
+                        p?.sys_w.map { Header.num(String(format: "%.0f W", $0), "draw") }] as [Text?]).compactMap { $0 }
+        section("Sensors", lines: Header.lines(warnings + routine, keep: max(1, warnings.count)),
+                level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0, batt?.level ?? 0),
+                accessory: longSpark([.cpuTemp], TrendChart.cpuBlue, floor: 40, top: 105, heat: TrendChart.tempHeat(TrendChart.cpuBlue))) {
+            // Each temperature in its own color until it nears Sensors' marks, then amber and red as the header's.
+            trend([.init(metric: .cpuTemp, name: "CPU", color: TrendChart.cpuBlue, heat: TrendChart.tempHeat(TrendChart.cpuBlue)),
+                   .init(metric: .gpuTemp, name: "GPU", color: TrendChart.gpuGreen, heat: TrendChart.tempHeat(TrendChart.gpuGreen))], .celsius)
             trend([.init(metric: .fanRpm, name: "Fans", color: Theme.session)], .rpm, height: 40)
-            trend([.init(metric: .sysW, name: "System", color: .primary.opacity(0.75)), .init(metric: .cpuW, name: "CPU", color: Color(nsColor: MacsItem.cpuColor)),
+            trend([.init(metric: .sysW, name: "System", color: .primary.opacity(0.75),
+                         heat: p?.adapter_w.map { TrendChart.drawHeat(adapterW: $0, base: .primary.opacity(0.75)) }), .init(metric: .cpuW, name: "CPU", color: Color(nsColor: MacsItem.cpuColor)),
                    .init(metric: .gpuW, name: "GPU", color: Color(nsColor: MacsItem.gpuColor)), .init(metric: .inW, name: "Adapter in", color: Color(nsColor: .systemYellow))], .watts)
             if s?.cpu_temp != nil || s?.gpu_temp != nil {
                 label("Temp") {
@@ -726,11 +794,14 @@ struct MacsView: View {
             // Disk guard's marks: red under 40 GiB, amber under its floor (100 GiB).
             let gib = free / 1_073_741_824, floor = g?.floor_gib ?? 100
             let lvl = gib < 40 ? 2 : gib < floor ? 1 : 0
-            let io = [d?.read_mbps.map { String(format: "read %.1f", $0) }, d?.write_mbps.map { String(format: "write %.1f MB/s", $0) }].compactMap { $0 }.joined(separator: " · ")
-            section("Disk", summary: String(format: "%.0f GB free", gb) + (io.isEmpty ? "" : " · " + io), level: lvl,
+            let mbps = { (v: Double) in String(format: v >= 10 ? "%.0f MB/s" : "%.1f MB/s", v) }
+            section("Disk", lines: Header.lines(([Header.num(String(format: "%.0f GB", gb), "free", Header.ink(lvl)),
+                                                  d?.read_mbps.map { Text("read ") + Header.num(mbps($0)) },
+                                                  d?.write_mbps.map { Text("write ") + Header.num(mbps($0)) }] as [Text?]).compactMap { $0 }),
+                    level: lvl,
                     accessory: longSpark([.diskRead, .diskWrite], Theme.claude)) {
                 trend([.init(metric: .diskRead, name: "Read", color: Theme.session), .init(metric: .diskWrite, name: "Write", color: Theme.claude)], .rate)
-                trend([.init(metric: .diskFree, name: "Free", color: lvl > 0 ? color(lvl) : Theme.session)], .gb, height: 40)
+                trend([.init(metric: .diskFree, name: "Free", color: Theme.session, heat: TrendChart.diskHeat(floorGiB: floor))], .gb, height: 40)
                 label("Used") {
                     Bar(value: (1 - free / max(total, 1)) * 100, color: lvl > 0 ? color(lvl) : Theme.session)
                     trail {
@@ -783,9 +854,11 @@ struct MacsView: View {
             let failing = HealthAlert.failing(mac, now: now)
             let behind = HealthAlert.behind(mac, among: all)
             let lvl = HealthAlert.corner(mac, now: now) ? 2 : failing.isEmpty ? 0 : 1
-            let summary = failing.isEmpty ? "\(h.checks?.count ?? 0) checks pass" + (behind.isEmpty ? "" : " · \(behind.count) behind")
-                : "\(failing.count) failing: " + failing.map(\.name).joined(separator: ", ")
-            section("Health", summary: summary, level: lvl) {
+            // Failing names each check, dropping the last names whole when they don't fit.
+            let parts: [Text] = failing.isEmpty
+                ? [Header.num("\(h.checks?.count ?? 0)", "checks pass")] + (behind.isEmpty ? [] : [Header.num("\(behind.count)", "behind")])
+                : [Header.num("\(failing.count)", "failing", Header.ink(lvl))] + failing.map { Text($0.name) }
+            section("Health", lines: Header.lines(parts), level: lvl) {
                 ForEach(failing, id: \.name) { c in
                     label(c.name) {
                         Text([c.detail, (c.stops ?? []).isEmpty ? nil : "stops " + HealthAlert.work(c.stops ?? [])]
@@ -825,7 +898,7 @@ struct MacsView: View {
     private func network(_ mac: MacsReading.Mac, _ n: MacsReading.Readings.Network?) -> some View {
         if let n {
             let spark = longSpark([.netIn, .netOut], Theme.session)
-            section("Network", summary: "↓ \(Self.rate(n.down_bps ?? 0)) · ↑ \(Self.rate(n.up_bps ?? 0))",
+            section("Network", lines: Header.lines([Text("↓ ") + Header.num(Self.rate(n.down_bps ?? 0)), Text("↑ ") + Header.num(Self.rate(n.up_bps ?? 0))]),
                     accessory: n.wifi?.joined == true ? AnyView(HStack(spacing: 6) { signal(n.wifi!); spark }) : spark) {
                 trend([.init(metric: .netIn, name: "Down", color: Theme.session), .init(metric: .netOut, name: "Up", color: Theme.claude)], .rate)
                 if hasHistory(.wifiRssi) {
@@ -911,9 +984,13 @@ struct MacsView: View {
     @ViewBuilder
     private func jobs(_ mac: MacsReading.Mac) -> some View {
         let heavy = mac.heavy ?? [], other = mac.untracked ?? []
-        let top = heavy.first?.cmd ?? other.first?.cmd
-        section("Heavy jobs", summary: heavy.isEmpty && other.isEmpty ? "none" :
-                    ["\(heavy.count) running", other.isEmpty ? nil : "\(other.count) untracked", top].compactMap { $0 }.joined(separator: " · "),
+        // The command goes last and goes first when space runs out: its first two words name it.
+        let top = (heavy.first?.cmd ?? other.first?.cmd).map { $0.split(separator: " ").prefix(2).map { $0.split(separator: "/").last.map(String.init) ?? "" }.joined(separator: " ") }
+        let longest = heavy.compactMap(\.secs).max()
+        section("Heavy jobs", lines: heavy.isEmpty && other.isEmpty ? [Text("none")] : Header.lines(([
+            other.isEmpty ? nil : Header.num("\(other.count)", "untracked", Theme.amber),
+            heavy.isEmpty ? nil : Header.num("\(heavy.count)", "running"),
+            longest.map { Text("longest ") + Header.num(Self.ago($0)) }, top.map { Text($0) }] as [Text?]).compactMap { $0 }),
                 level: other.isEmpty ? 0 : 1, opens: !other.isEmpty,
                 accessory: heavy.isEmpty && other.isEmpty ? nil : AnyView(Pips(on: heavy.count, amber: other.count))) {
             ForEach(heavy, id: \.pid) { j in
@@ -957,8 +1034,12 @@ struct MacsView: View {
             // Amber only while memory is tight, when the cloud lane should have taken them.
             let tight = (MemoryAlert.swapShare(mac) ?? 0) >= 0.75 || (mac.pressure ?? 1) >= 2
             let linuxLevel = p.here_linux > 0 && tight ? 1 : 0
-            section("Heavy runs, last hour", summary: total == 0 ? "none" :
-                        "\(p.here) here · \(p.there) \(otherName) · \(p.cloud) cloud" + (p.here_linux > 0 ? " · \(p.here_linux) Linux" : ""),
+            // Each count in its bar's color; Linux runs here lead while memory is tight, when they're the warning.
+            let linux = p.here_linux > 0 ? Header.num("\(p.here_linux)", "Linux here", linuxLevel > 0 ? Theme.amber : .primary) : nil
+            let counts = [Header.num("\(p.here)", "here", hostColor(mac)), Header.num("\(p.there)", otherName, thereColor),
+                          Header.num("\(p.cloud)", "cloud", Color(nsColor: .cloudYellow))]
+            section("Heavy runs, last hour", lines: total == 0 ? [Text("none")] : Header.lines(
+                        linuxLevel > 0 ? [linux!] + counts : counts + [linux].compactMap { $0 }),
                     level: linuxLevel,
                     accessory: total == 0 ? nil : AnyView(Stacked(parts: parts, total: Double(total)).frame(width: 40))) {
                 if total > 0 {
@@ -1050,7 +1131,7 @@ struct MacsView: View {
         let rows = Self.useRows(mac, tab: tab)
         let top = max(rows.map(\.value).max() ?? 1, tab == "CPU" ? 100 : 0.0001)
         let host = showsLast ? nil : store.actionHost(mac)
-        section("Using", summary: rows.first.map { "\($0.text) \($0.label)" } ?? "nothing read",
+        section("Using", lines: rows.isEmpty ? [Text("nothing read")] : Header.lines(rows.prefix(3).map { Header.num($0.text, $0.label) }),
                 accessory: nil) {
             HStack {
                 Spacer()
@@ -1229,15 +1310,14 @@ private struct Stacked: View {
 }
 
 /// The menu bar graph again, small: CPU as a fill, memory as a line.
-/// Load per core on a 0–6 scale with marks at busy (2) and overloaded (4). In the status rows the track is as long as
-/// the Mac's share of the biggest Mac's cores, so a glance shows how much each Mac can take.
+/// Load per core on a 0–6 scale with marks at busy (2) and overloaded (4), for a Mac's CPU section. The list's rows
+/// use `PlainMeter`.
 struct LoadMeter: View {
     var perCore: Double
-    var share: Double = 1
     var body: some View {
         let c = perCore >= 4 ? Theme.red : perCore >= 2 ? Theme.amber : Theme.green
         GeometryReader { g in
-            let w = g.size.width * share
+            let w = g.size.width
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track).frame(width: w)
                 Capsule().fill(c).frame(width: w * min(perCore / 6, 1))
@@ -1245,15 +1325,19 @@ struct LoadMeter: View {
                     Rectangle().fill(Color.primary.opacity(0.45)).frame(width: 1, height: 10).offset(x: w * mark / 6)
                 }
             }
+            // The marks stand 2 pt past the bar each way; without this the bar hung 2 pt low.
+            .frame(height: g.size.height)
         }
         .frame(height: 6)
     }
 }
 
-/// One series of the history, small, for a section's header: a filled line on 0 to 100.
+/// One series of the history, small, for a section's header: a filled line on 0 to 100, colored by height when it has
+/// `heat` (on the same 0 to 100).
 private struct MiniSpark: View {
     var values: [Double]
     var color: Color
+    var heat: [TrendChart.Heat]? = nil
     var body: some View {
         Canvas { ctx, size in
             let vs = Array(values.suffix(MacsItem.samples))
@@ -1267,8 +1351,16 @@ private struct MiniSpark: View {
             area.addLine(to: CGPoint(x: size.width, y: size.height))
             area.addLine(to: CGPoint(x: 0, y: size.height))
             area.closeSubpath()
-            ctx.fill(area, with: .color(color.opacity(0.25)))
-            ctx.stroke(line, with: .color(color), lineWidth: 1)
+            if let heat, heat.count > 1 {
+                let g = TrendChart.gradient(heat) { $0 / 100 }
+                let from = CGPoint(x: 0, y: size.height * (1 - g.from)), to = CGPoint(x: 0, y: size.height * (1 - g.to))
+                let fill = Gradient(stops: g.stops.map { .init(color: $0.color.opacity(0.3), location: $0.location) })
+                ctx.fill(area, with: .linearGradient(fill, startPoint: from, endPoint: to))
+                ctx.stroke(line, with: .linearGradient(Gradient(stops: g.stops), startPoint: from, endPoint: to), lineWidth: 1)
+            } else {
+                ctx.fill(area, with: .color(color.opacity(0.25)))
+                ctx.stroke(line, with: .color(color), lineWidth: 1)
+            }
         }
     }
 }
@@ -1288,7 +1380,12 @@ private struct Pips: View {
 /// One section's history: each line's name and latest value over a chart of the picked range, its gaps left open
 /// where the Mac was asleep or off. Percent charts run 0 to 100; the rest scale to what's in the range.
 struct TrendChart: View {
-    struct Line { var metric: LoadHistory.Metric; var name: String; var color: Color; var fill = false }
+    /// `heat` colors the line, and its fill, by height in place of `color`.
+    struct Line { var metric: LoadHistory.Metric; var name: String; var color: Color; var fill = false; var heat: [Heat]? = nil }
+    /// One stop of a line's color by height: the color at value `v`, blended toward the next stop above.
+    struct Heat { var v: Double; var color: Color }
+    /// A dashed line at `value`, named "cap" or "target": the legend gives the first line's share of the range at or over it.
+    struct Limit: Equatable { var value: Double; var name: String }
     /// A line with its own points, for a chart whose history isn't a Mac's buckets.
     /// A point with no value is a known hole, where the line stops however short it is.
     struct Series { var name: String; var color: Color; var fill = false; var points: [(t: Date, v: Double?)] }
@@ -1300,6 +1397,7 @@ struct TrendChart: View {
     var lines: [Line]
     var unit: Unit
     var marks: [Double] = []
+    var limit: Limit? = nil
     var height: CGFloat = 56
     /// The second way in (`init(series:…)`): ready-made lines drawn in place of `buckets` and `lines`, nil while they
     /// are being read.
@@ -1331,7 +1429,8 @@ struct TrendChart: View {
         var run = 0
         var pts: [P] = []
         // A gap of a few missed minutes (an overloaded Mac's late sample) keeps the line; a longer one breaks it.
-        let gap = max(size * 1.5, 300)
+        // At 10 minutes, where 5 would hide half the chart, two.
+        let gap = range == .m10 ? 120 : max(size * 1.5, 300)
         if usesSeries {
             for (j, s) in (series ?? []).enumerated() {
                 for (run, points) in Self.runs(s.points.filter { $0.t >= start }, gap: gap).enumerated() {
@@ -1348,41 +1447,63 @@ struct TrendChart: View {
         let top = pts.map(\.v).max() ?? 0
         let (div, suffix) = scale(top)
         let latest = lines.indices.map { j in pts.last { $0.line == j }?.v }
-        let yTicks = self.yTicks ?? ticks(pts.map { $0.v / div })
+        // The limit's line stays inside the chart, however light the load under a high cap. On a short chart whose
+        // spike runs the log scale past 4, only 0 and the top are labeled: 1 and 4 crowd the cap's own label there.
+        let covering = ticks(pts.map { $0.v / div } + (limit.map { [$0.value / div] } ?? []))
+        let yTicks = self.yTicks ?? (limit != nil && short && covering.count > 3 ? [covering[0], covering[covering.count - 1]] : covering)
         let runSize = Dictionary(grouping: pts, by: { "\($0.line)/\($0.run)" }).mapValues(\.count)
         let loading = usesSeries ? series == nil : buckets == nil
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 10) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { j, l in
                     HStack(spacing: 3) {
-                        RoundedRectangle(cornerRadius: 1).fill(l.color).frame(width: 8, height: 3)
+                        if let heat = l.heat {
+                            RoundedRectangle(cornerRadius: 1).fill(LinearGradient(colors: heat.map(\.color), startPoint: .leading, endPoint: .trailing))
+                                .frame(width: 8, height: 3)
+                        } else {
+                            RoundedRectangle(cornerRadius: 1).fill(l.color).frame(width: 8, height: 3)
+                        }
                         Text(l.name).foregroundStyle(.secondary)
                         if let v = latest[j] { Text(text(v / div) + suffix).monospacedDigit() }
+                    }
+                }
+                if let limit, let share = Self.overShare(pts.filter { $0.line == 0 }.map { ($0.t, $0.v) }, limit: limit.value, end: now) {
+                    Spacer(minLength: 4)
+                    HStack(spacing: 0) {
+                        Text("over \(limit.name) ").foregroundStyle(.secondary)
+                        Text("\(Int((share * 100).rounded()))%").monospacedDigit().foregroundStyle(Self.overColor(share))
+                        Text(" of \(range.label)").foregroundStyle(.secondary)
                     }
                 }
             }
             .font(.caption2).lineLimit(1)
             Chart {
-                ForEach(pts.filter { lines[$0.line].fill }) { p in
+                ForEach(pts.filter { lines[$0.line].fill && lines[$0.line].heat == nil }) { p in
                     AreaMark(x: .value("t", p.t), y: .value("v", p.v / div), series: .value("s", "\(p.line)/\(p.run)"))
                         .foregroundStyle(.linearGradient(colors: [lines[p.line].color.opacity(0.32), lines[p.line].color.opacity(0.04)],
                                                          startPoint: .top, endPoint: .bottom))
                 }
                 ForEach(pts) { p in
+                    // A line colored by height is drawn over the chart (`heatLines`), where its gradient can follow the y scale.
                     LineMark(x: .value("t", p.t), y: .value("v", p.v / div), series: .value("s", "\(p.line)/\(p.run)"))
-                        .foregroundStyle(lines[p.line].color)
+                        .foregroundStyle(lines[p.line].heat == nil ? lines[p.line].color : .clear)
                         .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
                 }
                 // A reading with none beside it (the first after a gap) has no line to sit on, so it shows as a dot.
-                ForEach(pts.filter { runSize["\($0.line)/\($0.run)"] == 1 }) { p in
+                ForEach(pts.filter { runSize["\($0.line)/\($0.run)"] == 1 && lines[$0.line].heat == nil }) { p in
                     PointMark(x: .value("t", p.t), y: .value("v", p.v / div)).foregroundStyle(lines[p.line].color).symbolSize(12)
                 }
-                ForEach(marks, id: \.self) { m in
+                ForEach(marks + (limit.map { [$0.value * 2] }?.filter { $0 <= (yTicks.last ?? 0) } ?? []), id: \.self) { m in
                     RuleMark(y: .value("mark", m)).foregroundStyle(Color.primary.opacity(0.25)).lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                }
+                if let limit {
+                    RuleMark(y: .value("limit", limit.value / div))
+                        .foregroundStyle(Color.primary.opacity(0.55)).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
                 }
             }
             .chartXScale(domain: start...now)
-            .chartYScale(domain: (unit == .percent ? 0 : yTicks.first ?? 0)...(unit == .percent ? 106 : yTicks.last ?? 1))
+            .chartYScale(domain: (unit == .percent ? 0 : yTicks.first ?? 0)...(unit == .percent ? 106 : yTicks.last ?? 1),
+                         type: unit == .perCore ? .symmetricLog : .linear)
             .chartYAxis {
                 AxisMarks(position: .leading, values: yTicks) { v in
                     AxisGridLine()
@@ -1403,10 +1524,20 @@ struct TrendChart: View {
             }
             .chartLegend(.hidden)
             .chartOverlay { proxy in
-                if !flags.isEmpty {
+                if !flags.isEmpty || limit != nil || lines.contains(where: { $0.heat != nil }) {
                     GeometryReader { g in
                         if let plot = proxy.plotFrame {
                             let f = g[plot]
+                            heatLines(pts, proxy: proxy, plot: f, div: div)
+                            // The limit's label goes over the heat lines, on a plate, so a line running past it doesn't
+                            // cross the text. It sits above the rule, or below it when the rule runs along the plot's top.
+                            if let limit, let rule = proxy.position(forY: limit.value / div) {
+                                let y = rule < 12 ? rule + 6 : rule - 6
+                                Text("\(limit.name) \(text(limit.value / div))").font(.system(size: 8)).foregroundStyle(.secondary)
+                                    .padding(.horizontal, 2).background(.background.opacity(0.85), in: RoundedRectangle(cornerRadius: 2))
+                                    .fixedSize().frame(width: f.width, alignment: .trailing)
+                                    .position(x: f.midX, y: f.minY + y)
+                            }
                             ForEach(flags.filter { $0.addingTimeInterval(size) > start }, id: \.self) { t in
                                 if let a = proxy.position(forX: max(t, start)), let b = proxy.position(forX: min(t.addingTimeInterval(size), now)) {
                                     Rectangle().fill(flagColor).frame(width: max(1, b - a), height: 3)
@@ -1425,6 +1556,115 @@ struct TrendChart: View {
         }
     }
 
+    /// The lines colored by height, each run a stroke and its fill under it, in one gradient whose stops sit where their
+    /// values fall on the chart's y scale, so a color changes at its value on the log scale as on the linear one.
+    private func heatLines(_ pts: [P], proxy: ChartProxy, plot f: CGRect, div: Double) -> some View {
+        let lines = keys
+        return Canvas { ctx, _ in
+            ctx.clip(to: Path(f))
+            for (j, l) in lines.enumerated() {
+                guard let heat = l.heat, heat.count > 1 else { continue }
+                let g = Self.gradient(heat) { v in proxy.position(forY: v / div).map { Double((f.height - $0) / f.height) } ?? 0 }
+                let from = CGPoint(x: f.minX, y: f.maxY - g.from * f.height), to = CGPoint(x: f.minX, y: f.maxY - g.to * f.height)
+                let stroke = Gradient(stops: g.stops)
+                let fill = Gradient(stops: g.stops.map { .init(color: $0.color.opacity(0.3), location: $0.location) })
+                for run in Dictionary(grouping: pts.filter { $0.line == j }, by: \.run).values {
+                    let xy = run.sorted { $0.t < $1.t }.compactMap { p -> CGPoint? in
+                        guard let x = proxy.position(forX: p.t), let y = proxy.position(forY: p.v / div) else { return nil }
+                        return CGPoint(x: f.minX + x, y: f.minY + y)
+                    }
+                    guard let first = xy.first, let last = xy.last else { continue }
+                    if xy.count == 1 {
+                        ctx.fill(Path(ellipseIn: CGRect(x: first.x - 2, y: first.y - 2, width: 4, height: 4)),
+                                 with: .linearGradient(stroke, startPoint: from, endPoint: to))
+                        continue
+                    }
+                    var line = Path()
+                    line.addLines(xy)
+                    if l.fill {
+                        var area = line
+                        area.addLine(to: CGPoint(x: last.x, y: f.maxY))
+                        area.addLine(to: CGPoint(x: first.x, y: f.maxY))
+                        area.closeSubpath()
+                        ctx.fill(area, with: .linearGradient(fill, startPoint: from, endPoint: to))
+                    }
+                    ctx.stroke(line, with: .linearGradient(stroke, startPoint: from, endPoint: to),
+                               style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    /// A height gradient as fractions of the plot's height from its bottom: `from` and `to` are where its lowest and
+    /// highest stops sit, which may be past the plot's top, and each stop's location runs 0 to 1 between them.
+    nonisolated static func gradient(_ heat: [Heat], at fraction: (Double) -> Double) -> (stops: [Gradient.Stop], from: Double, to: Double) {
+        let from = fraction(heat.first?.v ?? 0), to = fraction(heat.last?.v ?? 1)
+        let span = to - from == 0 ? 1 : to - from
+        return (heat.map { Gradient.Stop(color: $0.color, location: min(max((fraction($0.v) - from) / span, 0), 1)) }, from, to)
+    }
+
+    /// Load per core's colors: the CPU's blue to three quarters of the limit, amber at it, red past it, deep red at twice it.
+    static func loadHeat(_ limit: Double) -> [Heat] {
+        [.init(v: 0, color: cpuBlue), .init(v: limit * 0.75, color: cpuBlue), .init(v: limit, color: Theme.amber),
+         .init(v: limit * 1.4, color: Theme.red), .init(v: limit * 2, color: deepRed)]
+    }
+
+    /// CPU busy's colors on 0 to 100: blue to half, amber at 75, red at 90, deep red at 100.
+    static let busyHeat: [Heat] = [.init(v: 0, color: cpuBlue), .init(v: 50, color: cpuBlue), .init(v: 75, color: Theme.amber),
+                                               .init(v: 90, color: Theme.red), .init(v: 100, color: deepRed)]
+
+    /// GPU active's colors on 0 to 100, as CPU busy's: green to half, amber at 75, red at 90.
+    static let gpuHeat: [Heat] = [.init(v: 0, color: gpuGreen), .init(v: 50, color: gpuGreen), .init(v: 75, color: Theme.amber),
+                                  .init(v: 90, color: Theme.red), .init(v: 100, color: deepRed)]
+
+    /// A temperature's colors in °C, from Sensors' own marks: `base` to 75, amber at 85, red at 95, deep red at 105.
+    static func tempHeat(_ base: Color) -> [Heat] {
+        [.init(v: 0, color: base), .init(v: 75, color: base), .init(v: 85, color: Theme.amber), .init(v: 95, color: Theme.red),
+         .init(v: 105, color: deepRed)]
+    }
+
+    /// Memory used's colors in percent, from the free-memory marks the header and item use (amber under 16 GB free,
+    /// red under 8): used turns amber where free drops under 16 GB of `totalGB`.
+    static func memHeat(totalGB: Double) -> [Heat]? {
+        guard totalGB > 24 else { return nil }
+        let amber = (1 - 16 / totalGB) * 100, red = (1 - 8 / totalGB) * 100
+        return [.init(v: 0, color: memTan), .init(v: amber - 5, color: memTan), .init(v: amber, color: Theme.amber),
+                .init(v: red, color: Theme.red), .init(v: 100, color: deepRed)]
+    }
+
+    /// The system's draw in watts against the adapter's rating: plain to 85%, amber at the rating, red past it by 15%.
+    static func drawHeat(adapterW: Double, base: Color) -> [Heat] {
+        [.init(v: 0, color: base), .init(v: adapterW * 0.85, color: base), .init(v: adapterW, color: Theme.amber),
+         .init(v: adapterW * 1.15, color: Theme.red)]
+    }
+
+    /// Free disk's colors in GB, low being the trouble: deep red at empty, red at disk guard's 40 GiB, amber at its
+    /// floor, blue a third past the floor.
+    static func diskHeat(floorGiB: Double) -> [Heat] {
+        let gib = 1_073_741_824 / 1e9
+        return [.init(v: 0, color: deepRed), .init(v: 40 * gib, color: Theme.red), .init(v: floorGiB * gib, color: Theme.amber),
+                .init(v: floorGiB * gib * 1.33, color: Theme.session)]
+    }
+
+    static let cpuBlue = Color(nsColor: MacsItem.cpuColor)
+    static let gpuGreen = Color(nsColor: MacsItem.gpuColor)
+    static let memTan = Color(nsColor: MacsItem.memColor)
+    static let deepRed = Color(red: 0.6, green: 0.03, blue: 0.1)
+
+    /// The share of the recorded time at or over `limit`, each point weighed by the time it covers (`TimeRange.timeMean`),
+    /// so the 10-minute range's 10-second readings count no more than the minute records beside them; nil with none.
+    nonisolated static func overShare(_ points: [(t: Date, v: Double)], limit: Double, end: Date) -> Double? {
+        TimeRange.timeMean(points.map { ($0.t.timeIntervalSince1970, $0.v >= limit ? 1 : 0) }, end: end.timeIntervalSince1970)
+    }
+
+    /// Under 10% reads secondary, up to half amber, past half red, judged on the whole percent the legend shows, so a
+    /// share of 50.2% that reads "50%" stays amber.
+    static func overColor(_ share: Double) -> Color {
+        let shown = (share * 100).rounded()
+        return shown > 50 ? Theme.red : shown >= 10 ? Theme.amber : .secondary
+    }
+
     /// A series' points as the stretches its line is drawn in, oldest first: a new one after more than `gap` seconds with
     /// no point, and after a point with no value.
     nonisolated static func runs(_ points: [(t: Date, v: Double?)], gap: TimeInterval) -> [[(t: Date, v: Double)]] {
@@ -1437,9 +1677,9 @@ struct TrendChart: View {
         return out
     }
 
-    /// Each line's name, color and fill, from whichever way in.
-    private var keys: [(name: String, color: Color, fill: Bool)] {
-        usesSeries ? (series ?? []).map { ($0.name, $0.color, $0.fill) } : lines.map { ($0.name, $0.color, $0.fill) }
+    /// Each line's name, color, fill and heat, from whichever way in.
+    private var keys: [(name: String, color: Color, fill: Bool, heat: [Heat]?)] {
+        usesSeries ? (series ?? []).map { ($0.name, $0.color, $0.fill, nil) } : lines.map { ($0.name, $0.color, $0.fill, $0.heat) }
     }
 
     /// The divisor and unit the legend and axis show values in.
@@ -1466,6 +1706,12 @@ struct TrendChart: View {
         if unit == .percent { return [0, 50, 100] }
         // Signal always spans −80 to −40 dBm, so the amber and red marks (−67, −75) sit inside it.
         if unit == .dbm { return (vs.min() ?? 0) < -80 ? [-100, -70, -40] : [-80, -60, -40] }
+        // Load per core runs on a log scale, so the busy (2) and overloaded (4) marks keep their room under a spike to 15.
+        if unit == .perCore {
+            var out: [Double] = [0, 1, 4]
+            while out.last! < (vs.max() ?? 0) { out.append(out.last! * 4) }
+            return out
+        }
         var lo = vs.min() ?? 0, hi = max(vs.max() ?? 1, unit == .perCore ? 4 : 0)
         if !(unit == .celsius || (unit == .gb && lines.first?.metric == .diskFree)) { lo = 0 }
         if unit == .celsius { lo -= 2; hi += 2 }
@@ -1497,7 +1743,7 @@ struct TrendChart: View {
         }
         return range == .d7
             ? (0...7).compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }.filter { $0 >= start }
-            : MacsView.clockTicks(from: start, to: now, every: range == .m30 ? 600 : range == .h2 ? 1800 : range == .h12 ? 7200 : 21600)
+            : MacsView.clockTicks(from: start, to: now, every: range == .m10 ? 120 : range == .m30 ? 600 : range == .h2 ? 1800 : range == .h12 ? 7200 : 21600)
     }
 }
 
@@ -1548,3 +1794,4 @@ struct ReachStrip: View {
         return row[1] >= row[2] ? Theme.green : row[1] > 0 ? Theme.amber : Theme.red
     }
 }
+

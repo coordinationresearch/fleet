@@ -26,7 +26,7 @@ with --macmon, and this Mac's collect runs in process meanwhile.
 The worker's Fans row has three radio items, Follow load, Pin at max and
 Automatic, each `act WORKER fans follow|pinned|auto` (collect.action_fans).
 Under DISK_WARN_GB free, a Mac's disk rows add a warning line with reap.py's
-last low-disk cleanup, and this Mac posts a notification once a day per Mac.
+last low-disk cleanup. It posts no notification.
 
 Source: the mac-load folder (MACLOAD_REL). install.sh copies it beside collect.py into
 ~/.local/share/worker-stats/mac-load/, outside ~/Desktop, so WorkerStats needs
@@ -101,8 +101,7 @@ def ago(ts):
 HISTORY = os.path.join(STATE_DIR, "worker-history.json")
 HIST_MAX, HIST_AGE = 18, 200     # 3 minutes at one sample per 10 s refresh
 DISK_AMBER_GB, DISK_RED_GB = 60, 25
-DISK_WARN_GB = 50   # reap.WARN_DISK_GB: the dropdown's warning line and a notification once a day
-NOTIFIED = os.path.join(STATE_DIR, "low-disk-notified.json")
+DISK_WARN_GB = 50   # reap.WARN_DISK_GB: the dropdown's warning line
 SWAP_AMBER = 2 * GIB
 
 
@@ -157,38 +156,6 @@ def cleanup_text(rec):
     n = len(rec.get("derived_data") or [])
     return "Cleanup at %s removed %d Xcode build folder%s (%.1f GB) and unavailable simulators." % (
         time.strftime("%H:%M", time.localtime(rec["ts"])), n, "" if n == 1 else "s", rec.get("derived_data_gb") or 0)
-
-
-def notify_low_disk(name, data, path=NOTIFIED, today=None, start=subprocess.Popen):
-    """A macOS notification on this Mac, once a day per Mac, while that Mac's disk is under DISK_WARN_GB.
-    True when it sent one."""
-    d = (data or {}).get("disk")
-    if not d or d["free"] / 1e9 >= DISK_WARN_GB:
-        return False
-    today = today or datetime.date.today().isoformat()
-    try:
-        with open(path) as f:
-            seen = json.load(f)
-    except (OSError, ValueError):
-        seen = {}
-    if not isinstance(seen, dict) or seen.get(name) == today:
-        return False
-    seen[name] = today
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(seen, f)
-    except OSError:
-        return False
-    text = "%.0f GB free. %s" % (d["free"] / 1e9, cleanup_text(data.get("low_disk")))
-    script = "display notification %s with title %s" % (json.dumps(text), json.dumps("%s disk under %d GB" % (
-        name, DISK_WARN_GB)))
-    try:
-        start(["/usr/bin/osascript", "-e", script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        return False
-    return True
 
 
 def batt_cell(batt):
@@ -500,8 +467,10 @@ def powermode_host(args, macs=None):
 # ---------------------------------------------------------------- main
 
 def worker_collect():
+    """The worker's reading over ssh, stopped there too once WORKER_TIMEOUT is over (hostload.bounded)."""
     with open(COLLECT, "rb") as f:
-        return subprocess.Popen(SSH + [PY, "-", "--macmon"], stdin=f, stdout=subprocess.PIPE,
+        return subprocess.Popen(SSH + [hostload.bounded(WORKER_TIMEOUT, PY + " - --macmon")], stdin=f,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
 
 
@@ -596,7 +565,7 @@ def mac_list(hosts=None, here=None):
 
 
 def legacy_worker(macs):
-    """The Mac the text menu calls "Worker", for the low-disk notifications: the first other Mac marked "ui",
+    """The Mac the text menu calls "Worker": the first other Mac marked "ui",
     else the first other Mac."""
     others = [m for m in macs if not m["here"]]
     ui = [m for m in others if (hostload.MACS.get(m["key"]) or {}).get("ui")]
@@ -607,9 +576,13 @@ def ssh_for(alias, connect=3):
     return ["/usr/bin/ssh"] + hostload.SHARED_SSH + ["-o", "ConnectTimeout=%d" % connect, alias]
 
 
-def remote_collect(alias, connect=3):
+def remote_collect(alias, connect=3, wait=None):
+    """One Mac's reading over ssh, stopped there too once the caller's wait (REMOTE_TIMEOUT unless given) is over
+    (hostload.bounded)."""
+    wait = REMOTE_TIMEOUT if wait is None else wait
     with open(COLLECT, "rb") as f:
-        return subprocess.Popen(ssh_for(alias, connect) + [PY, "-", "--macmon"], stdin=f, stdout=subprocess.PIPE,
+        return subprocess.Popen(ssh_for(alias, connect) + [hostload.bounded(wait, PY + " - --macmon")], stdin=f,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
 
 
@@ -646,8 +619,10 @@ def local_read(only=False, path=LOCAL_GROUPS, now=None, read=None):
     return data
 
 
-def read_macs(macs, local_collect=None, start=remote_collect, timeout=REMOTE_TIMEOUT):
-    """{key: (data or None, error or None)}: the remote Macs over ssh in parallel, this one in process."""
+def read_macs(macs, local_collect=None, start=None, timeout=REMOTE_TIMEOUT):
+    """{key: (data or None, error or None)}: the remote Macs over ssh in parallel, this one in process. Each remote
+    read stops on its Mac once timeout is over."""
+    start = start or (lambda alias: remote_collect(alias, wait=timeout))
     t0 = time.time()
     procs = {}
     for m in macs:
@@ -749,7 +724,8 @@ def patient_main(key, path=REMOTE_LAST):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return
-        data, _ = worker_result(remote_collect(mac["ssh"], connect=60), time.time() + PATIENT_SECS, PATIENT_SECS)
+        data, _ = worker_result(remote_collect(mac["ssh"], connect=60, wait=PATIENT_SECS), time.time() + PATIENT_SECS,
+                                PATIENT_SECS)
         if data is not None:
             edit_json(path, lambda last: last.update({key: {"ts": time.time(), "data": data}}))
 
@@ -1041,7 +1017,6 @@ def json_main(argv, t0):
     now = time.time()
     hists = update_histories(load_histories(), found, now)
     save_history(hists, HISTORIES)
-    # No low-disk notification here: Fleet posts one from each Mac's disk_guard status (the Fleet repo's diskguard/).
     print_macs_json(found, macs, hists, t0)
 
 
@@ -1077,8 +1052,6 @@ def main():
     else:
         hist = update_history(hist, now)
     save_history(hist)
-    notify_low_disk("Worker", worker)
-    notify_low_disk("Laptop", local)
     line = first_line(mm, worker, hist)
     print(line)
 

@@ -7,7 +7,7 @@ import SwiftUI
 enum Theme {
     static let green = Color(nsColor: .systemGreen)
     static let amber = Color(nsColor: .systemOrange)
-    static let red = Color(nsColor: .systemRed)
+    static let red = Color(nsColor: .alertRed)
     static let session = Color(nsColor: .systemTeal)
     /// Fable: its part of Spend's bars and each Claude account's Fable limit. Indigo, since purple is to-land.
     static let fable = Color(nsColor: .systemIndigo)
@@ -30,7 +30,7 @@ enum Theme {
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
             // A yellow stop between green and orange: blending those two directly passes through olive.
-            let stops: [NSColor] = [.systemGreen, .systemYellow, .systemOrange, .systemRed]
+            let stops: [NSColor] = [.systemGreen, .systemYellow, .systemOrange, .alertRed]
             let at = x * Double(stops.count - 1), i = min(Int(at), stops.count - 2)
             let (a, b, f) = (stops[i], stops[i + 1], at - Double(i))
             var out = a
@@ -40,7 +40,7 @@ enum Theme {
             return out
         })
         #else
-        let stops: [PlatformColor] = [.systemGreen, .systemYellow, .systemOrange, .systemRed]
+        let stops: [PlatformColor] = [.systemGreen, .systemYellow, .systemOrange, .alertRed]
         let at = x * Double(stops.count - 1), i = min(Int(at), stops.count - 2)
         return Color(nsColor: stops[i].blended(withFraction: at - Double(i), of: stops[i + 1]) ?? stops[i])
         #endif
@@ -125,6 +125,10 @@ struct UsageBar: View {
 extension PlatformColor {
     /// Amber for menu bar text and tints: systemOrange is too pale on a light menu bar, so light mode gets a darker one.
     static let barAmber = dynamic("barAmber", light: PlatformColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1), dark: .systemOrange)
+    /// Red for text and fills: Apple's Increase Contrast reds, since systemRed's dark #FF453A sank into a dark popover
+    /// or menu bar over a warm wallpaper.
+    static let alertRed = dynamic("alertRed", light: PlatformColor(srgbRed: 0.84, green: 0, blue: 0.08, alpha: 1),
+                                  dark: PlatformColor(srgbRed: 1, green: 0.41, blue: 0.38, alpha: 1))
     /// Cloud sessions: yellow, which no Mac, repo or state uses, darkened on light backgrounds where systemYellow washes out.
     static let cloudYellow = dynamic("cloudYellow", light: PlatformColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1), dark: .systemYellow)
 }

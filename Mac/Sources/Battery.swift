@@ -74,7 +74,12 @@ struct BatteryReading: Codable, Equatable, Sendable {
 
     // MARK: parse
 
+    /// Whether an AppleSmartBattery entry is a real battery. A Mac Studio has the entry too, with
+    /// `BatteryInstalled` false and every reading 0 (Forge, 2026-12-15).
+    static func installed(_ b: [String: Any]) -> Bool { bool(b["BatteryInstalled"]) != false }
+
     static func parse(battery b: [String: Any], pack: [String: Any]?) -> BatteryReading? {
+        guard installed(b) else { return nil }
         let data = b["BatteryData"] as? [String: Any] ?? [:]
         let packData = pack?["BatteryData"] as? [String: Any] ?? [:]
         func first(_ key: String, in dicts: [[String: Any]]) -> Double? {
@@ -269,6 +274,18 @@ enum BatteryMath {
         let span = run.filter { now - $0.t <= window }
         guard !span.isEmpty else { return nil }
         return span.map(\.batt).reduce(0, +) / Double(span.count)
+    }
+
+    /// Samples averaged by 10 seconds, each at its last sample's time with that sample's charge and charger, so the
+    /// stretch the popover read every 2 seconds weighs the same as the rest.
+    static func tens(_ samples: [BatterySample]) -> [BatterySample] {
+        Dictionary(grouping: samples) { ($0.t / 10).rounded(.down) }.values.compactMap { g in
+            guard var s = g.max(by: { $0.t < $1.t }) else { return nil }
+            s.draw = g.map(\.draw).reduce(0, +) / Double(g.count)
+            s.batt = g.map(\.batt).reduce(0, +) / Double(g.count)
+            return s
+        }
+        .sorted { $0.t < $1.t }
     }
 
     /// Watt-hours the Mac used since midnight and seconds it spent on battery, from minute samples.

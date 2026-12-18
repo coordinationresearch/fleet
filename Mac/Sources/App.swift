@@ -69,7 +69,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.contentViewController = NSHostingController(rootView: PopoverView(store: store, live: live))
         store.start()
         live.subs = { [unowned self] in max(self.store.claude.count, 1) }
-        live.onRead = { [alerts] s in alerts.fableLeads(s.fableLeads) }
         live.start()
         // Created last, so it sits leftmost, where WorkerStats was.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
@@ -113,7 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // The popover opens on this Mac wherever the click lands; while it's open, a click on
         // another Mac's graph switches to that Mac.
         let key = NSApp.currentEvent.flatMap { e in e.window === button.window ? item.key(at: button.convert(e.locationInWindow, from: nil).x) : nil }
-        if open === macsPopover, let key, key != macs.selected {
+        if open === macsPopover, let key, !macs.shows(key) {
             macs.selected = key
             Task { await macs.refreshSelected() }
             return
@@ -121,6 +120,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
     }
 
+
+    /// Closes every popover at once, for a window that opens over them.
+    private func closePopovers() {
+        // The window takes focus, so closing them hands it back to no other app.
+        previous = nil
+        for p in [popover, pipelinePopover, macsPopover, batteryPopover] where p.isShown { p.close() }
+    }
 
     @objc private func togglePopover() {
         guard let button = statusItem?.button else { return }

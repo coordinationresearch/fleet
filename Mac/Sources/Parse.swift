@@ -101,8 +101,9 @@ enum Parse {
         return Set(all.filter(\.enabled).compactMap { Sub.Kind(rawValue: $0.provider) })
     }
 
-    /// One provider's sub from its `codexbar usage --json` output.
-    static func providerSub(_ data: Data, kind: Sub.Kind, now: Date) throws -> Sub? {
+    /// One provider's sub from its `codexbar usage --json` output, named after its kind unless `name` says otherwise, as
+    /// a second account of that kind needs.
+    static func providerSub(_ data: Data, kind: Sub.Kind, name: String? = nil, now: Date) throws -> Sub? {
         let all = try JSONDecoder().decode([Provider].self, from: data)
         guard let p = all.first(where: { $0.provider == kind.rawValue }), p.error == nil, let u = p.usage else { return nil }
         // Every provider reports the weekly window as secondary; fall back to primary, except Claude's, its 5-hour session.
@@ -110,7 +111,7 @@ enum Parse {
         guard let w = u.secondary ?? (kind == .claude ? nil : u.primary) else { return nil }
         let reset = date(w.resetsAt)
         var sub = Sub(
-            name: kind.rawValue,
+            name: name ?? kind.rawValue,
             kind: kind,
             weekUsed: w.usedPercent ?? 0,
             weekReset: reset,
@@ -180,7 +181,7 @@ enum Parse {
     static func weeklyHistory(_ series: [[Need.Sample]], reset: Date) -> [UsagePoint] {
         var best: [UsagePoint] = []
         for samples in series {
-            let points = samples.filter { abs($0.reset.timeIntervalSince(reset)) < 3 * 3600 && $0.point.at > reset.addingTimeInterval(-Sub.week) }.map(\.point)
+            let points = samples.filter { Need.sameWindow($0.reset, reset) && $0.point.at > reset.addingTimeInterval(-Sub.week) }.map(\.point)
             if points.count > best.count { best = points }
         }
         return best.sorted { $0.at < $1.at }
@@ -192,6 +193,23 @@ enum Parse {
 }
 
 enum Format {
+    /// "+22%", "−8%" (a true minus) or "0%": a distance from a target of 0.
+    static func signed(_ percent: Int) -> String {
+        percent > 0 ? "+\(percent)%" : percent < 0 ? "\u{2212}\(-percent)%" : "0%"
+    }
+    /// A multiple of a target as its distance from it: 1.7 is "+70%", 0.6 is "−40%" (user, 2026-12-13: "1.7×" said
+    /// nothing about what it aimed at).
+    static func vsTarget(_ ratio: Double) -> String { signed(percentOver(ratio)) }
+    /// A ratio's distance from 1 in whole percent, clamped so a wild reading can't trap Int(): -100 to +99,900.
+    static func percentOver(_ ratio: Double) -> Int {
+        guard ratio.isFinite else { return ratio > 0 ? 99_900 : -100 }
+        return Int(((min(max(ratio, 0), 1000) - 1) * 100).rounded())
+    }
+    /// `vsTarget` with which side of the pace it's on: "+70% over pace", "−40% under pace", "on pace".
+    static func vsPace(_ ratio: Double) -> String {
+        let p = percentOver(ratio)
+        return p == 0 ? "on pace" : signed(p) + (p > 0 ? " over pace" : " under pace")
+    }
     static func money(_ v: Double) -> String {
         v >= 1000 ? String(format: "$%.1fk", v / 1000) : String(format: "$%.0f", v)
     }

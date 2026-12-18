@@ -127,7 +127,16 @@ struct InsightsSections: View, Equatable {
                     }
                 }
             }
-            .chartYAxis { AxisMarks(position: .leading, values: YScale(peak: top).ticks.filter { $0 <= top }) }
+            // Labeled as percent of the fleet's week, the header's "left this week": 100% is every current sub full.
+            .chartYAxis {
+                let full = Double(max(1, fleet.subs.count) * 100)
+                let pct = top / full * 100
+                AxisMarks(position: .leading, values: YScale(peak: pct).ticks.filter { $0 <= pct }.map { $0 * full / 100 }) { v in
+                    AxisGridLine()
+                    AxisTick()
+                    AxisValueLabel { if let p = v.as(Double.self) { Text("\(Int((p / full * 100).rounded()))%") } }
+                }
+            }
             .frame(height: 110)
             Text(runwayLine(base, plus, needs: needs, weakest: weakest)).font(.callout)
             HStack(spacing: 6) {

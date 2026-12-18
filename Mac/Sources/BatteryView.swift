@@ -8,8 +8,10 @@ struct BatteryView: View {
     var store: BatteryStore
     /// This Mac's power mode comes from mac-load's reading, which the Macs item keeps fresh.
     var macs: MacsStore?
+    /// Draws every section closed, for the snapshot of the headers.
+    var closeAll = false
 
-    /// Minutes of history in both graphs: 2 hours by default, up to 90 days on demand. The 7-day graphs
+    /// Minutes of history in both graphs: 2 hours by default, down to 10 minutes live and up to 90 days on demand. The 7-day graphs
     /// are hourly and the longer ones daily, from the archive in Archive.history's battery/.
     @AppStorage("batteryGraphMinutes") private var minutes = 120
     private static let weekMinutes = TimeRange.d7.minutes
@@ -95,8 +97,12 @@ struct BatteryView: View {
                     .tip(state)
             }
             if store.saver?.mode == "out" {
-                OutBanner(saver: store.saver, ending: store.saverRunning != nil) { Task { await store.endCheckIn() } }
-                    .disabled(!controlsOn)
+                let low = store.saver?.low_power
+                OutBanner(saver: store.saver, ending: store.saverRunning != nil, failed: store.powerFailed,
+                          power: store.canSetLowPower && low != nil ? { Task { await store.setLowPower(low != true) } } : nil) {
+                    Task { await store.endCheckIn() }
+                }
+                .disabled(!controlsOn)
             }
             rangeTiles(r.adapter?.watts)
         }
@@ -106,11 +112,16 @@ struct BatteryView: View {
 
     private func power(_ r: BatteryReading) -> some View {
         let adapterW = r.adapter?.watts
-        let over = adapterW.map { r.drawW > $0 } ?? false
+        let draw = store.drawNow ?? r.drawW
+        let over = adapterW.map { draw > $0 } ?? false
         // The draw now rides in the header; the chart's dashed line is the adapter, so no bar repeats it.
-        let now = "\(Int(r.drawW.rounded())) W" + (adapterW.map { " of \(Int($0)) W" + (over ? ", over" : "") } ?? " from the battery")
+        let now = "\(Int(draw.rounded())) W" + (adapterW.map { " of \(Int($0)) W" + (over ? ", over" : "") } ?? " from the battery")
             + (r.unusedW.map { ", \(Int($0)) W unused" } ?? "")
-        return fold("Power", summary: now, note: now, spacing: 10) {
+        let lines = Header.lines(([Header.num("\(Int(draw.rounded())) W", over ? Theme.amber : .primary)
+                                     + Text(adapterW.map { " of \(Int($0)) W" } ?? " from the battery"),
+                                   over ? Text("over adapter").foregroundStyle(Theme.amber) : nil,
+                                   r.unusedW.map { Header.num("\(Int($0)) W", "unused") }] as [Text?]).compactMap { $0 }, keep: over ? 2 : 1)
+        return fold("Power", lines: lines, note: now, spacing: 10) {
             Group { if isWeek { weekPowerChart(adapterW) } else { powerChart(adapterW) } }.frame(height: 84)
         }
     }
@@ -121,7 +132,7 @@ struct BatteryView: View {
         let cutoff = now.timeIntervalSince1970
         let samples = store.day + store.recent.suffix(1)
         let first = store.days.first?.t
-        let avgs: [(TimeRange, Double?)] = TimeRange.picks.map { r in
+        let avgs: [(TimeRange, Double?)] = TimeRange.live.map { r in
             if r >= .d7 {
                 let start = now.addingTimeInterval(-r.seconds)
                 // A range the archive doesn't reach back over, within a day, shows a dash until it fills in.
@@ -129,6 +140,7 @@ struct BatteryView: View {
                 let h = (r == .d7 ? store.week : store.days).filter { $0.t >= start }
                 return (r, h.isEmpty ? nil : h.map(\.draw).reduce(0, +) / Double(h.count))
             }
+            if r == .m10 { return (r, TimeRange.timeMean(store.tenMinutes.map { ($0.t, $0.draw) }, end: cutoff)) }
             let d = samples.filter { $0.t >= cutoff - r.seconds }.map(\.draw)
             return (r, d.isEmpty ? nil : d.reduce(0, +) / Double(d.count))
         }
@@ -224,11 +236,14 @@ struct BatteryView: View {
 
     private struct Point: Identifiable { var t: Date; var v: Double; var ac: Bool; var short = false; var id: Double { t.timeIntervalSince1970 } }
 
+    /// What the graphs up to 24 hours draw.
+    private var samples: [BatterySample] { range == .m10 ? store.tenMinutes : store.day + store.recent.suffix(1) }
+
     private var points: [Point] {
-        (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: $0.draw, ac: $0.ac) }
+        samples.map { Point(t: Date(timeIntervalSince1970: $0.t), v: $0.draw, ac: $0.ac) }
     }
 
-    private var now: Date { store.updatedAt ?? .now }
+    private var now: Date { store.asOf }
 
     /// Where the charge is heading: to empty on battery or while draining, to full while charging.
     /// The dashed line runs at most a third of the window ahead, ending part way when the target is further.
@@ -254,9 +269,9 @@ struct BatteryView: View {
         return now.addingTimeInterval(-Double(minutes) * 60)...max(end, now)
     }
 
-    /// Time labels on round local times: every 10 minutes at 30m, every hour at 2h, every 3 at 12h, every 6 at 24h.
+    /// Time labels on round local times: every 2 minutes at 10m, every 10 at 30m, every hour at 2h, every 3 at 12h, every 6 at 24h.
     private var axisDates: [Date] {
-        let step = Double(minutes <= 30 ? 600 : (minutes <= 120 ? 1 : minutes <= 720 ? 3 : 6) * 3600)
+        let step = Double(minutes <= 10 ? 120 : minutes <= 30 ? 600 : (minutes <= 120 ? 1 : minutes <= 720 ? 3 : 6) * 3600)
         let offset = Double(TimeZone.current.secondsFromGMT(for: now))
         let first = ((domain.lowerBound.timeIntervalSince1970 + offset) / step).rounded(.up) * step - offset
         return stride(from: first, through: domain.upperBound.timeIntervalSince1970, by: step).map { Date(timeIntervalSince1970: $0) }
@@ -279,11 +294,32 @@ struct BatteryView: View {
         YScale(peak: Self.powerPeak(adapterW: adapterW, draws: visiblePoints.map(\.v)), floor: 20)
     }
 
+    /// A gradient up a mark's own height, `lo` to `hi` watts, that turns as the Macs popover's System draw does: plain
+    /// to 85% of the adapter, amber at it, red 15% past it. Swift Charts spans a mark's gradient over that mark's bounds.
+    /// The gradient runs from its first stop's wattage to its last, which may lie past the mark's edges, so each
+    /// color stays at its own wattage rather than being squeezed into the mark.
+    static func drawGradient(lo: Double, hi: Double, adapterW: Double, opacity: Double = 1) -> LinearGradient {
+        let heat = TrendChart.drawHeat(adapterW: adapterW, base: Theme.claude).map { TrendChart.Heat(v: $0.v, color: $0.color.opacity(opacity)) }
+        // A flat line has no height to spread a gradient over: it takes the color of the last mark it reached.
+        let span = hi - lo
+        guard span > 0 else {
+            let c = heat.last { $0.v <= hi }?.color ?? heat[0].color
+            return LinearGradient(colors: [c, c], startPoint: .bottom, endPoint: .top)
+        }
+        let g = TrendChart.gradient(heat) { ($0 - lo) / span }
+        return LinearGradient(stops: g.stops, startPoint: UnitPoint(x: 0.5, y: 1 - g.from), endPoint: UnitPoint(x: 0.5, y: 1 - g.to))
+    }
+
     private func powerChart(_ adapterW: Double?) -> some View {
-        Chart {
+        let vs = visiblePoints.map(\.v), top = vs.max() ?? 0
+        let area: AnyShapeStyle = adapterW.map { AnyShapeStyle(Self.drawGradient(lo: 0, hi: top, adapterW: $0, opacity: 0.18)) }
+            ?? AnyShapeStyle(Theme.claude.opacity(0.18))
+        let line: AnyShapeStyle = adapterW.map { AnyShapeStyle(Self.drawGradient(lo: vs.min() ?? 0, hi: top, adapterW: $0)) }
+            ?? AnyShapeStyle(Theme.claude)
+        return Chart {
             ForEach(visiblePoints) { p in
-                AreaMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(Theme.claude.opacity(0.18))
-                LineMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(Theme.claude).lineStyle(StrokeStyle(lineWidth: 1))
+                AreaMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(area)
+                LineMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(line).lineStyle(StrokeStyle(lineWidth: 1))
             }
             if let adapterW {
                 RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amber.opacity(0.7))
@@ -302,7 +338,7 @@ struct BatteryView: View {
     @ViewBuilder
     private var charge: some View {
         if isWeek {
-            fold("Charge", summary: store.reading.map { "\($0.pct)%" } ?? "", spacing: 10) {
+            fold("Charge", lines: store.reading.map { [Header.num("\($0.pct)%")] } ?? [], spacing: 10) {
                 weekChargeChart.frame(height: 84)
             }
         } else {
@@ -323,14 +359,17 @@ struct BatteryView: View {
     }
 
     private var dayCharge: some View {
-        let pts = (store.day + store.recent.suffix(1)).map { Point(t: Date(timeIntervalSince1970: $0.t), v: Double($0.pct), ac: $0.ac, short: $0.short) }
+        let pts = samples.map { Point(t: Date(timeIntervalSince1970: $0.t), v: Double($0.pct), ac: $0.ac, short: $0.short) }
             .filter { $0.t >= domain.lowerBound }
         let proj = projection
         let pct = store.reading.map { Double($0.pct) }
         let ends = proj.flatMap { p in p.full ? (p.pct >= 100 ? "full " : "empty ") + p.end.formatted(date: .omitted, time: .shortened) : nil }
+        // At 10 minutes the samples sit about 5 pt apart, so each one's stretch of the strip is wider.
+        let stripe: MarkDimension = range == .m10 ? 6 : 2
         let rate = Self.chargeRate(store.reading)
         let note = [rate, ends].compactMap { $0 }.joined(separator: " · ")
-        return fold("Charge", summary: ([pct.map { "\(Int($0))%" }, rate, ends].compactMap { $0 }).joined(separator: " · "),
+        return fold("Charge", lines: Header.lines(([pct.map { Header.num("\(Int($0))%") }, rate.map { Header.num($0) }, ends.map { Text($0) }] as [Text?])
+                        .compactMap { $0 }),
                     note: note, spacing: 10) {
             Chart {
                 ForEach(pts) { p in
@@ -338,10 +377,10 @@ struct BatteryView: View {
                     LineMark(x: .value("t", p.t), y: .value("%", p.v), series: .value("s", "charge")).foregroundStyle(Theme.green).lineStyle(StrokeStyle(lineWidth: 1))
                 }
                 ForEach(pts.filter { !$0.ac }) { p in
-                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: 2).foregroundStyle(Theme.amber)
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe).foregroundStyle(Theme.amber)
                 }
                 ForEach(pts.filter(\.short)) { p in
-                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: 2).foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe).foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
                 }
                 if let proj, let pct {
                     LineMark(x: .value("t", now), y: .value("%", pct), series: .value("s", "projection"))
@@ -392,7 +431,8 @@ struct BatteryView: View {
     private func details(_ r: BatteryReading) -> some View {
         let today = store.today
         let healthLvl = (r.health ?? 100) < 80 ? 1 : 0
-        return fold("Details", summary: [r.health.map { String(format: "%.0f%% health", $0) }, r.cycles.map { "\($0) cycles" }].compactMap { $0 }.joined(separator: " · "),
+        return fold("Details", lines: Header.lines(([r.health.map { Header.num(String(format: "%.0f%%", $0), "health", Header.ink(healthLvl)) },
+                                                    r.cycles.map { Header.num("\($0)", "cycles") }] as [Text?]).compactMap { $0 }),
                     level: healthLvl, spacing: 10) {
             // Three numbers to read at a glance, then the electrics in aligned columns.
             HStack(alignment: .top, spacing: 0) {
@@ -488,7 +528,9 @@ struct BatteryView: View {
         let users = recorded?.users ?? store.users
         let waiting = store.remote ? "none recorded" : "reading top…"
         let top = max(users.map(\.power).max() ?? 1, 1)
-        return fold("Energy", summary: users.first.map { "\($0.command) \(Int($0.power.rounded()))" } ?? waiting,
+        // Energy impact has no unit, so the first names what the number is.
+        let named = users.prefix(3).enumerated().map { i, u in Text(u.command + " ") + Header.num("\(Int(u.power.rounded()))") + Text(i == 0 ? " energy" : "") }
+        return fold("Energy", summary: waiting, lines: Header.lines(named),
                     note: users.isEmpty ? waiting : recorded.map { Format.time($0.at) } ?? "", spacing: 6) {
             ForEach(users.prefix(6)) { u in
                 HStack(spacing: 8) {
@@ -521,9 +563,9 @@ struct BatteryView: View {
     private func color(_ level: Int) -> Color { level >= 2 ? Theme.red : Theme.amber }
 
     /// A section that folds to its title and a one-line summary, open until clicked closed.
-    private func fold(_ name: String, summary: String, note: String = "", level: Int = 0, spacing: CGFloat,
+    private func fold(_ name: String, summary: String = "", lines: [Text] = [], note: String = "", level: Int = 0, spacing: CGFloat,
                       @ViewBuilder _ content: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, level: level, open: !closed.contains(name), note: note, toggle: {
+        Fold(name: name, summary: summary, lines: lines, level: level, open: !closeAll && !closed.contains(name), note: note, toggle: {
             if closed.contains(name) { closed.remove(name) } else { closed.insert(name) }
         }) {
             VStack(alignment: .leading, spacing: spacing) { content() }
@@ -551,7 +593,19 @@ private struct Bar: View {
 struct OutBanner: View {
     var saver: SaverState?
     var ending: Bool
+    /// Full power while Low Power Mode is on, Low power while it's off (`saver power`), so Out can run at full speed
+    /// for a while; nil hides it.
+    var failed: String? = nil
+    var power: (() -> Void)? = nil
     var end: () -> Void
+
+    static func title(_ s: SaverState?) -> String {
+        switch s?.low_power {
+        case true?: "Out mode: Low Power Mode is on"
+        case false?: "Out mode at full power"
+        case nil: "Out mode"
+        }
+    }
 
     static func detail(_ s: SaverState?) -> String {
         if let left = s?.auto_end_in, s?.on_the_move == false {
@@ -567,20 +621,27 @@ struct OutBanner: View {
         HStack(spacing: 8) {
             Image(systemName: "leaf.fill").font(.system(size: 13, weight: .semibold))
             VStack(alignment: .leading, spacing: 1) {
-                Text("Out mode: Low Power Mode is on").font(.callout.weight(.semibold))
-                Text(Self.detail(saver)).font(.caption).opacity(0.8)
+                Text(Self.title(saver)).font(.callout.weight(.semibold))
+                Text(failed ?? Self.detail(saver)).font(.caption).opacity(failed == nil ? 0.8 : 1)
             }
             Spacer(minLength: 4)
-            Button(action: end) {
-                Text("End out").font(.caption.weight(.semibold))
-                    .padding(.horizontal, 9).padding(.vertical, 3)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.12)))
+            if let power {
+                pill(saver?.low_power == true ? "Full power" : "Low power", action: power)
             }
-            .buttonStyle(.plain).disabled(ending)
+            pill("End out", action: end)
         }
         .foregroundStyle(ink)
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .systemYellow)))
+    }
+
+    private func pill(_ label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label).font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.12)))
+        }
+        .buttonStyle(.plain).disabled(ending)
     }
 }
 

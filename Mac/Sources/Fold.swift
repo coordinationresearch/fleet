@@ -34,13 +34,43 @@ extension View {
     func fadesIn() -> some View { modifier(FadeIn()) }
 }
 
+/// The parts of a fold header's line. Every header names each number (a bare "12" or "66°" says nothing), puts what
+/// needs him first, colors only the number a warning is about, and drops its last parts whole when it doesn't fit,
+/// never ending in an ellipsis.
+enum Header {
+    /// Parts joined by a dot in tertiary ink, as one fold header line.
+    static func joined(_ parts: [Text]) -> Text {
+        parts.enumerated().reduce(Text("")) { t, e in t + (e.offset == 0 ? Text("") : Text(" · ").foregroundStyle(.tertiary)) + e.element }
+    }
+
+    /// A fold header's lines, longest first: all of `parts`, then each shorter run from the front down to `keep`, so
+    /// the header drops its least important parts whole rather than cutting the line. A warning goes in the first
+    /// `keep` parts, so a narrow header never drops it.
+    static func lines(_ parts: [Text], keep: Int = 1) -> [Text] {
+        guard !parts.isEmpty else { return [] }
+        return stride(from: parts.count, through: min(max(1, keep), parts.count), by: -1).map { joined(Array(parts.prefix($0))) }
+    }
+
+    /// A number in primary ink, so it reads before the words around it.
+    static func num(_ s: String, _ color: Color = .primary) -> Text { Text(s).fontWeight(.semibold).foregroundStyle(color) }
+
+    /// A number, then its words in the line's secondary ink: "**66°** CPU".
+    static func num(_ s: String, _ words: String, _ color: Color = .primary) -> Text { num(s, color) + Text(" " + words) }
+
+    /// A number's color at a warning level: primary when fine, amber, red.
+    static func ink(_ level: Int) -> Color { level > 0 ? Theme.level(level) : .primary }
+}
+
 /// A popover section that folds to its header: its name, a chevron after it, a small graphic, and its numbers in
 /// one line, so a closed section still says what's in it. The Macs and Pipeline popovers both use it.
 /// Opening snaps the layout and fades the rows in; the chevron turns on its own spring.
 struct Fold<Content: View>: View {
     var name: String
-    var summary: String
-    /// 1 tints the summary amber, 2 red.
+    var summary: String = ""
+    /// The summary as styled lines, longest first: the first that fits shows, so a long one drops its tail parts
+    /// whole instead of ending in an ellipsis. Empty draws `summary`.
+    var lines: [Text] = []
+    /// 1 tints `summary` amber, 2 red. `lines` color their own parts.
     var level = 0
     var open: Bool
     var accessory: AnyView?
@@ -63,7 +93,18 @@ struct Fold<Content: View>: View {
                     if !open {
                         Group {
                             if let accessory { accessory }
-                            Text(summary).font(.caption).monospacedDigit().foregroundStyle(level > 0 ? Theme.level(level) : .secondary).lineLimit(1)
+                            if lines.isEmpty {
+                                Text(summary).font(.caption).monospacedDigit().foregroundStyle(level > 0 ? Theme.level(level) : .secondary).lineLimit(1)
+                            } else {
+                                ViewThatFits(in: .horizontal) {
+                                    ForEach(lines.indices, id: \.self) { i in
+                                        lines[i].fixedSize()
+                                    }
+                                    lines[lines.count - 1].lineLimit(1)
+                                }
+                                // Each part carries its own color, so a warning colors only its own number.
+                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            }
                         }
                     } else if !note.isEmpty {
                         Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -111,9 +152,12 @@ struct Folds {
 /// Counts as parts of one short bar, left to right, for a section header.
 struct PartsBar: View {
     var parts: [(Double, Color)]
-    var width: CGFloat = 40
+    /// Nil takes the width it's offered.
+    var width: CGFloat? = 40
+    var height: CGFloat = 6
     var body: some View {
-        let total = max(parts.map(\.0).reduce(0, +), 1)
+        // Under 1 too, so $0.50 all on one phase fills the bar; nothing at all leaves it empty.
+        let total = max(parts.map(\.0).reduce(0, +), .leastNonzeroMagnitude)
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track)
@@ -125,7 +169,33 @@ struct PartsBar: View {
                 .clipShape(Capsule())
             }
         }
-        .frame(width: width, height: 6)
+        .frame(width: width, height: height)
+    }
+}
+
+/// Small stacked bars, newest on the right: each bar's parts bottom to top in their colors, scaled to the tallest bar.
+struct StackedMiniBars: View {
+    var bars: [[(Double, Color)]]
+    var body: some View {
+        let peak = max(bars.map { $0.map(\.0).reduce(0, +) }.max() ?? 1, 0.0001)
+        HStack(alignment: .bottom, spacing: 1) {
+            ForEach(bars.indices, id: \.self) { i in
+                let total = bars[i].map(\.0).reduce(0, +)
+                if total <= 0 {
+                    RoundedRectangle(cornerRadius: 0.5).fill(Theme.track).frame(width: 2, height: 1)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(bars[i].enumerated().reversed()), id: \.offset) { _, p in
+                            Rectangle().fill(p.1).frame(width: 2, height: 11 * CGFloat(max(p.0, 0) / peak))
+                        }
+                    }
+                    .frame(minHeight: 1.5)
+                    .clipShape(RoundedRectangle(cornerRadius: 0.5))
+                }
+            }
+        }
+        .frame(height: 11, alignment: .bottom)
+        .accessibilityHidden(true)
     }
 }
 
@@ -167,6 +237,18 @@ extension MiniBars {
         guard bars > 1 else { return values.suffix(1) }
         let step = Double(values.count - 1) / Double(bars - 1)
         return (0..<bars).map { values[Int((Double($0) * step).rounded())] }
+    }
+
+    /// Sums rows of parts into at most `bars` groups part by part, newest kept whole, for stacked header bars.
+    static func binned(_ rows: [[Double]], bars: Int = 24) -> [[Double]] {
+        guard rows.count > bars else { return rows }
+        let size = Int((Double(rows.count) / Double(bars)).rounded(.up))
+        let width = rows.map(\.count).max() ?? 0
+        return stride(from: rows.count, to: 0, by: -size).map { end in
+            rows[max(0, end - size)..<end].reduce(into: Array(repeating: 0.0, count: width)) { sum, row in
+                for i in row.indices { sum[i] += row[i] }
+            }
+        }.reversed()
     }
 
     /// Sums a run into at most `bars` groups, newest kept whole, so a header covers its whole span.

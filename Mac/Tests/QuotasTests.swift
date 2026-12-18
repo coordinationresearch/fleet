@@ -108,7 +108,25 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(subs[0].fableUsed, 2)
         XCTAssertEqual(subs[0].fableReset, Parse.date("2026-12-14T17:59:59Z"))
         XCTAssertNil(subs[1].fableUsed, "a cswap without scoped limits shows no Fable bar, not 0%")
-        XCTAssertEqual(PopoverView.summary(subs), "87% left avg · Fable 98% left")
+    }
+
+    /// The closed Claude header: accounts under cswap's switch line, the next reset that adds room, and an expired login.
+    func testClaudeHeaderSaysRoomAndNextReset() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var dead = Sub(name: "test-a", kind: .claude, weekUsed: 58, weekReset: now.addingTimeInterval(96 * 3600))
+        dead.loginExpiredOn = ["Nova"]
+        let subs = [
+            Sub(name: "personal", kind: .claude, weekUsed: 100, weekReset: now.addingTimeInterval(3 * 3600)),
+            Sub(name: "xy", kind: .claude, weekUsed: 98, weekReset: now.addingTimeInterval(62 * 3600)),
+            Sub(name: "acme", kind: .claude, weekUsed: 3, weekReset: now.addingTimeInterval(1 * 3600)),
+            dead,
+        ]
+        XCTAssertEqual(PopoverView.summary(subs, now: now), "2 with room · next reset 3h · Test A login",
+                       "a reset of an account with room adds none, so the next one is a full account's")
+        XCTAssertEqual(PopoverView.summary(Array(subs[2...2]), now: now), "1 with room · next reset 1h")
+        var both = dead
+        both.needsLogin = true
+        XCTAssertEqual(PopoverView.loginWhere([both]), "Test A: here, Nova", "a login expired here and elsewhere names both")
     }
 
     func testCodexShowsResetCreditAndCredits() throws {
@@ -153,6 +171,120 @@ final class QuotasTests: XCTestCase {
     func testHistoryMatchesWindowByResetTime() throws {
         let points = try Parse.weeklyHistory(fixture("history"), reset: Parse.date("2026-11-28T12:00:00Z")!)
         XCTAssertEqual(points.map(\.used), [5, 20])
+    }
+
+    /// A history whose file is new and whose CodexBar series are `codexbar`.
+    @MainActor private func history(codexbar: [[Need.Sample]] = []) -> HistoryStore {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("history-\(UUID().uuidString).jsonl")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return HistoryStore(url: url, codexbar: { _ in codexbar })
+    }
+
+    @MainActor func testACurveNeverTakesAnAccountThatResetsHoursApart() {
+        // Test A drew Beta's line, which resets 2 hours before it and had the longer series.
+        let reset = now.addingTimeInterval(4 * 86_400), other = reset.addingTimeInterval(-2 * 3600)
+        let store = history(codexbar: [[sample(other, hoursIn: 20, 60), sample(other, hoursIn: 40, 97), sample(other, hoursIn: 60, 97)],
+                                       [sample(reset, hoursIn: 30, 12)]])
+        let sub = Sub(name: "test-a", kind: .claude, weekUsed: 77, weekReset: reset)
+        XCTAssertEqual(store.curve(for: sub, now: now).map(\.used), [0, 12, 77])
+    }
+
+    @MainActor func testCodexbarFillsOnlyTheHoursBeforeFleetsFirstReading() {
+        let reset = now.addingTimeInterval(4 * 86_400)
+        // The second account resets at the same minute, so only its usage tells it apart.
+        let store = history(codexbar: [[sample(reset, hoursIn: 10, 5), sample(reset, hoursIn: 20, 90), sample(reset, hoursIn: 60, 95)]])
+        var sub = Sub(name: "a", kind: .claude, weekUsed: 30, weekReset: reset)
+        store.record([sub], at: now.addingTimeInterval(-86_400))
+        sub.weekUsed = 40
+        XCTAssertEqual(store.curve(for: sub, now: now).map(\.used), [0, 5, 30, 40])
+    }
+
+    @MainActor func testARenamedAccountKeepsItsHistoryAndAReusedNameDoesNotTakeIt() {
+        let a = now.addingTimeInterval(4 * 86_400), b = now.addingTimeInterval(5 * 86_400)
+        func sub(_ name: String, _ used: Double, _ reset: Date) -> Sub { Sub(name: name, kind: .claude, weekUsed: used, weekReset: reset) }
+        let store = history()
+        store.record([sub("dev", 20, a), sub("beta", 50, b)], at: now.addingTimeInterval(-7200))
+        // "dev" becomes "test-a", and "beta" takes the name "dev".
+        let cr = sub("test-a", 30, a.addingTimeInterval(-1)), dev = sub("dev", 60, b)
+        store.record([cr, dev], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: cr, now: now).map(\.used), [0, 20, 30, 30])
+        XCTAssertEqual(store.curve(for: dev, now: now).map(\.used), [0, 50, 60, 60])
+        XCTAssertEqual(store.readings(since: now.addingTimeInterval(-86_400)).map { $0.used },
+                       [["claude:test-a": 20, "claude:dev": 50], ["claude:test-a": 30, "claude:dev": 60]])
+    }
+
+    @MainActor func testANameTakenOverKeepsTheOldOwnersSamples() {
+        let a = now.addingTimeInterval(4 * 86_400), b = now.addingTimeInterval(5 * 86_400)
+        let store = history()
+        store.record([Sub(name: "dev", kind: .claude, weekUsed: 20, weekReset: a), Sub(name: "beta", kind: .claude, weekUsed: 50, weekReset: b)],
+                     at: now.addingTimeInterval(-7200))
+        // The old "beta" is gone, and "dev" now goes by "beta".
+        let beta = Sub(name: "beta", kind: .claude, weekUsed: 30, weekReset: a)
+        store.record([beta], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: beta, now: now).map(\.used), [0, 20, 30, 30])
+        XCTAssertEqual(store.readings(since: now.addingTimeInterval(-86_400))[0].used.values.sorted(), [20, 50])
+    }
+
+    @MainActor func testAnAccountWithNoResetNowKeepsItsSamples() {
+        // Two accounts reset at the same minute; b's login expired, so it has no reset this read.
+        let reset = now.addingTimeInterval(4 * 86_400)
+        let store = history()
+        store.record([Sub(name: "b", kind: .claude, weekUsed: 60, weekReset: reset)], at: now.addingTimeInterval(-7200))
+        let a = Sub(name: "a", kind: .claude, weekUsed: 10, weekReset: reset)
+        store.record([a, Sub(name: "b", kind: .claude, weekUsed: 60, needsLogin: true)], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: a, now: now).map(\.used), [0, 10, 10])
+    }
+
+    @MainActor func testARenameAcrossATenMinuteMarkStillMoves() {
+        let reset = Date(timeIntervalSince1970: (now.addingTimeInterval(4 * 86_400).timeIntervalSince1970 / 600).rounded() * 600)
+        let store = history()
+        store.record([Sub(name: "old", kind: .claude, weekUsed: 40, weekReset: reset.addingTimeInterval(-1))], at: now.addingTimeInterval(-7200))
+        let new = Sub(name: "new", kind: .claude, weekUsed: 50, weekReset: reset.addingTimeInterval(1))
+        store.record([new], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: new, now: now).map(\.used), [0, 40, 50, 50])
+    }
+
+    @MainActor func testAnAccountMissingFromOneReadKeepsItsSamples() {
+        // a and b reset at the same minute; one read lists only a.
+        let reset = now.addingTimeInterval(4 * 86_400)
+        let a = Sub(name: "a", kind: .claude, weekUsed: 10, weekReset: reset), b = Sub(name: "b", kind: .claude, weekUsed: 60, weekReset: reset)
+        let store = history()
+        store.record([a, b], at: now.addingTimeInterval(-10_800))
+        store.record([b], at: now.addingTimeInterval(-7200))
+        store.record([a], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: a, now: now).map(\.used), [0, 10, 10, 10])
+        store.record([a, b], at: now)
+        XCTAssertEqual(store.curve(for: b, now: now).map(\.used), [0, 60, 60, 60, 60])
+    }
+
+    @MainActor func testARenameMovesOnceTheOldNameLeavesEvenWithNoResetBefore() {
+        let reset = now.addingTimeInterval(4 * 86_400)
+        let store = history()
+        store.record([Sub(name: "old", kind: .claude, weekUsed: 40, weekReset: reset)], at: now.addingTimeInterval(-10_800))
+        let new = Sub(name: "new", kind: .claude, weekUsed: 50, weekReset: reset)
+        store.record([new, Sub(name: "old", kind: .claude, weekUsed: 40, needsLogin: true)], at: now.addingTimeInterval(-7200))
+        store.record([new], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: new, now: now).map(\.used), [0, 40, 50, 50, 50])
+    }
+
+    @MainActor func testCodexTakesEveryCodexbarSample() {
+        let reset = now.addingTimeInterval(4 * 86_400)
+        let store = history(codexbar: [[sample(reset, hoursIn: 30, 20), sample(reset, hoursIn: 60, 80)]])
+        var sub = Sub(name: "codex", kind: .codex, weekUsed: 20, weekReset: reset)
+        store.record([sub], at: reset.addingTimeInterval(-Sub.week + 40 * 3600))
+        sub.weekUsed = 85
+        XCTAssertEqual(store.curve(for: sub, now: now).map(\.used), [0, 20, 20, 80, 85])
+    }
+
+    @MainActor func testAnAccountAddedAtAnothersResetLeavesThatHistoryAlone() {
+        let reset = now.addingTimeInterval(4 * 86_400)
+        let old = Sub(name: "old", kind: .claude, weekUsed: 80, weekReset: reset)
+        let new = Sub(name: "new", kind: .claude, weekUsed: 1, weekReset: reset)
+        let store = history()
+        store.record([old], at: now.addingTimeInterval(-7200))
+        store.record([old, new], at: now.addingTimeInterval(-3600))
+        XCTAssertEqual(store.curve(for: old, now: now).map(\.used), [0, 80, 80, 80])
+        XCTAssertEqual(store.curve(for: new, now: now).map(\.used), [0, 1, 1])
     }
 
 
@@ -336,16 +468,18 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(Host.others(moved, hostname: "Nova").map(\.name), ["Atlas", "Ember"])
         XCTAssertEqual(Host.others(moved, hostname: "Server-MacBook-Pro").map(\.name), ["Atlas", "Nova"], "sorted by key")
         let dead = RemoteLogins.parse(Data("""
-        {"schemaVersion": 3, "accounts": {"1": {"email": "cr@x.com", "authDeadStrikes": 1}, "2": {"email": "wla@x.com", "authDeadStrikes": 0}}}
+        {"schemaVersion": 3, "accounts": {"1": {"email": "ab@x.com", "authDeadStrikes": 1}, "2": {"email": "cd@x.com", "authDeadStrikes": 0}}}
         """.utf8))!
-        var cr = Sub(name: "cr", kind: .claude, weekUsed: 10); cr.email = "cr@x.com"
+        var cr = Sub(name: "ab", kind: .claude, weekUsed: 10); cr.email = "ab@x.com"
         var open = Sub(name: "openai", kind: .claude, weekUsed: 0); open.email = "openai@x.com"
         let out = RemoteLogins.annotate([cr, open], with: [.init(host: hosts[1], dead: dead)])
         XCTAssertEqual(out[0].loginExpiredOn, ["Ember"])
         XCTAssertEqual(out[1].missingOn, ["Ember"])
         XCTAssertEqual(out[1].extras, ["Not on Ember"])
         XCTAssertEqual(open.label, "OpenAI")
-        XCTAssertEqual(cr.label, "CR")
+        XCTAssertEqual(cr.label, "AB")
+        XCTAssertEqual(["test-ac", "acme-openai", "personal", "xyz"].map { Sub(name: $0, kind: .claude, weekUsed: 0).label },
+                       ["Test AC", "Acme OpenAI", "Personal", "XYZ"])
     }
 
     /// cswap rotates its log at 1 MB; the backups still count.
@@ -767,6 +901,49 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(Fleet(subs: subs, lastDay: 100).subsNeeded, 7, accuracy: 0.01)
     }
 
+    func testOverPaceAveragesEachSubsDistanceFromItsTick() {
+        var a = Sub(name: "a", kind: .claude, weekUsed: 100); a.pace = 40
+        var b = Sub(name: "b", kind: .claude, weekUsed: 20); b.pace = 30
+        // A sub with no window yet and one needing a login count for nothing.
+        let fresh = Sub(name: "c", kind: .claude, weekUsed: 0)
+        var dead = Sub(name: "d", kind: .claude, weekUsed: 0); dead.pace = 90; dead.needsLogin = true
+        XCTAssertEqual(Fleet(subs: [a, b, fresh, dead]).overPace, 25)
+        XCTAssertNil(Fleet(subs: [fresh]).overPace)
+        // A provider's out-of-range pace clamps rather than trapping.
+        var wild = Sub(name: "w", kind: .claude, weekUsed: 50); wild.pace = -1e20
+        XCTAssertEqual(Fleet(subs: [wild]).overPace, 100)
+        XCTAssertEqual(Fleet.zone(overPace: 25), .over)
+        XCTAssertEqual(Fleet.zone(overPace: 5), .inside)
+        XCTAssertEqual(Fleet.zone(overPace: -6), .under)
+        // A minus reads green, under the floor too; only over is red.
+        XCTAssertEqual(StatusItemController.color(.under), .systemGreen)
+        XCTAssertEqual(StatusItemController.color(.inside), .systemGreen)
+        XCTAssertEqual(StatusItemController.color(.over), .alertRed)
+    }
+
+    func testSpendHistoryFillsFromTheCachedDaysAndTheArchive() {
+        var today = Day(date: "2026-12-14"); today.claude = 40
+        let zero = Day(date: "2026-12-13")
+        let h = UsageStore.history([zero, today], archived: ["2026-11-01": (10, 1), "2026-12-13": (25, 0)])
+        XCTAssertEqual(h.map(\.date), ["2026-11-01", "2026-12-13", "2026-12-14"])
+        XCTAssertEqual(h.map(\.claude), [10, 25, 40])
+    }
+
+    func testSignedNumbersReadAgainstZero() {
+        XCTAssertEqual(Format.signed(22), "+22%")
+        XCTAssertEqual(Format.signed(-8), "\u{2212}8%")
+        XCTAssertEqual(Format.signed(0), "0%")
+        XCTAssertEqual(Format.vsTarget(1.7), "+70%")
+        XCTAssertEqual(Format.vsTarget(0.6), "\u{2212}40%")
+        XCTAssertEqual(Format.vsPace(2.0), "+100% over pace")
+        XCTAssertEqual(Format.vsPace(0.6), "\u{2212}40% under pace")
+        XCTAssertEqual(Format.vsPace(1.001), "on pace")
+        // A wild reading clamps rather than trapping.
+        XCTAssertEqual(Format.vsTarget(1e20), "+99900%")
+        XCTAssertEqual(Format.vsTarget(.infinity), "+99900%")
+        XCTAssertEqual(Format.vsTarget(.nan), "\u{2212}100%")
+    }
+
     // MARK: weekly need
 
     private func sample(_ reset: Date, hoursIn: Double, _ used: Double) -> Need.Sample {
@@ -779,6 +956,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(w.count, 1)
         // Usage never goes down inside a window, so the 15 reads as 20.
         XCTAssertEqual(w[0].curve.map(\.used), [0, 20, 20, 50])
+        XCTAssertEqual(Need.windows([sample(r, hoursIn: 10, 20), sample(r.addingTimeInterval(3600), hoursIn: 10, 90)]).count, 2)
     }
 
     func testAWeekWithRoomCountsPointsUsed() {
@@ -927,16 +1105,6 @@ final class QuotasTests: XCTestCase {
         }
     }
 
-    func testLoadMeterTrackIsTheMacsShareOfTheBiggestMacsCores() throws {
-        func mac(_ key: String, _ cores: Int?) throws -> MacsReading.Mac {
-            let c = cores.map { #", "cores": \#($0)"# } ?? ""
-            let json = #"{"key": "\#(key)", "name": "\#(key)", "load": [1, 1, 1], "status": "calm", "level": 0, "per_core": 0.1, "trend": "steady"\#(c)}"#
-            return try JSONDecoder().decode(MacsReading.Mac.self, from: Data(json.utf8))
-        }
-        let macs = [try mac("Laptop", 18), try mac("Atlas", 18), try mac("Server", 10), try mac("Gone", nil)]
-        XCTAssertEqual(macs.map { MacsReading.coreShare($0, macs) }, [1, 1, 10.0 / 18, 1])
-    }
-
     func testMacReadingDecodesWithoutTheNewFields() throws {
         let json = #"{"key": "Server", "name": "Ember", "cores": 10, "load": [1, 1, 1], "status": "idle", "level": 0, "per_core": 0.1, "trend": "steady"}"#
         let m = try JSONDecoder().decode(MacsReading.Mac.self, from: Data(json.utf8))
@@ -1000,9 +1168,9 @@ final class QuotasTests: XCTestCase {
     func testAccountSectionSummarySaysWhatAClosedSectionHolds() {
         let claude = [Sub(name: "a", kind: .claude, weekUsed: 100), Sub(name: "b", kind: .claude, weekUsed: 40),
                       Sub(name: "c", kind: .claude, weekUsed: 0, needsLogin: true)]
-        XCTAssertEqual(PopoverView.summary(claude), "30% left avg · 1 spent · 1 login")
+        XCTAssertEqual(PopoverView.summary(claude), "1 with room · C login")
         let other = [Sub(name: "codex", kind: .codex, weekUsed: 41.6), Sub(name: "devin", kind: .devin, weekUsed: 12)]
-        XCTAssertEqual(PopoverView.summary(other), "Codex 58% left · Devin 88% left")
+        XCTAssertEqual(PopoverView.summary(other), "Codex 58% · Devin 88%")
     }
 
     func testHeaderBarsCoverTheWholeSpanInAtMost24() {

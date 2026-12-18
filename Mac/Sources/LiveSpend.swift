@@ -13,6 +13,8 @@ struct LiveSpend: View {
     var days: [Day] = []
     /// cswap's measured burn, which the pace reads; with none, or a log that doesn't reach back over the window, no pace shows.
     var burn: Burn? = nil
+    /// With a band, the pace reads against the ceiling in the band's colors, as the Burn tile and the menu bar do.
+    var band: Band? = nil
     /// The window the burn row picked; the runway card reads the same key.
     @AppStorage("runwayMinutes") private var minutes = TimeRange.d1.minutes
 
@@ -34,10 +36,15 @@ struct LiveSpend: View {
         // Over the days there are, so 36 days of spend under a 90-day pick isn't read as a slow quarter.
         let spanMinutes = daily ? Double(max(1, n) * 1440) : Double(minutes)
         let measured = burn.flatMap { $0.covers(minutes) ? $0 : nil }
-        let ratio = measured.map { $0.ratio(minutes) }
+        let ceiling = band.flatMap { $0.floor > 0.05 ? $0 : nil }
+        let ratio = measured.map { m in ceiling.map { $0.ratio(m.perHour[minutes] ?? 0) } ?? m.ratio(minutes) }
+        let paceColor: (Double) -> Color = { r in
+            guard let c = ceiling, let m = measured else { return Self.color(r) }
+            return PopoverView.color(c.zone(m.perHour[minutes] ?? 0))
+        }
         let line = pace?.sustainable(minutes: Double(size))
         let peak = buckets.indices.max { buckets[$0] < buckets[$1] }
-        // Headroom over the tallest bar for its "2.3×" label.
+        // Headroom over the tallest bar for its "+130%" label.
         let y = YScale(peak: max((buckets.max() ?? 0) * 1.2, line ?? 0), floor: 0.01, whole: false)
         let span = n * size, gap = Double(size) * 0.12
         // Built before the view, in typed steps: Xcode 26 can't type-check them inside one.
@@ -52,7 +59,7 @@ struct LiveSpend: View {
         let summary: String = "\(Self.dollars(total)) \(spanLabel) · \(rateLabel)\(paceLabel)"
         // The header's bars cover the card's whole span, in at most 24.
         let recent = MiniBars.binned(buckets)
-        let paceText = ratio.map { Text(String(format: "%.1f× pace", $0)).fontWeight(.semibold).foregroundStyle(Self.color($0)) }
+        let paceText = ratio.map { Text(Format.vsPace($0)).fontWeight(.semibold).foregroundStyle(paceColor($0)) }
         return Card(title: "Spend · last \(range.label)", summary: {
             MiniBars(values: recent, color: Theme.amber,
                      colors: recent.count == buckets.count ? line.map { l in recent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
@@ -72,7 +79,7 @@ struct LiveSpend: View {
                         .cornerRadius(2)
                         .annotation(position: .top, spacing: 1) {
                             if i == peak, let line, v / max(line, 0.01) >= 1.1 {
-                                Text(String(format: "%.1f×", v / max(line, 0.01)))
+                                Text(Format.vsTarget(v / max(line, 0.01)))
                                     .font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Theme.red)
                             }
                         }
@@ -138,7 +145,7 @@ struct LiveSpend: View {
     static func barColor(_ ratio: Double) -> Color {
         guard ratio >= 1.1 else { return color(ratio) }
         let f = 0.4 + 0.6 * min((ratio - 1.1) / 1.4, 1)
-        return Color(nsColor: PlatformColor.systemOrange.blended(withFraction: f, of: .systemRed) ?? .systemRed)
+        return Color(nsColor: PlatformColor.systemOrange.blended(withFraction: f, of: .alertRed) ?? .alertRed)
     }
 
     static func dollars(_ v: Double) -> String {

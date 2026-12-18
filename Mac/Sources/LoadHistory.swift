@@ -94,10 +94,10 @@ enum LoadHistory {
         }
     }
 
-    /// The bucket each range averages over: the raw minutes up to 2 hours, then 5 minutes, 10, an hour for 7 days,
+    /// The bucket each range averages over: 10 seconds for 10 minutes, the raw minutes up to 2 hours, then 5 minutes, 10, an hour for 7 days,
     /// 6 hours for 30 days, and a day past that.
     static func bucketSize(_ r: TimeRange) -> TimeInterval {
-        r <= .h2 ? 60 : r == .h12 ? 300 : r == .d1 ? 600 : r == .d7 ? 3600 : r == .d30 ? 21600 : 86400
+        r == .m10 ? 10 : r <= .h2 ? 60 : r == .h12 ? 300 : r == .d1 ? 600 : r == .d7 ? 3600 : r == .d30 ? 21600 : 86400
     }
 
     /// Every range from one set of records: its graph's buckets and its average CPU busy
@@ -113,6 +113,22 @@ enum LoadHistory {
             if !busy.isEmpty { cpu[r.minutes] = busy.reduce(0, +) / Double(busy.count) * 100 }
         }
         return (buckets, cpu)
+    }
+
+    /// The 10-minute range's buckets: `live`'s, and each metric the live ones lack within 30 seconds (Fleet just
+    /// started, its reads failed, or they came without that field) from the minute records' `minutes`. A speed test
+    /// is in one record of each, up to a minute apart, so it fills only where no live one is within 90 seconds.
+    static func filled(_ live: [Bucket], from minutes: [Bucket]) -> [Bucket] {
+        var out = Dictionary(live.map { ($0.t, $0) }, uniquingKeysWith: { a, _ in a })
+        for m in minutes {
+            let missing = m.values.filter { metric, _ in
+                let near: TimeInterval = metric == .speedDown || metric == .speedUp ? 90 : 30
+                return !live.contains { $0.values[metric] != nil && abs($0.t.timeIntervalSince(m.t)) <= near }
+            }
+            guard !missing.isEmpty else { continue }
+            out[m.t, default: Bucket(t: m.t, values: [:])].values.merge(missing) { live, _ in live }
+        }
+        return out.values.sorted { $0.t < $1.t }
     }
 
     /// This Mac's records from the last `hours`, read from its day files.
@@ -150,6 +166,43 @@ enum LoadHistory {
         guard let data = await Readers.run("/usr/bin/ssh", Self.ssh(ssh, cmd), timeout: 60)
         else { return nil }
         return parse(String(decoding: data, as: UTF8.self))
+    }
+}
+
+extension LoadHistory.Record {
+    /// One of Fleet's own readings of a Mac as the minute record sample.py would write then, field for field, so the
+    /// 10-minute range draws the same measures as the others: load is the 1-minute one, and memory is what's used of the
+    /// RAM. Nil for a Mac that didn't answer, whose entry is an older reading. A speed test counts once, in the
+    /// first reading after it ran.
+    init?(_ mac: MacsReading.Mac, at t: Double, after last: Double?) {
+        guard mac.reachable, mac.stale_s == nil, let r = mac.readings else { return nil }
+        self.init(ts: t)
+        if let user = r.cpu?.user, let system = r.cpu?.system { busy = (user + system) / 100 }
+        if let load = (r.cpu?.load ?? mac.load)?.first, let cores = mac.cores, cores > 0 { per_core = load / Double(cores) }
+        if let m = r.memory {
+            if let total = m.total, total > 0, let app = m.app, let wired = m.wired, let compressed = m.compressed {
+                mem_used = (app + wired + compressed) / total * 100
+            }
+            swap_gb = m.swap_used.map { $0 / 1_073_741_824 }
+        }
+        gpu = r.gpu?.util
+        cpu_temp = r.sensors?.cpu_temp
+        gpu_temp = r.sensors?.gpu_temp
+        fan_rpm = r.sensors?.fans?.map(\.rpm).max().map(Double.init)
+        disk_free_gb = r.disk?.free.map { $0 / 1e9 }
+        disk_r = r.disk?.read_mbps.map { $0 * 1e6 }
+        disk_w = r.disk?.write_mbps.map { $0 * 1e6 }
+        net_rx = r.network?.down_bps
+        net_tx = r.network?.up_bps
+        cpu_w = r.power?.cpu_w
+        gpu_w = r.power?.gpu_w
+        sys_w = r.power?.sys_w
+        in_w = r.power?.sys_in_w
+        wifi_rssi = r.network?.wifi?.rssi.map(Double.init)
+        if let test = r.network?.speedtest, test.error == nil, let last, test.t > last {
+            speed_down = test.down_bps
+            speed_up = test.up_bps
+        }
     }
 }
 

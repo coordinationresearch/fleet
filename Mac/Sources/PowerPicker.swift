@@ -15,7 +15,7 @@ struct PowerPicker: View {
                 ForEach(power.offered, id: \.self) { Text(PowerMode.word($0)).tag($0) }
             }
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
-            if caption { Text(power.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+            if caption, !power.caption.isEmpty { Text(power.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             Spacer(minLength: 0)
         } else {
             Text("\(power.current.map(PowerMode.word) ?? "Unknown") · control not installed")

@@ -37,9 +37,9 @@ enum Readers {
     }
 
     /// Runs a command and returns its stdout, or nil if it fails or runs past `timeout`. iOS runs no commands, so
-    /// there it's always nil.
-    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120) async -> Data? {
-        guard case .output(let data) = await capture(path, args, timeout: timeout) else { return nil }
+    /// there it's always nil. `environment` sets variables for this command alone, and a nil value removes one.
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120, environment: [String: String?] = [:]) async -> Data? {
+        guard case .output(let data) = await capture(path, args, timeout: timeout, environment: environment) else { return nil }
         return data
     }
 
@@ -53,22 +53,24 @@ enum Readers {
     /// `limit` bytes, the command gets SIGTERM, then SIGKILL `grace` seconds later, and nothing more is read, so neither a
     /// command that ignores SIGTERM nor a child of its own that still holds stdout keeps the caller waiting.
     static func capture(_ path: String, _ args: [String], timeout: TimeInterval = 120, limit: Int = .max,
-                        grace: TimeInterval = 5) async -> Captured {
+                        grace: TimeInterval = 5, environment: [String: String?] = [:]) async -> Captured {
         #if os(macOS)
         if path == "/usr/bin/python3", !pythonReady() { return .failed }
-        return await Task.detached { wait(path, args, timeout: timeout, limit: limit, grace: grace) }.value
+        return await Task.detached { wait(path, args, timeout: timeout, limit: limit, grace: grace, environment: environment) }.value
         #else
         return .failed
         #endif
     }
 
     #if os(macOS)
-    private static func wait(_ path: String, _ args: [String], timeout: TimeInterval, limit: Int, grace: TimeInterval) -> Captured {
+    private static func wait(_ path: String, _ args: [String], timeout: TimeInterval, limit: Int, grace: TimeInterval,
+                             environment: [String: String?]) -> Captured {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        for (name, value) in environment { env[name] = value }
         p.environment = env
         let out = Pipe()
         p.standardOutput = out
@@ -129,9 +131,12 @@ enum Readers {
     }
 
     static func provider(_ kind: Sub.Kind, now: Date, on: Set<Sub.Kind>) async -> Sub? {
-        guard on.contains(kind), let data = await run(codexbar, ["usage", "--json", "--provider", kind.rawValue]) else { return nil }
+        let environment: [String: String?] = [:]
+        guard on.contains(kind),
+              let data = await run(codexbar, ["usage", "--json", "--provider", kind.rawValue], environment: environment) else { return nil }
         return try? Parse.providerSub(data, kind: kind, now: now)
     }
+
 
     static func spend(days: Int) async -> [String: (claude: Double, codex: Double)]? {
         guard let data = await run(codexbar, ["cost", "--json", "--provider", "both", "--days", "\(days)"], timeout: 1200) else { return nil }
@@ -160,10 +165,6 @@ enum Readers {
         return got.sorted { $0.0 < $1.0 }.compactMap(\.1)
     }
 
-    @MainActor static func codexbarWeekly(_ kind: Sub.Kind, reset: Date) -> [UsagePoint] {
-        Parse.weeklyHistory(codexbarSeries(kind), reset: reset)
-    }
-
     @MainActor private static var seriesCache: [Sub.Kind: (modified: Date, series: [[Need.Sample]])] = [:]
 
     /// CodexBar's weekly series for one provider, decoded once per change to its
@@ -187,18 +188,26 @@ final class HistoryStore {
     /// `resets` holds each sub's weekly reset, so a sample can be matched to its window later.
     private struct Line: Codable { var at: Date; var used: [String: Double]; var resets: [String: Date]?; var balances: [String: Double]? }
     private let url: URL
+    private let codexbar: (Sub.Kind) -> [[Need.Sample]]
     private var lines: [Line] = []
+    /// The Claude subs `lines` were last filed under, each with its reset's 10 minutes of the week, or -1 with none.
+    private var filed: [String: Int] = [:]
 
-    init() {
+    convenience init() {
         // Kept forever with your other usage archives, not in Application Support.
         try? FileManager.default.createDirectory(at: Archive.aiUsage, withIntermediateDirectories: true)
-        url = Archive.aiUsage.appendingPathComponent("quotas-history.jsonl")
+        let url = Archive.aiUsage.appendingPathComponent("quotas-history.jsonl")
+        self.init(url: url, codexbar: { Readers.codexbarSeries($0) })
+    }
+
+    init(url: URL, codexbar: @escaping (Sub.Kind) -> [[Need.Sample]]) {
+        self.url = url
+        self.codexbar = codexbar
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         lines = (try? String(contentsOf: url, encoding: .utf8))?
             .split(separator: "\n").compactMap { try? dec.decode(Line.self, from: Data($0.utf8)) } ?? []
     }
 
-    /// Adds a sample, at most one per 10 minutes, and keeps every one.
     /// What a sub's balance fell by since `since`, top-ups left out, and when its
     /// readings start, so a window the history doesn't cover yet can say so.
     func balanceSpent(_ sub: Sub, since: Date) -> (spent: Double, from: Date)? {
@@ -212,7 +221,11 @@ final class HistoryStore {
     /// Whether any reading recorded a balance for this sub.
     func hadBalance(_ sub: Sub) -> Bool { lines.reversed().contains { $0.balances?[sub.id] != nil } }
 
+    /// Adds a sample, at most one per 10 minutes, and keeps every one.
+    /// A line holds only the subs read this refresh, so a failed read leaves its ids out.
     func record(_ subs: [Sub], at now: Date) {
+        // A line without Claude says nothing about its names; filing against none would only redo the pass next time.
+        if subs.contains(where: { $0.kind == .claude }) { fileUnderTodaysNames(subs) }
         if let last = lines.last, now.timeIntervalSince(last.at) < 600 { return }
         let line = Line(at: now, used: Dictionary(subs.map { ($0.id, $0.weekUsed) }, uniquingKeysWith: { a, _ in a }),
                         resets: Dictionary(subs.compactMap { s in s.weekReset.map { (s.id, $0) } }, uniquingKeysWith: { a, _ in a }),
@@ -222,15 +235,82 @@ final class HistoryStore {
         if let data = try? enc.encode(line) { Archive.append(data, to: url) }
     }
 
-    /// How many subs of this kind the newest sample that has any holds, over the last 30 days. Zero means the
-    /// service isn't in use here, so a read that fails isn't a problem to report.
-    func known(_ kind: Sub.Kind, now: Date) -> Int {
-        for l in lines.reversed() {
-            if l.at < now.addingTimeInterval(-30 * 86_400) { break }
-            let n = l.used.keys.filter { $0.hasPrefix("\(kind.rawValue):") }.count
-            if n > 0 { return n }
+    /// Files each Claude sample under the name its account has now. Samples are keyed by cswap's name for the account,
+    /// so a rename left its history under the old one. An account's week resets at the same
+    /// weekday and minute for good, so that says whose sample it is. A sample moves when its name is no account's now,
+    /// or is one whose week resets at another time, and one account resets at the sample's time, and no reading ever
+    /// held both names at that time, which would make them two accounts. An account with no reset this read keeps its
+    /// samples, and a sample nothing moves to keeps a name of its own. Only the copy in memory changes: the file keeps
+    /// what was read.
+    private func fileUnderTodaysNames(_ subs: [Sub]) {
+        let claude = subs.filter { $0.kind == .claude }
+        let current = Set(claude.map(\.id))
+        let today = claude.compactMap { s in s.weekReset.map { (id: s.id, at: Self.inWeek($0)) } }
+        let now = Dictionary(today.map { ($0.id, $0.at) }, uniquingKeysWith: { a, _ in a })
+        let key = Dictionary(claude.map { ($0.id, now[$0.id].map { Int($0 / 600) } ?? -1) }, uniquingKeysWith: { a, _ in a })
+        guard key != filed else { return }
+        filed = key
+        // Names some reading held at one reset time: two accounts, never one renamed.
+        var together = Set<String>()
+        for l in lines {
+            let at = (l.resets ?? [:]).filter { $0.key.hasPrefix("claude:") }.map { (id: $0.key, at: Self.inWeek($0.value)) }
+            for a in at { for b in at where a.id != b.id && Self.near(a.at, b.at) { together.insert(a.id + "|" + b.id) } }
         }
-        return 0
+        for i in lines.indices {
+            guard let resets = lines[i].resets else { continue }
+            var names: [String: String] = [:]
+            for (id, reset) in resets where id.hasPrefix("claude:") {
+                let at = Self.inWeek(reset)
+                if current.contains(id) && (now[id].map { Self.near($0, at) } ?? true) { continue }
+                let same = today.filter { t in Self.near(t.at, at) && !together.contains(id + "|" + t.id) }
+                if same.count == 1 { names[id] = same[0].id }
+            }
+            guard !names.isEmpty, Set(names.values).count == names.count else { continue }
+            lines[i].used = Self.renamed(lines[i].used, names, resets)
+            lines[i].resets = Self.renamed(resets, names, resets)
+        }
+    }
+
+    /// `values` with the keys in `names` changed. A value already under a new name that doesn't move itself was
+    /// another account's: it keeps a name of its own, with its reset's time in the week.
+    private static func renamed<V>(_ values: [String: V], _ names: [String: String], _ resets: [String: Date]) -> [String: V] {
+        var out = values.filter { names[$0.key] == nil }
+        for new in names.values where names[new] == nil {
+            if let there = values[new] { out["\(new)@\(resets[new].map { Int(inWeek($0)) } ?? 0)"] = there }
+        }
+        for (old, new) in names { out[new] = values[old] }
+        return out
+    }
+
+    /// Seconds into the week a reset falls at.
+    private static func inWeek(_ reset: Date) -> Double { reset.timeIntervalSince1970.truncatingRemainder(dividingBy: Sub.week) }
+
+    /// Whether two times in the week are one reset's, readings of which differ by up to a minute.
+    private static func near(_ a: Double, _ b: Double) -> Bool {
+        let d = abs(a - b)
+        return min(d, Sub.week - d) < 300
+    }
+
+    /// How many subs of this kind the samples hold over the 24 hours up to the newest that has any, within the last 30
+    /// days. A line holds only the subs read that refresh, so the newest alone would miss an account whose read failed.
+    /// Zero means the service isn't in use here, so a read that fails isn't a problem to report.
+    func known(_ kind: Sub.Kind, now: Date) -> Int {
+        let prefix = "\(kind.rawValue):", since = now.addingTimeInterval(-30 * 86_400)
+        var ids = Set<String>(), newest: Date?
+        for l in lines.reversed() {
+            if l.at < since { break }
+            if let newest, l.at < newest.addingTimeInterval(-86_400) { break }
+            let mine = l.used.keys.filter { $0.hasPrefix(prefix) }
+            if mine.isEmpty { continue }
+            if newest == nil { newest = l.at }
+            ids.formUnion(mine)
+        }
+        return ids.count
+    }
+
+    /// Whether a sample of the last 30 days holds this exact sub id: one account of a kind, where `known` counts them all.
+    func holds(_ id: String, now: Date) -> Bool {
+        lines.reversed().prefix { $0.at >= now.addingTimeInterval(-30 * 86_400) }.contains { $0.used[id] != nil }
     }
 
     /// Every sample taken since `since`: each sub's weekly percent used and, when saved, its reset.
@@ -246,7 +326,7 @@ final class HistoryStore {
                 if let used = l.used[id] { out.append(Need.Sample(reset: reset, point: UsagePoint(at: l.at, used: used))) }
             }
         }
-        out += Readers.codexbarSeries(kind).flatMap { $0 }
+        out += codexbar(kind).flatMap { $0 }
         return out
     }
 
@@ -276,10 +356,17 @@ final class HistoryStore {
         let start = reset.addingTimeInterval(-Sub.week)
         var points = lines.compactMap { l -> UsagePoint? in
             guard l.at >= start, l.at < reset, let used = l.used[sub.id] else { return nil }
+            // Another window, or another account that had this name.
+            if let r = l.resets?[sub.id], !Need.sameWindow(r, reset) { return nil }
             return UsagePoint(at: l.at, used: used)
         }
-        if sub.kind != .devin {
-            points += Readers.codexbarWeekly(sub.kind, reset: reset)
+        // CodexBar's app reads one Codex account, the one in ~/.codex, so its file holds no other Codex account's week.
+        if sub.kind == .claude || (sub.kind == .codex && sub.name == Sub.Kind.codex.rawValue) {
+            // CodexBar doesn't say whose series is whose, so with several Claude accounts it fills only the hours
+            // before Fleet's first reading. The default Codex account takes all of it.
+            let first = points.first ?? UsagePoint(at: min(now, reset), used: reset == sub.weekReset ? sub.weekUsed : 100)
+            points += Parse.weeklyHistory(codexbar(sub.kind), reset: reset)
+                .filter { sub.kind == .codex || ($0.at < first.at && $0.used <= first.used) }
         }
         if reset == sub.weekReset { points.append(UsagePoint(at: now, used: sub.weekUsed)) }
         points.sort { $0.at < $1.at }
@@ -306,7 +393,13 @@ final class HistoryStore {
 /// Fleet's permanent records under `root`, kept with your other archives and never pruned
 ///.
 enum Archive {
-    static let root = Readers.home.appendingPathComponent("Library/Application Support/Fleet")
+    /// Under XCTest the archive is a new folder in the temp directory, so a test never reads or writes your
+    /// records. On a Mac whose test build is ad-hoc signed (Forge) each read under ~/Desktop also stalled about 6 s,
+    /// which took the Swift tests from 35 s to between 4 and 53 minutes there.
+    static let testing = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    private static let testRoot: URL? = testing
+        ? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("fleet-test-archive-\(UUID().uuidString)") : nil
+    static let root = testRoot ?? Readers.home.appendingPathComponent("Library/Application Support/Fleet")
     /// The installed Fleet, as against Fleet Dev.
     static let installed = Bundle.main.bundleIdentifier == "org.coordinationresearch.fleet"
     static let aiUsage = root.appendingPathComponent("ai-usage")

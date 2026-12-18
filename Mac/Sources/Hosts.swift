@@ -25,17 +25,25 @@ struct Host: Equatable, Sendable {
     var tailscale: String?
     /// hosts.json's color name, which every view that tells the Macs apart draws it in.
     var color: String?
+    /// Its ParaDev host id, as the launcher's status file names it.
+    var hostID: String?
 
     private struct Entry: Decodable {
         var name: String?; var label: String?; var ssh: String?; var role: String?; var hostnames: [String]?; var ui: Bool?
-        var tailscale: String?; var color: String?
+        var tailscale: String?; var color: String?; var hostID: String?
+
+        enum CodingKeys: String, CodingKey {
+            case name, label, ssh, role, hostnames, ui, tailscale, color
+            case hostID = "host_id"
+        }
     }
 
     static func parse(_ data: Data) -> [Host] {
         guard let all = try? JSONDecoder().decode([String: Entry].self, from: data) else { return [] }
         return all.compactMap { key, e in
             e.ssh.map { Host(key: key, name: e.label ?? e.name ?? key, ssh: $0, role: e.role ?? "worker",
-                             hostnames: e.hostnames ?? [], ui: e.ui ?? false, tailscale: e.tailscale, color: e.color) }
+                             hostnames: e.hostnames ?? [], ui: e.ui ?? false, tailscale: e.tailscale, color: e.color,
+                             hostID: e.hostID) }
         }.sorted { $0.key < $1.key }
     }
 

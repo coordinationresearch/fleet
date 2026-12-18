@@ -23,6 +23,7 @@ actions change things, and the menu runs them only when the user clicks:
 nice.py imports this file for the process table and the exempt rules.
 Written for /usr/bin/python3 (3.9), so no newer syntax.
 """
+import contextlib
 import ctypes
 import json
 import os
@@ -99,23 +100,31 @@ def exe_path(pid):
     return _path_buf.raw[:n].decode("utf-8", "replace") if n > 0 else ""
 
 
-def proc_args(pid):
-    """argv from KERN_PROCARGS2. Empty for processes of other users."""
+def _procargs(pid):
+    """(argc, strings) from KERN_PROCARGS2: argv, then the environment, then an empty string. (0, []) for processes
+    of other users."""
     mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
     size = ctypes.c_size_t(_ARGMAX)
     if _libc.sysctl(mib, 3, _args_buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
-        return []
+        return 0, []
     raw = ctypes.string_at(_args_buf, size.value)
     argc = int.from_bytes(raw[:4], "little")
     rest = raw[4:]
     end = rest.find(b"\0")  # the exec path, then NUL padding
     if end < 0:
-        return []
+        return 0, []
     i = end
     while i < len(rest) and rest[i] == 0:
         i += 1
-    parts = rest[i:].split(b"\0")
+    return argc, rest[i:].split(b"\0")
+
+
+def proc_args(pid):
+    """argv from KERN_PROCARGS2. Empty for processes of other users."""
+    argc, parts = _procargs(pid)
     return [p.decode("utf-8", "replace") for p in parts[:argc]]
+
+
 
 
 def proc_cwd(pid):
@@ -361,9 +370,14 @@ class Proc(object):
         return self._cwd
 
 
+PS_TIMEOUT_S = 5
+
+
 def process_table():
-    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,uid=,nice=,pcpu=,rss="],
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
+    """{pid: Proc} from one ps. A ps that hangs is killed after PS_TIMEOUT_S and raises subprocess.TimeoutExpired:
+    an empty table would read as every process gone."""
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,uid=,nice=,pcpu=,rss="], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, check=False, timeout=PS_TIMEOUT_S).stdout
     table = {}
     for line in out.decode().splitlines():
         f = line.split()
@@ -872,8 +886,11 @@ def parse_smart_battery(d):
     deficit = None
     if on_ac and sys_in is not None and sys_load is not None:
         deficit = round(max(0.0, (sys_load - sys_in) / 1000.0), 1)
-    return {"has_battery": True, "on_battery": not on_ac, "battery_pct": d.get("CurrentCapacity"),
-            "charging": bool(d.get("IsCharging")),
+    # A Mac Studio has the entry with BatteryInstalled false and 0%, but its power-in telemetry is live.
+    present = d.get("BatteryInstalled") is not False
+    return {"has_battery": present, "on_battery": present and not on_ac,
+            "battery_pct": d.get("CurrentCapacity") if present else None,
+            "charging": bool(d.get("IsCharging")) if present else None,
             "adapter_w": adapter.get("Watts") if on_ac else None,
             "adapter_name": adapter.get("Name") if on_ac else None,
             "sys_in_w": round(sys_in / 1000.0, 1) if sys_in is not None else None,
@@ -882,7 +899,9 @@ def parse_smart_battery(d):
 
 
 def smart_battery():
-    """ioreg's AppleSmartBattery dictionary, {} on a Mac without one, None when ioreg fails. About 20 ms."""
+    """ioreg's AppleSmartBattery dictionary, {} on a Mac without one, None when ioreg fails. About 20 ms. A Mac Studio
+    has the entry with BatteryInstalled false and 0%, and live PowerTelemetryData (Forge, 2026-12-16), so it's kept
+    for the watts in and parse_smart_battery reads it as no battery."""
     import plistlib
     try:
         out = subprocess.run(["/usr/sbin/ioreg", "-rn", "AppleSmartBattery", "-a"], stdout=subprocess.PIPE,
@@ -895,7 +914,8 @@ def smart_battery():
         found = plistlib.loads(out)
     except Exception:  # noqa: BLE001 - a bad plist reads as unknown
         return None
-    return found[0] if isinstance(found, list) and found else {}
+    d = found[0] if isinstance(found, list) and found else {}
+    return d if isinstance(d, dict) else {}
 
 
 def power_state():

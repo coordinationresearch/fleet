@@ -803,6 +803,18 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertFalse(os.path.isdir(wt))
 
+    def test_the_cloud_lanes_new_folder_is_swept_for_its_own_names_only(self):
+        self.g("update-ref", "refs/remotes/origin/main", "HEAD")
+        shutil.rmtree(self.wt)
+        self.g("worktree", "prune")
+        self.assertEqual(dg.worktree_folders(self.repo)[0][1], [])
+        os.makedirs(os.path.join(self.repo, ".claude", "worktrees", ".kept"))
+        self.assertEqual([e.name for e in dg.worktree_folders(self.repo)[0][1]], [])  # a hidden name never counts
+        for name in ("cloud-check-x-abc1234", "mine"):
+            self.g("worktree", "add", "-q", "--detach", os.path.join(self.repo, ".scratch", "worktrees", name))
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(os.listdir(os.path.join(self.repo, ".scratch", "worktrees")), ["mine"])
+
     def test_age_and_open_files(self):
         self.patch(last_touched=lambda p, deep=True: time.time())
         self.kept()

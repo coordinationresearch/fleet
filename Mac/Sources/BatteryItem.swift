@@ -100,7 +100,7 @@ final class BatteryItemController {
         let lvl = r.map { BatteryItem.level($0, minutes: minutes, limit: limit) } ?? 0
         let img = base(r, minutes: minutes, limit: limit, over: SaverFill.ink(saver, level: lvl))
         guard let fill = SaverFill.fill(saver, level: lvl) else { return img }
-        return filled(img, fill)
+        return SaverFill.filled(img, fill)
     }
 
     /// The numbers' color: the warning color at level 1 or 2, else the label color.
@@ -111,18 +111,6 @@ final class BatteryItemController {
     /// The icon's fill: red at 10% or under, else the label color.
     static func iconFill(pct: Int) -> NSColor {
         pct <= 10 ? .systemRed : .labelColor
-    }
-
-    /// `image` centered on a rounded fill SaverFill.pad wider on each side and SaverFill.height tall.
-    static func filled(_ image: NSImage, _ fill: NSColor) -> NSImage {
-        let inner = NSSize(width: image.size.width / NSImage.barScale, height: image.size.height / NSImage.barScale)
-        let size = NSSize(width: inner.width + 2 * SaverFill.pad, height: SaverFill.height)
-        return NSImage.bar(size) { rect in
-            fill.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: SaverFill.radius, yRadius: SaverFill.radius).fill()
-            image.draw(in: NSRect(x: SaverFill.pad, y: (size.height - inner.height) / 2, width: inner.width, height: inner.height))
-            return true
-        }
     }
 
     /// The image without a saver fill. `over` is the one ink for everything when it sits on a fill.
@@ -221,6 +209,19 @@ enum SaverFill {
     static let warnInk = NSColor(srgbRed: 0xA8 / 255.0, green: 0x20 / 255.0, blue: 0x0D / 255.0, alpha: 1)
 
     static func on(_ mode: String?) -> Bool { fill(mode, level: 0) != nil }
+
+    /// `image` centered on a rounded fill `pad` wider on each side and `height` tall, for any menu bar item that shows
+    /// a state by its fill rather than by growing.
+    static func filled(_ image: NSImage, _ fill: NSColor) -> NSImage {
+        let inner = NSSize(width: image.size.width / NSImage.barScale, height: image.size.height / NSImage.barScale)
+        let size = NSSize(width: inner.width + 2 * pad, height: height)
+        return NSImage.bar(size) { rect in
+            fill.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            image.draw(in: NSRect(x: pad, y: (size.height - inner.height) / 2, width: inner.width, height: inner.height))
+            return true
+        }
+    }
 
     /// Red at the 10% warning in either mode; amber at the 20% one in Check-in, whose blue can't carry a colored ink.
     static func fill(_ mode: String?, level: Int) -> NSColor? {

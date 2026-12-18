@@ -59,11 +59,12 @@ struct Runway: Equatable, Sendable {
 
     /// Points left across `ids` at each hour of the last week, hour -168 to 0, from Fleet's samples:
     /// the latest within the hour before. Hours with no sample are left out, so the line shows the gap.
-    /// A sub missing from a sample didn't exist yet and adds nothing; one whose reset had passed is full.
+    /// A sub missing from a sample didn't exist yet and adds nothing; one whose reset had passed is full. A sample with
+    /// none of `ids` is a refresh whose cswap read failed, not a fleet with nothing left, so it's skipped.
     static func past(_ samples: [(at: Date, used: [String: Double], resets: [String: Date])], ids: [String], now: Date) -> [Point] {
         var out: [Point] = []
         var i = 0
-        let sorted = samples.sorted { $0.at < $1.at }
+        let sorted = samples.filter { s in ids.contains { s.used[$0] != nil } }.sorted { $0.at < $1.at }
         for h in -hours...0 {
             let t = now.addingTimeInterval(Double(h) * 3600)
             while i < sorted.count, sorted[i].at <= t { i += 1 }

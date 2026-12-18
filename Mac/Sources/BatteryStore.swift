@@ -20,6 +20,10 @@ final class BatteryStore {
     private(set) var reading: BatteryReading?
     private(set) var recent: [BatterySample] = []
     private(set) var day: [BatterySample] = []
+    /// The last 10 minutes for the graphs' 10m range: every 10 seconds, every 2 while the popover is open, with the
+    /// draw from the SMC (SMCPower), since macOS updates the battery's own readings about once a minute.
+    private(set) var live: [BatterySample] = []
+    private var liveTimer: Timer?
     /// The last 7 days in hours, read from the archive when the 7-day graphs show.
     private(set) var week: [BatteryHour] = []
     private var weekReadAt: Date?
@@ -144,13 +148,11 @@ final class BatteryStore {
         return got
     }
 
-    /// Whether this Mac has a battery at all.
+    /// Whether this Mac has a battery at all. A Mac Studio has an AppleSmartBattery entry with no battery in it.
     static var present: Bool {
         #if os(macOS)
-        let s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard s != 0 else { return false }
-        IOObjectRelease(s)
-        return true
+        guard let b = properties("AppleSmartBattery") else { return false }
+        return BatteryReading.installed(b)
         #else
         return false
         #endif
@@ -185,11 +187,11 @@ final class BatteryStore {
 
     func refresh(now: Date = .now) {
         guard !remote, let r = Self.read() else { return }
-        record(r, now: now)
+        record(r, power: SMCPower.read(), now: now)
     }
 
     /// Takes one reading: keeps it, samples it, and checks the alarm.
-    func record(_ r: BatteryReading, now: Date) {
+    func record(_ r: BatteryReading, power: SMCPower? = nil, now: Date) {
         let t = now.timeIntervalSince1970
         if let was = reading, was.external != r.external { refreshSaver() }
         rolling { reading = r }
@@ -197,6 +199,7 @@ final class BatteryStore {
         let sample = BatterySample(t: t, pct: r.pct, draw: (r.drawW * 10).rounded() / 10, batt: (r.batteryW * 10).rounded() / 10, ac: r.external,
                                    adapter: r.external ? r.adapter?.watts : nil)
         recent = recent.filter { t - $0.t <= 600 } + [sample]
+        noteLive(r, power: power, now: now)
         if let restore = topUp.afterReading(external: r.external) {
             // Tried at each unplugged reading until macOS takes it.
             endTopUpHere(setting: restore)
@@ -218,6 +221,46 @@ final class BatteryStore {
         alerts?.battery(discharging: r.discharging, minutesLeft: minutesLeft?.minutes, pct: r.pct, drawW: r.drawW, now: t)
     }
 
+    /// One of the open popover's 2-second readings. A charger plugged in, unplugged or swapped is taken as a whole
+    /// reading at once, so the draw never shows against the last charger's rating.
+    func recordOpen(_ r: BatteryReading, power: SMCPower? = nil, now: Date) {
+        if r.external != reading?.external || r.adapter?.watts != reading?.adapter?.watts {
+            record(r, power: power, now: now)
+        } else {
+            noteLive(r, power: power, now: now)
+        }
+    }
+
+    /// Adds one reading to the 10-minute graphs, with the draw the SMC gives now, or the reading's own without one.
+    func noteLive(_ r: BatteryReading, power: SMCPower? = nil, now: Date) {
+        let t = now.timeIntervalSince1970
+        let sample = BatterySample(t: t, pct: r.pct, draw: power?.draw(external: r.external) ?? r.drawW, batt: r.batteryW, ac: r.external,
+                                   adapter: r.external ? r.adapter?.watts : nil)
+        live = live.filter { t - $0.t <= TimeRange.m10.seconds } + [sample]
+    }
+
+    /// The 10m range's samples, averaged by 10 seconds: `live`, after the minute samples from before Fleet started. The
+    /// phone, whose copy has no `live`, draws `recent`.
+    var tenMinutes: [BatterySample] {
+        let samples = live.isEmpty ? recent : live
+        let first = samples.first?.t ?? .infinity
+        let since = asOf.timeIntervalSince1970 - TimeRange.m10.seconds
+        return day.filter { $0.t >= since && $0.t < first } + BatteryMath.tens(samples.filter { $0.t >= since })
+    }
+
+    /// The draw now: the SMC's from the last 15 seconds, else the reading's.
+    var drawNow: Double? {
+        guard let r = reading else { return nil }
+        guard let last = live.last, asOf.timeIntervalSince1970 - last.t < 15 else { return r.drawW }
+        return last.draw
+    }
+
+    /// When the newest reading was taken, the open popover's 2-second ones included.
+    var asOf: Date {
+        guard let updatedAt else { return .now }
+        return live.last.map { max(updatedAt, Date(timeIntervalSince1970: $0.t)) } ?? updatedAt
+    }
+
     /// One of the Macs item's readings of this Mac's Energy tab groups, every 10 seconds.
     func noteEnergy(_ groups: [(label: String, watts: Double)]) {
         energy.add(groups)
@@ -227,7 +270,9 @@ final class BatteryStore {
 
     /// Reads saver's mode and Adrafinil's state again, one read at a time; a read that changes nothing leaves them alone.
     func refreshSaver() {
-        guard let saverReader, !saverReading else { return }
+        guard let saverReader else { return }
+        // A read asked for while one runs (a press that just finished) runs once that one ends, so it sees the press.
+        guard !saverReading else { saverReadAgain = true; return }
         saverReading = true
         let awakeReader = awakeReader
         Task {
@@ -238,15 +283,41 @@ final class BatteryStore {
             let w = await a
             saverReading = false
             if w != awake { awake = w }
+            if saverReadAgain { saverReadAgain = false; refreshSaver() }
         }
     }
 
-    /// The mode row's End check-in and End out: `saver off`, which ends Check-in and sets the battery power mode
+    @ObservationIgnored private var saverReadAgain = false
+
+    /// The mode row's End check-in and End out: `saver off`, which ends Check-in and Out and sets both power modes
     /// back to High, then a fresh read.
     func endCheckIn() async { await runSaver("off", .saverOff) }
 
-    /// The mode row's Go out: `saver out`, which sets the battery power mode to Low, then a fresh read.
+    /// The mode row's Go out: `saver out`, which turns Out on and sets both power modes to Low, then a fresh read.
     func goOut() async { await runSaver("out", .saverOut) }
+
+    /// Whether the Out banner offers Full power and Low power: only where `saver` runs on this Mac. The phone sets a
+    /// power mode through the Macs popover's picker instead.
+    var canSetLowPower: Bool {
+        if case .here = controlRunner { return true }
+        return false
+    }
+
+    /// The Out banner's Full power and Low power: `saver power high|low`, which leaves Out on, then a fresh read.
+    /// A run that didn't exit 0 (a source that may not have changed) leaves `powerFailed` for the banner to say.
+    func setLowPower(_ on: Bool) async {
+        guard case .here = controlRunner, saverReader != nil, saverRunning == nil else { return }
+        saverRunning = "power"
+        let (exe, args) = SaverState.powerCommand(low: on)
+        // saver waits up to 10 s for another power change, then two helper calls of up to 30 s each.
+        let ok = await Readers.run(exe.path, args, timeout: 80) != nil
+        powerFailed = ok ? nil : (on ? "Low power" : "Full power") + " may not have taken on both power sources: run saver power \(on ? "low" : "high") to see why."
+        saverRunning = nil
+        refreshSaver()
+    }
+
+    /// Why the Out banner's last Full power or Low power didn't finish, until the next press.
+    private(set) var powerFailed: String?
 
     /// The verb `saver` last ran from the mode row, while it runs.
     private(set) var saverRunning: String?
@@ -468,6 +539,13 @@ final class BatteryStore {
     func popoverOpened() {
         guard !remote else { return }
         refreshSaver()
+        liveTimer?.invalidate()
+        liveTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let r = Self.read() else { return }
+                self.recordOpen(r, power: SMCPower.read(), now: .now)
+            }
+        }
         topTask?.cancel()
         topTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -480,6 +558,8 @@ final class BatteryStore {
     }
 
     func popoverClosed() {
+        liveTimer?.invalidate()
+        liveTimer = nil
         topTask?.cancel()
         topTask = nil
     }
@@ -530,11 +610,12 @@ extension BatteryStore {
     /// What reads and writes on this Mac (timers, readers, the log, the archive, macOS's charge limit and whether its
     /// last readback failed, the alerts), the minute's energy tally, a press of the mode row while it runs, `top`'s
     /// energy users, which stay with this Mac's popover: another copy shows each minute's recorded top five from `day`
-    /// instead, who runs its presses (`controlRunner`), and whether this copy is the phone's (`remote`).
+    /// instead, who runs its presses (`controlRunner`), whether this copy is the phone's (`remote`), and the SMC's last
+    /// 10 minutes (`live`), where another copy draws `recent`.
     static let localOnly: Set<String> = [
         "weekReadAt", "daysKept", "daysReadAt", "users", "energy", "timer", "topTask", "alerts", "log", "archive", "limits",
-        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "remote",
-        "controlRunner",
+        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "powerFailed", "saverReadAgain", "remote",
+        "controlRunner", "live", "liveTimer",
     ]
 
     var state: State {

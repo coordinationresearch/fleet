@@ -19,6 +19,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -46,8 +47,6 @@ PRICES = [
 ]
 DEFAULT = (4.0, 20.0, 0.20)
 FABLE = ("claude-fable", "claude-mythos")
-# A lead session counts as on Fable while it wrote a Fable reply in the last this many minutes.
-LEAD_FABLE = 10
 
 TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d)')
 ENTRY = re.compile(rb'"(?:entrypoint|originator)":"([^"]+)"')
@@ -132,7 +131,7 @@ def transcripts(now_min):
             yield path, "codex", since
 
 
-def backfill_fable(now_min, files):
+def backfill_fable(now_min):
     """Fable's dollars over the last day, for a ledger that kept dollars before it split Fable out:
     one pass over the transcripts written since, reading only the replies Fable wrote."""
     since = now_min - 1440
@@ -168,10 +167,9 @@ def backfill_fable(now_min, files):
                 continue
             seen.add(key)
             fable[m] = fable.get(m, 0.0) + cost(msg)
-            rec = files.get(path)
-            if rec is not None and kind == "top":
-                rec["fable"] = max(rec.get("fable", 0), m)
     return fable
+
+
 
 
 def local_host_name():
@@ -201,7 +199,7 @@ def main():
     next_id = state.get("next_id", 1)
     # A ledger from before the split reads Fable's last day back once, so the split shows today, not tomorrow.
     if last_run is not None and "fable_since" not in state:
-        fable = backfill_fable(now_min, files)
+        fable = backfill_fable(now_min)
         state["fable_since"] = now_min - 1440
     # A fresh state reads spend back KEEP_SPEND (about 6 s for 72 hours here); sessions only FIRST.
     floor = now_min - KEEP_SPEND if last_run is None else max(now_min - FIRST, last_run - 5)
@@ -281,8 +279,6 @@ def main():
                 usd[m] = usd.get(m, 0.0) + c
                 if (msg.get("model") or "").startswith(FABLE):
                     fable[m] = fable.get(m, 0.0) + c
-                    if k == "top":
-                        rec["fable"] = m
 
     keep = now_min - WINDOW - ACTIVE - 5
     act = {m: v for m, v in act.items() if m >= keep}
@@ -325,10 +321,6 @@ def main():
                                                                                 now_min - (n - b - 1) * size + 1)), 4)
                                      for b in range(n)]
                                 for h, (size, n) in BUCKETS.items()}
-    # Lead sessions (top-level, not headless) whose last Fable reply is recent: Fable is for plans and
-    # second attempts as subagents, so a lead on it is a default that drifted.
-    out["fable_leads"] = sum(1 for r in files.values()
-                             if r.get("kind") == "top" and not r.get("head") and r.get("fable", 0) > now_min - LEAD_FABLE)
     out["covered_min"] = now_min - state["since"]
     out["fable_covered_min"] = now_min - state["fable_since"]
     json.dump(out, sys.stdout)

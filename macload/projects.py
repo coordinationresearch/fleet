@@ -18,6 +18,7 @@ import ast
 import json
 import os
 import re
+import shlex
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 TEXT_KEYS = ("main_clone", "node_setup")

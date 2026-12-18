@@ -77,12 +77,14 @@ No Mac that fails a memory gate (mem_gate) takes a new job unless every Mac does
     hostload.py --brief  prints one line, as the hooks show it
     hostload.py --holds  prints this Mac's live UI holds as one JSON line
     hostload.py --holds --probe  also prints this Mac's resources as a second JSON line
+    hostload.py --builders  prints builders.json's Macs and the jobs each runs as JSON (builders_now)
 """
 import ctypes
 import fcntl
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -129,6 +131,92 @@ def load_hosts(path=HOSTS):
 
 
 MACS = load_hosts()
+# Rented Macs that only run heavy's jobs (README, A builds-only Mac). They stay out of MACS, which the menu, the
+# deploys, the hooks and the checks read, until heavy or the probe asks with add_builders().
+BUILDERS = {} if os.environ.get("MAC_LOAD_HOSTS") else load_hosts(os.path.join(HERE_DIR, "builders.json"))
+
+
+def add_builders(project=None, command=()):
+    """Puts builders.json's Macs in this process's MACS: those whose "projects" has a pattern for project that each
+    of the command's checks starts with (builder_checks), or, with no project, every one, as a builder needs to find
+    itself. Patterns and not whole projects, because a rented Mac holds no signing key: a Release build sent there
+    would fail. A path from / or ~ anywhere in the command (_LOCAL_PATH) keeps the run off too: the path is this Mac's
+    file, and the rented Mac's checkout of the branch is somewhere else."""
+    checks = builder_checks(command) if project is not None else []
+    if any(_LOCAL_PATH.search(c) for c in [*checks, " ".join(command)]):
+        checks = []
+    for mac, facts in BUILDERS.items():
+        patterns = facts.get("projects", {}).get(project, []) if project is not None else []
+        if project is None or (checks and all(any(re.match(p, c) for p in patterns) for c in checks)):
+            MACS.setdefault(mac, facts)
+
+
+# What a `sh -c` string may hold besides checks: output, exit codes, a folder inside the checkout, and a filter that
+# reads a pipe (_FILTER, only right after one). Anything else (another command, a comment, a substitution, a redirect
+# to a file, a background job) keeps the run off.
+_HARMLESS = re.compile(r"(echo|printf)( .*)?|true|exit( \S+)?|\w+=\$\?|cd (?!.*\.\.)\w[\w./-]*")
+_FILTER = re.compile(r"(tail|head)( -n)?( -?\d+)?|(grep|rg)( -[A-Za-z]+)* [^-\s]\S*")
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=\S*")
+# A word, a flag's or setting's value (an env prefix's too), or a part after a colon (a file: URL, a PATH-style
+# list) that starts at / or ~, other than a program in /usr/bin or /bin and /dev/null. On 2026-12-15 every run sent
+# to VForge with one failed at once: test files in a scratch folder or another worktree. A slash-delimited test
+# name pattern (--test-name-pattern=/x/i) stays here too, the safe side.
+_LOCAL_PATH = re.compile(r"(^|[\s=:])(~|/(?!((usr/)?bin/[\w.+-]+|dev/null)(?![^\s;|&])))")
+
+
+def builder_checks(command):
+    """The checks a command runs, each as heavy joins its words, for matching builders.json's patterns: the command
+    itself, without an `env` or VAR=value prefix, or for `sh -c`, `bash -c` or `zsh -c` with one string, each
+    command in it other than _HARMLESS ones and pipe _FILTERs. [] when the string holds anything else, so the run
+    stays off."""
+    words = _strip_env(list(command))
+    if len(words) != 3 or os.path.basename(words[0]) not in ("sh", "bash", "zsh") or words[1] != "-c":
+        return [" ".join(words)] if words else []
+    # The shell drops a backslash-newline outright, joining the words on either side.
+    text = re.sub(r"\d?>&\d(?![^\s;|&])|\d?>\s*/dev/null(?![^\s;|&])", " ", words[2].replace("\\\n", ""))
+    if re.search(r"`|\$\(|(^|[\s;|&])#", text):
+        return []
+    checks, part, piped = [], [], False
+    for token in _shell_tokens(text):
+        if token is None or (token and set(token) <= set("();<>|&") and token not in (";", "&&", "||", "|")):
+            return []
+        if token not in (";", "&&", "||", "|"):
+            part.append(token)
+            continue
+        line = " ".join(_strip_env(part))
+        if line and not _HARMLESS.fullmatch(line) and not (piped and _FILTER.fullmatch(line)):
+            checks.append(line)
+        part, piped = [], token == "|"
+    return checks
+
+
+def _shell_tokens(text):
+    """The words and operators of a shell string, ended by `;`, with each newline that ends a command as `;`. None
+    stands for a string shlex can't read."""
+    tokens = []
+    for row in text.split("\n"):
+        lex = shlex.shlex(row, posix=True, punctuation_chars=True)
+        lex.whitespace_split, lex.commenters = True, ""
+        try:
+            found = list(lex)
+        except ValueError:  # a quote left open, perhaps across lines
+            return [None]
+        tokens += found
+        if found and found[-1] not in ("|", "&&", "||", ";"):
+            tokens.append(";")
+    return tokens + [";"]
+
+
+def _strip_env(words):
+    """words without a leading `env` and VAR=value assignments."""
+    words = list(words)
+    if words[:1] == ["env"]:
+        words = words[1:]
+    while words and _ASSIGN.fullmatch(words[0]):
+        words = words[1:]
+    return words
+
+
 STATE = os.path.expanduser("~/.local/state/mac-load")
 # heavy's slot locks, slot1.lock and up. In your home, not the shared /tmp, where another account
 # could make the folder first and plant a lock name that links to one of your files.
@@ -142,6 +230,11 @@ LAND = [False]
 TICKS = os.path.join(STATE, "cpu-ticks.json")
 POWER = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick); readers use power_reading
 CACHE = os.path.join(STATE, "remote-load.json")
+# This Mac's process table, which every waiting heavy's resources() shares (process_table). MAC_LOAD_PROCS moves it,
+# for tests that start a real heavy.
+PROCS = os.environ.get("MAC_LOAD_PROCS") or os.path.join(STATE, "process-table.json")
+PROCS_MAX_AGE = 5.0  # seconds a shared table stands for a new reading: under heavy's 7 s poll
+PROCS_WAIT = 1.0     # seconds a reader waits for another process's refresh before it reads for itself
 # One file per holding pid, named by the pid. MAC_LOAD_HOLD_DIR moves it, for tests.
 HOLD_DIR = os.environ.get("MAC_LOAD_HOLD_DIR") or os.path.join(STATE, "ui-hold")
 # A hold older than this lapses unless renewed (taken again; `ui-hold run` renews its own). MAC_LOAD_HOLD_MAX_AGE
@@ -156,19 +249,52 @@ SHARED_SSH = ["-o", "BatchMode=yes", "-o", "ControlMaster=auto",
               "-o", "ControlPath=" + os.path.expanduser("~/.ssh/cm-swiftbar-%r@%h"), "-o", "ControlPersist=600",
               "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 SSH_OPTS = SHARED_SSH + ["-o", "ConnectTimeout=2"]
+# Away from the LAN a new connection to a worker takes 4 to 5 s, more than
+# SSH_TIMEOUT, so with no shared connection open every read missed and heavy took idle workers for silent ones. A read
+# that finds none starts one apart from itself (connect), and a caller that can wait, heavy, gives it CONNECT_WAIT[0]
+# seconds and reads again. 0 for the hooks, which must answer within 5 s.
+CONNECT_WAIT = [0.0]
+CONNECT_SECS = 12.0         # what heavy sets CONNECT_WAIT to
+CONNECT_AGAIN = 5 * 60.0    # seconds no run waits again for a Mac that a wait found silent
+
+# A remote read's watchdog on the far Mac. Killing the local ssh, multiplexed or not, doesn't stop a command there:
+# sshd signals nothing to a command without a pty, so it runs until it ends or next writes to the closed pipe. On
+# 2026-12-15 the daily Mac held about 760 Macs-item reads (collect.py --macmon, hostload.py --holds --probe) that their
+# callers had given up on, each living up to ~35 minutes, and they used up its pipe memory. This runs the command
+# in its own process group and kills the group, children too, when the deadline passes or the command ends.
+WATCHDOG = ('($s, @c) = @ARGV; $p = fork; defined $p or die "fork: $!\\n";'
+            ' if (!$p) { setpgrp(0, 0); exec { $c[0] } @c or die "exec $c[0]: $!\\n" }'
+            ' setpgrp($p, $p); $SIG{ALRM} = sub { kill "KILL", -$p; print STDERR "stopped after $s s\\n"; exit 124 };'
+            ' alarm $s; waitpid $p, 0; $r = $?; kill "KILL", -$p; exit($r & 127 ? 128 + ($r & 127) : $r >> 8)')
+
+
+def remote_deadline(wait):
+    """Whole seconds a remote command may run: past the caller's wait, so it never cuts a read the caller still
+    takes."""
+    return int(-(-wait // 1)) + 1
+
+
+def bounded(wait, command):
+    """command (shell words for the far Mac) under WATCHDOG, stopped remote_deadline(wait) seconds after it
+    starts."""
+    return "/usr/bin/perl -e %s %d %s" % (shlex.quote(WATCHDOG), remote_deadline(wait), command)
+
+
+_LOCAL_NAME = []  # this process's LocalHostName, once scutil has read it
 
 
 def this_mac():
     # The LocalHostName first: gethostname() follows the network and read
-    # "Mac-27.lan" on Laptop on 2026-11-06.
-    names = []
-    try:
-        names.append(subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True,
-                                    text=True, timeout=1).stdout.strip())
-    except (subprocess.SubprocessError, OSError):
-        pass
-    names.append(socket.gethostname().split(".")[0])
-    return match_mac(names)
+    # "Mac-NN.lan" on Laptop on 2026-11-06. scutil runs once a process: a waiting heavy asked every 7 s.
+    if not _LOCAL_NAME:
+        try:
+            name = subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True,
+                                  text=True, timeout=1).stdout.strip()
+            if name:  # a failed read isn't kept: the next call tries again, as before
+                _LOCAL_NAME.append(name)
+        except (subprocess.SubprocessError, OSError):
+            pass
+    return match_mac(_LOCAL_NAME + [socket.gethostname().split(".")[0]])
 
 
 def match_mac(names, macs=None):
@@ -242,27 +368,42 @@ def desk_state(idle=None):
     return {"mode": DESK_MODE, "why": why}
 
 
-SAVER_LAST = os.path.join(STATE, "saver-last.json")  # the daily Mac's last mode that read cleanly, and when
+# The daily Mac's last mode that read cleanly, and when. MAC_LOAD_SAVER_LAST moves it, for tests that start a real heavy.
+SAVER_LAST = os.environ.get("MAC_LOAD_SAVER_LAST") or os.path.join(STATE, "saver-last.json")
 SAVER_REMEMBER = 30 * 60  # seconds a remembered saver mode stands in for reads that fail
 SAVER_REFRESH = 60  # seconds between rewrites of SAVER_LAST while the mode stays the same
 SAVER_SKEW = 10  # seconds a remembered mode may sit in the future: another heavy's read that finished after this one began
+# The daily Mac's latest clean read, {"ts": when it began, "state": the mode's dict or None for off}, which heavy's
+# polls reuse while it is under SAVER_SHARED old (saver_state's max_age), rather than each run pmset every 7 s.
+# MAC_LOAD_SAVER_NOW moves it, for tests that start a real heavy.
+SAVER_NOW = os.environ.get("MAC_LOAD_SAVER_NOW") or os.path.join(STATE, "saver-now.json")
+SAVER_SHARED = 5.0
+SAVER_LOCK_WAIT = 0.2  # seconds share_saver tries for the lock beside SAVER_NOW before it shares nothing
 
 
-def saver_state(mac=None, now=None):
+def saver_state(mac=None, now=None, max_age=0.0):
     """saver.state() for this Mac when it is hosts.json's daily Mac and in a saver mode (SAVER_MODES), else None.
     Any Mac with another role reads as no saver mode, and so does a daily Mac without saver.py (not deployed yet;
     deploy-agents.py deploys it with heavy and this file).
-    A read counts only when it is clean: a dict whose mode is check-in, out, or off with pmset's power mode read.
+    A read counts only when it is clean: a dict whose mode is check-in, out, or off with pmset's power mode and Out's
+    flag read (a saver.py before 2026-12-16 sends no out_flag).
     Each clean read is kept in SAVER_LAST. A read that fails (saver raises, returns something else, or says off
     because pmset timed out) gives the last clean mode while that is under SAVER_REMEMBER old, else no mode. So a
     slow pmset never lets the daily Mac build when it was in a saver mode a moment ago, and no saver bug crashes
-    heavy or the build hook."""
+    heavy or the build hook.
+    Each clean read is also shared in SAVER_NOW. With max_age, a shared read that began at most max_age seconds
+    ago stands in for pmset; a failed read and the desk mode are never shared. A run's first read passes none."""
     mac = mac or this_mac()
     if (MACS.get(mac) or {}).get("role") != "daily":
         return None
     desk = DESK[0]() if DESK[0] else None
     if desk:
         return desk  # never kept in SAVER_LAST: it stands only for this process's command
+    began = time.time() if now is None else now
+    if max_age > 0:
+        shared = shared_saver(began, max_age)
+        if shared is not None:
+            return shared[0]
     try:
         import saver  # here, since saver imports this module
     except ModuleNotFoundError as error:
@@ -277,9 +418,11 @@ def saver_state(mac=None, now=None):
     # Stamped once pmset has answered, so a mode another heavy recorded during this read is never newer than now.
     now = time.time() if now is None else now
     mode = found.get("mode") if isinstance(found, dict) else None
-    if mode in SAVER_MODES or (mode == "off" and found.get("powermode")):
+    if mode in SAVER_MODES or (mode == "off" and found.get("powermode") and found.get("out_flag", False) is not None):
         remember_saver(found, now)
-        return found if mode in SAVER_MODES else None
+        state = found if mode in SAVER_MODES else None
+        share_saver(state, began)
+        return state
     last = recall_saver(now)
     if last:
         return dict(last, why=f"{last.get('why') or 'saver.py'}, as of {age_text(now - last['ts'])} ago; "
@@ -293,7 +436,7 @@ def remember_saver(found, now):
             kept = json.load(f)
         if kept.get("mode") == found["mode"] and -SAVER_SKEW <= now - kept.get("ts", 0) < SAVER_REFRESH:
             return
-    except (OSError, ValueError, AttributeError):
+    except Exception:  # noqa: BLE001 - whatever another process left there is written over
         pass
     try:
         os.makedirs(os.path.dirname(SAVER_LAST), exist_ok=True)
@@ -312,14 +455,70 @@ def recall_saver(now):
             kept = json.load(f)
         if kept.get("mode") in SAVER_MODES and -SAVER_SKEW <= now - float(kept["ts"]) <= SAVER_REMEMBER:
             return kept
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except Exception:  # noqa: BLE001 - whatever another process left there reads as nothing remembered
         pass
     return None
 
 
+def share_saver(state, began):
+    """Writes a clean read to SAVER_NOW, unless the read there began after this one: the newer read stays, whichever
+    finishes last and however long this one was paused before sharing. A stamp more than SAVER_SKEW past the clock is
+    a clock step, and is replaced, as is one that doesn't read as a time. The check and the write hold a flock on the
+    lock file beside it, tried every 10 ms for up to SAVER_LOCK_WAIT: another read's write, which takes microseconds,
+    never costs this one its place, and a stopped writer holds up a poll SAVER_LOCK_WAIT at most, after which this
+    read shares nothing. A write that fails shares nothing and changes nothing else."""
+    fd = None
+    try:
+        os.makedirs(os.path.dirname(SAVER_NOW), exist_ok=True)
+        fd = os.open(os.path.splitext(SAVER_NOW)[0] + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        end = time.monotonic() + SAVER_LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    raise
+                time.sleep(0.01)
+        try:
+            with open(SAVER_NOW) as f:
+                if began < float(json.load(f)["ts"]) <= time.time() + SAVER_SKEW:
+                    return
+        except Exception:  # noqa: BLE001 - a stamp that doesn't read as a time is written over
+            pass
+        tmp = f"{SAVER_NOW}.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump({"ts": began, "state": state}, f)
+        os.replace(tmp, SAVER_NOW)
+    except Exception:  # noqa: BLE001 - sharing is best effort and never stops the read it shares
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def shared_saver(now, max_age):
+    """(the state, None for off) from SAVER_NOW when its read began 0 to max_age seconds before now and holds out,
+    check-in or off, else None, so the caller reads for itself."""
+    try:
+        with open(SAVER_NOW) as f:
+            kept = json.load(f)
+        age = now - float(kept["ts"])
+        state = kept["state"]
+    except Exception:  # noqa: BLE001 - whatever another process left there is nothing usable
+        return None
+    if not 0 <= age <= max_age:
+        return None
+    if state is None:
+        return (None,)
+    if isinstance(state, dict) and state.get("mode") in SAVER_MODES and state["mode"] != DESK_MODE:
+        return (state,)
+    return None
+
+
 def saver_mode(mac=None):
-    """"out" or "check-in" while saver_state() has one, else None."""
-    found = saver_state(mac)
+    """"out" or "check-in" while saver_state() has one, else None. It takes a read under SAVER_SHARED old."""
+    found = saver_state(mac, max_age=SAVER_SHARED)
     return found["mode"] if found else None
 
 
@@ -742,10 +941,18 @@ _SIM = re.compile(r"/CoreSimulator/Devices/([0-9A-F-]{36})/")
 def booted_simulators():
     """[{"udid", "name", "hours", "pid"}] from each booted simulator's launchd_sim, oldest first."""
     try:
-        out = subprocess.run(["/bin/ps", "-x", "-o", "pid=,etime=,command="], capture_output=True, text=True,
-                             timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+        return _simulators()
     except (subprocess.SubprocessError, OSError):
         return []
+
+
+def _simulators(strict=False):
+    """booted_simulators(), raising when ps fails, and with strict when it exits nonzero too."""
+    done = subprocess.run(["/bin/ps", "-x", "-o", "pid=,etime=,command="], capture_output=True, text=True,
+                          timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV)
+    if strict and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, done.args)
+    out = done.stdout
     found = {}
     for line in out.splitlines():
         parts = line.split(None, 2)
@@ -973,10 +1180,14 @@ def untracked_slots(jobs):
     return max(1, int(sum(j["cpu"] for j in jobs) / 100.0 / JOB_CORES + 0.5))
 
 
-def process_rows():
-    """This Mac's processes for untracked_jobs, from one ps."""
-    out = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,ppid=,pcpu=,etime=,command="], capture_output=True,
-                         text=True, timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+def process_rows(strict=False):
+    """This Mac's processes for untracked_jobs, from one ps. strict, for a reading other processes share
+    (read_processes), raises when ps exits nonzero or lists no process, since a partial table hides jobs."""
+    done = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,ppid=,pcpu=,etime=,command="], capture_output=True,
+                          text=True, timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV)
+    if strict and done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, done.args)
+    out = done.stdout
     rows = []
     for line in out.splitlines():
         parts = line.split(None, 4)
@@ -987,7 +1198,131 @@ def process_rows():
                          "secs": etime_seconds(parts[3]), "command": parts[4]})
         except ValueError:
             continue
+    if strict and not rows:
+        raise subprocess.CalledProcessError(done.returncode, done.args, "no processes")
     return rows
+
+
+def read_processes():
+    """{"v": 1, "ts", "rows": [[pid, ppid, cpu]], "untracked": untracked_jobs, "sims": booted_simulators} from
+    this Mac's two ps, with ts taken before the first, or None when ps -ax fails, exits nonzero or lists nothing.
+    "sims" is None when ps -x failed or exited nonzero."""
+    ts = time.time()
+    try:
+        rows = process_rows(strict=True)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    try:
+        sims = _simulators(strict=True)
+    except (subprocess.SubprocessError, OSError):
+        sims = None
+    return {"v": 1, "ts": ts, "rows": [[r["pid"], r["ppid"], r["cpu"]] for r in rows],
+            "untracked": untracked_jobs(rows) if rows else [], "sims": sims}
+
+
+def _number(x):
+    """Whether x is an int or float, not a bool, strictly between -1e9 and 1e9: false for NaN, both infinities and
+    an integer too big for a float, which json reads but sums and int() can't take."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and -1e9 < x < 1e9
+
+
+def _pid(x):
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _fields(entry, checks):
+    """Whether entry is a dict with each field in checks passing its check."""
+    return isinstance(entry, dict) and all(check(entry.get(k)) for k, check in checks.items())
+
+
+# The fields readers take from a shared table's entries: untracked_jobs's (untracked_slots, resources, the menu) and
+# booted_simulators's (mac_line).
+_JOB_FIELDS = {"pid": _pid, "cmd": lambda x: isinstance(x, str), "cpu": _number,
+               "secs": lambda x: x is None or _number(x)}
+_SIM_FIELDS = {"udid": lambda x: isinstance(x, str), "name": lambda x: isinstance(x, str), "hours": _number,
+               "pid": _pid}
+
+
+def _table_file(path, now, max_age):
+    """The table at path when it is whole and its ps began 0 to max_age seconds before now, else None. Whole means
+    every field a reader takes is there with its type, entries included, and each number is finite and under 1e9
+    (_number), so a reader never fails partway through resources() and skips the memory gate."""
+    try:
+        with open(path) as f:
+            table = json.load(f)
+        age = now - float(table["ts"])
+        ok = (table["v"] == 1 and isinstance(table["untracked"], list) and isinstance(table["sims"], list)
+              and all(_fields(j, _JOB_FIELDS) for j in table["untracked"])
+              and all(_fields(s, _SIM_FIELDS) for s in table["sims"])
+              and isinstance(table["rows"], list)
+              and all(isinstance(r, list) and len(r) == 3 and all(_number(x) for x in r) for r in table["rows"]))
+    except Exception:  # noqa: BLE001 - whatever another process left there is nothing usable
+        return None
+    return table if ok and 0 <= age <= max_age else None
+
+
+def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
+    """This Mac's process table as read_processes() gives it, shared through PROCS by every process that asks
+    within max_age seconds of one another (docs/plans/heavy-express.md, D20 to D22): with 38 heavies waiting, each
+    running its own two ps every 7 s took 0.75 of 18 cores on 2026-12-14.
+
+    A caller that finds no whole table under max_age old refreshes it under a non-blocking flock on the lock file
+    beside it: it reads the file again, runs both ps and replaces the file. A caller that finds the lock held waits
+    up to PROCS_WAIT for the refresh and reads for itself, writing nothing, when there is still none. A failed ps is
+    never written, a failed write still returns the reading, and max_age 0 reads and writes nothing. When ps -ax
+    fails, "rows" is None and "untracked" empty, as resources() had them before."""
+    if max_age > 0:
+        path = path or PROCS
+        clock = time.time if now is None else (lambda: now)
+        found = _table_file(path, clock(), max_age)
+        if found:
+            return found
+        fd = None
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(os.path.splitext(path)[0] + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            if fd is not None:
+                deadline = time.monotonic() + PROCS_WAIT
+                while time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)  # the refresher let go
+                        break
+                    except OSError:
+                        pass
+                os.close(fd)
+                fd = None
+                found = _table_file(path, clock(), max_age)
+                if found:
+                    return found
+        if fd is not None:
+            try:
+                found = _table_file(path, clock(), max_age)  # another refresher finished between the read and the lock
+                if found:
+                    return found
+                table = read_processes()
+                if table is not None and table["sims"] is not None:
+                    try:
+                        tmp = path + ".tmp"
+                        with open(tmp, "w") as f:
+                            json.dump(table, f)
+                        os.replace(tmp, path)
+                    except (OSError, TypeError, ValueError):
+                        pass
+                    return table
+            finally:
+                os.close(fd)
+            return _own_table(table)
+    return _own_table(read_processes())
+
+
+def _own_table(table):
+    """A reading of this caller's own, never written: read_processes()'s, or with ps -ax failed, no rows."""
+    if table is None:
+        return {"v": 1, "ts": time.time(), "rows": None, "untracked": [], "sims": booted_simulators()}
+    return dict(table, sims=table["sims"] or [])
 
 
 def min_slots(mac, cores):
@@ -1103,6 +1438,20 @@ def slot_math(r, mac=None):
     return r
 
 
+def _table_math(table, holders):
+    """resources()'s keys from a process table: the untracked jobs and their slots, the simulators, and with rows,
+    each slot's weight, the untracked load and the cores heavy's jobs use."""
+    rows = None if table["rows"] is None else [{"pid": p, "ppid": pp, "cpu": c} for p, pp, c in table["rows"]]
+    untracked = table["untracked"]
+    out = {"slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": table["sims"]}
+    if rows is not None:
+        cpus = [tree_cpu(rows, pid) if pid else 0.0 for pid, _ in holders]
+        out["slot_weights"] = [round(job_weight(c, fresh), 2) for c, (_, fresh) in zip(cpus, holders)]
+        out["untracked_load"] = round(sum(job_weight(j["cpu"]) for j in untracked), 2)
+        out["heavy_cores"] = round((sum(cpus) + sum(j["cpu"] for j in untracked)) / 100.0, 1)
+    return out
+
+
 def resources(mac=None, slot_dir=None, power=True):
     """This Mac's free cores, memory, swap, booted simulators, and slots, with the slot math, and with power its
     live thermal state and nice.py's last power tick (power_reading; a file read, no ioreg). heavy's slot count
@@ -1113,22 +1462,18 @@ def resources(mac=None, slot_dir=None, power=True):
     held_names = []
     holders = slot_holders(slot_dir or SLOT_DIR, names=held_names)
     land_free = LAND_SLOT not in held_names
-    try:
-        rows = process_rows()
-    except (subprocess.SubprocessError, OSError):
-        rows = None
-    untracked = untracked_jobs(rows) if rows else []
     out = {"free_cores": round(cores * idle, 1) if idle is not None else None,
            "cpu_busy": round(1.0 - idle, 3) if idle is not None else None, "cpu_saturated": cpu["saturated"],
            "slots_used": len(holders),
            "slots_recent": sum(1 for _, fresh in holders if fresh),
-           "slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": booted_simulators(),
            "land_free": land_free}
-    if rows is not None:
-        cpus = [tree_cpu(rows, pid) if pid else 0.0 for pid, _ in holders]
-        out["slot_weights"] = [round(job_weight(c, fresh), 2) for c, (_, fresh) in zip(cpus, holders)]
-        out["untracked_load"] = round(sum(job_weight(j["cpu"]) for j in untracked), 2)
-        out["heavy_cores"] = round((sum(cpus) + sum(j["cpu"] for j in untracked)) / 100.0, 1)
+    # The process table may be another heavy's, up to PROCS_MAX_AGE old; the slots above are this call's own, and a
+    # slot taken since the table was read counts as a whole job (job_weight's fresh), so none goes uncounted. Whatever
+    # in the shared table makes the math fail, this call reads its own, so the memory read below always happens.
+    try:
+        out.update(_table_math(process_table(), holders))
+    except Exception:  # noqa: BLE001 - any content of the shared file
+        out.update(_table_math(process_table(max_age=0), holders))
     out.update(memory())
     mac = mac or this_mac()
     saving = None
@@ -1188,6 +1533,23 @@ def health(path=HEALTH, now=None):
             "stopping": dict((c["name"], c["stops"]) for c in s.get("checks", []) if c.get("stops"))}
 
 
+def with_screen(h, console_uid=None):
+    """health() with a failing "screen" check added when nobody is logged in to this Mac's screen (/dev/console
+    is root's): a GUI test there fails at once ("gui-run: nobody is logged in"), as the Studio's did on
+    2026-12-15 after its session logged out. It stops builds, so heavy sends this Mac none."""
+    try:
+        uid = os.stat("/dev/console").st_uid if console_uid is None else console_uid
+    except OSError:
+        return h
+    if uid != 0:
+        return h
+    h = dict(h or {"stops": [], "failing": [], "stopping": {}})
+    h["failing"] = [*h.get("failing", []), "screen (nobody is logged in)"]
+    h["stopping"] = {**h.get("stopping", {}), "screen": ["builds", "ui"]}
+    h["stops"] = sorted(set(h.get("stops", [])) | {"builds", "ui"})
+    return h
+
+
 def health_stops(r, work):
     """The failing checks' names that stop work ("builds", "sessions" or "ui") on a reading's Mac, or []."""
     h = (r or {}).get("health") or {}
@@ -1198,12 +1560,14 @@ def health_stops(r, work):
 # file older than 2026-11-19 ignores --probe and prints only the holds.
 # mac-load's folder, relative to home: the source the sampler, heavy and the hooks run from.
 MACLOAD_REL = ".local/share/fleet/mac-load"
-REMOTE_COMMAND = ("sysctl -n vm.loadavg hw.ncpu; "
-                  "/usr/bin/python3 ~/%s/hostload.py --holds --probe 2>/dev/null" % MACLOAD_REL)
+def remote_command(wait):
+    """The one round trip, its python stopped on the far Mac once the caller's wait is over (bounded)."""
+    return ("sysctl -n vm.loadavg hw.ncpu; "
+            + bounded(wait, "/usr/bin/python3 ~/%s/hostload.py --holds --probe" % MACLOAD_REL) + " 2>/dev/null")
 
 
 def parse_remote(out):
-    """REMOTE_COMMAND's output: "{ 1.23 4.56 7.89 }", the core count, the holds as JSON, then the resources
+    """remote_command's output: "{ 1.23 4.56 7.89 }", the core count, the holds as JSON, then the resources
     as JSON. An older copy of this file prints no resources, and one older still no holds."""
     lines = out.splitlines()
     load = lines[0].split()
@@ -1222,8 +1586,69 @@ def parse_remote(out):
     return result
 
 
+def connected(alias, limit=1.0):
+    """Whether the shared connection to a Mac is open, asked within limit seconds. It asks the local ssh only, so it
+    takes milliseconds."""
+    try:
+        return subprocess.run(["ssh", *SSH_OPTS, "-O", "check", alias], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=limit).returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def connect(mac):
+    """Starts menu.py's patient read of a Mac, which has a minute to open the shared connection and runs once at a
+    time per Mac. It outlives this process, which doesn't wait for it."""
+    try:
+        subprocess.Popen(["/usr/bin/python3", "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "menu.py"),
+                          "patient", mac], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def wait_connected(mac, alias, wait):
+    """Whether the shared connection opens within wait seconds. A Mac that stayed silent through a wait in the last
+    CONNECT_AGAIN seconds gets none, so one that's off doesn't hold up every run."""
+    silent = os.path.join(STATE, "silent-%s" % mac)
+    try:
+        if 0 <= time.time() - os.path.getmtime(silent) < CONNECT_AGAIN:
+            return False
+    except OSError:
+        pass
+    until = time.monotonic() + wait
+    while True:
+        left = until - time.monotonic()
+        if left <= 0:
+            break
+        if connected(alias, min(1.0, left)):  # never past wait, which snapshot()'s join counts on
+            return True
+        time.sleep(0.5)
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(silent, "w"):
+            pass
+        os.utime(silent)
+    except OSError:
+        pass
+    return False
+
+
+def probe(alias):
+    """One read of a Mac over ssh, or None when it misses SSH_TIMEOUT or fails."""
+    try:
+        r = subprocess.run(["ssh", *SSH_OPTS, alias, remote_command(SSH_TIMEOUT)], capture_output=True,
+                           text=True, timeout=SSH_TIMEOUT, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:  # a probe that failed or was stopped leaves the load lines alone, not a reading
+            return None
+        return parse_remote(r.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+        return None
+
+
 def remote_load(mac, use_cache=True):
-    """The other Mac's reading, or None when it doesn't answer."""
+    """The other Mac's reading, or None when it doesn't answer. With no shared connection open it starts one, and
+    after a miss waits CONNECT_WAIT[0] seconds for it and reads once more."""
     alias = MACS[mac]["ssh"]
     if use_cache:
         try:
@@ -1233,11 +1658,17 @@ def remote_load(mac, use_cache=True):
                 return dict(cached["reading"], source="cache")
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    try:
-        out = subprocess.run(["ssh", *SSH_OPTS, alias, REMOTE_COMMAND], capture_output=True,
-                             text=True, timeout=SSH_TIMEOUT, stdin=subprocess.DEVNULL).stdout
-        result = parse_remote(out)
-    except (subprocess.SubprocessError, OSError, ValueError, IndexError):
+    opening = mac not in BUILDERS and not connected(alias)  # menu.py's patient read knows hosts.json's Macs only
+    if opening:
+        connect(mac)
+    result = probe(alias)
+    if result is None and mac not in BUILDERS and CONNECT_WAIT[0] > 0:
+        if not opening and not connected(alias):  # the connection closed between the check and the read
+            connect(mac)
+            opening = True
+        if opening and wait_connected(mac, alias, CONNECT_WAIT[0]):
+            result = probe(alias)
+    if result is None:
         return None
     try:
         os.makedirs(STATE, exist_ok=True)
@@ -1254,6 +1685,43 @@ def remote_load(mac, use_cache=True):
     except OSError:
         pass
     return result
+
+
+def builders_now(read=None):
+    """[{"key", "label", "tailscale", "jobs", "slots", "per_core", "cores", "free_gb", "ram_gb", "at"}] for builders.json's
+    Macs in its order, for Fleet's Agents panel and Macs rows: its tailnet name (None off the tailnet), the jobs running
+    there, its slots, load per core, cores and memory, from remote_load (heavy's shared cache while it's fresh, else one
+    probe), and "at" the reading's time. A Mac that didn't answer has those None and "at" its last cached reading's, or
+    None."""
+    read = read or remote_load
+    add_builders()
+    found = {}
+    threads = [threading.Thread(target=lambda m=mac: found.__setitem__(m, read(m)), daemon=True) for mac in BUILDERS]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(SSH_TIMEOUT + 1)
+    try:
+        with open(CACHE) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    out = []
+    for mac, facts in BUILDERS.items():
+        r = found.get(mac)
+        cached = cache.get(mac) if isinstance(cache, dict) else None
+        at = cached.get("ts") if isinstance(cached, dict) else None
+        jobs = slots = None
+        load = {k: (r or {}).get(k) for k in ("per_core", "cores", "free_gb", "ram_gb")}
+        if r:
+            jobs = r.get("jobs")
+            if jobs is None:
+                jobs = r.get("slots_used", 0) + (r.get("slots_untracked") or 0)
+            slots = r.get("slots")
+            if r.get("source") != "cache":
+                at = time.time()
+        out.append({"key": mac, "label": facts.get("label") or mac, "tailscale": facts.get("tailscale"), "jobs": jobs, "slots": slots, **load, "at": at})
+    return out
 
 
 def choose(here_per_core, there_per_core, here_held=False, there_held=False):
@@ -1338,8 +1806,14 @@ def takes_builds(mac):
     it now. Ember had it on 2026-11-30 for ten minutes, when two offloaded builds took its 10 cores and 32 GB to
     load 210, and from the morning of 2026-12-08 until that afternoon, when Atlas sat at 6.3 per core and Laptop
     at 3.8 while Ember idled at 0.8 (the lead). Ember is overflow now: speed_rank puts Atlas first whenever it has
-    room, and slot_math gives Ember one job, a second only with extra_job_gb free."""
-    return (MACS.get(mac) or {}).get("builds", True) is not False
+    room, and slot_math gives Ember one job, a second only with extra_job_gb free.
+    With HEAVY_SIGNS set (Fleet's Release and Fleet Guard builds, which sign with a Developer ID), a Mac whose hosts.json
+    says "signs": false takes none: on 2026-12-17 every Fleet install in a saver mode went to Forge, which has no
+    signing identity until your Xcode sign-in there, and failed in 9 seconds."""
+    facts = MACS.get(mac) or {}
+    if os.environ.get("HEAVY_SIGNS") and facts.get("signs") is False:
+        return False
+    return facts.get("builds", True) is not False
 
 
 def worth_waiting(mac, r):
@@ -1519,7 +1993,7 @@ def snapshot(use_cache=True):
         t.start()
     mine = local_load()
     for t in threads:
-        t.join(SSH_TIMEOUT + 1)
+        t.join(SSH_TIMEOUT + 1 + (CONNECT_WAIT[0] + SSH_TIMEOUT + 2 if CONNECT_WAIT[0] else 0))
     theirs = {mac: found.get(mac) for mac in others(here)}
     daily = MACS.get(here, {}).get("role") == "daily"
     choice, target = choose_among(mine, theirs, daily)
@@ -1618,6 +2092,11 @@ def hold_sentence(mac, r):
 
 
 if __name__ == "__main__":
+    if "--builders" in sys.argv:
+        print(json.dumps(builders_now()))
+        sys.exit(0)
+    if "--probe" in sys.argv or "--brief" in sys.argv:
+        add_builders()
     if "--holds" in sys.argv:
         print(json.dumps(holds()))
         if "--probe" in sys.argv:
@@ -1625,7 +2104,7 @@ if __name__ == "__main__":
                 extra = resources()
             except Exception:  # noqa: BLE001 - the holds line still counts
                 extra = {}
-            extra["health"] = health()
+            extra["health"] = with_screen(health())
             print(json.dumps(extra))
         sys.exit(0)
     snap = snapshot(use_cache="--fresh" not in sys.argv)

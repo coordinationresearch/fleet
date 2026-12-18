@@ -27,6 +27,101 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(TimeRange.pick(TimeRange.d182.minutes), .d90)
     }
 
+    /// Macs and Battery offer 10 minutes before the ranges every picker has, and a saved 10 stays there only.
+    func testOnlyMacsAndBatteryKeepTenMinutes() throws {
+        XCTAssertEqual(TimeRange.live, [.m10] + TimeRange.picks)
+        let name = "fleet-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        for key in ["runwayMinutes", "macsGraphMinutes", "batteryGraphMinutes", "pipelineRange"] { defaults.set(10, forKey: key) }
+        TimeRange.migrateSaved(defaults)
+        XCTAssertEqual(["runwayMinutes", "macsGraphMinutes", "batteryGraphMinutes", "pipelineRange"].map { defaults.integer(forKey: $0) }, [120, 10, 10, 120])
+    }
+
+    /// One of Fleet's own readings reads as the minute record sample.py would write then.
+    func testAReadingMakesTheMinuteRecordsFields() throws {
+        var mac = MacsReading.Mac(key: "A", name: "A", status: "busy", level: 0, per_core: 9)
+        mac.cores = 10
+        mac.load = [20, 90, 90]
+        mac.readings = try JSONDecoder().decode(MacsReading.Readings.self, from: Data("""
+        {"cpu": {"user": 40, "system": 20, "usage": 99}, "memory": {"total": 200, "app": 60, "wired": 20, "compressed": 20, "swap_used": 2147483648},
+         "gpu": {"util": 30}, "sensors": {"cpu_temp": 70, "gpu_temp": 60, "fans": [{"name": "a", "rpm": 100}, {"name": "b", "rpm": 300}]},
+         "power": {"cpu_w": 5, "gpu_w": 2, "sys_w": 50, "sys_in_w": 60}, "disk": {"free": 5e11, "read_mbps": 2, "write_mbps": 3},
+         "network": {"down_bps": 7, "up_bps": 8, "wifi": {"rssi": -50}, "speedtest": {"t": 95, "down_bps": 300, "up_bps": 100}}}
+        """.utf8))
+        let r = try XCTUnwrap(LoadHistory.Record(mac, at: 100, after: 90))
+        let want: [LoadHistory.Metric: Double] = [
+            .cpu: 60, .perCore: 2, .mem: 50, .swap: 2, .gpu: 30, .cpuTemp: 70, .gpuTemp: 60, .fanRpm: 300, .diskFree: 500, .diskRead: 2e6,
+            .diskWrite: 3e6, .netIn: 7, .netOut: 8, .cpuW: 5, .gpuW: 2, .sysW: 50, .inW: 60, .wifiRssi: -50, .speedDown: 300, .speedUp: 100,
+        ]
+        for m in LoadHistory.Metric.allCases { XCTAssertEqual(try XCTUnwrap(r.value(m), "\(m)"), try XCTUnwrap(want[m]), accuracy: 1e-6, "\(m)") }
+        XCTAssertNil(LoadHistory.Record(mac, at: 100, after: 96)?.speed_down, "a speed test counts once")
+        mac.stale_s = 12
+        XCTAssertNil(LoadHistory.Record(mac, at: 100, after: 90), "a held reading is an older one")
+    }
+
+    /// The 10-minute range keeps Fleet's own readings, 10 minutes of them, and falls back to the minute records where
+    /// Fleet has none.
+    func testTenMinutesDrawsFleetsOwnReadings() throws {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        func mac(_ busy: Double) throws -> MacsReading.Mac {
+            var m = MacsReading.Mac(key: "A", name: "A", status: "busy", level: 0, per_core: 1)
+            m.readings = try JSONDecoder().decode(MacsReading.Readings.self, from: Data("{\"cpu\": {\"user\": \(busy), \"system\": 0}}".utf8))
+            return m
+        }
+        let s = MacsStore.remote()
+        XCTAssertNil(s.buckets("A", .m10))
+        XCTAssertNil(s.cpuBusy("A", .m10, now: now))
+        s.noteLive([try mac(10)], at: now.addingTimeInterval(-700))
+        for i in 0..<30 { s.noteLive([try mac(80)], at: now.addingTimeInterval(Double(i - 29) * 10)) }
+        s.noteLive([try mac(0)], at: now)
+        XCTAssertEqual(s.buckets("A", .m10)?.count, 30, "the one from before 10 minutes ago went, and a time already kept added nothing")
+        XCTAssertEqual(try XCTUnwrap(s.cpuBusy("A", .m10, now: now)), 80, accuracy: 1e-9)
+        XCTAssertNil(s.cpuBusy("A", .m10, now: now.addingTimeInterval(900)), "readings that stopped aren't the last 10 minutes")
+
+        let live = [0.0, 10, 20].map { LoadHistory.Bucket(t: now.addingTimeInterval($0), values: [.cpu: 1]) }
+        let minutes = [-70.0, -10, 50].map { LoadHistory.Bucket(t: now.addingTimeInterval($0), values: [.cpu: 2]) }
+        XCTAssertEqual(LoadHistory.filled(live, from: minutes).map { $0.t.timeIntervalSince(now) }, [-70, 0, 10, 20], "only where no reading is within 30 s")
+        let disk = [LoadHistory.Bucket(t: now.addingTimeInterval(-10), values: [.cpu: 2, .diskFree: 5]), .init(t: now, values: [.cpu: 2, .gpu: 3])]
+        let mixed = LoadHistory.filled(live, from: disk)
+        XCTAssertEqual(mixed.map { $0.t.timeIntervalSince(now) }, [-10, 0, 10, 20])
+        XCTAssertEqual(mixed[0].values, [.diskFree: 5], "a field the live readings lack still comes from the minute records")
+        XCTAssertEqual(mixed[1].values, [.cpu: 1, .gpu: 3])
+    }
+
+    /// The daily Mac reads its open Mac alone between full reads, so a Mac that didn't change adds no new reading.
+    func testThePhoneNotesOnlyMacsThatChanged() throws {
+        func mac(_ key: String, _ busy: Double) throws -> MacsReading.Mac {
+            var m = MacsReading.Mac(key: key, name: key, status: "busy", level: 0, per_core: 1)
+            m.readings = try JSONDecoder().decode(MacsReading.Readings.self, from: Data("{\"cpu\": {\"user\": \(busy), \"system\": 0}}".utf8))
+            return m
+        }
+        let s = MacsStore.remote(), now = Date(timeIntervalSince1970: 1_000_000)
+        for (i, a) in [10.0, 20, 30].enumerated() {
+            s.apply(MacsStore.State(reading: MacsReading(macs: [try mac("A", a), try mac("B", 50)]),
+                                    updatedAt: now.addingTimeInterval(Double(i) * 10), problem: nil, screenFailures: [:]))
+        }
+        XCTAssertEqual(s.buckets("A", .m10)?.count, 3)
+        XCTAssertEqual(s.buckets("B", .m10)?.count, 1)
+        // With each Mac's read time, an idle Mac reading the same values twice still adds both.
+        let t = now.timeIntervalSince1970
+        for i in 3..<5 {
+            s.apply(MacsStore.State(reading: MacsReading(macs: [try mac("A", 30), try mac("B", 50)]),
+                                    updatedAt: now.addingTimeInterval(Double(i) * 10), problem: nil, screenFailures: [:],
+                                    liveAt: ["A": t + Double(i) * 10, "B": t + Double(i) * 10]))
+        }
+        XCTAssertEqual(s.buckets("A", .m10)?.count, 5)
+        XCTAssertEqual(s.buckets("B", .m10)?.count, 3)
+    }
+
+    /// A minute record counts for its minute, as six 10-second readings do.
+    func testTenMinuteAveragesWeighByTime() throws {
+        let minutes = (0..<9).map { (t: Double($0) * 60, v: 20.0) }
+        let live = (0..<6).map { (t: 540 + Double($0) * 10, v: 100.0) }
+        XCTAssertEqual(try XCTUnwrap(TimeRange.timeMean(minutes + live, end: 600)), 28, accuracy: 1e-9)
+        XCTAssertNil(TimeRange.timeMean([], end: 600))
+    }
+
     func testLoadHistoryAveragesRecordsIntoBuckets() throws {
         let start = try XCTUnwrap(Calendar.current.date(from: DateComponents(year: 2026, month: 11, day: 24, hour: 9))).timeIntervalSince1970
         let text = """
@@ -295,3 +390,4 @@ final class HealthAlertTests: XCTestCase {
         XCTAssertTrue(Readers.pythonReady(in: ["/nonexistent", dir.path]))
     }
 }
+
