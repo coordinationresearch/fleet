@@ -414,7 +414,7 @@ struct BatteryView: View {
                 fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
                     if let power {
                         HStack(spacing: 8) {
-                            PowerPicker(power: power, caption: false) { mode in Task { await macs.setPowerMode(mac, mode, source: power.source) } }
+                            PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { mode in Task { await macs.setPowerMode(mac, mode, source: power.source) } }
                                 .disabled(!controlsOn)
                         }
                     }

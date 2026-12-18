@@ -7,11 +7,13 @@ struct PowerPicker: View {
     var power: PowerMode
     /// The Battery popover, at 360 pt, puts the caption in its heading instead.
     var caption = true
+    /// The mode to select: what he just picked (`MacsStore.shownPower`) before the Mac reads it.
+    var picked: String?
     var set: (String) -> Void
 
     var body: some View {
         if power.installed {
-            Picker("", selection: Binding(get: { power.current ?? "auto" }, set: { set($0) })) {
+            Picker("", selection: Binding(get: { picked ?? power.current ?? "auto" }, set: { set($0) })) {
                 ForEach(power.offered, id: \.self) { Text(PowerMode.word($0)).tag($0) }
             }
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()

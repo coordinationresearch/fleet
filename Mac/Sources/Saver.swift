@@ -42,6 +42,19 @@ struct SaverState: Codable, Equatable, Sendable {
         (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, verb])
     }
 
+    /// What a press for `mode` shows before saver answers: the mode, with its reason and the move's outcome left for
+    /// saver's next read, except that a Check-in shows its move as running, since pressing Check in starts one, and Out
+    /// and Off show the Low Power Mode they set (`saver out` turns it on, `saver off` sets High).
+    static func expecting(_ mode: String, from s: SaverState) -> SaverState {
+        var s = s
+        s.mode = mode
+        s.why = ""
+        s.move = mode == "check-in" ? "moving" : nil
+        s.auto_end_in = nil
+        if mode == "out" { s.low_power = true } else if mode == "off" { s.low_power = false }
+        return s
+    }
+
     /// `saver power low|high`, the Out banner's Full power and Low power: both sources' power mode, with Out left on.
     static func powerCommand(low: Bool, script: URL = script) -> (URL, [String]) {
         (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "power", low ? "low" : "high"])

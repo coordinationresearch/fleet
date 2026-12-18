@@ -79,7 +79,7 @@ final class BatteryStore {
 
     /// A store with a fixed reading and history, for snapshots and tests. It reads and writes nothing.
     init(reading: BatteryReading, recent: [BatterySample], day: [BatterySample], users: [EnergyUser], now: Date, saver: SaverState? = nil,
-         awake: AwakeState? = nil, gauging: Bool = false) {
+         awake: AwakeState? = nil, gauging: Bool = false, week: [BatteryHour]? = nil, days: [BatteryHour] = []) {
         self.gauging = gauging
         saverReader = nil
         awakeReader = nil
@@ -96,7 +96,8 @@ final class BatteryStore {
         self.recent = recent
         self.day = day
         self.users = users
-        week = BatteryMath.hours(day)
+        self.week = week ?? BatteryMath.hours(day)
+        self.days = days
         updatedAt = now
     }
 
@@ -278,7 +279,7 @@ final class BatteryStore {
         Task {
             async let a = awakeReader?()
             let s = await saverReader()
-            if s != saver { saver = s }
+            take(s)
             if let at = s?.auto_ended { alerts?.outEnded(at) }
             let w = await a
             saverReading = false
@@ -288,6 +289,51 @@ final class BatteryStore {
     }
 
     @ObservationIgnored private var saverReadAgain = false
+
+    /// Shows saver's read, unless it's the mode from before a mode-row press that hasn't settled (`saverPress`).
+    private func take(_ s: SaverState?) {
+        saverRead = s
+        if let p = saverPress {
+            if p.setsAside(s?.mode, now: .now) { return }
+            saverPress = nil
+        }
+        if s != saver { saver = s }
+    }
+
+    /// The mode-row press shown before saver answers, and saver's last read, which shows again if the press fails.
+    private var saverPress: Pressed<String>?
+    @ObservationIgnored private var saverRead: SaverState?
+
+    /// Shows `mode` in the mode row, the Out banner and the menu bar at once, before saver answers. `hold` starts the
+    /// hold now, for a press whose run this store doesn't wait on (Check in, which AwayStore runs).
+    func expectSaver(_ mode: String, hold: Bool = false) {
+        guard let s = saver, s.mode != mode else { return }
+        if saverPress == nil { saverRead = s }
+        saverPress = Pressed(value: mode, from: s.mode)
+        saver = SaverState.expecting(mode, from: s)
+        if hold { settleSaver(ran: true) }
+    }
+
+    /// The press ended: one that ran keeps its mode until saver reads it or `Pressed.holdFor` passes; one that didn't
+    /// shows saver's last read again. Either way saver reads again. With `mode`, only a press for that mode ends.
+    func settleSaver(ran: Bool, mode: String? = nil) {
+        guard let p = saverPress, mode == nil || p.value == mode else { return refreshSaver() }
+        if ran {
+            let until = Date.now.addingTimeInterval(Pressed<String>.holdFor)
+            saverPress?.until = until
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(Pressed<String>.holdFor + 0.5))
+                guard let self, self.saverPress?.id == p.id else { return }
+                self.saverPress = nil
+                self.take(self.saverRead)
+                self.refreshSaver()
+            }
+        } else {
+            saverPress = nil
+            take(saverRead)
+        }
+        refreshSaver()
+    }
 
     /// The mode row's End check-in and End out: `saver off`, which ends Check-in and Out and sets both power modes
     /// back to High, then a fresh read.
@@ -319,6 +365,10 @@ final class BatteryStore {
     /// Why the Out banner's last Full power or Low power didn't finish, until the next press.
     private(set) var powerFailed: String?
 
+    /// A mode-row press saver hasn't confirmed yet: the row's buttons wait, so End check-in can't run before the
+    /// Check in it would end.
+    var saverPending: Bool { saverPress != nil }
+
     /// The verb `saver` last ran from the mode row, while it runs.
     private(set) var saverRunning: String?
 
@@ -330,15 +380,17 @@ final class BatteryStore {
         if case .here = controlRunner, saverReader == nil { return }
         guard saverRunning == nil else { return }
         saverRunning = verb
+        expectSaver(verb)  // saver's verbs off and out are the modes they set
+        let ran: Bool
         switch controlRunner {
         case .here:
             let (exe, args) = SaverState.command(verb)
-            _ = await Readers.run(exe.path, args, timeout: 40)
+            ran = await Readers.run(exe.path, args, timeout: 40) != nil
         case .elsewhere(let run):
-            _ = await run(control)
+            ran = await run(control).kind != .refused
         }
         saverRunning = nil
-        refreshSaver()
+        settleSaver(ran: ran)
     }
 
     // MARK: charge limit
@@ -608,19 +660,20 @@ extension BatteryStore {
     }
 
     /// What reads and writes on this Mac (timers, readers, the log, the archive, macOS's charge limit and whether its
-    /// last readback failed, the alerts), the minute's energy tally, a press of the mode row while it runs, `top`'s
+    /// last readback failed, the alerts), the minute's energy tally, a press of the mode row while it runs and until saver
+    /// reads what it set, `top`'s
     /// energy users, which stay with this Mac's popover: another copy shows each minute's recorded top five from `day`
     /// instead, who runs its presses (`controlRunner`), whether this copy is the phone's (`remote`), and the SMC's last
     /// 10 minutes (`live`), where another copy draws `recent`.
     static let localOnly: Set<String> = [
         "weekReadAt", "daysKept", "daysReadAt", "users", "energy", "timer", "topTask", "alerts", "log", "archive", "limits",
-        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "powerFailed", "saverReadAgain", "remote",
+        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "powerFailed", "saverReadAgain", "saverPress", "saverRead", "remote",
         "controlRunner", "live", "liveTimer",
     ]
 
     var state: State {
         State(reading: reading, recent: recent, day: day, week: week, days: days, updatedAt: updatedAt, limit: limit,
-              gauging: gauging, topUp: topUp, saver: saver, awake: awake)
+              gauging: gauging, topUp: topUp, saver: saverPress == nil ? saver : saverRead, awake: awake)
     }
 
     /// Shows a battery read elsewhere. It reads, writes and alerts nothing.
@@ -634,7 +687,7 @@ extension BatteryStore {
         limit = s.limit
         gauging = s.gauging
         topUp = s.topUp
-        if saver != s.saver { saver = s.saver }
+        take(s.saver)
         if awake != s.awake { awake = s.awake }
     }
 }

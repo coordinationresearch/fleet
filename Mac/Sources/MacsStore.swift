@@ -324,12 +324,16 @@ struct MacsReading: Codable, Equatable {
 @MainActor
 @Observable
 final class MacsStore {
-    private(set) var reading: MacsReading?
+    private(set) var reading: MacsReading? {
+        didSet { if !powerPress.isEmpty { settlePowerPresses() } }
+    }
     private(set) var updatedAt: Date?
     private(set) var problem: String?
     private(set) var acting: String?
     private(set) var lastAction: String?
-    /// The Mac open in the popover, by key. Picking one, even the same one, puts the land servers away.
+    /// The power picker's presses shown before the Mac answers, by Mac key and power source (`pressKey`).
+    private(set) var powerPress: [String: Pressed<String>] = [:]
+    /// The Mac open in the popover, by key. Picking one, even the same one, puts the land servers and a rented Mac away.
     var selected: String? {
         didSet {
         }
@@ -626,8 +630,41 @@ final class MacsStore {
     var awayTargetDown: Bool { awayTargetMac.map { !$0.reachable } ?? false }
 
     /// The power picker: `menu.py act powermode KEY MODE SOURCE`, on that Mac over ssh when it isn't this one.
+    /// The picker shows `mode` at once, and keeps it after the press ran until the Mac reads it or `Pressed.holdFor`
+    /// passes; a press that didn't run shows the Mac's reading again.
     func setPowerMode(_ mac: MacsReading.Mac, _ mode: String, source: String) async {
-        await act(.powerMode(mac: mac.key, mode: mode, source: source), host: nil, label: "\(mac.name) power \(PowerMode.word(mode))")
+        let key = Self.pressKey(mac.key, source)
+        let p = Pressed.replacing(powerPress[key], with: mode,
+                                  from: PowerMode.of(mac).map { source == "battery" ? $0.battery : $0.charger } ?? nil)
+        powerPress[key] = p
+        let outcome = await act(.powerMode(mac: mac.key, mode: mode, source: source), host: nil, label: "\(mac.name) power \(PowerMode.word(mode))")
+        guard powerPress[key]?.id == p.id else { return }  // he picked again while it ran
+        guard let outcome, outcome.kind != .refused else { powerPress[key] = nil; return }
+        powerPress[key]?.until = .now.addingTimeInterval(Pressed<String>.holdFor)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Pressed<String>.holdFor + 0.5))
+            if self?.powerPress[key]?.id == p.id { self?.powerPress[key] = nil }
+        }
+    }
+
+    /// The power mode the picker shows for a Mac: the one he picked for its current source while the Mac still reads
+    /// the one before it.
+    func shownPower(_ key: String, _ power: PowerMode, now: Date = .now) -> String? {
+        powerPress[Self.pressKey(key, power.source)].map { $0.shown(power.current, now: now) } ?? power.current
+    }
+
+    /// A press changes one Mac's power mode on one source, battery or charger.
+    static func pressKey(_ mac: String, _ source: String) -> String { mac + "\u{1}" + source }
+
+    /// Ends each power press whose Mac now reads something other than the mode from before it, so a later change made
+    /// elsewhere shows at once.
+    private func settlePowerPresses(now: Date = .now) {
+        for (key, p) in powerPress {
+            let parts = key.split(separator: "\u{1}", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 2, let mac = reading?.macs.first(where: { $0.key == parts[0] }) else { continue }
+            let read = PowerMode.of(mac).map { parts[1] == "battery" ? $0.battery : $0.charger } ?? nil
+            if !p.setsAside(read, now: now) { powerPress[key] = nil }
+        }
     }
 
     /// The fans picker: `menu.py act HOST fans MODE`.
@@ -731,7 +768,7 @@ extension MacsStore {
     /// store with its own state.
     static let localOnly: Set<String> = {
         var names: Set<String> = [
-            "acting", "lastAction", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "screenCheckedAt",
+            "acting", "lastAction", "powerPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "screenCheckedAt",
             "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink",
             "controlRunner",
         ]

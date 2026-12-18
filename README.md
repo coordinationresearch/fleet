@@ -6,13 +6,9 @@ A macOS menu bar app for people who run AI coding agents across one or more Macs
 - **Quotas**: how much of each Claude, Codex and Devin subscription is left, how fast you're spending it, and how many Claude accounts your last 24 hours of use would need.
 - **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
 
-<img src="docs/images/menubar.png" width="216" alt="Fleet's three menu bar items">
+<img src="docs/images/fleet.jpg" alt="Fleet's three menu bar items with their popovers open: Macs (four Macs' load and each section's numbers), Quotas (pace, runway and spend by day) and Battery (power, charge, power mode and energy use)">
 
-| Macs | Quotas | Battery |
-| --- | --- | --- |
-| <img src="docs/images/macs.png" width="260" alt="The Macs popover: two Macs' load, and each section's numbers in its header"> | <img src="docs/images/quotas.png" width="260" alt="The Quotas popover: pace, runway, what each account has left, and spend by day"> | <img src="docs/images/battery.png" width="260" alt="The Battery popover: power, charge, power mode and energy use"> |
-
-The numbers in these pictures are made up. `scripts/test.sh`, then `scripts/screenshots.py`, draws them again.
+The numbers in this picture are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws it again.
 
 Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery.
 

@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """Draws the README's pictures into docs/images from made-up data.
 
-    scripts/screenshots.py ["path/to/Fleet Dev.app"]
+    scripts/screenshots.py ["path/to/Fleet Dev.app"] [--wallpaper <picture>]
+
+With a desktop picture (--wallpaper or FLEET_WALLPAPER) it also writes fleet.jpg, the README's picture.
 
 It makes a throwaway home folder with invented accounts, load and spend, and runs the Debug app there with
 --screenshots. Nothing comes on screen and no real account is read. Build the app first (scripts/test.sh does).
 """
+import copy
 import datetime
 import json
 import math
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,17 +61,18 @@ def accounts(home):
     prints(home + "/.local/bin/cswap", [("list", {"schemaVersion": 1, "accounts": rows})])
     codex = [{"provider": "codex", "usage": {"secondary": {"windowMinutes": 10080, "resetsAt": iso(NOW + 90 * HOUR), "usedPercent": 41}}}]
     devin = [{"provider": "devin", "usage": {"secondary": {"windowMinutes": 10080, "resetsAt": iso(NOW + 50 * HOUR), "usedPercent": 63}}}]
-    days = [time.strftime("%Y-%m-%d", time.localtime(NOW - d * DAY)) for d in range(30)]
+    days = [time.strftime("%Y-%m-%d", time.localtime(NOW - d * DAY)) for d in range(95)]
     cost = [{"provider": p, "daily": [{"date": d, "totalCost": round(random.uniform(low, high), 2)} for d in days]}
             for p, low, high in (("claude", 40, 160), ("codex", 5, 30))]
     prints(home + "/codexbar", [("--provider codex", codex), ("--provider devin", devin), ("cost", cost)])
 
 
 def usage_history(home):
-    """Four weeks of Fleet's own samples and of claude-swap's log, ending at ACCOUNTS' numbers."""
+    """95 days of Fleet's own samples and of claude-swap's log, so the 30- and 90-day ranges fill, ending at ACCOUNTS'
+    numbers."""
     lines, log = [], []
-    start = NOW - 28 * DAY
-    times = [start + i * 1800 for i in range(int(28 * DAY / 1800))]
+    start = NOW - 95 * DAY
+    times = [start + i * 1800 for i in range(int(95 * DAY / 1800))]
     for t in times:
         used, resets = {}, {}
         for name, now_used, left, _ in ACCOUNTS:
@@ -92,10 +97,13 @@ def macs(home):
         doc = json.load(f)
     groups = [("my-app: swift build", 318.0, 14, 2900, 8.4), ("Claude Code", 96.0, 22, 6100, 2.6), ("web: npm test", 88.0, 9, 1700, 2.2),
               ("WindowServer", 41.0, 1, 210, 1.1), ("Safari", 22.0, 8, 1900, 0.6)]
-    looks = [("Laptop", "laptopcomputer", "green", "daily", 1.4, 46, 34, 58), ("Studio", "desktopcomputer", "blue", "worker", 0.6, 21, 12, 41)]
+    looks = [("Laptop", "laptopcomputer", "green", "daily", 1.4, 46, 34, 58), ("Studio", "macstudio", "blue", "worker", 0.6, 21, 12, 41),
+             ("Mini", "macmini", "purple", "worker", 2.3, 74, 9, 81), ("Air", "laptopcomputer", "orange", "worker", 0.2, 7, 3, 33)]
+    while len(doc["macs"]) < len(looks):
+        doc["macs"].append(copy.deepcopy(doc["macs"][-1]))
     for m, (name, symbol, color, role, per_core, cpu, gpu, mem) in zip(doc["macs"], looks):
         cores = m["cores"]
-        m.update(key=name, name=name, host=name, symbol=symbol, color=color, role=role, ssh=None if m["here"] else "studio", per_core=per_core,
+        m.update(key=name, name=name, host=name, symbol=symbol, color=color, role=role, ssh=None if m["here"] else name.lower(), per_core=per_core,
                  load=[per_core * cores, per_core * cores * 0.9, per_core * cores * 0.8], status="calm", level=0, load_level=0,
                  free_level=0, badge=None, heavy=[], untracked=[], low_disk=None, locks=[], sims=[], placements=None, watchdog=None,
                  power_tool=True, fans=dict(m["fans"], installed=True, mode="auto", pinned=False, up=False, forced=False))
@@ -126,27 +134,50 @@ def macs(home):
     put(home + "/macs.json", json.dumps(doc))
     records = {}
     rng = random.Random(7)
-    for i in range(2 * 1440):
+
+    def record(t, ramp=1.0):
+        # ramp: a project that grew over the quarter, so the 90-day range has a shape
+        b = min(0.97, max(0.04, (busy(t) * 0.55 + 0.14 * math.sin(t / 900)) * ramp + rng.gauss(0, 0.03)))
+        return {"ts": t, "busy": round(b, 3), "per_core": round(b * 3, 2), "mem_used": round(50 + 12 * b, 1), "swap_gb": 0, "gpu": round(40 * b),
+                "cpu_temp": round(45 + 30 * b, 1), "gpu_temp": round(42 + 22 * b, 1), "fan_rpm": 1500 + 1200 * b, "disk_free_gb": 412,
+                "disk_r": 9e6 * b, "disk_w": 6e6 * b, "net_rx": 8e5 * b, "net_tx": 1e5 * b, "cpu_w": 30 * b, "gpu_w": 4 * b,
+                "sys_w": 14 + 50 * b, "in_w": 15 + 50 * b}
+    for i in range(7 * 1440):
         t = NOW - i * 60
-        b = min(0.97, max(0.04, busy(t) * 0.55 + 0.14 * math.sin(t / 900) + rng.gauss(0, 0.03)))
-        records.setdefault(time.strftime("%Y-%m-%d", time.localtime(t)), []).append({
-            "ts": t, "busy": round(b, 3), "per_core": round(b * 3, 2), "mem_used": round(50 + 12 * b, 1), "swap_gb": 0, "gpu": round(40 * b),
-            "cpu_temp": round(45 + 30 * b, 1), "gpu_temp": round(42 + 22 * b, 1), "fan_rpm": 1500 + 1200 * b, "disk_free_gb": 412,
-            "disk_r": 9e6 * b, "disk_w": 6e6 * b, "net_rx": 8e5 * b, "net_tx": 1e5 * b, "cpu_w": 30 * b, "gpu_w": 4 * b, "sys_w": 14 + 50 * b, "in_w": 15 + 50 * b})
+        records.setdefault(time.strftime("%Y-%m-%d", time.localtime(t)), []).append(record(t))
     for day, rows in records.items():
         put(home + "/.local/share/fleet/mac-load/logs/load/%s.jsonl" % day, "".join(json.dumps(r) + "\n" for r in reversed(rows)))
+    # The 30- and 90-day ranges read sample.py --hourly: one averaged row an hour, oldest first.
+    hourly = [record(NOW - h * HOUR, 0.55 + 0.45 * (1 - h / (95 * 24))) for h in range(95 * 24, 0, -1)]
+    put(home + "/.local/share/fleet/mac-load/hourly.jsonl", "".join(json.dumps(r) + "\n" for r in hourly))
+    put(home + "/.local/share/fleet/mac-load/sample.py",
+        "import os, sys\nsys.stdout.write(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hourly.jsonl')).read())\n")
 
 
 def main():
-    app = sys.argv[1] if len(sys.argv) > 1 else APP
+    argv = sys.argv[1:]
+    wallpaper = os.environ.get("FLEET_WALLPAPER")
+    if "--wallpaper" in argv:
+        i = argv.index("--wallpaper")
+        wallpaper = argv[i + 1]
+        del argv[i:i + 2]
+    app = argv[0] if argv else APP
     out = os.path.join(ROOT, "docs/images")
+    os.makedirs(out, exist_ok=True)
     random.seed(3)
     with tempfile.TemporaryDirectory(prefix="fleet-demo-") as home:
         accounts(home)
         usage_history(home)
         macs(home)
+        renders = os.path.join(home, "renders")
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, FLEET_CODEXBAR=home + "/codexbar")
-        subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--screenshots", out], env=env, check=True, timeout=180)
+        subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--screenshots", renders], env=env, check=True, timeout=180)
+        for name in ("macs.png", "quotas.png", "battery.png", "menubar.png"):
+            shutil.copy(os.path.join(renders, name), os.path.join(out, name))
+        if wallpaper:
+            # All three popovers open on glass over the desktop picture (scripts/compose.swift), as fleet.jpg.
+            subprocess.run(["/usr/bin/swift", os.path.join(ROOT, "scripts/compose.swift"), renders, wallpaper, out],
+                           check=True, timeout=300, stdout=subprocess.DEVNULL)
     print("\n".join(sorted(os.path.join(out, f) for f in os.listdir(out))))
 
 

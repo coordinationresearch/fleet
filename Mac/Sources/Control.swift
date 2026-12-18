@@ -66,3 +66,35 @@ enum ControlRunner {
     /// Somewhere else, which answers what came of the press: another device's runner, or a test's recorder.
     case elsewhere(@MainActor (Control) async -> ControlOutcome)
 }
+
+/// A press shown before its answer: the control shows
+/// `value` at once. A read that still says `from`, the value before the press, is the old state: it's set aside while
+/// the press runs and for `holdFor` after it ran. Any other read ends the press.
+struct Pressed<V: Equatable>: Equatable {
+    var value: V
+    var from: V?
+    /// When reads of `from` stop being set aside: nil while the press runs.
+    var until: Date?
+    /// The values of earlier presses this one replaced before they settled: reads of them are old too.
+    var passed: [V] = []
+    /// Tells two presses of the same value apart, so an older press's end leaves a newer one alone.
+    var id = UUID()
+
+    /// A press of `value` that replaces `earlier`, if one is still showing: it keeps `earlier`'s `from`, and reads of
+    /// `earlier`'s value are set aside too.
+    static func replacing(_ earlier: Pressed?, with value: V, from read: V?) -> Pressed {
+        guard let earlier else { return Pressed(value: value, from: read) }
+        return Pressed(value: value, from: earlier.from, passed: earlier.passed + [earlier.value])
+    }
+
+    static var holdFor: TimeInterval { 20 }
+
+    /// Whether `read` is the state from before the press, so the control keeps showing `value`.
+    func setsAside(_ read: V?, now: Date) -> Bool {
+        guard read != value, read == from || read.map(passed.contains) == true else { return false }
+        return until.map { now < $0 } ?? true
+    }
+
+    /// What the control shows: `value` while `read` is set aside, else `read`.
+    func shown(_ read: V?, now: Date) -> V? { setsAside(read, now: now) ? value : read }
+}

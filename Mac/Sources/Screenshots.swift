@@ -19,17 +19,24 @@ enum Screenshots {
             FileHandle.standardError.write(Data("No macs.json in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
             exit(1)
         }
+        // Each popover twice: on the window color, and on a clear background for scripts/compose.swift to set on glass.
+        let parts = dir.appendingPathComponent("parts")
+        try? FileManager.default.createDirectory(at: parts, withIntermediateDirectories: true)
+        func popover(_ view: some View, _ name: String) {
+            write(view, to: dir.appendingPathComponent("\(name).png"))
+            write(view, to: parts.appendingPathComponent("pop-\(name).png"), clear: true)
+        }
         await store.refreshUsage()
         await store.refreshSpend()
-        write(PopoverView(store: store, scrolls: false), to: dir.appendingPathComponent("quotas.png"))
+        popover(PopoverView(store: store, scrolls: false), "quotas")
 
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key
         if let first = reading.macs.first { await macs.readLong(first) }
-        write(MacsView(store: macs, scrolls: false), to: dir.appendingPathComponent("macs.png"))
+        popover(MacsView(store: macs, scrolls: false), "macs")
 
         let battery = demoBattery(now: .now)
-        write(BatteryView(store: battery, macs: macs), to: dir.appendingPathComponent("battery.png"))
+        popover(BatteryView(store: battery, macs: macs), "battery")
 
         let bar = HStack(spacing: 14) {
             Image(nsImage: MacsItemController.image(reading))
@@ -37,6 +44,15 @@ enum Screenshots {
             Image(nsImage: BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState))
         }
         write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: dir.appendingPathComponent("menubar.png"))
+        // Each item alone, on a clear background, for scripts/compose.swift to set in a menu bar over a wallpaper.
+        let items: [(String, NSImage)] = [
+            ("macs", MacsItemController.image(reading)),
+            ("quotas", StatusItemController.image(claude: store.claude, others: store.others, expected: store.expected, burn: StatusItemController.pace(store))),
+            ("battery", BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState)),
+        ]
+        for (name, image) in items {
+            write(Image(nsImage: image), to: parts.appendingPathComponent("item-\(name).png"), clear: true)
+        }
         NSApp.terminate(nil)
     }
 
@@ -50,23 +66,36 @@ enum Screenshots {
             let wobble = Double(i % 3) - 1
             return BatterySample(t: t - Double(36 - i) * 10, pct: r.pct, draw: r.drawW + wobble, batt: r.batteryW - wobble, ac: false)
         }
-        var pct = 100.0
+        // Off the charger for the last 3 hours, from 100% down to 62%, so the 2-hour graph reads as one stretch.
         var day: [BatterySample] = []
         for m in stride(from: 1440, to: 0, by: -1) {
             let x = Double(m)
-            let onBattery = m < 110 || (m > 780 && m < 860)
-            let draw: Double = onBattery ? 28 + 6 * sin(x / 11) : 40 + 25 * max(0, sin(x / 170)) + Double(m % 4)
-            pct = onBattery ? max(62, pct - draw / 75) : min(100, pct + 0.6)
+            let onBattery = m <= 180 || (m > 780 && m < 860)
+            let draw: Double = onBattery ? 30 + 5 * sin(x / 23) + 2 * sin(x / 5) : 40 + 25 * max(0, sin(x / 170)) + Double(m % 4)
+            let pct = m <= 180 ? 62 + 38 * x / 180 : 100
             day.append(BatterySample(t: t - x * 60, pct: Int(pct), draw: draw, batt: onBattery ? -draw : 0, ac: !onBattery))
         }
+        // 90 days at 10-minute steps for the week and the 30- and 90-day ranges: workdays heavier than weekends.
+        var long: [BatterySample] = []
+        for s in stride(from: 90 * 144, to: 144, by: -1) {
+            let at = t - Double(s) * 600
+            let hour = Calendar.current.component(.hour, from: Date(timeIntervalSince1970: at))
+            let weekday = Calendar.current.component(.weekday, from: Date(timeIntervalSince1970: at))
+            let work = (9...19).contains(hour) ? (weekday == 1 || weekday == 7 ? 0.4 : 1.0) : 0.15
+            let draw = 12 + 40 * work + 6 * sin(Double(s) / 7)
+            let off = work > 0.5 && hour % 5 == 0
+            long.append(BatterySample(t: at, pct: off ? 70 + hour % 3 * 8 : 96, draw: draw, batt: off ? -draw : 0, ac: !off))
+        }
+        let week = BatteryMath.hours(long.filter { $0.t > t - 7 * 86400 } + day)
+        let days = BatteryMath.hours(long + day, size: 86400)
         let users = [("swift-frontend", 92.0), ("WindowServer", 41.0), ("node", 38.0), ("Safari", 17.0), ("Claude Code", 9.5)]
             .enumerated().map { EnergyUser(pid: 1000 + $0.offset, command: $0.element.0, power: $0.element.1) }
-        return BatteryStore(reading: r, recent: recent, day: day, users: users, now: now)
+        return BatteryStore(reading: r, recent: recent, day: day, users: users, now: now, week: week, days: days)
     }
 
     /// Draws the view in a window that never comes on screen, at 2x, so AppKit's controls draw too.
-    private static func write(_ view: some View, to url: URL) {
-        let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+    private static func write(_ view: some View, to url: URL, clear: Bool = false) {
+        let host = NSHostingView(rootView: view.background(clear ? Color.clear : Color(nsColor: .windowBackgroundColor)))
         let size = host.fittingSize
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)

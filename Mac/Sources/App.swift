@@ -44,7 +44,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var hotKeys: [HotKey] = []
     private lazy var alerts = Alerts()
 
+    /// Held for the life of the copy that shows the menu bar items; the kernel lets go of it when that copy exits.
+    private static var instanceLock: Int32 = -1
+
+    /// Whether another copy of this bundle holds the live app's lock after 5 s: an install's `pkill` then `open` can
+    /// start the new copy while the old one is still exiting. A lock, not a process list, so two copies starting
+    /// together can't both quit, and snapshot runs, which never take it, never count. It lives in ~/.local/state,
+    /// which no cache cleanup empties; a lock that can't be taken for another reason lets the launch go ahead.
+    static func anotherCopyRuns() -> Bool {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/state/fleet")
+        let path = dir.appendingPathComponent("\(Bundle.main.bundleIdentifier ?? "fleet").instance.lock").path
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fd = Darwin.open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { return false }
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EINTR { continue }
+            guard errno == EWOULDBLOCK else { Darwin.close(fd); return false }
+            if ProcessInfo.processInfo.systemUptime >= deadline { Darwin.close(fd); return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        instanceLock = fd
+        return false
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // On 2026-12-17 an agent ran `Fleet --version` over SSH to read the build; with no such flag it started a
+        // second Fleet, whose items sat beside the first for 8 hours.
+        if CommandLine.arguments.contains("--version") {
+            print("Fleet \(Bundle.main.object(forInfoDictionaryKey: "FleetCommit") as? String ?? "unknown")")
+            exit(0)
+        }
         TimeRange.migrateSaved()
         #if DEBUG
         // As the unit tests' host, start nothing: no menu bar items, no reads of the Desktop.
@@ -54,6 +84,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         #endif
+        // After the snapshot runs and the test host, which may run beside a live copy.
+        if Self.anotherCopyRuns() {
+            NSLog("Fleet: another copy of %@ runs; quitting", Bundle.main.bundleIdentifier ?? "?")
+            exit(0)
+        }
         // Created first, so it starts rightmost; its autosave name keeps it wherever the user drags it.
         if BatteryStore.present {
             batteryItem = BatteryItemController(store: battery, target: self, action: #selector(toggleBattery))

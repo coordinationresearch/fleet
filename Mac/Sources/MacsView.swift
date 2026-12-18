@@ -49,7 +49,7 @@ struct MacsView: View {
         .focusEffectDisabled()
         .focused($focused)
         .onAppear { focused = true }
-        // 1, 2, … pick the machine in that row; a rented Mac's row has nothing to pick.
+        // 1, 2, … pick the machine in that row.
         .onKeyPress(characters: .decimalDigits, phases: .down) { press in
             guard let n = Int(press.characters), n >= 1, let rows = store.reading.map(rows), n <= rows.count, let row = rows[n - 1] else { return .ignored }
             pick(row)
@@ -65,8 +65,8 @@ struct MacsView: View {
         }
     }
 
-    /// A row that can be picked: a Mac by its key, or the land servers.
-    private enum Row: Equatable { case mac(String), land }
+    /// A row that can be picked: a Mac by its key, a rented Mac by its builders.json key, or the land servers.
+    private enum Row: Equatable { case mac(String), rented(String), land }
 
     /// The list's rows in order, nil for one with nothing to pick.
     private func rows(_ m: MacsReading) -> [Row?] {
@@ -78,7 +78,13 @@ struct MacsView: View {
         false
     }
 
-    private var picked: Row { picksLand ? .land : .mac(store.selected ?? "") }
+
+    /// The picked rented Mac's key; the public build has no rented Macs.
+    private var pickedRentedKey: String? {
+        nil
+    }
+
+    private var picked: Row { pickedRentedKey.map { .rented($0) } ?? (picksLand ? .land : .mac(store.selected ?? "")) }
 
     /// A click picks the Mac and, on the Mac, opens Screen Sharing to another Mac in the same click (user, 2026-12-15:
     /// "I would love for all these to be one click"; from 2026-12-09 it took a double-click). The second click of a
@@ -98,6 +104,8 @@ struct MacsView: View {
             let same = store.selected == key
             store.selected = key
             if !same { Task { await store.refreshSelected() } }
+        case .rented(let key):
+            break   // the public build has no rented Macs, and a case needs a statement
         case .land:
             break   // the public build has no land servers, and a case needs a statement
         }
@@ -110,7 +118,7 @@ struct MacsView: View {
                 VStack(alignment: .leading, spacing: SectionTitle.below) {
                     hero(mac, m)
                     machines(m)
-                    if mac.reachable, !picksLand { rangeRow(mac) }
+                    if mac.reachable, !picksLand, pickedRentedKey == nil { rangeRow(mac) }
                 }
                 .padding(.horizontal, 14).padding(.top, 12)
                 Group {
@@ -155,7 +163,7 @@ struct MacsView: View {
 
     /// One Mac's row. A quiet Mac keeps its last numbers, in grey and with their age, over an empty meter.
     private func macRow(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
-        let on = !picksLand && store.selected == mac.key
+        let on = !picksLand && pickedRentedKey == nil && store.selected == mac.key
         let off = !mac.reachable
         let quiet = off ? m.quiet?[mac.key] : nil
         let shown = quiet?.entry ?? mac
@@ -448,7 +456,7 @@ struct MacsView: View {
             }
             if let power = PowerMode.of(mac) {
                 label("Power") {
-                    PowerPicker(power: power) { mode in Task { await store.setPowerMode(mac, mode, source: power.source) } }
+                    PowerPicker(power: power, picked: store.shownPower(mac.key, power)) { mode in Task { await store.setPowerMode(mac, mode, source: power.source) } }
                         .disabled(!controlsOn)
                 }
             }
