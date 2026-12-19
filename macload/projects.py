@@ -13,6 +13,7 @@ main clone (folders). heavy runs a repository that matches none on this Mac.
                  each command in place of npm_ci.
     kept_mirrors a pattern for the sending worktree's path whose mirror on the other Mac the newest-8
                  limit never removes, so its builds stay warm; only 3 days unused removes it.
+    lands, color the Pipeline item's merge bars, which heavy ignores.
 """
 import ast
 import json
@@ -21,7 +22,7 @@ import re
 import shlex
 
 HERE = os.path.dirname(os.path.realpath(__file__))
-TEXT_KEYS = ("main_clone", "node_setup")
+TEXT_KEYS = ("main_clone", "node_setup", "lands", "color")
 LIST_KEYS = ("origins", "folders", "local_files", "npm_ci")
 
 

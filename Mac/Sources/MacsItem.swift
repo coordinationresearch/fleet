@@ -146,9 +146,11 @@ final class MacsItemController {
     }
 
     /// Each Mac's place in the item, left to right: this one first, then the others in `macs` order, the same order as
-    /// the popover's rows. hosts.json lists the Macs most powerful first.
+    /// the popover's rows. hosts.json lists the Macs most powerful first. A rented Mac has a row in
+    /// the popover and no column, as before it moved to hosts.json, so the item doesn't widen.
     nonisolated static func columns(_ all: [MacsReading.Mac], now: Double = Date().timeIntervalSince1970) -> [Column] {
-        let macs = all.filter { $0.here == true } + all.filter { $0.here != true }
+        let owned = all.filter { !$0.isRented }
+        let macs = owned.filter { $0.here == true } + owned.filter { $0.here != true }
         var x: CGFloat = 0
         return macs.enumerated().map { i, m in
             let off = !m.reachable
@@ -202,8 +204,7 @@ final class MacsItemController {
                     return p
                 }
                 if m.here != true {
-                    // The other Macs show three bars of the latest CPU, GPU and memory, which read at 11 pt where a 17 pt graph didn't
-                    //.
+                    // The other Macs show three bars of the latest CPU, GPU and memory, which read at 11 pt where a 17 pt graph didn't.
                     let barW: CGFloat = 2.5, barGap = (graphW - 2 - 3 * barW) / 2
                     for (i, (values, color)) in [(cpu, MacsItem.cpuColor), (gpu, MacsItem.gpuColor), (mem, MacsItem.memColor)].enumerated() {
                         guard let v = values.last else { continue }

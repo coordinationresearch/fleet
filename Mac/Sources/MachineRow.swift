@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// One machine in the Macs popover's list, whoever owns it: its name, a load bar, load per core, free memory, and a
-/// status at the right, each in the same column on every row (user, 2026-12-17: tiles, a dashed line and a fold for
-/// the Macs, the rented Mac and the land servers became "one more unified list").
+/// status at the right, each in the same column on every row.
 struct MachineRow<Status: View>: View {
     var symbol: String
     var symbolSize: CGFloat = 10

@@ -28,8 +28,7 @@ enum BatteryItem {
 /// is amber, in the icon and beside the percent. macOS charging past the limit to recalibrate (LimitState.calibrating)
 /// draws as plain charging. In a battery saver mode (Saver.swift) the item sits on a
 /// rounded fill (SaverFill): yellow for Out, Apple's Low Power color, and blue for Check-in. The fill takes the
-/// padding macOS puts around the image, so the item's width doesn't change (the user, 2026-12-05: "we're already very
-/// low on width in the top bar"). Otherwise color in the item means warnings only.
+/// padding macOS puts around the image, so the item's width doesn't change. Otherwise color in the item means warnings only.
 /// Its autosave name keeps it wherever the user ⌘-drags it.
 @MainActor
 final class BatteryItemController {

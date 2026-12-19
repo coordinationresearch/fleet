@@ -7,20 +7,36 @@ import SwiftUI
 /// window's pace: cswap's measured points an hour against what the subs sustain, the Burn row's number for the
 /// same window. Until 2026-12-08 the pace was the dollars times the last 24 hours' points per dollar, which read
 /// 2.2× beside a 1.3× tile, since points per dollar swings hour to hour. The runway card follows the same pick.
+/// Three stats lead it, chosen by the pick: a shorter window beside the picked one, then Fable's part, or for 30d and
+/// 90d the quota that went unused. For those two the popover hands in `daily`, the stacked chart
+/// by day that was the Spend by day section.
 struct LiveSpend: View {
-    var live: LiveStore
+    /// Nil, or a ledger not read yet, still draws a 30d or 90d pick from `daily`, which reads the spend history alone.
+    var live: LiveStore?
     /// Every day's spend, oldest first, for the ranges past the live ledger's 7 days.
     var days: [Day] = []
     /// cswap's measured burn, which the pace reads; with none, or a log that doesn't reach back over the window, no pace shows.
     var burn: Burn? = nil
     /// With a band, the pace reads against the ceiling in the band's colors, as the Burn tile and the menu bar do.
     var band: Band? = nil
+    /// The stats and chart for a 30d or 90d pick, in place of this card's own bars: InsightsSections' `daily` part.
+    var daily: AnyView? = nil
     /// The window the burn row picked; the runway card reads the same key.
-    @AppStorage("runwayMinutes") private var minutes = TimeRange.d1.minutes
+    @AppStorage("runwayMinutes") private var picked = TimeRange.d1.minutes
+    /// The window to draw in place of the pick: the popover passes 30d when it draws no Burn row to pick with.
+    var pick: Int? = nil
+    private var minutes: Int { pick ?? picked }
 
     var body: some View {
-        if let l = live.series {
+        if let live, let l = live.series {
             card(l, pace: live.pace)
+        } else if minutes > TimeRange.d7.minutes, let daily {
+            let range = TimeRange(rawValue: minutes) ?? .d30
+            let shown = Array(days.suffix(range.days))
+            Card(title: "Spend · last \(range.label)", summary: {
+                MiniBars(values: MiniBars.binned(shown.map(\.total)), color: Theme.amber)
+                Text("\(Self.dollars(shown.reduce(0) { $0 + $1.total })) last \(shown.count)d").foregroundStyle(.secondary).monospacedDigit()
+            }) { daily }
         }
     }
 
@@ -30,7 +46,8 @@ struct LiveSpend: View {
         let daily = minutes > TimeRange.d7.minutes
         let size = daily ? 1440 : LiveSeries.bucketMinutes[minutes] ?? 60
         let shown = daily ? Array(days.suffix(range.days)) : []
-        let buckets = daily ? shown.map(\.claude) : l.usdBuckets[minutes] ?? []
+        // Claude and Codex both, as the daily chart's stats count them.
+        let buckets = daily ? shown.map(\.total) : l.usdBuckets[minutes] ?? []
         let n = buckets.count
         let total = daily ? buckets.reduce(0, +) : l.usdMinutes[minutes] ?? buckets.reduce(0, +)
         // Over the days there are, so 36 days of spend under a 90-day pick isn't read as a slow quarter.
@@ -40,7 +57,7 @@ struct LiveSpend: View {
         let ratio = measured.map { m in ceiling.map { $0.ratio(m.perHour[minutes] ?? 0) } ?? m.ratio(minutes) }
         let paceColor: (Double) -> Color = { r in
             guard let c = ceiling, let m = measured else { return Self.color(r) }
-            return PopoverView.color(c.zone(m.perHour[minutes] ?? 0))
+            return QuotasView.color(c.zone(m.perHour[minutes] ?? 0))
         }
         let line = pace?.sustainable(minutes: Double(size))
         let peak = buckets.indices.max { buckets[$0] < buckets[$1] }
@@ -50,25 +67,53 @@ struct LiveSpend: View {
         // Built before the view, in typed steps: Xcode 26 can't type-check them inside one.
         let spanLabel: String = daily && n < range.days ? "last \(n)d" : "last \(range.label)"
         let rateLabel: String = daily ? "\(Self.dollars(total / Double(max(1, n))))/day" : "\(Self.dollars(total * 60 / spanMinutes))/h"
-        let paceLabel: String = measured.map { String(format: " · %.1f pts/h", $0.perHour[minutes] ?? 0) } ?? ""
         // Fable's part, only where every Mac's Fable ledger reaches back over the window; past 7 days there's none.
         let fable: Double? = daily ? nil : l.fable(minutes: minutes)
         let fableBuckets: [Double] = fable == nil ? [] : l.fableBuckets[minutes] ?? []
-        // In the bars' indigo, so it keys them too.
-        let fableLabel: String = fable.map { "Fable \(Self.dollars($0)) (\(Int((100 * $0 / max(total, 0.01)).rounded()))%)" } ?? ""
-        let summary: String = "\(Self.dollars(total)) \(spanLabel) · \(rateLabel)\(paceLabel)"
+        // The next shorter pick beside the picked one, each as dollars an hour so the two compare.
+        let shorter: Int? = Self.shorter[minutes]
+        let shorterUSD: Double? = shorter.flatMap { l.usdMinutes[$0] }
         // The header's bars cover the card's whole span, in at most 24.
         let recent = MiniBars.binned(buckets)
+        // Colored by Claude's part alone, as the open chart is: the line is what the Claude subs sustain.
+        let claudeRecent = daily ? MiniBars.binned(shown.map(\.claude)) : recent
         let paceText = ratio.map { Text(Format.vsPace($0)).fontWeight(.semibold).foregroundStyle(paceColor($0)) }
         return Card(title: "Spend · last \(range.label)", summary: {
             MiniBars(values: recent, color: Theme.amber,
-                     colors: recent.count == buckets.count ? line.map { l in recent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
+                     colors: recent.count == buckets.count ? line.map { l in claudeRecent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
             // No pace read yet: the span's dollars, so the closed header still says something.
             paceText ?? Text("\(Self.dollars(total)) \(spanLabel)").foregroundStyle(.secondary).monospacedDigit()
         }, note: {
             // Open, the chart and its line below say the dollars; only the pace ratio adds to them.
             if let paceText { paceText }
         }) {
+            if daily, let dailyView = self.daily {
+                dailyView
+            } else {
+                // In thousands past $1k, as the daily stats are: five digits don't read at a glance.
+                HStack(alignment: .top) {
+                    if let shorter, let label = TimeRange(rawValue: shorter)?.label {
+                        Stat(label: "Last \(label)", value: shorterUSD.map(Format.money) ?? "–",
+                             sub: shorterUSD.map { "\(Self.dollars($0 * 60 / Double(shorter)))/h" } ?? "no reading yet")
+                    }
+                    Stat(label: daily ? "\(n) days" : "Last \(range.label)", value: Format.money(total), sub: rateLabel)
+                    if !daily {
+                        // In the bars' indigo, so it keys them too.
+                        Stat(label: "Fable", value: fable.map(Format.money) ?? "–",
+                             sub: fable.map { "\(Int((100 * $0 / max(total, 0.01)).rounded()))% of spend" } ?? "not split on every Mac",
+                             color: Theme.fable)
+                    }
+                }
+                bars(buckets, fableBuckets: fableBuckets, line: line, peak: peak, y: y, span: span, size: size, gap: gap, n: n, l: l)
+            }
+        }
+    }
+
+    /// The pick shown beside each picked window, a step shorter.
+    static let shorter: [Int: Int] = [TimeRange.h2.minutes: TimeRange.m30.minutes, TimeRange.d1.minutes: TimeRange.h2.minutes,
+                                      TimeRange.d7.minutes: TimeRange.d1.minutes]
+
+    private func bars(_ buckets: [Double], fableBuckets: [Double], line: Double?, peak: Int?, y: YScale, span: Int, size: Int, gap: Double, n: Int, l: LiveSeries) -> some View {
             Chart {
                 ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
                     // A span on x with one y value draws a floating pill at that value; bars need yStart at 0.
@@ -113,18 +158,6 @@ struct LiveSpend: View {
             // Swift Charts keeps an axis label while its value stays the same; the values here are offsets
             // from now, so without this the times froze at the first draw (40 minutes stale on 2026-11-25).
             .id(l.start)
-            HStack(spacing: 6) {
-                Text(summary)
-                    .foregroundStyle(.secondary)
-                if !fableLabel.isEmpty {
-                    Text("·").foregroundStyle(.secondary)
-                    Text(fableLabel).foregroundStyle(Theme.fable)
-                }
-                Spacer()
-                Text("\(Self.dollars(l.lastFive)) last 5 min").foregroundStyle(.tertiary)
-            }
-            .font(.caption).monospacedDigit()
-        }
     }
 
 

@@ -6,8 +6,8 @@ final class QuotasTests: XCTestCase {
     func testSpendArchiveAppendsOneLinePerReading() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("spend-\(UUID().uuidString).jsonl")
         defer { try? FileManager.default.removeItem(at: url) }
-        UsageStore.archiveSpend(["2026-11-23": (claude: 12.5, codex: 3)], at: Date(timeIntervalSince1970: 0), to: url)
-        UsageStore.archiveSpend(["2026-11-24": (claude: 1, codex: 0)], at: Date(timeIntervalSince1970: 60), to: url)
+        QuotasStore.archiveSpend(["2026-11-23": (claude: 12.5, codex: 3)], at: Date(timeIntervalSince1970: 0), to: url)
+        QuotasStore.archiveSpend(["2026-11-24": (claude: 1, codex: 0)], at: Date(timeIntervalSince1970: 60), to: url)
         let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
         XCTAssertEqual(lines.count, 2)
         XCTAssertEqual(String(lines[0]), #"{"at":"1970-01-01T00:00:00Z","days":{"2026-11-23":{"claude":12.5,"codex":3}}}"#)
@@ -55,9 +55,9 @@ final class QuotasTests: XCTestCase {
 
     func testAServiceNotInUseIsNeverReportedUnread() {
         let all: Set<Sub.Kind> = [.claude, .codex, .devin]
-        XCTAssertEqual(UsageStore.unread(read: [.claude], on: all, inUse: [.claude]), [])
-        XCTAssertEqual(UsageStore.unread(read: [.claude], on: all, inUse: all), [.codex, .devin])
-        XCTAssertEqual(UsageStore.unread(read: [], on: [.codex], inUse: all), [.codex], "off in CodexBar isn't a failure")
+        XCTAssertEqual(QuotasStore.unread(read: [.claude], on: all, inUse: [.claude]), [])
+        XCTAssertEqual(QuotasStore.unread(read: [.claude], on: all, inUse: all), [.codex, .devin])
+        XCTAssertEqual(QuotasStore.unread(read: [], on: [.codex], inUse: all), [.codex], "off in CodexBar isn't a failure")
     }
 
     func testExpiredLoginKeepsTheLastReading() throws {
@@ -121,12 +121,12 @@ final class QuotasTests: XCTestCase {
             Sub(name: "acme", kind: .claude, weekUsed: 3, weekReset: now.addingTimeInterval(1 * 3600)),
             dead,
         ]
-        XCTAssertEqual(PopoverView.summary(subs, now: now), "2 with room · next reset 3h · Test A login",
+        XCTAssertEqual(QuotasView.summary(subs, now: now), "2 with room · next reset 3h · Test A login",
                        "a reset of an account with room adds none, so the next one is a full account's")
-        XCTAssertEqual(PopoverView.summary(Array(subs[2...2]), now: now), "1 with room · next reset 1h")
+        XCTAssertEqual(QuotasView.summary(Array(subs[2...2]), now: now), "1 with room · next reset 1h")
         var both = dead
         both.needsLogin = true
-        XCTAssertEqual(PopoverView.loginWhere([both]), "Test A: here, Nova", "a login expired here and elsewhere names both")
+        XCTAssertEqual(QuotasView.loginWhere([both]), "Test A: here, Nova", "a login expired here and elsewhere names both")
     }
 
     func testCodexShowsResetCreditAndCredits() throws {
@@ -550,10 +550,10 @@ final class QuotasTests: XCTestCase {
 
     func testHeaderSaysHowLongUntilDryWithin48Hours() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        XCTAssertEqual(PopoverView.dry(nil, now: now), "lasts the week")
-        XCTAssertEqual(PopoverView.dry(31, now: now), "dry in 31h")
-        XCTAssertEqual(PopoverView.dry(47, now: now), "dry in 47h")
-        XCTAssertEqual(PopoverView.dry(60, now: now), "dry " + Format.when(now.addingTimeInterval(60 * 3600), now: now))
+        XCTAssertEqual(QuotasView.dry(nil, now: now), "lasts the week")
+        XCTAssertEqual(QuotasView.dry(31, now: now), "dry in 31h")
+        XCTAssertEqual(QuotasView.dry(47, now: now), "dry in 47h")
+        XCTAssertEqual(QuotasView.dry(60, now: now), "dry " + Format.when(now.addingTimeInterval(60 * 3600), now: now))
     }
 
     /// 2026-12-09: cswap's reads failed with "network" for every account from 19:44 to 23:09, and the 2h tile read
@@ -924,7 +924,7 @@ final class QuotasTests: XCTestCase {
     func testSpendHistoryFillsFromTheCachedDaysAndTheArchive() {
         var today = Day(date: "2026-12-14"); today.claude = 40
         let zero = Day(date: "2026-12-13")
-        let h = UsageStore.history([zero, today], archived: ["2026-11-01": (10, 1), "2026-12-13": (25, 0)])
+        let h = QuotasStore.history([zero, today], archived: ["2026-11-01": (10, 1), "2026-12-13": (25, 0)])
         XCTAssertEqual(h.map(\.date), ["2026-11-01", "2026-12-13", "2026-12-14"])
         XCTAssertEqual(h.map(\.claude), [10, 25, 40])
     }
@@ -1168,9 +1168,9 @@ final class QuotasTests: XCTestCase {
     func testAccountSectionSummarySaysWhatAClosedSectionHolds() {
         let claude = [Sub(name: "a", kind: .claude, weekUsed: 100), Sub(name: "b", kind: .claude, weekUsed: 40),
                       Sub(name: "c", kind: .claude, weekUsed: 0, needsLogin: true)]
-        XCTAssertEqual(PopoverView.summary(claude), "1 with room · C login")
+        XCTAssertEqual(QuotasView.summary(claude), "1 with room · C login")
         let other = [Sub(name: "codex", kind: .codex, weekUsed: 41.6), Sub(name: "devin", kind: .devin, weekUsed: 12)]
-        XCTAssertEqual(PopoverView.summary(other), "Codex 58% · Devin 88%")
+        XCTAssertEqual(QuotasView.summary(other), "Codex 58% · Devin 88%")
     }
 
     func testHeaderBarsCoverTheWholeSpanInAtMost24() {
@@ -1185,10 +1185,10 @@ final class QuotasTests: XCTestCase {
     func testSpendReadsAtMostEvery15Minutes() {
         // 2026-12-10: each install relaunched Fleet on three Macs, and each launch started two codexbar cost reads.
         let now = Date(timeIntervalSince1970: 1_000_000)
-        XCTAssertTrue(UsageStore.spendDue(lastStart: nil, now: now))
-        XCTAssertFalse(UsageStore.spendDue(lastStart: now.addingTimeInterval(-14 * 60), now: now))
-        XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(-15 * 60), now: now))
-        XCTAssertTrue(UsageStore.spendDue(lastStart: now.addingTimeInterval(3600), now: now), "a clock set back doesn't stop reads")
+        XCTAssertTrue(QuotasStore.spendDue(lastStart: nil, now: now))
+        XCTAssertFalse(QuotasStore.spendDue(lastStart: now.addingTimeInterval(-14 * 60), now: now))
+        XCTAssertTrue(QuotasStore.spendDue(lastStart: now.addingTimeInterval(-15 * 60), now: now))
+        XCTAssertTrue(QuotasStore.spendDue(lastStart: now.addingTimeInterval(3600), now: now), "a clock set back doesn't stop reads")
     }
 
     func testRunwayTopFitsTheHighestLine() {

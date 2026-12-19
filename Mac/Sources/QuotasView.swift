@@ -1,13 +1,13 @@
 import Charts
 import SwiftUI
 
-/// The one sheet: fleet pace with the 30m to 7d windows, then spend and runway over the picked
-/// window, spend by day, and every sub as a row at the bottom. Hovering a row shows its curve, and clicking it
+/// The one sheet: spend over the picked window (by day for 30d and 90d), fleet pace with the 2h to 90d windows,
+/// the runway, and every sub as a row. Hovering a row shows its curve, and clicking it
 /// opens the service's usage page. Keys: j/k or up/down select, Return opens a sub's
 /// curve, Esc closes it, +/- change the runway's extra subs, left/right pick
 /// a spend day, ⌘R refreshes.
-struct PopoverView: View {
-    @Bindable var store: UsageStore
+struct QuotasView: View {
+    @Bindable var store: QuotasStore
     /// Pipeline's live reading, for the spend-now card.
     var live: LiveStore?
     /// Spend a land, under spend now: the app passes it in, since its reading is Pipeline's.
@@ -17,11 +17,11 @@ struct PopoverView: View {
     @State private var selected: String?
     /// Sections clicked away from how they start, by title's first word. Claude's accounts start closed, since its
     /// header's bars and summary already say what's in it; the rest start open.
-    @State private var flipped: Set<String> = PopoverView.startFlipped
+    @State private var flipped: Set<String> = QuotasView.startFlipped
     /// Sections a snapshot draws flipped from how they start, since an offscreen draw can't click.
     nonisolated(unsafe) static var startFlipped: Set<String> = []
     @Environment(\.cardsOpen) private var cardsOpen
-    /// Claude's and Other's rows start closed, and Dev costs too; with no Claude,
+    /// Claude's and Other's rows start closed, and Bills too; with no Claude,
     /// the one Accounts section starts open.
     private func isOpen(_ key: String) -> Bool { (!["Claude", "Other", "Dev"].contains(key) || cardsOpen) != flipped.contains(key) }
     /// Opens the section holding `id`, so a row the keys select or a curve something asks for has a row to show from.
@@ -37,7 +37,7 @@ struct PopoverView: View {
     @State private var day: String?
     @State private var contentHeight: CGFloat = 600
 
-    init(store: UsageStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil) {
+    init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil) {
         self.store = store
         self.live = live
         self.spendALand = spendALand
@@ -63,7 +63,12 @@ struct PopoverView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(14)
-            if let live { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band).padding(.horizontal, 10) }
+            let today = live?.series?.today()
+            // A 30d or 90d pick draws spend by day in the Spend card, which was its own section at the bottom until
+            // 2026-12-18 (user: the same 30 bars twice).
+            let daily: AnyView? = dailyDays.flatMap { n in store.spendUpdatedAt == nil ? nil : AnyView(insights(.daily(n), today)) }
+            // With no live ledger, a 30d or 90d pick still draws its days from the spend history.
+            if live != nil || daily != nil { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band, daily: daily, pick: picksWindow ? nil : TimeRange.d30.minutes).padding(.horizontal, 10) }
             // What that spend bought: dollars a land and its split by phase.
             if let spendALand { spendALand.padding(.horizontal, 10) }
             // Pace between spend now and the runway.
@@ -71,15 +76,12 @@ struct PopoverView: View {
             if let band = store.band, let rate = store.pickedRate {
                 PaceSection(band: band, now: rate.perHour, window: rate.minutes).padding(.horizontal, 10)
             }
-            let today = live?.series?.today()
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
             if !store.claude.isEmpty {
-                insights(.runway, today)
-                section("Claude · \(store.claude.count)", store.claude)
+                insights(.runway, today).padding(.horizontal, 10)
+                section("Claude accounts · \(store.claude.count)", store.claude)
             }
-            if !store.others.isEmpty { section(store.claude.isEmpty ? "Accounts" : "Other", store.others) }
-            // Spend by day at the bottom.
-            if store.spendUpdatedAt != nil { insights(.spend, today) }
+            if !store.others.isEmpty { section(store.claude.isEmpty ? "Accounts" : "Other accounts", store.others) }
             Text(fetched).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                 .padding(.horizontal, 14).padding(.bottom, 8)
         }
@@ -90,8 +92,16 @@ struct PopoverView: View {
         InsightsSections(store: store, extra: extraBinding.wrappedValue, day: day, version: store.version,
                          setExtra: { extra = $0 }, setDay: { day = $0 }, todaySoFar: today?.soFar, todayProjected: today?.projected, part: part)
             .equatable()
-            .padding(.horizontal, 10)
     }
+
+    /// The days the Spend card charts one by one: the picked window's for 30d and 90d, nil for the live ledger's picks.
+    /// With no Burn row (no Claude accounts read), nothing picks a window, so the card shows the last 30 days.
+    private var dailyDays: Int? {
+        guard picksWindow else { return TimeRange.d30.days }
+        return runwayMinutes > TimeRange.d7.minutes ? (TimeRange(rawValue: runwayMinutes) ?? .d30).days : nil
+    }
+    /// Whether the popover draws the Burn row, whose tiles pick the window.
+    private var picksWindow: Bool { store.band != nil && store.pickedRate != nil }
 
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
 
@@ -161,10 +171,8 @@ struct PopoverView: View {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             } else {
-                // This week first; the sub count sits on the quiet line under it (user, 2026-12-10: "12 of 9 subs needed"
-                // beside "Drop 1" read as clutter, and the 24h tile already gives that rate). Each sub's room is in the rows.
-                // How far past even pace, then what's left: "+22% over pace · 24% left" (user, 2026-12-13: "24% left"
-                // alone gave no basis for good or bad).
+                // This week first; the sub count sits on the quiet line under it. Each sub's room is in the rows.
+                // How far past even pace, then what's left: "+22% over pace · 24% left".
                 if let over = fleet.overPace {
                     HeroLine(value: Format.signed(over), valueColor: Self.color(Fleet.zone(overPace: over)),
                              label: "\(over > 0 ? "over pace" : over < 0 ? "under pace" : "on pace") · \(fleet.percentLeft)% left") { dryChip(runway) }
@@ -346,7 +354,7 @@ struct PopoverView: View {
 
 
     /// Name and trailing columns sized to the widest entry in the Claude and Other folds, so the bars take the rest.
-    /// Dev costs sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
+    /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
     /// sub's text, and shared columns took that from every Claude bar.
     private var widths: SubRow.Widths {
         let name = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .medium)
@@ -374,7 +382,8 @@ struct PopoverView: View {
         case "+", "=": extra = min(5, extraBinding.wrappedValue + 1)
         case "-": extra = max(0, extraBinding.wrappedValue - 1)
         case .leftArrow, "h", .rightArrow, "l":
-            let keys = store.days.map(\.date)
+            guard let n = dailyDays else { return .ignored }
+            let keys = InsightsSections.dailyKeys(store, n)
             guard !keys.isEmpty else { return .ignored }
             let at = day.flatMap { keys.firstIndex(of: $0) } ?? keys.count - 1
             let step = (press.key == .leftArrow || press.key == "h") ? -1 : 1
@@ -441,7 +450,7 @@ struct BurnRow: View {
             }
             // The menu bar's own test (QuotasItem.pace), so the tiles fall back only when it shows no number.
             if let band, band.floor > 0.05 {
-                let perHour = burn.perHour[m] ?? 0, r = band.ratio(perHour), c = PopoverView.color(band.zone(perHour))
+                let perHour = burn.perHour[m] ?? 0, r = band.ratio(perHour), c = QuotasView.color(band.zone(perHour))
                 return RangeTile(range: range, value: Format.vsTarget(r), valueColor: c, fill: min(r, 2) / 2, color: c, mark: 0.5)
             }
             return RangeTile(range: range, value: Format.vsTarget(r), valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5)
@@ -469,7 +478,7 @@ struct PaceSection: View {
         let line = (Text(rate(now)).fontWeight(.semibold).foregroundStyle(color) + Text(" pts/h last \(TimeRange(rawValue: window)?.label ?? "") · ") + Text(word).foregroundStyle(color))
             .foregroundStyle(.secondary).monospacedDigit()
         // Open, the big meter replaces the small one, but neither shows the rate, so the line stays.
-        Card(title: "Pace", opens: false, summary: {
+        Card(title: "Pace band", opens: false, summary: {
             MiniMeter(value: now, floor: band.floor, ceiling: band.ceiling)
             line
         }, note: { line }) {
@@ -685,8 +694,7 @@ struct AccountBars: View {
 }
 
 /// Beside a Claude sub's name: a solid dot on the account cswap gives new sessions, and a ring on any other
-/// account whose weekly use rose in the last hour (user, 2026-12-11: five accounts burned in one hour while the
-/// one dot showed cswap's pick). The hover gives the hour's points.
+/// account whose weekly use rose in the last hour. The hover gives the hour's points.
 struct InUseMark: View {
     var sub: Sub
     var body: some View {

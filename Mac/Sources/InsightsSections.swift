@@ -1,10 +1,10 @@
 import Charts
 import SwiftUI
 
-/// Under spend now: the 7-day runway and spend by day. Sessions
+/// Under spend now: the 7-day runway, and the daily chart the Spend card draws for 30d and 90d picks. Sessions
 /// by hour moved to Pipeline on November 23. The popover owns the keys and passes `extra` and `day` in.
 struct InsightsSections: View, Equatable {
-    var store: UsageStore
+    var store: QuotasStore
     var extra: Int
     var day: String?
     /// Bumps on every refresh, so moving the selection in the list doesn't redraw these charts.
@@ -14,9 +14,11 @@ struct InsightsSections: View, Equatable {
     /// Claude's spend today from the live ledger, and where today's pace ends it at midnight (LiveSeries.today).
     var todaySoFar: Double? = nil
     var todayProjected: Double? = nil
-    /// The runway sits under spend now; spend by day goes at the popover's bottom.
-    enum Part: Sendable { case runway, spend, both }
-    var part: Part = .both
+    /// The runway sits under spend now. `daily(n)` is the last `n` days' stats and chart without a card, which the
+    /// Spend card draws for a 30d or 90d pick: Spend by day was its own section at the bottom until 2026-12-18, when
+    /// the user merged it in, since a 30d pick drew the same bars twice.
+    enum Part: Equatable, Sendable { case runway, daily(Int) }
+    var part: Part = .runway
     /// The window whose rate the runway projects, picked in the burn row and kept across launches.
     @AppStorage("runwayMinutes") private var rateMinutes = TimeRange.d1.minutes
 
@@ -26,9 +28,9 @@ struct InsightsSections: View, Equatable {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            if part != .spend { runway }
-            if part != .runway { spend }
+        switch part {
+        case .runway: runway
+        case .daily(let n): daily(n)
         }
     }
 
@@ -218,10 +220,13 @@ struct InsightsSections: View, Equatable {
 
     // MARK: spend
 
-    private var spend: some View {
+    /// The days a `daily(n)` chart draws, oldest first: the popover's left and right keys step through the same.
+    static func dailyKeys(_ store: QuotasStore, _ n: Int) -> [String] { store.spendHistory.suffix(n).map(\.date) }
+
+    private func daily(_ n: Int) -> some View {
         // Today's Claude part from the live ledger when it's ahead of CodexBar's, which lags hours behind.
         let todayKey = Archive.dayName(.now)
-        let days = store.days.map { d -> Day in
+        let days = store.spendHistory.suffix(n).map { d -> Day in
             var d = d
             if d.date == todayKey, let s = todaySoFar { d.claude = max(d.claude, s) }
             return d
@@ -237,30 +242,33 @@ struct InsightsSections: View, Equatable {
             return u.claude * (rate.claude ?? 0) + u.codex * (rate.codex ?? 0)
         }
         let unusedPoints = days.reduce(0) { $0 + (store.unused[$1.date]?.total ?? 0) }
+        // Unused counts only the days the weekly history reaches, and says how many, so a 90-day pick over 40 days of
+        // history isn't read as 90 days with little unused.
+        let since: String? = store.weeksSince.map { Archive.dayName($0) }
+        let covered: [Day] = since.map { s in days.filter { $0.date >= s } } ?? []
         // What today's Claude subs sustain in a day (n × 100 / 7 points), in dollars at the last 14 days' rate.
         let target = rate.claude.map { Double(store.fleet.subs.count) * 100 / 7 * $0 }
         let peak = max(target ?? 0, days.map { $0.claude + $0.codex + wasted($0.date) }.max() ?? 0,
                        projected.map { $0 + (days.last?.codex ?? 0) + wasted(todayKey) } ?? 0)
         func claudeColor(_ v: Double) -> Color { target.map { LiveSpend.barColor(v / max($0, 0.01)) } ?? Theme.claude }
-        func stat(_ label: String, _ n: Int) -> some View {
-            let span = days.suffix(n)
-            return Stat(label: label, value: Format.money(span.reduce(0) { $0 + $1.total }),
-                        sub: n == 1 ? projected.map { "~\(Format.money($0 + (days.last?.codex ?? 0))) by 12am" } ?? "at API prices" : "\(Format.money(span.reduce(0) { $0 + $1.total } / Double(max(1, span.count))))/day")
+        // No Today stat: hovering today's bar says it. A shorter span beside the picked one, then unused.
+        func stat(_ k: Int) -> some View {
+            let span = days.suffix(k)
+            let total = span.reduce(0) { $0 + $1.total }
+            return Stat(label: "\(span.count) days", value: Format.money(total), sub: "\(Format.money(total / Double(max(1, span.count))))/day")
         }
         // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
-        let unusedMoney: Double = days.reduce(0.0) { $0 + wasted($1.date) }
-        let fortnight = days.suffix(14)
-        let perDay = fortnight.reduce(0) { $0 + $1.total } / Double(max(1, fortnight.count))
-        return Card(title: "Spend by day", summary: {
-            MiniBars(values: fortnight.map(\.total), color: .secondary)
-            Text("\(Format.money(days.last?.total ?? 0)) today · \(Format.money(perDay))/day 14d")
-                .foregroundStyle(.secondary).monospacedDigit()
-        }) {
+        let unusedMoney: Double = covered.reduce(0.0) { $0 + wasted($1.date) }
+        let coveredPoints: Double = covered.reduce(0) { $0 + (store.unused[$1.date]?.total ?? 0) }
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
-                stat("Today", 1)
-                stat("14 days", 14)
-                stat("30 days", 30)
-                Stat(label: "Unused 30 days", value: Format.money(unusedMoney), sub: "\(Int(unusedPoints.rounded())) pts at resets")
+                stat(n >= 90 ? 30 : 14)
+                stat(n)
+                if since == nil {
+                    Stat(label: "Unused", value: "–", sub: "no weekly history yet")
+                } else {
+                    Stat(label: "Unused \(covered.count) days", value: Format.money(unusedMoney), sub: "\(Int(coveredPoints.rounded())) pts at resets")
+                }
             }
             Chart {
                 ForEach(days) { d in
@@ -299,6 +307,10 @@ struct InsightsSections: View, Equatable {
                         .onTapGesture { location in
                             if let s: String = proxy.value(atX: location.x) { setDay(s) }
                         }
+                        // Hovering a bar picks its day, so its numbers show in the legend below.
+                        .point { phase in
+                            if case .active(let location) = phase, let s: String = proxy.value(atX: location.x), s != day { setDay(s) }
+                        }
                 }
             }
             .frame(height: 90)
@@ -308,17 +320,18 @@ struct InsightsSections: View, Equatable {
                 Spacer()
                 // The dashed line's value, between the ends.
                 if let target { Text("╌ \(Format.money(target))/day target"); Spacer() }
-                Text("today")
+                // Where today's pace ends it at midnight, which the Today stat said until 2026-12-18: the faint bar has no axis.
+                Text(projected.map { "today, ~\(Format.money($0 + (days.last?.codex ?? 0))) by 12am" } ?? "today")
             }
             .font(.caption).foregroundStyle(.secondary)
             // The picked day's numbers double as the legend.
             if let sel {
                 HStack(spacing: 12) {
                     Text(dayLabel(sel.date)).fontWeight(.semibold)
-                    // A service with no spend in the 30 days isn't in use, so it isn't named.
+                    // A service with no spend over the days shown isn't in use, so it isn't named.
                     if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude") }
                     if usesCodex { Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex") }
-                    // Shown on every day while the 30 days had any, so the grey always has its name beside it.
+                    // Shown on every day while the days shown had any, so the grey always has its name beside it.
                     if unusedPoints >= 0.5 {
                         let u = store.unused[sel.date] ?? UnusedDay()
                         Legend(color: Theme.unused, text: "\(Format.money(wasted(sel.date))) unused")
@@ -400,12 +413,14 @@ extension Card where Note == EmptyView {
     }
 }
 
-private struct Stat: View {
+struct Stat: View {
     var label: String, value: String, sub: String
+    /// The value's color, such as Fable's indigo; the label and sub stay grey so they read on the dark popover.
+    var color: Color = .primary
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.title2.weight(.bold)).monospacedDigit()
+            Text(value).font(.title2.weight(.bold)).monospacedDigit().foregroundStyle(color)
             Text(sub).font(.caption).foregroundStyle(.secondary).monospacedDigit()
         }
         .frame(maxWidth: .infinity, alignment: .leading)

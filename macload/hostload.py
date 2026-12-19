@@ -77,7 +77,6 @@ No Mac that fails a memory gate (mem_gate) takes a new job unless every Mac does
     hostload.py --brief  prints one line, as the hooks show it
     hostload.py --holds  prints this Mac's live UI holds as one JSON line
     hostload.py --holds --probe  also prints this Mac's resources as a second JSON line
-    hostload.py --builders  prints builders.json's Macs and the jobs each runs as JSON (builders_now)
 """
 import ctypes
 import fcntl
@@ -89,6 +88,7 @@ import socket
 import subprocess
 import sys
 import threading
+import stat
 import time
 
 BUSY = 4.0          # load per core at which a Mac whose cores are saturated counts as overloaded
@@ -96,6 +96,7 @@ SATURATED = 0.9     # share of CPU time in use at which a Mac's cores count as s
 UNSATURATED = 0.8   # share under which saturated cores stop counting as saturated (cpu_saturated's hysteresis)
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
+RENTED_FLOOR = 1.0  # load per core from which a worker with room still sends a run to a clear rented Mac (rented())
 DAILY_WAIT = 10 * 60.0  # seconds the daily Mac's heavy waits for a worker slot before it runs here
 DAILY_UNDER = 1.5   # load per core under which the daily Mac takes builds, a last resort
 DAILY_JOBS = 2      # most jobs the daily Mac runs at once, heavy's and untracked ones together
@@ -131,24 +132,34 @@ def load_hosts(path=HOSTS):
 
 
 MACS = load_hosts()
-# Rented Macs that only run heavy's jobs (README, A builds-only Mac). They stay out of MACS, which the menu, the
-# deploys, the hooks and the checks read, until heavy or the probe asks with add_builders().
-BUILDERS = {} if os.environ.get("MAC_LOAD_HOSTS") else load_hosts(os.path.join(HERE_DIR, "builders.json"))
+# The rented Macs ("rented": true, README's "A rented Mac") that may take this process's command: heavy's main fills
+# it with allow_rented(). A rented Mac outside it takes no run (takes_builds), so the hooks, the briefs and the menu,
+# which fill nothing, never send it one.
+ALLOWED = set()
 
 
-def add_builders(project=None, command=()):
-    """Puts builders.json's Macs in this process's MACS: those whose "projects" has a pattern for project that each
-    of the command's checks starts with (builder_checks), or, with no project, every one, as a builder needs to find
-    itself. Patterns and not whole projects, because a rented Mac holds no signing key: a Release build sent there
-    would fail. A path from / or ~ anywhere in the command (_LOCAL_PATH) keeps the run off too: the path is this Mac's
-    file, and the rented Mac's checkout of the branch is somewhere else."""
-    checks = builder_checks(command) if project is not None else []
-    if any(_LOCAL_PATH.search(c) for c in [*checks, " ".join(command)]):
-        checks = []
-    for mac, facts in BUILDERS.items():
-        patterns = facts.get("projects", {}).get(project, []) if project is not None else []
-        if project is None or (checks and all(any(re.match(p, c) for p in patterns) for c in checks)):
-            MACS.setdefault(mac, facts)
+def rented_takes(mac, project, command):
+    """Whether the rented Mac mac may run command from project: its hosts.json "projects" has, for project, a pattern
+    that each of the command's checks starts with (builder_checks). Patterns and not whole projects, because a rented
+    Mac holds no signing key: a Release build sent there would fail. A path from / or ~ anywhere in the command
+    (_LOCAL_PATH) keeps the run off too: the path is this Mac's file, and the rented Mac's checkout of the branch is
+    somewhere else."""
+    checks = builder_checks(command)
+    if not checks or any(_LOCAL_PATH.search(c) for c in [*checks, " ".join(command)]):
+        return False
+    patterns = ((MACS.get(mac) or {}).get("projects") or {}).get(project) or []
+    return all(any(re.match(p, c) for p in patterns) for c in checks)
+
+
+def allow_rented(project, command):
+    """Puts in ALLOWED each rented Mac that may run command from project (rented_takes)."""
+    ALLOWED.update(mac for mac in MACS if rented(mac) and rented_takes(mac, project, command))
+
+
+def off_list(mac):
+    """Whether mac is a rented Mac this process's command may not run on (rented(), ALLOWED). On the rented Mac
+    itself, such a run goes to another Mac as from a held one, never runs there (2026-12-18)."""
+    return rented(mac) and mac not in ALLOWED
 
 
 # What a `sh -c` string may hold besides checks: output, exit codes, a folder inside the checkout, and a filter that
@@ -165,7 +176,7 @@ _LOCAL_PATH = re.compile(r"(^|[\s=:])(~|/(?!((usr/)?bin/[\w.+-]+|dev/null)(?![^\
 
 
 def builder_checks(command):
-    """The checks a command runs, each as heavy joins its words, for matching builders.json's patterns: the command
+    """The checks a command runs, each as heavy joins its words, for matching a rented Mac's patterns: the command
     itself, without an `env` or VAR=value prefix, or for `sh -c`, `bash -c` or `zsh -c` with one string, each
     command in it other than _HARMLESS ones and pipe _FILTERs. [] when the string holds anything else, so the run
     stays off."""
@@ -317,8 +328,9 @@ def others(here=None):
 
 
 def other_mac(here=None):
-    """The first other Mac, for callers that name one."""
-    found = others(here)
+    """The first other Mac, for callers that name one, never a rented Mac this command may not run on (off_list):
+    heavy --there sends its run to it."""
+    found = [mac for mac in others(here) if not off_list(mac)]
     return found[0] if found else None
 
 
@@ -1046,6 +1058,71 @@ def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None):
     return out
 
 
+# heavy's live wait markers in SLOT_DIR (heavy's WaitMarker): run-<20-digit ns>-<pid>.wait, one per heavy run that is
+# waiting to start, under its heavy's flock, holding {"v": 1, "pid", "since", "mac", "where", "cmd", "land"}.
+# Land jobs' land-<ns>-<pid>.wait queue markers are a separate thing (heavy's land_waiting): a waiting land job has both.
+RUN_WAIT = re.compile(r"run-(\d{20})-(\d+)\.wait")
+
+
+def pid_alive(pid):
+    """Whether a process with this pid exists (one owned by another user counts)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, OverflowError):
+        return False
+    return True
+
+
+def waiting_runs(folder=SLOT_DIR, now=None, over=0.0):
+    """[{"pid", "since", "secs", "mac", "where", "cmd", "land"}] for each heavy run waiting to start on this Mac for
+    at least over seconds, oldest first. A marker counts only while its pid is alive and its flock is held, so one a
+    killed heavy left, or one whose pid was reused, doesn't count. pid and since come from the file name, so a marker
+    caught mid-rewrite still counts, with only its name's fields. It writes and deletes nothing. An absent folder is no
+    runs; one that can't be listed raises OSError, so a failed read never looks like an empty queue."""
+    now = time.time() if now is None else now
+    found = []
+    try:
+        names = sorted(os.listdir(folder))
+    except FileNotFoundError:
+        return found
+    for name in names:
+        match = RUN_WAIT.fullmatch(name)
+        if not match:
+            continue
+        pid, since = int(match.group(2)), int(match.group(1)) / 1e9
+        if now - since < over or not pid_alive(pid):
+            continue
+        try:
+            # Nonblocking, so a FIFO or device named like a marker can't hang the read; only a plain file counts.
+            fd = os.open(os.path.join(folder, name), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                continue  # free: its heavy is gone
+            except OSError:
+                pass
+            try:
+                body = json.loads(os.read(fd, 4096).decode(errors="replace"))
+            except (OSError, ValueError):
+                body = {}
+        finally:
+            os.close(fd)
+        body = body if isinstance(body, dict) else {}
+        found.append({"pid": pid, "since": round(since, 3), "secs": round(now - since),
+                      "mac": body.get("mac"), "where": body.get("where"), "cmd": body.get("cmd"),
+                      "land": bool(body.get("land"))})
+    return found
+
+
 def tree_cpu(rows, pid):
     """% CPU summed over pid and everything under it, from process_rows()."""
     kids = {}
@@ -1658,11 +1735,11 @@ def remote_load(mac, use_cache=True):
                 return dict(cached["reading"], source="cache")
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    opening = mac not in BUILDERS and not connected(alias)  # menu.py's patient read knows hosts.json's Macs only
+    opening = not connected(alias)
     if opening:
         connect(mac)
     result = probe(alias)
-    if result is None and mac not in BUILDERS and CONNECT_WAIT[0] > 0:
+    if result is None and CONNECT_WAIT[0] > 0:
         if not opening and not connected(alias):  # the connection closed between the check and the read
             connect(mac)
             opening = True
@@ -1685,43 +1762,6 @@ def remote_load(mac, use_cache=True):
     except OSError:
         pass
     return result
-
-
-def builders_now(read=None):
-    """[{"key", "label", "tailscale", "jobs", "slots", "per_core", "cores", "free_gb", "ram_gb", "at"}] for builders.json's
-    Macs in its order, for Fleet's Agents panel and Macs rows: its tailnet name (None off the tailnet), the jobs running
-    there, its slots, load per core, cores and memory, from remote_load (heavy's shared cache while it's fresh, else one
-    probe), and "at" the reading's time. A Mac that didn't answer has those None and "at" its last cached reading's, or
-    None."""
-    read = read or remote_load
-    add_builders()
-    found = {}
-    threads = [threading.Thread(target=lambda m=mac: found.__setitem__(m, read(m)), daemon=True) for mac in BUILDERS]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(SSH_TIMEOUT + 1)
-    try:
-        with open(CACHE) as f:
-            cache = json.load(f)
-    except (OSError, ValueError):
-        cache = {}
-    out = []
-    for mac, facts in BUILDERS.items():
-        r = found.get(mac)
-        cached = cache.get(mac) if isinstance(cache, dict) else None
-        at = cached.get("ts") if isinstance(cached, dict) else None
-        jobs = slots = None
-        load = {k: (r or {}).get(k) for k in ("per_core", "cores", "free_gb", "ram_gb")}
-        if r:
-            jobs = r.get("jobs")
-            if jobs is None:
-                jobs = r.get("slots_used", 0) + (r.get("slots_untracked") or 0)
-            slots = r.get("slots")
-            if r.get("source") != "cache":
-                at = time.time()
-        out.append({"key": mac, "label": facts.get("label") or mac, "tailscale": facts.get("tailscale"), "jobs": jobs, "slots": slots, **load, "at": at})
-    return out
 
 
 def choose(here_per_core, there_per_core, here_held=False, there_held=False):
@@ -1801,6 +1841,15 @@ def speed_rank(mac):
     return keys.index(mac) if mac in keys else len(keys)
 
 
+def rented(mac):
+    """Whether mac is a Mac the user rents ("rented": true). A worker sends one of its runs there whenever that Mac
+    is at most CLEAR_RATIO of the worker's load per core and the worker is at RENTED_FLOOR per core or more, even with
+    slots of its own free (choose_among). A rented Mac takes only a command its patterns take (ALLOWED,
+    takes_builds), so the rule never sends it anything else. Added 2026-12-18 (user): a rented Mac sat at 0.7 per
+    core while a worker ran 556 runs itself at around 4 per core, because the worker had free slots."""
+    return (MACS.get(mac) or {}).get("rented") is True
+
+
 def takes_builds(mac):
     """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. No Mac sets
     it now. Ember had it on 2026-11-30 for ten minutes, when two offloaded builds took its 10 cores and 32 GB to
@@ -1809,9 +1858,12 @@ def takes_builds(mac):
     room, and slot_math gives Ember one job, a second only with extra_job_gb free.
     With HEAVY_SIGNS set (Fleet's Release and Fleet Guard builds, which sign with a Developer ID), a Mac whose hosts.json
     says "signs": false takes none: on 2026-12-17 every Fleet install in a saver mode went to Forge, which has no
-    signing identity until your Xcode sign-in there, and failed in 9 seconds."""
+    signing identity until your Xcode sign-in there, and failed in 9 seconds.
+    A rented Mac takes only the commands its hosts.json "projects" lists (ALLOWED, off_list)."""
     facts = MACS.get(mac) or {}
     if os.environ.get("HEAVY_SIGNS") and facts.get("signs") is False:
+        return False
+    if off_list(mac):
         return False
     return facts.get("builds", True) is not False
 
@@ -1832,7 +1884,8 @@ def choose_among(mine, theirs, daily=False):
     there  among the other Macs not held, not overloaded, with room, the one with the most free memory, then the
            fastest (rank). When this Mac is overloaded, that Mac must also have cores that aren't
            saturated (saturated()) or be at most CLEAR_RATIO of this one's load per core, so a run doesn't
-           move between two loaded Macs.
+           move between two loaded Macs. A worker with room of its own at RENTED_FLOOR per core or more sends
+           the run to a rented Mac (rented()) at most CLEAR_RATIO of its load per core (user, 2026-12-18).
     wait   the daily Mac only: no Mac has room, but a worker is worth waiting for (worth_waiting). heavy waits up to
            DAILY_WAIT for a worker slot, then runs here at nice 10.
     busy   nowhere has room: heavy queues here and moves if another Mac clears first.
@@ -1840,7 +1893,8 @@ def choose_among(mine, theirs, daily=False):
     FREE_GATE of it has no room, whatever its slots say. Only when every Mac that answered is gated (all_over) does a
     gated Mac running no job get room for one again.
     A Mac in a battery saver mode (its reading's "saver", resources()) counts as held: its work goes to any Mac
-    that takes it, else the choice is busy and heavy waits for one, and no Mac sends it work.
+    that takes it, else the choice is busy and heavy waits for one, and no Mac sends it work. So does a rented Mac
+    for a command off its list (mine's "off_list", snapshot()): it never runs there (2026-12-18).
     daily (this Mac is hosts.json's "daily" Mac, your laptop) ranks itself after every worker with room, a
     last resort (user, 2026-12-10), with room only under DAILY_UNDER per core and DAILY_JOBS jobs (slot_math); with
     no Mac free the choice is wait. From 2026-12-08 to 12-10 it built only when no worker answered. Installs, signing and
@@ -1856,7 +1910,7 @@ def choose_among(mine, theirs, daily=False):
     def best(found):
         return max(found, key=lambda mr: rank(mr[0], mr[1]))[0] if found else None
 
-    if reading_held(mine) or mine.get("saver") in SAVER_MODES:
+    if reading_held(mine) or mine.get("saver") in SAVER_MODES or mine.get("off_list"):
         target = best(fits)
         return ("there", target) if target else ("busy", None)
     if daily:
@@ -1877,7 +1931,14 @@ def choose_among(mine, theirs, daily=False):
         if target:
             return "there", target
     if not overloaded(mine):
-        target = best(fits) if room(mine, fallback) < 1 else None
+        if room(mine, fallback) < 1:
+            target = best(fits)
+        elif not daily and mine.get("per_core", 0.0) >= RENTED_FLOOR:
+            # A worker with room still sends a run to a rented Mac at half its load or less (rented()).
+            target = best([(mac, r) for mac, r in fits
+                           if rented(mac) and r["per_core"] <= mine["per_core"] * CLEAR_RATIO])
+        else:
+            target = None
         if target:
             return "there", target
         # A gated Mac keeps no run another Mac could take later: it waits (busy) for one to clear.
@@ -1951,11 +2012,21 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
     for mac, r in theirs.items():
         if choice == "there" and mac == target:
             continue
-        why = refusal(mine, r, now, daily, fallback) if takes_builds(mac) else "takes no builds (hosts.json)"
+        why = refusal(mine, r, now, daily, fallback) if takes_builds(mac) else \
+            "runs only the commands its hosts.json lists" if off_list(mac) else "takes no builds (hosts.json)"
         if why is None:
-            if choice == "here" and not reading_held(mine) and not mine.get("saver") and not power_busy(mine) \
-                    and room(mine, fallback) >= 1:
+            spare = not reading_held(mine) and not mine.get("saver") and not mine.get("off_list") \
+                and not power_busy(mine) and room(mine, fallback) >= 1
+            # A worker with room that sent the run to a rented Mac only because that one was clear (choose_among).
+            early = spare and not daily and not overloaded(mine) and choice == "there" and rented(target)
+            here = mine.get("per_core", 0.0)
+            if spare and choice == "here" or early and not rented(mac):
                 why = f"not needed: this Mac has room for {room(mine, fallback)} more"
+                if rented(mac) and not daily:
+                    why += (f", under {RENTED_FLOOR:g} per core" if here < RENTED_FLOOR
+                            else f", and it is over {CLEAR_RATIO:g} of this Mac's {here:.1f} per core")
+            elif early and r["per_core"] > here * CLEAR_RATIO:
+                why = f"at {r['per_core']:.1f} per core, over {CLEAR_RATIO:g} of this Mac's {here:.1f}"
             elif target:
                 target_jobs, their_jobs = rank(target, theirs.get(target))[1], rank(mac, r)[1]
                 why = (f"{mac_name(target)} has more free memory" if target_jobs > their_jobs
@@ -1992,6 +2063,8 @@ def snapshot(use_cache=True):
     for t in threads:
         t.start()
     mine = local_load()
+    if off_list(here):
+        mine = dict(mine, off_list=True)
     for t in threads:
         t.join(SSH_TIMEOUT + 1 + (CONNECT_WAIT[0] + SSH_TIMEOUT + 2 if CONNECT_WAIT[0] else 0))
     theirs = {mac: found.get(mac) for mac in others(here)}
@@ -2000,7 +2073,7 @@ def snapshot(use_cache=True):
     refused = refusals(mine, theirs, choice, target, daily=daily)
     if target is None:
         answered = [mac for mac, r in theirs.items() if r and takes_builds(mac)] or \
-            [mac for mac, r in theirs.items() if r]
+            [mac for mac, r in theirs.items() if r and not off_list(mac)]
         target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
     return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
             "macs": theirs, "refused": refused, "all_over": all_over(mine, theirs)}
@@ -2092,11 +2165,28 @@ def hold_sentence(mac, r):
 
 
 if __name__ == "__main__":
-    if "--builders" in sys.argv:
-        print(json.dumps(builders_now()))
+    if "--waits" in sys.argv:
+        # hostload.py --waits [--over SECONDS]: this Mac's heavy runs waiting to start (waiting_runs), as JSON.
+        at = sys.argv.index("--over") + 1 if "--over" in sys.argv else 0
+        try:
+            over = float(sys.argv[at]) if at else 0.0
+        except (IndexError, ValueError):
+            print("usage: hostload.py --waits [--over SECONDS]", file=sys.stderr)
+            sys.exit(2)
+        # A folder that can't be listed prints `"waiting": null` with the error and exits 1, never an empty list.
+        try:
+            waiting = waiting_runs(over=over)
+        except OSError as e:
+            print(json.dumps({"v": 1, "t": round(time.time()), "waiting": None,
+                              "error": "%s: %s" % (type(e).__name__, e)}))
+            sys.exit(1)
+        print(json.dumps({"v": 1, "t": round(time.time()), "waiting": waiting}))
         sys.exit(0)
-    if "--probe" in sys.argv or "--brief" in sys.argv:
-        add_builders()
+    if "--builders" in sys.argv:
+        # The rented Macs moved into hosts.json on 2026-12-18: a Fleet.app from before that, whose copy still has
+        # builders.json for a moment during a deploy, reads none here and shows them as hosts.json Macs.
+        print("[]")
+        sys.exit(0)
     if "--holds" in sys.argv:
         print(json.dumps(holds()))
         if "--probe" in sys.argv:

@@ -1,0 +1,2799 @@
+#!/usr/bin/env python3
+"""Files each ParaDev workspace by the opening of the agent's last line, so the sidebar shows what every session
+waits on: a folder per stage for the projects listed under `folders` in the config, or every project when it says
+"all", and an icon before the name for every other project ("🏃 🔧 Fix login 🟢 12m").
+
+Claude Code runs it as a hook (wiring.json):
+  UserPromptSubmit -> `session-stage.py submit`: the agent works, so the stage is Running. A task notification that
+      wakes an agent waiting in Grill, Quick, Review or Peek leaves it there.
+  Stop -> `session-stage.py stop`: the opening of the reply's last line picks the stage ("Quick: merge #412?" ->
+      ✋ Quick). "Running until 2:10" (and Peek) counts down to 2:10 at the end of the name ("🟢 12m", 🟠 within 5
+      minutes, then "🔴 8m late"), with "· done ~3:30" when the line gives a finish. Every other stage shows how long
+      it has waited on the user ("⏳ 40m"). An ending that breaks one of the config's `rules` goes back to the agent
+      once, with the reason, at most every 30 minutes (the "Ending a turn" rule the openings come from).
+  PermissionRequest, PreToolUse on AskUserQuestion or ExitPlanMode, and Elicitation -> `blocked`: a dialog waits on
+      the user mid-turn, so the stage is Quick until every waiting tool runs or he writes himself.
+  PostToolUse, PostToolUseFailure and ElicitationResult -> `resume`, only while a dialog is open: that tool ran,
+      failed or was answered. After the turn ended it was a background subagent's, so the workspace goes back to
+      what the turn ended on.
+  PostToolUse on Bash running `pages publish` -> `page`: opens the page in the workspace's sidebar, and once the
+      agent stops as Done or Later the stage is Review until he replies.
+  StopFailure -> `failed`: an API error or a usage limit ended the turn ("⚠️ limit" for the second).
+
+Commands:
+  `session-stage.py sweep`, every 2 minutes: redraws the tags as time passes, files a stop no event filed, clears
+      a dialog refused after the turn ended, files a session whose Claude process died as Quick, and gives ⭐ to a
+      workspace stuck 10 minutes on a dialog or an API error until it runs again.
+  `session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]`: puts 🚨 or ⭐ before the name, as
+      in "🚨 👀 🚀 Launch post", and pins a foldered workspace. The name is the setting: a mark typed by hand counts.
+
+A long run gets a check-in: a "Running until" stop goes back for a four-line summary when the user last wrote to
+the workspace 6 hours ago, or a "done ~H:MM" it gave passed an hour ago, while he's around (he wrote to any
+workspace in the last 30 minutes). After his reply Haiku renames a workspace whose work moved to something else
+(`rename`), judging only by his words.
+
+Config: ~/.config/fleet/stage.json, or the file STAGE_CONFIG names (load_config). The parent returns at once and a
+forked child calls the ParaDev CLI, so a turn never waits on it. Nested `claude` runs (a Bash tool calling
+`claude -p`) are skipped. State and log: ~/.local/state/session-stage.
+"""
+import datetime
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import math
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+PARADEV = os.path.expanduser("~/.superset/bin/paradev")
+STATE = os.path.expanduser("~/.local/state/session-stage")
+REAL_STATE = STATE
+# What a user sets in ~/.config/fleet/stage.json; every key is optional and falls back to CONFIG_DEFAULT.
+#   folders: the ParaDev projects whose workspaces file into a folder per stage, or "all" for every project. Every
+#       other project shows the stage as an icon before the name.
+#   rules: which endings send a turn back (RULES_ALL).
+#   rename: whether Haiku names and renames workspaces (it runs `claude -p`, on the user's quota).
+#   archive: a folder that keeps every log line in a file per day, or null.
+CONFIG_PATH = os.path.expanduser("~/.config/fleet/stage.json")
+ALL = "all"
+RULES_ALL = ("format", "waker", "timers", "verify", "mock", "checkin")
+CONFIG_DEFAULT = {"folders": [], "rules": list(RULES_ALL), "rename": True, "archive": None}
+
+
+def load_config(path=None):
+    """The config: stage.json's keys over CONFIG_DEFAULT. A missing or unreadable file, or a key of the wrong type,
+    falls back to the default for it."""
+    path = path or os.environ.get("STAGE_CONFIG") or CONFIG_PATH
+    try:
+        with open(path) as f:
+            got = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        got = {}
+    got = got if isinstance(got, dict) else {}
+    out = dict(CONFIG_DEFAULT)
+    for key in ("folders", "rules"):
+        if isinstance(got.get(key), list) and all(isinstance(v, str) for v in got[key]):
+            out[key] = got[key]
+    if got.get("folders") == ALL:
+        out["folders"] = ALL
+    if isinstance(got.get("rename"), bool):
+        out["rename"] = got["rename"]
+    archive = got.get("archive")
+    if archive is None and "archive" in got or isinstance(archive, str) and archive and "\0" not in archive:
+        out["archive"] = archive
+    return out
+
+
+CONFIG = load_config()
+FOLDERED = ALL if CONFIG["folders"] == ALL else set(CONFIG["folders"])
+RULES = set(CONFIG["rules"])
+RENAME = CONFIG["rename"]
+
+
+def archive_path(path):
+    """The archive folder, absolute, else None: "~nobody/log" stays as written, relative to whatever folder ran the
+    hook, and a path expanduser can't read would stop the hook at import."""
+    try:
+        path = os.path.expanduser(path) if path else None
+    except Exception:
+        return None
+    return path if path and os.path.isabs(path) else None
+
+
+# A path that can't be one falls back to the default's, as any other bad setting does.
+ARCHIVE = archive_path(CONFIG["archive"]) if CONFIG["archive"] else None
+if CONFIG["archive"] and not ARCHIVE:
+    ARCHIVE = archive_path(CONFIG_DEFAULT["archive"])
+# A workspace he drags into a Pinned folder stays there, so he can keep close tabs on it while
+# the Running folder is collapsed; its stage shows as an icon, as in other
+# projects. Any folder he makes by hand counts as pinned too: ParaDev names a new folder "New
+# group", and the hook used to file workspaces he dragged there back into a stage (user,
+# 2026-11-26: "when I move a workspace into the pinned section ... it keeps it there").
+# Dragging it into a stage folder unpins it.
+PINNED = "📌 Pinned"
+# Release workspaces ("🚀 Cut release") pin themselves once, the first time the hook sees the
+# name; dragged out, they stay out.
+RELEASE = re.compile(r"\brelease\b", re.I)
+# ParaDev automations tag each run's workspace "automation", and a tag is a sidebar folder. That
+# folder isn't one he made, so a run files into the stage folders like any other workspace, and a run that files as an
+# icon (a pin) loses the tag once the hook has noted it. The tag stays on the automations themselves: it is
+# how the hook tells a run's first prompt from his.
+AUTOMATION = "automation"
+
+
+def in_folders(ws):
+    """True when the stage files this workspace into a folder, not an icon before its name:
+    it has no folder yet, sits in a stage folder, or sits in the folder an automation gave it.
+    Any other folder is one he pinned it to."""
+    tag = (ws.get("tags") or "").split()
+    return foldered_project(ws) and (not tag or tag[0] in FOLDER_ICONS or tag == [AUTOMATION]
+                                     or [t.lower() for t in tag] == STANDBY.lower().split())
+
+
+def foldered_project(ws):
+    """True when the workspace's project files into stage folders (the config's `folders`)."""
+    return FOLDERED == ALL or ws.get("projectName") in FOLDERED
+
+GRILL, QUICK, REVIEW, RUN, DONE, LATER = (
+    "🔥 Grill", "✋ Quick", "👀 Review", "🏃 Running", "✅ Done", "💤 Later")
+# A stage no opening files in this copy: a `Standby:` line reads as one with no opening.
+STANDBY = "⏸ Standby"
+# A look while the agent keeps working: pages or a build ready for his feedback, nothing blocked on him. It counts
+# down like Running, so Review holds only finished work he can close after a look.
+PEEK = "🔍 Peek"
+# The stages whose line promises a time and whose agent keeps working.
+RUNS = (RUN, PEEK)
+STAGES = (GRILL, QUICK, REVIEW, RUN, PEEK, DONE, LATER)
+OPENINGS = [
+    (re.compile(r"^grill"), GRILL),
+    (re.compile(r"^(quick( yes)?\b|waiting on (you|your|the owner|him)\b)"), QUICK),
+    (re.compile(r"^review"), REVIEW),
+    # "Waiting on the test run" is the agent's own wait, not his.
+    # "Running vs. waiting on a face: should..." is a question about a feature, not a state.
+    (re.compile(r"^(status: )?(running|waiting)\b(?!\s+(vs\b|versus\b|or\b))"), RUN),
+    (re.compile(r"^peek\b"), PEEK),
+    (re.compile(r"^(done|closable)"), DONE),
+    # Only the user parks a workspace in Later. An agent's "Later: parked until you say" asks him, so it is Quick.
+    (re.compile(r"^(later|parked)"), QUICK),
+]
+# Running was ⚙️ until 2026-11-22 (user: "I like moving from gear to running emoji"); names
+# and tags that still carry it read as Running until the hook next files them.
+OLD_RUN = "⚙️"
+ICONS = [f.split()[0] for f in STAGES] + [OLD_RUN]
+# A folder whose first word is one of these is a stage folder. ⏸ isn't: a folder he named "⏸ Paused" stays his, so only
+# the exact ⏸ Standby folder is the stage (in_folders).
+FOLDER_ICONS = [i for i in ICONS if i != STANDBY.split()[0]]
+# Every move to another stage waits this long, so it doesn't yank the workspace out from
+# under his ⌘↑/⌘↓ right after he replies.
+MOVE_DELAY = 5
+CLAUDE = os.path.expanduser("~/.local/bin/claude")
+CHECK_EVERY = 2  # user replies between rename checks.
+RETRY_WAITS = (0, 30, 90, 240)  # Seconds before each try of a failed update.
+HOLD = 2 * 3600  # A name stays at least this long before another rename.
+SETTLE = 600  # Name changes this soon after the hook first sees a workspace are the title policy's.
+# Words that announce a new focus. Length isn't one: dictated replies run long.
+SHIFT = re.compile(r"\b(actually|instead|switch(ing)? (to|gears)|mov(e|ing) on|unrelated|"
+                   r"different (thing|feature|bug|problem|issue)|new (task|thing|feature|bug)|"
+                   r"let'?s (work on|look at|turn to|move to|try|build|do)|new goal|next (goal|step)|"
+                   r"hill.?climb|now (let'?s|we|can)|(can|could) (you|we) (also )?(try|build|set up|start|do)|"
+                   r"do you want to (do|try|build))\b", re.I)
+# A reply that asks for a new name for this workspace: the ask has to point at it ("rename this", "a better name for
+# the session"), and Haiku still decides whether it meant the workspace. A bare "better name" or "new name" isn't one:
+# on 2026-12-15 "Let's do a better name ... I like <first> <last>", his pick for a test Apple account, renamed a Mac
+# setup workspace after the account's made-up owner.
+_THIS = r"(this|it|(the|this|our|my) (session|workspace|tab|chat)|this one)"
+ASK_RENAME = re.compile(rf"\bre-?name {_THIS}\b|\b(better|new|different) name for {_THIS}\b|"
+                        rf"\bgive {_THIS} a (better |new |different )?name\b|\bname (this|the|our|my) (session|workspace|tab|chat)\b|"
+                        r"\b(session|workspace)'?s name\b|\bcall (this|the) (session|workspace|tab|chat)\b", re.I)
+# Messages in his seat that he didn't write: watchers, the orchestrator, compaction, a teammate
+# subagent's message and `away`'s move notice. The last two counted as his replies until 2026-12-13,
+AUTOMATED = re.compile(r"^This session is being continued|^\[Request interrupted", re.I)
+# Whole notices only, so a reply he writes after quoting one's opening words still counts as his.
+NOTICES = (
+    # Claude Code's envelope for a teammate, subagent or other session's message, and the note it appends.
+    re.compile(r"\AAnother Claude session sent a message:\s*<(teammate-message|cross-session-message|agent-message)\b"
+               r"[^>]*>.*</\1>\s*(This came from another Claude session|That \"other Claude session\" is an agent)"
+               r"[^<]*?that['’]s permission laundering\.\s*\Z", re.S),
+)
+# 12- or 24-hour: agents write "Running until 2:10" and "Running until 17:47".
+CLOCK = re.compile(r"\b(2[0-3]|[01]?\d):([0-5]\d)\b")
+# A `pages publish --help` publishes nothing.
+PAGE = re.compile(r"\b(superset|paradev)\b[^|;&\n]*\bpages\s+publish\b(?![^|;&\n]*\s(--help|-h)\b)")
+# A Plan page shows progress, not the options a visual question asks about.
+PLAN_PAGE = re.compile(r"(?!)")
+_HM = r"(?:2[0-3]|[01]?\d):[0-5]\d"
+# The tag after a name says how long. Running counts down to the time its
+# line promised, "🟢 12m", 🟠 within DUE_SOON, then "🔴 8m late", with "· done ~3:30" when the line
+# gives a finish. Every other stage shows how long it has waited on him, "⏳ 40m".
+ON_TRACK, DUE_SOON_DOT, OVERDUE, WAITING = "🟢", "🟠", "🔴", "⏳"
+# A turn a usage limit cut off files as Quick, since nothing continues it here, and its tag says why.
+LIMIT_TAG = "⚠️ limit"
+USAGE_LIMIT = "usage_limit_reached"
+DUE_SOON = 5 * 60
+_SPAN = r"(?:\d+(?:\.\d)?[mhd](?:\d+m)?(?: late)?|due now)"
+# Strips every tag the hook has written: today's, and the clock forms of earlier on 2026-12-08.
+NAME_CLOCK = re.compile(
+    rf"(?:\s+[{ON_TRACK}{DUE_SOON_DOT}{OVERDUE}]\s+{_SPAN}(?:\s+·\s+done\s+~{_HM})?"
+    rf"|\s+{WAITING}\s+{_SPAN}|\s+{LIMIT_TAG}"
+    rf"|(?:\s+[{ON_TRACK}{DUE_SOON_DOT}{OVERDUE}])?(?:\s+{_HM}(?:\s+·\s+{_HM})?\s+→(?:\s+{_HM})?|\s+{_HM}))$")
+# "Running until 2:10, done ~3:30:": the finish the agent expects, besides its next report.
+DONE_AT = re.compile(rf"\bdone\s+(?:by\s+|at\s+|around\s+)?~?\s*({_HM})", re.I)
+
+def us_clock(m):
+    """A CLOCK match as the user reads time: 12-hour, no AM or PM ("17:47" -> "5:47")."""
+    return f"{int(m.group(1)) % 12 or 12}:{m.group(2)}"
+
+
+def log(msg):
+    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n"
+    with open(os.path.join(STATE, "log"), "a") as f:
+        f.write(line)
+    if STATE != REAL_STATE or not ARCHIVE:  # a test's folder: its lines aren't history
+        return
+    try:
+        os.makedirs(ARCHIVE, exist_ok=True)
+        with open(os.path.join(ARCHIVE, line[:10] + ".log"), "a") as f:
+            f.write(line)
+    except (OSError, ValueError):
+        pass
+
+
+def nested(pid):
+    """True when this hook's claude was started by another claude: one sits above it, or
+    its own environment has CLAUDECODE=1, which a Bash tool passes to what it starts. A
+    background `cswap run … -p` builder is reparented to launchd, so only the second shows."""
+    seen = 0
+    for _ in range(30):
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                             capture_output=True, text=True).stdout.split(None, 1)
+        if len(out) < 2:
+            break
+        ppid, comm = int(out[0]), os.path.basename(out[1].strip())
+        if comm == "claude" or comm.startswith("claude"):
+            seen += 1
+            env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)],
+                                 capture_output=True, text=True).stdout
+            if seen == 1 and re.search(r"(^|\s)CLAUDECODE=1(\s|$)", env):
+                return True
+        if ppid <= 1:
+            break
+        pid = ppid
+    return seen > 1
+
+
+def headless(event=None):
+    """True in a `claude -p` run, which nobody types into. A detached one, such as a cloud-lane
+    reader that a land job started, carries the workspace ID of whatever shell started the job, so
+    its prompts moved a workspace the user had parked in Later to Quick."""
+    return os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "sdk-cli"
+
+
+# The CLI whose hook this is: Claude Code's entries pass no flag, wire.py's Codex entries pass `--agent codex`.
+AGENT = "claude"
+
+
+def reply_text(event):
+    text = event.get("last_assistant_message")
+    if not text and event.get("transcript_path"):
+        with open(event["transcript_path"], "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1_000_000))
+            lines = f.read().decode(errors="ignore").splitlines()
+        for raw in reversed(lines):
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if o.get("type") != "assistant":
+                continue
+            parts = o.get("message", {}).get("content") or []
+            texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"]
+            if any(t.strip() for t in texts):
+                text = "\n".join(texts)
+                break
+    return text or ""
+
+
+def last_line(event, text=None):
+    text = reply_text(event) if text is None else text
+    # The opening starts the last line, or the paragraph whose questions end the reply.
+    # Leading marks go too, emoji included: an agent may copy the sidebar's "🏃 Running until 8:23".
+    lines = [re.sub(r"^[^\w]+", "", re.sub(r"[*_`#>]", "", l)).strip() for l in (text or "").splitlines()]
+    lines = [l for l in lines if l][-15:]
+    for line in reversed(lines):
+        if any(p.search(line.lower()) for p, _ in OPENINGS):
+            return line
+    return lines[-1] if lines else ""
+
+
+def owners(prompt):
+    """True for a prompt the user wrote himself."""
+    p = (prompt or "").strip()
+    if not p or p.startswith("<") or AUTOMATED.search(p) or any(n.search(p) for n in NOTICES):
+        return False
+    return True
+
+
+# Prompts in his seat that another session typed with `paradev terminals send` ("The user replied
+# …", "user reported …"). owners() still counts them for names; the check-in's clock doesn't.
+FROM_SESSION = re.compile(r"^\[?(the owner\b|owner (reported|reports|wants)\b|"
+                          r"owner's answer, given \d{4}-\d\d-\d\d\b|"
+                          r"from (the )?[\w .#-]{1,40} (session|workspace|agent)\b)", re.I)
+
+
+def owner_wrote(prompt):
+    """True for a prompt the user typed into this workspace himself, for the check-in's clock."""
+    p = (prompt or "").strip()
+    if not owners(prompt) or FROM_SESSION.search(p):
+        return False
+    return True
+
+
+def owner_prompts(path):
+    """The session's first prompt and its last three, from the transcript."""
+    def prompts(raw):
+        out = []
+        for l in raw.splitlines():
+            try:
+                o = json.loads(l)
+            except ValueError:
+                continue
+            if o.get("type") != "user" or o.get("isMeta") or o.get("isCompactSummary"):
+                continue
+            c = o.get("message", {}).get("content")
+            if isinstance(c, list):
+                c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            if isinstance(c, str) and owners(c):
+                out.append(c.strip())
+        return out
+    with open(path, "rb") as f:
+        head = f.read(300_000).decode(errors="ignore")
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 1_000_000))
+        tail = f.read().decode(errors="ignore")
+    first = prompts(head)
+    return (first[0] if first else ""), prompts(tail)[-3:]
+
+
+def agent_before(path):
+    """The agent's last words before your newest prompt, so Haiku can see what that prompt answers: a name he
+    picks for an account or a person in reply to the agent's question isn't a name for the workspace."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 1_000_000))
+            tail = f.read().decode(errors="ignore")
+    except OSError:
+        return ""
+    said, before = [], ""  # Every text record since his last prompt: one reply can span several.
+    for l in tail.splitlines():
+        try:
+            o = json.loads(l)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        c = (o.get("message") or {}).get("content")
+        if o.get("type") == "assistant" and isinstance(c, list):
+            text = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            if text.strip():
+                said.append(text.strip())
+        elif o.get("type") == "user" and not o.get("isMeta") and not o.get("isCompactSummary"):
+            if isinstance(c, list):
+                c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            if isinstance(c, str) and owners(c):
+                before, said = "\n".join(said), []
+    return before
+
+
+def lifted(n, first, last):
+    """True when a name's topic is a proper noun lifted from his latest messages, like a person he named in passing:
+    two words or more that he wrote each capitalized, in his latest messages and never in the session's first prompt.
+    Work names are sentence case ("🔐 iOS login bug"), so "Jane Doe" names someone, not the work, and so does
+    Haiku's "Jane doe": the capitals that count are his."""
+    topic = n.split(" ", 1)[1].strip() if has_emoji(n) and " " in n else n.strip()
+    words = topic.split()
+    if len(words) < 2:
+        return False
+    said = re.compile(r"\b" + r"\s+".join(map(re.escape, words)) + r"\b", re.I)
+    if said.search(first or ""):
+        return False
+    return any(all(w[:1].isupper() for w in m.group(0).split()) for p in last for m in said.finditer(p))
+
+
+def haiku(prompt):
+    if not RENAME:  # Off in the config: no name, no emoji, no repair, and no `claude -p` on the user's quota.
+        return ""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SUPERSET_")}
+    out = subprocess.run([CLAUDE, "-p", "--model", "haiku", "--no-session-persistence",
+                          "--tools", "", "--strict-mcp-config", "--setting-sources", "", prompt],
+                         capture_output=True, text=True, timeout=60, env=env, cwd="/tmp")
+    return out.stdout.strip().splitlines()[-1].strip() if out.stdout.strip() else ""
+
+
+def retry_name(prompt, n):
+    """Haiku runs long or names the product; one retry with the reason, as the policy does."""
+    if not n or n.lower() == "keep" or valid_name(n):
+        return n
+    why = f"\"{n}\" is {len(n)} characters" + (", over the 18 allowed" if len(n) > 18 else "")
+    drop = "drop the product name first"
+    n = haiku(f"{prompt}\n\nYour answer {why} or breaks a rule above. Give a shorter, valid "
+              f"name; {drop}. Reply with only the name.")
+    return n if valid_name(n) else None
+
+
+def has_emoji(name):
+    return bool(name) and ord(name[0]) > 0x2000
+
+
+def policy():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "title_policy", os.path.expanduser("~/.superset/title-policy/name.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def placeholder(name):
+    """The title policy's failure labels: 💬 words, or an offline topic like "🎨 Interface"."""
+    if name.startswith("💬"):
+        return True
+    try:
+        return name in {f"{e} {label}" for _, e, label in policy().TOPICS}
+    except Exception:
+        return False
+
+
+def valid_name(n):
+    """The installed title policy's check: one emoji, a topic, 18 characters at most."""
+    try:
+        return policy().valid(n) and not placeholder(n)
+    except Exception:
+        return has_emoji(n) and len(n) <= 18 and "keep" not in n.lower()
+
+
+def add_emoji(base, first):
+    e = haiku(f"Pick one emoji for a coding workspace named \"{base}\". The work began with: "
+              f"{first[:400]!r}. Never 💬 or 📝: the title policy keeps those for failed names. Never 🚨 "
+              "or ⭐: they mark priority. Reply with only the emoji.")
+    e = e.split()[0] if e else ""
+    ok = has_emoji(e) and len(e) <= 4 and not e.startswith(("💬", "📝", *MARKS.values()))
+    return f"{e} {base}" if ok else base
+
+
+def renamed(base, first, last, manual, history, before=""):
+    held = ("The user picked this name himself, so the bar is higher still. ") if manual else ""
+    earlier = (f"Earlier names: {', '.join(history)}. " if history else "")
+    asks = "\n".join(f"- {p[:600]!r}" for p in last)
+    context = f"The agent's message his newest one answers: {before[-600:]!r}\n" if before else ""
+    prompt = (
+        f"A coding workspace in a sidebar is named \"{base}\". {earlier}{held}"
+        f"The session began with: {first[:600]!r}\n{context}Your latest messages:\n{asks}\n\n"
+        "Names are sticky: the user finds workspaces by name, so rename only when the session's "
+        "main job is now a different feature or problem. These are not moves, so keep the name: "
+        "a nit or small fix while there (\"slight nit\", \"while you're at it\"); a follow-up bug "
+        "in the same feature; narrowing to one detail or setting of it; a phase of the same work "
+        "(testing, review, landing, merging, deploying, a release); work he hands to another "
+        "session or workspace (\"start a new session for X\"); and a side question while the work "
+        "goes on (what to call an account, which cable or device to use, a person or product he "
+        "mentions). A workspace named for a job, like a release, keeps that name while side fixes "
+        "happen in it. Never name it after a person, an account or another proper noun from his "
+        "messages.\n"
+        "First, in one short line, say what the session's main job is now, judging only by the "
+        "user's messages. Then, on the last line, answer. If the name still fits, write: keep. "
+        "If the main job is clearly something else, write a new name: one emoji that fits, a "
+        "space, and a short noun phrase naming the specific thing, 18 characters at most "
+        "including the emoji and aiming for 10 to 14, like \"⚡ Scroll perf\", \"🔐 iOS login "
+        "bug\" or \"🐢 Slow sync job\". Never use 💬, 📝, 🚨 or ⭐, the product name, or umbrella words "
+        "like update, fixes, issues, UI or stuff. When unsure, keep.")
+    n = retry_name(prompt, haiku(prompt))
+    if n and n.lower() != "keep" and lifted(n, first, last):
+        # One retry, so a real new focus that he named in capitals ("switch to GitHub Actions") still gets a name.
+        n = retry_name(prompt, haiku(
+            f"{prompt}\n\nYour answer \"{n}\" is a proper noun from his messages, like a person, an account or "
+            "a product he mentioned, not the work. If the main job really is something else now, name that work "
+            "as a sentence-case noun phrase; otherwise write: keep. Reply with only the answer."))
+    return n if n and n.lower() != "keep" and n != base and not lifted(n, first, last) else None
+
+
+def asked_name(base, last, before=""):
+    """A new name when your latest message asks for one, else None."""
+    asks = "\n".join(f"- {p[:600]!r}" for p in last)
+    context = f"The agent's message his newest one answers: {before[-600:]!r}\n" if before else ""
+    prompt = (
+        f"A coding workspace in a sidebar is named \"{base}\". {context}Your latest messages, "
+        f"newest last:\n{asks}\n\nIf the newest message asks to rename this workspace or session "
+        "(not code, a file, an account, a person, or some other thing the agent asked him to name), "
+        "name it for what the session works on now, judging by his messages; if he gives a name for "
+        "the workspace, use his words. Otherwise write: keep. "
+        "First, in one short line, say what the session works on now. Then, on the last line, "
+        "answer: keep, or one emoji that fits, a space, and a short noun phrase, 18 characters "
+        "at most including the emoji and aiming for 10 to 14, like \"⚡ Scroll perf\" or "
+        "\"🔐 iOS login bug\". Never use 💬, 📝, 🚨 or ⭐, the product name, or umbrella words like "
+        "update, fixes, issues, UI or stuff.")
+    n = retry_name(prompt, haiku(prompt))
+    return n if n and n.lower() != "keep" and n != base else None
+
+
+def repaired(first, last):
+    """A real name for a workspace the title policy left on its 💬 failure label."""
+    asks = "\n".join(f"- {p[:300]!r}" for p in last)
+    prompt = (
+        "Name a coding workspace for a sidebar. Its naming step failed, so it has no name yet. "
+        f"The session began with: {first[:800]!r}\nThe user's latest messages:\n{asks}\n\n"
+        "Name the specific thing the work is about now: one emoji that fits, a space, and a "
+        "short noun phrase, 18 characters at most including the emoji and aiming for 10 to 14, "
+        "like \"⚡ Scroll perf\", \"🔐 iOS login bug\" or \"🐢 Slow sync job\". Never use 💬, 📝, "
+        "🚨 or ⭐, the product name, or umbrella words like update, fixes, issues, UI or stuff. Reply "
+        "with only the name.")
+    return retry_name(prompt, haiku(prompt))
+
+
+def hm(ts):
+    """An epoch time as the user reads clocks: 12-hour, no AM or PM."""
+    t = time.localtime(ts)
+    return f"{t.tm_hour % 12 or 12}:{t.tm_min:02d}"
+
+
+def track_run(st, kind, line, mine, now):
+    """Keeps what the name's tag counts from: a Running stop's due time and finish, and when any
+    other stop (or a failed turn) began waiting on him. His reply clears both; an agent woken by a
+    notification keeps them."""
+    for old in ("run_since", "checked_at", "turn_at", "tone"):  # 2026-12-08's clock times.
+        st.pop(old, None)
+    if kind in ("stop", "submit", "failed"):
+        st.pop("limit", None)  # A turn, or a failure for another reason, ends the wait for a reset.
+    if kind == "failed" and line == USAGE_LIMIT:
+        for k in ("due_at", "done", "waiting_since"):
+            st.pop(k, None)
+        st["limit"] = True
+    elif mine:
+        for k in ("due_at", "done", "waiting_since"):
+            st.pop(k, None)
+    elif kind == "stop" and stage_of(line) in RUNS:
+        st.pop("waiting_since", None)
+        st["due_at"] = due_at(line, now)
+        done = DONE_AT.search(line or "")
+        st["done"] = us_clock(CLOCK.search(done.group(1))) if done else None
+    elif kind in ("stop", "failed"):
+        st.pop("due_at", None)
+        st.pop("done", None)
+        st["waiting_since"] = now
+
+
+def due_at(line, now):
+    """The epoch time a Running line's clock names: its next occurrence, or the one just past
+    when the next is more than ETA_AHEAD off and the line doesn't say tomorrow (a woken agent's
+    held line after its time)."""
+    clock = CLOCK.search(line or "")
+    if not clock:
+        return None
+    hour, minute = int(clock.group(1)), int(clock.group(2))
+    t = time.localtime(now)
+    options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
+    aheads = [(o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options]
+    ahead = min(aheads)
+    if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
+        ahead = max(aheads) - 1440  # The most recent of its readings, already past.
+    return now + ahead * 60 - t.tm_sec
+
+
+# Waits and lateness move in these steps (minutes), so a name doesn't change every sweep.
+STEPS = (1, 2, 3, 4, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440)
+
+
+def span(minutes):
+    """A wait as its step: "4m", "45m", "1.5h", "3h", "2d"."""
+    if minutes >= 1440:
+        return f"{int(minutes // 1440)}d"
+    step = max([m for m in STEPS if m <= minutes] or [0])
+    if step < 60:
+        return f"{step}m"
+    return f"{step / 60:g}h"
+
+
+def left(minutes):
+    """Time to a due time: exact to 10 minutes, then in 5s, then hours and 15s ("1h15m")."""
+    m = math.ceil(minutes)
+    if m > 10:
+        m = math.ceil(m / 5) * 5 if m < 60 else math.ceil(m / 15) * 15
+    return f"{m}m" if m < 60 else f"{m // 60}h" + (f"{m % 60}m" if m % 60 else "")
+
+
+# Each due time gets its own color.
+def tone(st, now):
+    """The dot for a run's due time, or "" with none."""
+    due = st.get("due_at")
+    if not due:
+        return ""
+    return OVERDUE if now >= due else DUE_SOON_DOT if due - now <= DUE_SOON else ON_TRACK
+
+
+def name_tag(st, now):
+    """The tag after the name: "🟢 12m · done ~3:30", "🔴 8m late", "⏳ 40m", "⚠️ limit", or ""."""
+    if st.get("limit"):
+        return LIMIT_TAG
+    due = st.get("due_at")
+    if due:
+        dot, gap = tone(st, now), (due - now) / 60
+        when = left(gap) if gap > 0 else ("due now" if gap > -1 else f"{span(-gap)} late")
+        return f"{dot} {when}" + (f" · done ~{st['done']}" if st.get("done") else "")
+    since = st.get("waiting_since")
+    if since and now - since >= 60:
+        return f"{WAITING} {span((now - since) / 60)}"
+    return ""
+
+
+def split_name(name, icon):
+    """(stage icon, base name, clock suffix). A stage emoji is the hook's icon only when the
+    hook put it there or another emoji follows it, so "🔥 Hot path" keeps its own."""
+    head = ""
+    for i in ICONS:
+        rest = name[len(i) + 1:]
+        if name.startswith(i + " ") and rest and (has_emoji(rest) or i == icon):
+            head, name = i, rest
+            break
+    base = NAME_CLOCK.sub("", name)
+    return head, base, name[len(base):]
+
+
+# Priority marks before the stage icon (docs/plans/pinned-priority.md, decision 1): "🚨 👀 🐦 Launch post" is
+# urgent, "⭐ 👀 …" high. The name is the setting. A mark counts only when an emoji follows it, so "🚨 Alarm fix"
+# keeps 🚨 as its own emoji.
+MARKS = {"urgent": "🚨", "high": "⭐"}
+
+
+def mark_emoji(text):
+    """Whether text starts with an emoji, as a priority mark needs after its space: a code point in U+2190 to U+2BFF
+    (every stage icon is there) or from U+1F000 on. Narrower than has_emoji, so "🚨 東京" keeps 🚨 as its own emoji."""
+    return bool(text) and (0x2190 <= ord(text[0]) <= 0x2BFF or ord(text[0]) >= 0x1F000)
+
+
+def _lead_mark(name):
+    """(level, the rest) when name starts with a mark (U+FE0F allowed), a space and an emoji, else (None, name)."""
+    for level, mark in MARKS.items():
+        for head in (mark + "️ ", mark + " "):
+            if name.startswith(head) and mark_emoji(name[len(head):]):
+                return level, name[len(head):]
+    return None, name
+
+
+def split_mark(name):
+    """(priority or None, the name without its marks). Runs before split_name. A mark typed after the stage icon
+    ("👀 🚨 🐦 X") counts too and moves to the front. Marks on both sides of the icon all go, and the first one
+    wins, so clearing one never leaves another behind."""
+    name = name or ""
+    level, rest = None, name
+    while True:
+        again, after = _lead_mark(rest)
+        if not again:
+            break
+        level, rest = level or again, after
+    for icon in ICONS:
+        if rest.startswith(icon + " "):
+            after = rest[len(icon) + 1:]
+            while True:
+                again, more = _lead_mark(after)
+                if not again:
+                    break
+                level, after = level or again, more
+            rest = f"{icon} {after}"
+            break
+    return level, rest
+
+
+def compose(mark, icon, base, tag):
+    """The name the hook writes: "[mark] [stage icon] <base> [tag]"."""
+    return " ".join(p for p in (MARKS.get(mark or ""), icon, base, tag) if p)
+
+
+def load_names(ws_id):
+    try:
+        return json.load(open(os.path.join(STATE, ws_id + ".name.json")))
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_names(ws_id, st):
+    """Writes <id>.name.json whole: a reader sees the last file or this one, never one half written."""
+    path = os.path.join(STATE, ws_id + ".name.json")
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, path)
+
+
+def opened(line):
+    """True when the line starts with one of the stage openings."""
+    return any(p.search((line or "").lower()) for p, _ in OPENINGS)
+
+
+# How long a Running line holds through quiet wakes (see apply).
+RUN_HOLD = 3 * 3600
+
+
+# A Running time further ahead than this is a slip: a time already past ("until 4:35" at 5:10 PM),
+# or a UTC clock ("until 06:15" at 8:41 PM). 35 of about 5,000 Running stops from 11-20 to 11-22.
+ETA_AHEAD = 6 * 60
+SEND_BACK_GAP = 30 * 60
+
+
+def eta_problem(line, now=None):
+    """Why a Running line's time can't stand, else None."""
+    clock = CLOCK.search(line)
+    if not clock:
+        return "it names no time"
+    hour, minute = int(clock.group(1)), int(clock.group(2))
+    t = time.localtime(now)
+    options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
+    ahead = min((o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options)
+    if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
+        return f"its time, {clock.group(0)}, has already passed or is more than {ETA_AHEAD // 60} hours off"
+    return None
+
+
+
+
+# Grill and Quick are what he reads first, so they stay tight.
+QUICK_MAX = 2  # sentences
+SENTENCE = re.compile(r"(?<=[.?!])[\"')]*\s+(?=[\"'(]?[A-Z0-9])")
+
+
+def shape_problem(line, text):
+    """Why a Grill or Quick ending isn't in its format, else None."""
+    low = line.lower()
+    if low.startswith("grill") and not re.search(r"❓|\*\*Q\d+\*\*", text) and not re.search(r"\bQ\d+\b", line):
+        return ("this is a Grill, so put each question in the grilling skill's round format: "
+                "`❓ **Q1** - **<title>**: <question>`, then `➡️ <your recommendation>`, with `---` "
+                "between questions, worded so \"yes\" takes the recommendation. Then end with one "
+                "short line such as `Grill: answer Q1 to Q3, or say yes to take every recommendation.`")
+    if low.startswith("quick") and len(SENTENCE.split(line.strip())) > QUICK_MAX:
+        return (f"its Quick line runs past {QUICK_MAX} sentences. Keep the Quick line to the one "
+                "question and how to answer it (\"Say yes or no.\"). Move the context, reasons and "
+                "recommendation above it, as short bullets.")
+    if low.startswith("quick") and CHOICE.search(low) and not YES_NO.search(low) and not RECOMMEND.search(text):
+        return ("its Quick line offers a choice (\"X or Y\") and the reply never says which one you'd "
+                "pick. Add a short bullet above the Quick line with your recommendation and why, such as "
+                "\"- I'd land it now: the fix is tested and Devin passed it.\"")
+    return None
+
+
+# What each section means: Grill is two or more decisions, all in this reply; Quick is one decision or one step only his
+# hands can do; Review is finished work he closes after a look; Peek is a look while the agent keeps going;
+# Done leaves nothing to look at, test or decide, and nothing for the agent. These send a stop back once.
+QUESTION = re.compile(r"❓\s*\*{0,2}Q(\d+)\b|^[\s>*-]*\*{0,2}Q(\d+)\b(?!\s+(?:to|and)\b)", re.M)
+NAMED_QS = re.compile(r"\bQ(\d+)(?:\s*(?:to|-|–|through)\s*Q?(\d+))?\b")
+# An open question named instead of restated: 7 of 70 Grills, and Quicks and Reviews too.
+POINTER = re.compile(r"\b(my|the) (last|previous|earlier|first|other) (message|reply|turn)\b|\bfrom (my )?earlier\b|"
+                     r"\basked (you )?(earlier|before)\b|\b(two|three|\d+) messages? (back|ago)\b|\bfrom before\b")
+ASKS = re.compile(r"\?|\b(questions?|answer|decide|decision|say|reply|q\d+)\b")
+# A Quick that hands him a step the rules say the agent runs: 13 of 70 Quicks.
+DIY = re.compile(r"\brun (the|these|this|those|both|two|three) (\w+ )?(commands?|steps?)\b|\bpaste (what|the output|its "
+                 r"output)\b|\btype /\w+")
+# A Quick that says the agent tried, or that names a device no agent reaches, asks fairly.
+TRIED = re.compile(r"\b(can't|cannot|couldn't|failed|tried|no access|only you|your (phone|iphone|watch|ipad))\b")
+# A Quick that offers "fix" against "leave" or "wait" while the reply already recommends the fix: the Quick bullet says a fix his question found, or a reversible one with a way back, is made, then reported.
+_Q = r"[\"'`*‘’“”]*"
+_OR = r"(?:\s*[,/]\s*(?:or\s+)?|\s+or\s+)"
+# "Should I find and fix …?" offers the same choice.
+FIX_OR_LEAVE = re.compile(rf"\bfix(?: it)?{_Q}{_OR}{_Q}(?:leave(?: it)?|wait)\b|\b(?:leave(?: it)?|wait){_Q}{_OR}{_Q}fix(?: it)?\b|"
+                          r"\b(?:should|can|shall) i (?:find (?:and|out) |go )?(?:fix|look into|investigate|dig into|diagnose|trace)\b")
+FIX_PICKED = re.compile(r"\bi'?d (?:make the |go with the )?fix\b|\bi would (?:make the )?fix\b|"
+                        r"\brecommend(?:ation)?\b\W{0,4}(?:is |would be )?(?:to )?(?:make the fix|fix(?:ing)?\b|the fix\b)|"
+                        r"➡️\W{0,4}(?:make the fix|fix)\b|\bmy (?:pick|rec)\W{0,4}(?:make the fix|fix)\b|"
+                        r"\b(?:go with|i lean (?:to|toward)s?) (?:the )?fix\b|\bi'?d (?:look into|dig into|investigate)\b", re.I)
+# A pick with a condition in the rest of its sentence ("I'd fix it once the backup completes") isn't one to act on now.
+CONDITION = re.compile(r"\b(once|after|when|until|unless|if|but|later|tomorrow)\b", re.I)
+
+
+def fix_picked(text):
+    """True when the reply recommends making the fix, with no condition on it in the same sentence, before or after."""
+    text = text or ""
+    for m in FIX_PICKED.finditer(text):
+        before = re.split(r"[.?!\n]", text[:m.start()])[-1]
+        after = re.split(r"[.?!\n]", text[m.end():], maxsplit=1)[0]
+        if not CONDITION.search(before + " " + after):
+            return True
+    return False
+# A Done that still asks him to look, test or choose, or still waits on something: 28 of 60 Dones. An offer
+# counts anywhere in the last lines; a step for him only on the Done line, as an instruction.
+OFFER = re.compile(r"\bif you('d)? (want|like)\b(?! to (go back|revert|undo|roll back))|\btell me if\b|\bwant me to\b|\bsay (if|the word)\b")
+HIS_STEP = re.compile(r"\bis yours\b|\bfor you to (look|check|test|try|decide|pick|open)\b|\bwhen you're (there|back)\b|"
+                      r"(^done:\s*|[;.]\s+)(open|try|test|tap|press|check|look at|delete|record|install) ")
+DONE_WAIT = re.compile(r"\bwaits? (on|for|in)\b|\b(still|now|is|are) waiting\b|\bonce \w+ (wakes|is back|comes back|returns|lands|finishes)\b|"
+                       r"\bwhen \w+ (wakes|is back|comes back|returns)\b|\bstill (queued|pending)\b")
+NEGATED = re.compile(r"\b(nothing|no one|none|not)\b[^.;:]*$")
+UNVERIFIED = re.compile(r"(?m)^\W*Unverified:")
+# A Review that hands him the check its own `Unverified:` line names. A device no agent reaches is his to try.
+HIS_CHECK = re.compile(r"\b(send yourself|tell me if|open a few)\b")
+HIS_DEVICE = re.compile(r"\b(iphone|ipad|phone|watch)\b")
+# Words any two such lines share whatever they're about.
+CHECK_FILLER = {"that", "this", "with", "from", "your", "real", "needs", "need", "unverified", "review", "tell", "open",
+                "should", "still", "when", "after", "what", "them", "they", "have", "because", "into", "until", "fixture",
+                "before", "screen", "page"}
+
+
+def hands_him_the_check(line, text):
+    """True when a Review asks him to run the check an `Unverified:` line in the same reply names: the two share at
+    least two words of their own. Over 12-14 to 12-17 five of the six real pairs did."""
+    def words(s):
+        return {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", s.lower()) if w not in CHECK_FILLER}
+    low = line.lower()
+    if not HIS_CHECK.search(low) or HIS_DEVICE.search(low):
+        return False
+    return any(len(words(l) & words(line)) >= 2 for l in (text or "").splitlines() if UNVERIFIED.search(l))
+
+
+def asked_numbers(line):
+    """The question numbers a closing line names: "answer Q1 to Q3" -> {1, 2, 3}."""
+    out = set()
+    for a, b in NAMED_QS.findall(line):
+        lo, hi = int(a), int(b or a)
+        if hi < lo or hi - lo > 20:
+            hi = lo
+        out |= set(range(lo, hi + 1))
+    return out
+
+
+def unnegated(pattern, text):
+    """True when the pattern matches somewhere that no "nothing" or "not" earlier in its clause undoes."""
+    return any(not NEGATED.search(text[:m.start()]) for m in pattern.finditer(text))
+
+
+def ending_problem(line, text):
+    """Why a closing line misfiles the turn, else None: the section definitions above."""
+    low = line.lower()
+    tail = "\n".join([l for l in (text or "").splitlines() if l.strip()][-4:]).lower()
+    stage = stage_of(line)
+    asked = {int(a or b) for a, b in QUESTION.findall(text or "")}
+    if stage in (GRILL, QUICK, REVIEW, PEEK):
+        # A long closing line carries its question itself ("Grill: answer Q1, how the window uses its width: A, B...").
+        missing = asked_numbers(line) - asked if stage == GRILL and len(line) <= 140 else set()
+        # A pointer defers a question only on a line that asks one ("the layout from my last message is live" doesn't).
+        if (POINTER.search(low) and ASKS.search(low)) or missing:
+            what = f"Q{min(missing)}" if missing else "a question"
+            return ("pointer", f"your ending points at {what} from an earlier message instead of asking it here. The "
+                    "user reads only this reply. Restate each open question in this reply, in the round format "
+                    "with its recommendation, then end the turn again.")
+    if stage == GRILL and len(asked) == 1:
+        return ("one question", "this Grill holds one question. A Grill is two or more decisions; one decision, "
+                "or one step only his hands can do, ends on `Quick:` with your recommendation in a bullet above "
+                "it. End the turn again on `Quick:`.")
+    if stage == QUICK and DIY.search(low) and not TRIED.search(low + "\n" + tail):
+        steps = "commands, pasting output, or a slash command"
+        return ("his step", f"your Quick hands the user a step you can run yourself: {steps}. Do it, then "
+                "end the turn again. Ask him only after it failed, and say what failed.")
+    if stage == QUICK and FIX_OR_LEAVE.search(low) and fix_picked(text):
+        return ("fix offered", "your Quick asks whether to make a fix your own reply recommends. The Quick bullet in "
+                "~/.claude/CLAUDE.md says a Quick never asks to fix what his question found broken, or to make a "
+                "reversible fix with a way back: make the fix, then report it. Make it now, then end the turn again "
+                "on the opening that fits. Keep the Quick only if the fix spends money, changes something he sees, or "
+                "has to wait on something first, and say which in a bullet above it.")
+    if stage == REVIEW and hands_him_the_check(line, text):
+        return ("his check", "your Review asks the user to run the check your `Unverified:` line names. Build the "
+                "fixture and run it yourself (a two-account send, a UI test that taps, invented data), or say which "
+                "part only his hands or accounts can do. Then end the turn again.")
+    if stage == DONE:
+        if unnegated(DONE_WAIT, low):
+            return ("waits", "your Done still waits on something. Done leaves nothing for you to do. If an event "
+                    "has to happen first (a Mac waking, a queued build, a deploy), stay on `Running until H:MM:` "
+                    "with a waker that checks for it, then end the turn again.")
+        if unnegated(OFFER, tail) or (unnegated(HIS_STEP, low) and not re.search(r"\bany ?time\b|\bwhenever\b", low)):
+            return ("asks", "your Done still asks the user to look, test or choose. Done means nothing left for "
+                    "him and nothing left for you. If he should look or test, end on `Review:`. For one decision, "
+                    "end on `Quick:` with your recommendation. If the offer is optional work you'd recommend, do "
+                    "it now. Otherwise drop the offer. Then end the turn again.")
+    return None
+
+
+# A Quick that offers "X or Y" with no pick drew "your rec" back in three sessions on 2026-11-25.
+# A yes-or-no Quick proposes its yes, so it needs no separate pick.
+CHOICE = re.compile(r"\bor\b")
+YES_NO = re.compile(r"\b(yes|no|ok|okay|go|go ahead)\b|\bor not\b")
+RECOMMEND = re.compile(r"recommend|\bmy pick\b|\bi'd\b|\bi would\b|\bi lean\b|\bi suggest\b|\bi'll go with\b|"
+                       r"\bgo with\b|\bmy rec\b|\brec:|➡️|\bbetter\b|\bbest\b|\bprefer\b|\bdefault\b", re.I)
+
+
+def held(known, line):
+    """The line a stop stands on. A background event (a task notification, a Monitor's event)
+    woke the agent and it stopped without an opening, as in "I'm still waiting on builders 02 and
+    03": it is still on the run its last Running line named, so that line and its time stand.
+    A turn the user started still falls to Quick, and so does a Running line
+    older than RUN_HOLD."""
+    if not opened(line) and known.get("woke") and known.get("run_line") \
+            and time.time() - known.get("run_at", 0) < RUN_HOLD:
+        return known["run_line"]
+    return line
+
+
+CHECKIN_EVERY = 6 * 3600
+OWNER_AROUND = 30 * 60
+DONE_OVERRUN = 3600
+RUNNING_UNTIL = re.compile(r"^(status: )?(running|peek) until\b")
+# A Review that names the agent's own next check isn't finished work: "Review: this check-in; slice 7 is still
+# building, and I'll next check at 8:20.". "I'll check back when you reply" names no time.
+NEXT_CHECK = re.compile(rf"\bi(?:['’]ll| will)?(?: (?:next|then|also))? (?:check|confirm|act)\b[^.;]*?"
+                        rf"\b(?:at|by|around) ~?({_HM})(?:\s?([ap])\.?m\b)?", re.I)
+# A Review that turns on his answer waits on him, whatever time it names: "I'll act at 8:20 if you approve", "pending
+# your sign-off". An offer doesn't: "the log is there if you want an early look" (Codex on this change).
+TURNS_ON_HIM = re.compile(
+    r"\?|\b(?:please|approve|pending you(?:r)?|(?:waits?|waiting) (?:on|for) you(?:r)?"
+    r"|(?:if|when|once|after|until|unless|whether) (?:your?\b(?!(?:['’]d)? (?:want|like|prefer|need|care|feel)\b(?! me\b))(?!['’]re (?:curious|interested)\b))"
+    r"|(?:say|reply|answer) (?!to\b)|tell me|let me know"
+    r"|your (?:yes|go|ok|okay|call|answer|reply|decision|sign-?off|approval|permission|confirmation|choice|pick|word))\b", re.I)
+
+
+def as_peek(line, said=None, held=False):
+    """A Review line that names the agent's next check, as the Peek line it should have been, while that time is
+    still ahead; any other line as it is. `said` is when the line was said, if not now. The time is written in
+    24 hours when the line gave AM or PM; the rest of the line, "tomorrow" included, stays. With `held` (a check-in
+    holds the workspace for his look), a "Running until" line is that Peek too: its work still runs, and Peek names
+    what to look at."""
+    if held and RUNNING_UNTIL.search((line or "").lower()) and stage_of(line) == RUN:
+        return re.sub(r"^(status: )?running", "Peek", line, flags=re.I)
+    m = NEXT_CHECK.search(line or "") if stage_of(line or "") == REVIEW else None
+    if not m or TURNS_ON_HIM.search(line):
+        return line
+    clock, half = m.groups()
+    if half:
+        hour, minute = clock.split(":")
+        clock = f"{int(hour) % 12 + (12 if half.lower() == 'p' else 0):02d}:{minute}"
+    peek = f"Peek until {clock}: {re.sub(r'^review:?[ ]*', '', line, flags=re.I)}"
+    # Past it, the session has likely stopped, and a late countdown would say it still works.
+    return peek if due_at(peek, said or time.time()) > time.time() else line
+
+
+def mark_time(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
+def touch(path, when):
+    with open(path, "a"):
+        pass
+    os.utime(path, (when, when))
+
+
+def note_owner(ws_id, when):
+    """His own prompt to ws_id at `when`: the workspace's check-in clock, and that he's around."""
+    touch(os.path.join(STATE, ws_id + ".owner"), when)
+    touch(os.path.join(STATE, "owner.last"), when)
+
+
+def owner_around(now):
+    """Whether he wrote to any workspace this Mac's hook sees in the last OWNER_AROUND."""
+    last = mark_time(os.path.join(STATE, "owner.last"))
+    return last is not None and now - last < OWNER_AROUND
+
+
+def last_owner_prompt(transcript):
+    """The epoch time of his last own prompt in a transcript, else the session's first row's
+    time (a session another agent started counts from its start), else None."""
+    last = first = None
+    with open(transcript, "rb") as f:
+        for raw in f:
+            if first is None and b'"timestamp"' in raw:
+                try:
+                    first = stamp_of(json.loads(raw).get("timestamp"))
+                except ValueError:
+                    pass
+            if b'"type":"user"' not in raw or b'"tool_result"' in raw:
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if o.get("isMeta") or o.get("isCompactSummary"):
+                continue
+            c = (o.get("message") or {}).get("content")
+            if isinstance(c, list):
+                c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+            if isinstance(c, str) and owner_wrote(c):
+                last = stamp_of(o.get("timestamp")) or last
+    return last or first
+
+
+def owner_time(ws_id, transcript=None):
+    """When he last wrote to this workspace. A workspace from before 2026-12-11 has no
+    `.owner` mark, so its transcript is read once and the answer kept as the mark."""
+    path = os.path.join(STATE, ws_id + ".owner")
+    t = mark_time(path)
+    if t is None and transcript and os.path.exists(transcript):
+        t = last_owner_prompt(transcript)
+        if t:
+            touch(path, t)
+    return t
+
+
+def checkin_mark(ws_id):
+    """The last check-in: {"at": epoch, "pending": True until the stop that answers it}."""
+    try:
+        with open(os.path.join(STATE, ws_id + ".checkin")) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def save_checkin(ws_id, mark):
+    path = os.path.join(STATE, ws_id + ".checkin")
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(mark, f)
+    os.replace(tmp, path)
+
+
+def next_at(clock, now):
+    """The next time a clock ("11:00", "17:30") comes round after `now`."""
+    m = CLOCK.search(clock or "")
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    t = time.localtime(now)
+    options = [hour] if hour > 12 or m.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
+    ahead = min((o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options)
+    return now + ahead * 60 - t.tm_sec
+
+
+def track_done(st, ws_id, line, now):
+    """Keeps the earliest "done ~H:MM" this run gave, read as its next occurrence when first given:
+    a later line that repeats "done ~11:00" at 12:05 still means the 11:00 that passed. A run starts
+    at his prompt or the last check-in."""
+    m = DONE_AT.search(line or "")
+    if not m:
+        return
+    start = max(owner_time(ws_id) or 0, checkin_mark(ws_id).get("at", 0))
+    clock = m.group(1)
+    if st.get("done_given", 0) < start or not st.get("done_first"):
+        st.update(done_first=next_at(clock, now), done_clock=clock, done_last=clock, done_given=now)
+    elif clock != st.get("done_last"):
+        # The check-in counts from the earliest finish, so its notice names that one, and the
+        # later one it slipped to.
+        at = next_at(clock, now)
+        if at < st["done_first"]:
+            st.update(done_first=at, done_clock=clock)
+        st["done_last"] = clock
+
+
+def checkin_reason(ws_id, known, line, transcript, now):
+    """Why a Running stop gets a check-in now, else None."""
+    if known.get("automation") or not RUNNING_UNTIL.search((line or "").lower()) or not owner_around(now):
+        return None
+    owner = owner_time(ws_id, transcript)
+    if held_for_look(ws_id):
+        return None  # The last one still waits on him, in Peek.
+    last = checkin_mark(ws_id).get("at")
+    if last and now < max(owner or 0, last) + CHECKIN_EVERY:
+        return None  # Once per window.
+    if owner and now - owner >= CHECKIN_EVERY:
+        return f"the user last wrote to this session {span((now - owner) / 60)} ago"
+    done = known.get("done_first")
+    if done and known.get("done_given", 0) >= max(owner or 0, last or 0) and now - done > DONE_OVERRUN:
+        first, last = known.get("done_clock"), known.get("done_last")
+        moved = f" (since moved to ~{last})" if last and last != first else ""
+        return f"the first finish you gave, done ~{first}, passed {span((now - done) / 60)} ago{moved}"
+    return None
+
+
+def checkin_ask(why, now_text):
+    return (f"Check-in: {why}, and he's at his desk now. Post a short check-in in four lines: what "
+            "shipped, what's left, the new ETA, and anything you need from him. While any work still runs, end this "
+            "turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`) naming the check-in, with your waker "
+            "running, and keep working after it: the check-in only reports and never pauses the work. End on "
+            "`Review:` only when nothing is left to do, since he closes a workspace from Review. Until he replies, "
+            "end every turn the same way, naming what to look at (this check-in, or what's new since); after his "
+            "reply, go back to `Running until H:MM:`. "
+            f"It is {now_text} now. Don't redo any work. (session-stage hook)")
+
+
+def held_for_look(ws_id):
+    """Whether a check-in still holds the workspace in Peek or Review: he hasn't written since it was answered."""
+    since = checkin_mark(ws_id).get("review")
+    return bool(since) and (owner_time(ws_id) or 0) < since
+
+
+def answer_checkin(ws_id, line, when):
+    """At the stop after a check-in fired: one that ends on Peek or Review holds the workspace there
+    from `when` until his next prompt (the mark's "review"). Clears "pending" either way."""
+    mark = checkin_mark(ws_id)
+    if not mark.get("pending"):
+        return
+    mark["pending"] = False
+    if stage_of(line) in (PEEK, REVIEW) and when - mark.get("at", 0) < SEND_BACK_GAP:
+        mark["review"] = when
+    save_checkin(ws_id, mark)
+
+
+
+
+def stage_of(line):
+    low = line.lower()
+    for pattern, folder in OPENINGS:
+        if pattern.search(low):
+            # "Done: compact, then say build wave" still waits on his nudge, but "Done: answer
+            # it in the other workspace" leaves nothing here for him, and neither does an
+            # optional ask: "Done: closable. To get a firm number later, say measure".
+            # Only an ask: "then say X", "or reply Y". A bare noun ("its log showed the reply on
+            # one line") put a Done in Quick.
+            if folder == DONE and re.search(r"(^|[:,;.]\s*|\b(then|or|and|just|please|to)\s+)"
+                                            r"(say|reply|tell me|answer)\b", low) \
+                    and not re.search(r"\b(workspace|session|closable|later|anytime|whenever|if you (want|like|'d like))\b", low):
+                return QUICK
+            return folder
+    # An agent that skipped the opening has still stopped for the user.
+    return QUICK
+
+
+def cli(*args):
+    try:
+        out = subprocess.run([PARADEV, *args, "--json"], capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:  # A loaded Mac can stall the CLI; try once more.
+        out = subprocess.run([PARADEV, *args, "--json"], capture_output=True, text=True, timeout=60)
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip()[:300])
+    return json.loads(out.stdout) if out.stdout.strip() else None
+
+
+def mark_of(name, tool_input):
+    """A waiting tool's key. Dialogs whose input changes once he answers (AskUserQuestion
+    gains the answers, a plan's approval its mode) and MCP elicitations match by name alone."""
+    by_name = name in ("AskUserQuestion", "ExitPlanMode") or name.startswith("Elicitation:")
+    return json.dumps([name, None if by_name else tool_input], sort_keys=True), by_name
+
+
+def resolved(waiting, transcript):
+    """The marks whose tool has a result in the session's transcript or its subagents'.
+    A refused call never fires PostToolUse, so this is what clears it."""
+    if not waiting or not transcript:
+        return set()
+    paths = [transcript] + glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
+    uses, done = {}, set()
+    for path in paths:
+        try:
+            # The whole file: a 3 MB tail missed calls made early in a long session, and their
+            # marks pinned the workspace in Quick for good.
+            with open(path, "rb") as f:
+                raw = [l for l in f.read().decode(errors="ignore").splitlines() if '"tool_' in l]
+        except OSError:
+            continue
+        for line in raw:
+            try:
+                entry = json.loads(line)
+                # Only the conversation's own rows. An api-request-blob repeats each call under
+                # the same id with its input in wire form, and overwrote the real key, so no
+                # mark ever matched.
+                if entry.get("type") not in ("assistant", "user"):
+                    continue
+                parts = entry.get("message", {}).get("content") or []
+            except (ValueError, AttributeError):
+                continue
+            for part in parts if isinstance(parts, list) else []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "tool_use":
+                    uses[part.get("id")] = mark_of(part.get("name") or "", part.get("input"))[0]
+                elif part.get("type") == "tool_result":
+                    done.add(part.get("tool_use_id"))
+    finished = {k for i, k in uses.items() if i in done}
+    pending = {k for i, k in uses.items() if i not in done}
+
+    def same(mark, keys):
+        # A repo's PreToolUse hook can prefix a Bash command, so the hook sees a longer command than the
+        # transcript records.
+        if mark in keys:
+            return True
+        name, inp = json.loads(mark)
+        cmd = name == "Bash" and isinstance(inp, dict) and inp.get("command")
+        if not cmd:
+            return False
+        for k in keys:
+            n, i = json.loads(k)
+            if n == "Bash" and isinstance(i, dict) and i.get("command") and cmd.endswith(i["command"]):
+                return True
+        return False
+
+    return {w for w in waiting if same(w, finished) and not same(w, pending)}
+
+
+def page_open(ws_id):
+    """Whether a page shows in the workspace's right sidebar; this copy can't say, so a published page holds
+    Review until the user replies."""
+    return None
+
+
+SLUG = re.compile(r'"slug"\s*:\s*"([\w-]+)"|/page/([\w-]+)')
+
+
+# Agents often published a page and never opened it, so he never saw it.
+def open_page(ws_id, response):
+    """Show the page just published in the workspace's sidebar."""
+    text = response if isinstance(response, str) else json.dumps(response or {})
+    m = SLUG.search(text.replace('\\"', '"'))
+    slug = m and (m.group(1) or m.group(2))
+    if not slug:  # Output we can't read: take the workspace's newest page.
+        res = cli("pages", "list", "--workspace", ws_id, "--limit", "5") or {}
+        items = res.get("items", res) if isinstance(res, dict) else res
+        items = sorted(items or [], key=lambda p: p.get("updatedAt") or "", reverse=True)
+        slug = items[0].get("slug") if items else None
+    if not slug:
+        return
+    cli("panes", "open", "pages", "--workspace", ws_id, "--slug", slug)
+    log(f"{ws_id[:8]} page opened: {slug}")
+
+
+# A Verify page is due after UI edits. Files under tests, docs, pages and scratch folders aren't UI, nor a report's working files in a .raw
+# folder, nor any page the session
+# publishes: a file in a folder it ran `pages publish` on is that page, not app UI.
+UI_FILE = re.compile(r"\.(swift|tsx|jsx|css|scss|html)$")
+NOT_UI = re.compile(r"(/|^)(tests?|Tests|UITests|__tests__|docs|\.pages|\.scratch|scratchpad|"
+                    r"\.claude|guides|tmp|\.raw)(/|$)|\.(test|spec)\.|Tests?\.swift$|^/(private/)?tmp/")
+VERIFY = re.compile(r"\bverify\b", re.I)
+
+
+def verify_due(transcript):
+    """The newest UI file edit (time, path) in the session or its subagents with no Verify page
+    published after it, or None."""
+    edit, page, _ = verify_scan(transcript)
+    return edit if edit and edit[0] > page else None
+
+
+def verify_scan(transcript):
+    """(newest UI edit as (time, path) or None, time of the last Verify publish, that page's path)."""
+    paths = [transcript] + [p for p in glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
+                            if time.time() - os.path.getmtime(p) < 2 * 86400]
+    edits, published, page, where = [], set(), "", None
+    for path in paths:
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - 3_000_000))
+                raw = f.read().decode(errors="ignore").splitlines()
+        except OSError:
+            continue
+        for row in raw:
+            if '"tool_use"' not in row:
+                continue
+            try:
+                entry = json.loads(row)
+            except ValueError:
+                continue
+            ts, cwd = entry.get("timestamp") or "", entry.get("cwd") or ""
+            for part in (entry.get("message") or {}).get("content") or []:
+                if not isinstance(part, dict) or part.get("type") != "tool_use":
+                    continue
+                args = part.get("input") or {}
+                if part.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+                    fp = str(args.get("file_path") or "")
+                    if UI_FILE.search(fp) and not NOT_UI.search(fp):
+                        edits.append((ts, fp))
+                elif part.get("name") == "Bash" and PAGE.search(str(args.get("command") or "")):
+                    target = publish_target(str(args.get("command")), cwd)
+                    if target:
+                        published.add(target)
+                    if ts > page and verify_page(str(args.get("command")), cwd):
+                        page, where = ts, target
+    in_page = lambda fp: any(os.path.normpath(fp) == p or os.path.normpath(fp).startswith(p.rstrip("/") + "/") for p in published)
+    edit = max((e for e in edits if not in_page(e[1])), default=None)
+    return edit, page, where
+
+
+# A question about how something looks or moves comes with a mock in the same turn, however scrappy.
+# The pages guide said so since 2026-11-24, but a session reads it only
+# once it's building a page. A question that names a look and a thing on screen, and a third of either, asks about
+# appearance (two size words alone can be about a database); a Grill or Quick that asks one and published no page since his last prompt goes back once.
+# Measured on 30 days of this Mac's endings: it flags 6.7% of Grill and Quick endings that had no page,
+# and nearly half of those after which he asked for a mock or to be shown.
+LOOK = re.compile(
+    r"\b(?:look(?:s|ed)? (?:like|right|off|better|worse|cleaner|busy|cramped|heavy|light)|how (?:it|they|this|that|the \w+) "
+    r"(?:looks?|reads?|moves?)|appearance|visual(?:ly|s)?|mock(?:-?ups?|s)?|layouts?|laid out|colou?r(?:s|ed)?|(?<!command )palette|hue|"
+    r"tint(?:ed)?|fonts?|typeface|typography|bold|italic|spacing|padding|margins?|align(?:ed|ment)?|centered|"
+    r"glyphs?|animat(?:e|es|ed|ion|ions|ing)|motion|easing|fade[sd]?(?: in| out)?|slides? (?:in|out|up|down)|gradients?|"
+    r"shadows?|opacity|translucen(?:t|cy)|blur(?:red)?|render(?:s|ed|ing)?|shader|pixels?|\d+(?:\.\d+)?\s?(?:px|pt)|"
+    r"wid(?:th|er)|narrow(?:er)?|taller|bigger|smaller|sizes?|dark mode|light mode|themes?|contrast|borders?|"
+    r"rounded|corner radius|denser|cramped|(?<!-)style[sd]?|styling|sketch(?:es)?|lighter|darker|softer|sharper|"
+    r"blue|white|black|gr[ae]y|amber|orange|red|green|purple|pink|yellow|solid|glassy?|frosted|bouncy|springy?|pops? in|"
+    r"peek(?:s|ing)?|dim(?:med)?|bright(?:er)?|quiet(?:er)?|subtle|full (?:width|height)|outline[sd]?|highlight(?:ed)?|"
+    r"drift(?:s|ing)?)\b", re.I)
+SCREEN_THING = re.compile(
+    r"\b(?:icons?|badges?|pills?|chips?|sidebar|menu ?bar|popover|tooltip|toolbar|navbar|buttons?|header|cards?|tiles?|"
+    r"thumbnails?|sparklines?|charts?|rows?|columns?|panel|pane|sheet|banner|hero|sky|dock|ring|disc|bubbles?|"
+    r"dots?|bars?|screen|window|page|box|stack|stepper|strip|rail|modal|dialog|label|caption|avatar|faces?|logo|"
+    r"arrow|grid|composer|tabs?|menu)\b", re.I)
+NO_MOCK = re.compile(r"(?m)^\W*No mock:[ \t]*\w")
+
+
+def visual_question(text):
+    """The first question in a Grill or Quick reply that asks how something looks, else None. The questions are the
+    reply's ❓ blocks up to their ➡️ recommendation, else its last line. Code and paths don't count."""
+    plain = re.sub(r"```.*?```|`[^`\n]*`", " ", text or "", flags=re.S)
+    lines = [l for l in plain.splitlines() if l.strip()]
+    if not lines:
+        return None
+    blocks = [b.split("➡️")[0] for b in re.split(r"(?=❓)", plain) if b.startswith("❓")]
+    for q in blocks or [lines[-1]]:
+        looks = {m.group(0).lower() for m in LOOK.finditer(q)}
+        things = {m.group(0).lower() for m in SCREEN_THING.finditer(q)}
+        if looks and things and len(looks) + len(things) >= 3:
+            return q.strip().splitlines()[0][:120]
+    return None
+
+
+def mock_shown(transcript, since, artifacts=True):
+    """Whether the session or a subagent published a page or an artifact at or after `since` (epoch seconds) and got
+    back a tool result that isn't an error: a publish still pending or one that failed shows him nothing. It reads whole files: a long turn's output can push the publish out of any tail."""
+    paths = [transcript] + glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
+    for path in paths:
+        published, done = set(), set()
+        try:
+            if os.path.getmtime(path) < since:
+                continue
+            with open(path, "rb") as f:
+                for raw in f:
+                    if b'"tool_use"' not in raw and b'"tool_result"' not in raw:
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except ValueError:
+                        continue
+                    for part in (entry.get("message") or {}).get("content") or []:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "tool_result" and not part.get("is_error"):
+                            done.add(part.get("tool_use_id"))
+                        if part.get("type") != "tool_use" or (stamp_of(entry.get("timestamp")) or 0) < since:
+                            continue
+                        args = part.get("input") or {}
+                        command = str(args.get("command") or "")
+                        # A Plan page shows progress, not the options a visual question asks about.
+                        if (part.get("name") == "Bash" and PAGE.search(command) and not PLAN_PAGE.search(command)) or \
+                                (artifacts and part.get("name") == "Artifact" and args.get("action", "publish") == "publish"):
+                            published.add(part.get("id"))
+        except OSError:
+            continue
+        if published & done:
+            return True
+    return False
+
+
+def mock_due(text, transcript):
+    """(his last prompt's time, the visual question) when this Grill or Quick asks how something looks and no page
+    went up since his last prompt, else None."""
+    if NO_MOCK.search(re.sub(r"```.*?```", " ", text or "", flags=re.S)):
+        return None
+    question = visual_question(text)
+    if not question:
+        return None
+    since = last_owner_prompt(transcript) or 0
+    return None if mock_shown(transcript, since) else (since, question)
+
+
+
+
+
+
+# A Running time needs a timer that wakes the agent by then, and the work itself (a land, a
+# deploy, a `heavy` run) is never one, since a hung run never ends. A timer is a background Bash that waits on the clock, a Monitor, or a
+# ScheduleWakeup, still running: no completion notice and no TaskStop for it yet.
+TIMER = re.compile(r"date \+%s|^\s*sleep\s+\d")
+BG_ID = re.compile(r"background with ID: (\w+)|moved to the background \(ID: (\w+)\)")
+BASH_BG = re.compile(r"\s*Command (?:running in background with ID: (\w+)|[^\n]*?moved to the background \(ID: (\w+)\))")
+AGENT_BG = re.compile(r"Async agent launched successfully\.[^\n]*\nagentId: (\w+)")
+ENDED = re.compile(r"<task-id>(\w+)</task-id>.*?<status>(?:completed|failed|killed|stopped)</status>")
+
+
+
+
+# How far back running_tasks reads. At 5 MB it lost a land started 2 hours earlier, 15.6 MB back: a busy
+# session writes about 5 MB an hour.
+RUNNING_TAIL = 100_000_000
+
+
+def tail_rows(path, size):
+    """The rows in the file's last `size` bytes, read one at a time so a long transcript never sits in memory whole.
+    A lone None when the file can't be read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - size))
+            for row in f:
+                yield row.decode(errors="ignore")
+    except OSError:
+        yield None
+
+
+def running_tasks(transcript, ids=False):
+    """What the session started in the background and hasn't ended, from the transcript's tail: a (tool, command)
+    pair for each, and ("ScheduleWakeup", "") once it scheduled one. None when the transcript can't be read.
+    With ids, a (tool, command, task id) triple for each, and ("ScheduleWakeup", "", "")."""
+    started, ended, wakeup = {}, set(), False  # tool_use id -> [tool, command, task id (None until its result names one)]
+    for row in tail_rows(transcript, RUNNING_TAIL):
+        if row is None:
+            return None
+        ended.update(ENDED.findall(row))
+        if '"tool_use"' not in row and '"tool_result"' not in row:
+            continue
+        try:
+            entry = json.loads(row)
+        except ValueError:
+            continue
+        # Only the conversation's own rows. An api-request-blob repeats a call under the same id, and one written
+        # after the call's result reset its task id, so a live waker read as a foreground command (2026-12-14: a
+        # Peek with its timer 20 seconds old went back for "no timer").
+        if entry.get("type") not in ("assistant", "user"):
+            continue
+        for part in (entry.get("message") or {}).get("content") or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "tool_use":
+                name, inp = part.get("name"), part.get("input") or {}
+                if name == "ScheduleWakeup" and not inp.get("stop"):
+                    wakeup = True
+                # Every Bash: a foreground call that runs long is moved to the background, and its result says so.
+                if name in ("Monitor", "Bash"):
+                    started[part.get("id")] = [name, str(inp.get("command") or ""), None]
+                # A background subagent: its notice names it by the agentId its result gives.
+                if name in ("Agent", "Task") and inp.get("run_in_background"):
+                    started[part.get("id")] = ["Agent", str(inp.get("description") or ""), None]
+                if name == "TaskStop":
+                    ended.add(str(inp.get("task_id") or inp.get("shell_id") or ""))
+            elif part.get("type") == "tool_result" and part.get("tool_use_id") in started:
+                text = part.get("content")
+                if isinstance(text, list):
+                    text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
+                text = str(text or "")
+                # A Bash result names its task in the harness's opening words; output that echoes an old ID doesn't count.
+                kind = started[part["tool_use_id"]][0]
+                if kind == "Agent":
+                    m = AGENT_BG.search(text)
+                    started[part["tool_use_id"]][2] = m.group(1) if m else ""
+                    continue
+                m = BASH_BG.match(text) if kind == "Bash" else BG_ID.search(text)
+                started[part["tool_use_id"]][2] = (m.group(1) or m.group(2)) if m else ""
+    # A task whose result named no task id ran in the foreground or failed to start.
+    tasks = [(name, command, task) for name, command, task in started.values() if task and task not in ended]
+    tasks += [("ScheduleWakeup", "", "")] if wakeup else []
+    return tasks if ids else [t[:2] for t in tasks]
+
+
+def waker_running(transcript):
+    """Whether a timer the session started is still running, from the transcript's tail."""
+    tasks = running_tasks(transcript)
+    if tasks is None:
+        return True  # Nothing to judge by: let the stop stand.
+    return any(name in ("Monitor", "ScheduleWakeup") or (name == "Bash" and TIMER.search(command))
+               for name, command in tasks)
+
+
+# A timer that only waits on the clock, with nothing to test: `end=$((...)); until [ $(date +%s) -ge $end ]; do
+# sleep 20; done`, or `sleep 1800`, with a `date` or `echo` around it. A loop that also tests for an event (a PR's
+# state, a commit on main) is a watcher, not this.
+CLOCK_PART = re.compile(r"^\s*(?:end=\$\(\( ?\$\(date \+%s\) \+ \d+ ?\)\)|until \[ \"?\$\(date \+%s\)\"? -ge \"?\$\{?end\}?\"? \]"
+                        r"|do sleep \d+|done|sleep \d+|(?:TZ=[\w/+-]+ )?date(?: -u)?(?: ['\"]?\+[^;&|$`<>()]*)?|(?:echo|printf)(?: [^;&|$`<>()]*)?|)\s*$")
+
+
+def clock_only(command):
+    """Whether a background command is a timer that waits on the clock alone."""
+    parts = re.split(r";|&&|\n", command)
+    return any(TIMER.search(p) for p in parts) and all(CLOCK_PART.match(p) for p in parts)
+
+
+def idle_timers(transcript):
+    """The task ids of the clock-only timers still running when nothing else the session started is (no other
+    background command, subagent, Monitor or ScheduleWakeup), else []. [] too when the transcript can't be read."""
+    tasks = running_tasks(transcript, ids=True) or []
+    timers = [task for name, command, task in tasks if name == "Bash" and clock_only(command)]
+    return timers if len(timers) == len(tasks) else []
+
+
+
+
+def verify_page(command, cwd):
+    """Whether a `pages publish` published a Verify page: its title, description or stage tag says so."""
+    if VERIFY.search(command):
+        return True
+    target = publish_target(command, cwd)
+    if not target:
+        return False
+    if os.path.isdir(target):
+        target = os.path.join(target, "index.html")
+    try:
+        return bool(re.search(r"Verify\s*·", open(target, errors="ignore").read(200_000)))
+    except OSError:
+        return False
+
+
+def publish_target(command, cwd):
+    """The folder or file a `pages publish` command published, or None."""
+    m = re.search(r"\bpublish\s+(['\"]?)([^\s'\"]+)\1", command)
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(m.group(2)))) if m else None
+
+
+
+
+def stage_now(ws, icon):
+    """The stage a workspace shows now: its folder, or the icon before its name."""
+    if in_folders(ws):
+        tag = (ws.get("tags") or "").lower()
+        return "" if tag == AUTOMATION else tag
+    head = split_name(split_mark(ws["name"])[1], icon)[0]
+    return next((f.lower() for f in STAGES if f.startswith(head + " ")), "") if head else ""
+
+
+def target_of(kind, line, blocked, page):
+    """Where the workspace goes. An open dialog outranks everything; an unseen page
+    outranks the agent's own Done or Later, not its Running."""
+    if blocked:
+        return QUICK
+    if kind == "failed":
+        return QUICK
+    stage = stage_of(line) if kind == "stop" else RUN
+    # A page published mid-run is often work in progress ("built, but I'm holding it back"):
+    # it holds Review only once the agent stops as Done or Later.
+    parked = kind == "stop" and re.match(r"^(later|parked)", line.lower())
+    return REVIEW if page and (stage == DONE or parked) else stage
+
+
+SAFE_ID = re.compile(r"[\w-]{1,80}")
+RECHECK_AFTER = 1  # seconds: an apply slower than this reads the name again before it writes.
+STALL_AFTER = 10 * 60  # seconds on one dialog or API-error stop before the sweep's own ⭐.
+STORM = 3  # More sessions than this stopped on API errors together is an outage: no ⭐ each, since each is a banner.
+STORM_WINDOW = 40 * 60  # seconds: stops this close count as together, and a login failure this recent rules a ⭐ out.
+REPAIR_BUDGET = 100  # seconds into a sweep after which it repairs no more marks.
+
+
+
+
+KEEP = object()
+
+
+def stage_icon(ws, st):
+    """The stage icon a workspace leaving a folder for Pinned shows: its stage folder's, else its last event's."""
+    now = stage_now(ws, st.get("icon"))
+    if now:
+        return now.split()[0]
+    if st.get("last_kind") == "stop":
+        return stage_of(st.get("line", "")).split()[0]
+    return (RUN if st.get("last_kind") == "submit" else QUICK).split()[0]
+
+
+class Busy(Exception):
+    """An event holds the workspace's lock: the sweep leaves this row to the next sweep."""
+
+
+def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
+    """Puts the mark `level` on the workspace, or with KEEP the one its name holds, under the workspace lock: the
+    mark goes in front, a foldered workspace pins with its stage icon, and `priority` is saved. Sends nothing.
+    Returns (name, level, pinned, tags). Raises when the workspace isn't on this Mac or the CLI fails, and Busy when
+    `block` is False and an event holds the lock. With `auto`, a stall from stalls(), it's the hook's own ⭐: only if the
+    name still has no mark and that stall still stands, and it never pins. `stuck` stands in for stalls(): [] takes the
+    hook's ⭐ off whatever still stands."""
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise Busy(ws_id)
+        ws = next((w for w in cli("ws", "list", "--local") or [] if w.get("id") == ws_id), None)
+        if not ws:
+            raise LookupError(f"workspace {ws_id} isn't in this Mac's workspace list")
+        st = load_names(ws_id)
+        was_auto = st.get("auto")
+        mark, bare = split_mark(ws["name"])
+        if level is not KEEP:
+            his_mark(st, stalls(ws_id, st, ws), ws)
+            mark = level
+        else:
+            mark = settle_auto(ws_id, st, ws, mark, stuck)
+        if auto:
+            if mark or auto not in undone(st, stalls(ws_id, st, ws)):
+                log(f"{ws_id[:8]} auto ⭐ skipped: an event or a mark came first")
+                return ws["name"], mark, False, ws.get("tags") or ""
+            mark = "high"
+            st["auto"] = {"kind": auto[1], "since": auto[0], "at": time.time()}
+        head, base, suffix = split_name(bare, st.get("icon"))
+        # The hook's ⭐ stays where the stage files it, and only he takes a workspace out of Later.
+        pinned = bool(mark) and in_folders(ws) and not st.get("auto") \
+            and not (level is KEEP and stage_now(ws, st.get("icon")) == LATER.lower())
+        args, tags = [], ws.get("tags") or ""
+        if pinned:
+            head = st["icon"] = stage_icon(ws, st)
+            args += ["--tag", PINNED]
+            tags = PINNED
+        name = compose(mark, head, base, suffix.strip())
+        if mark and split_mark(name)[0] != mark:
+            # No stage icon and no emoji of its own after the mark: "🚨 Build fix" would read as a plain title, so
+            # the sweep would drop it and `priority normal` couldn't clear it (land review, 2026-12-13).
+            raise ValueError(f"{ws['name']!r} has no emoji for the mark to stand before; let the hook file it "
+                             "first (its next event adds the stage icon), then mark it")
+        if name != ws["name"]:
+            args += ["--name", name]
+        if st.get("auto"):  # Before the name: a ⭐ with no `auto` would read as his, and pin. A clear drops `priority`.
+            if not mark:
+                st.pop("priority", None)
+            save_names(ws_id, st)
+        elif was_auto and mark:  # He took the hook's ⭐ over: saved first, so a timeout can't leave it the hook's.
+            save_names(ws_id, st)
+        if args:
+            try:
+                cli("ws", "update", ws_id, "--local", *args)
+            except RuntimeError:  # Refused. After a timeout the name may have landed, so `auto` stays.
+                if auto:
+                    st.pop("auto")
+                    save_names(ws_id, st)
+                elif was_auto and mark and not st.get("auto"):
+                    save_names(ws_id, dict(st, auto=was_auto))
+                raise
+        if mark:
+            st["priority"] = mark
+        else:
+            st.pop("priority", None)
+            st.pop("auto", None)
+        if "last_set" not in st:  # A workspace no event has filed yet: seen now, as apply would mark it.
+            st.update(seen_at=st.get("seen_at", time.time()), last_set=base)
+        save_names(ws_id, st)
+        log(f"{ws_id[:8]} priority: {mark or 'normal'}{', pinned' if pinned else ''}"
+            f"{', auto: ' + st['auto']['kind'] if st.get('auto') else ''} | {name}")
+    return name, mark, pinned, tags
+
+
+def priority_command(args):
+    """`session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]`: sets the mark, pins, and says
+    what it did. The workspace defaults to $SUPERSET_WORKSPACE_ID. With --json (the launcher's) it prints one line,
+    {"ws", "priority", "name", "tags"}, the name and folder tag it wrote or found. A failure exits 1 with the reason
+    on stderr and nothing on stdout."""
+    usage = "usage: session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]"
+    level, rest, as_json = (args[0] if args else ""), list(args[1:]), False
+    ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
+    while rest:
+        flag = rest.pop(0)
+        if flag == "--json":
+            as_json = True
+        elif flag == "--workspace" and rest:
+            ws_id = rest.pop(0)
+        else:
+            sys.exit(usage)
+    if level not in ("urgent", "high", "normal") or not ws_id or not SAFE_ID.fullmatch(ws_id):
+        sys.exit(usage)
+    try:
+        name, mark, pinned, tags = remark(ws_id, None if level == "normal" else level)
+    except Exception as e:
+        sys.exit(f"priority {level} failed: {e}")
+    if as_json:
+        print(json.dumps({"ws": ws_id, "priority": mark, "name": name, "tags": tags}, ensure_ascii=False))
+    else:
+        print(f"{(mark or 'normal').capitalize()}: {name}" + (f", moved to {PINNED}" if pinned else ""))
+
+
+def replied(ws_id, st):
+    """Whether his own prompt came after the saved stop, submit or failed turn was said (`said_at`). main() touches
+    <ws>.mine before it forks, so this holds while that prompt's own apply still waits behind an older event's. A
+    state from before `said_at` says no, and files as it did."""
+    said = st.get("said_at")
+    mine = mark_time(os.path.join(STATE, ws_id + ".mine"))
+    return isinstance(said, (int, float)) and mine is not None and mine > said
+
+
+def pair_times(waiting, times, unknown):
+    """[(dialog, when it opened)] for the marker's entries in order, from saved `times`, else `unknown`. The same
+    command can wait twice; when one of the two closes, the later time stays, so a stall never reads older than it is."""
+    times, out = list(times), []
+    for w in reversed(waiting):
+        t = max((t for k, t in times if k == w), default=None)
+        if t is not None:
+            times.remove((w, t))
+        out.append((w, unknown if t is None else t))
+    return out[::-1]
+
+
+def dialog_times(ws_id, waiting):
+    """When each open dialog opened. One <ws>.blocked_at doesn't know counts from the marker's last write, which is
+    never before it opened."""
+    if not waiting:
+        return []
+    try:
+        with open(os.path.join(STATE, ws_id + ".blocked_at")) as f:
+            times = [(k, t) for k, t in json.load(f) if isinstance(t, (int, float))]
+    except (OSError, ValueError, TypeError):
+        times = []
+    return pair_times(waiting, times, mark_time(os.path.join(STATE, ws_id + ".blocked")) or time.time())
+
+
+def close_dialogs(marker):
+    """The last dialog closed: its marker goes, and so do the times, which hold each tool's whole input."""
+    for path in (marker, marker + "_at"):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
+def stalls(ws_id, st, ws, done=None):
+    """What the workspace is stuck on now, oldest first: (since, "dialog") for each open dialog and (since, "failed")
+    for an API-error stop he hasn't answered. Nothing in Later or Standby, out of usage, or with a dead session. `done`
+    is resolved()'s answer when the caller has it: each call reads the session's whole transcript."""
+    if st.get("limit") or st.get("dead") or stage_now(ws, st.get("icon")) in (LATER.lower(), STANDBY.lower()):
+        return []
+    try:
+        with open(os.path.join(STATE, ws_id + ".blocked")) as f:
+            waiting = [w for w in json.load(f) if isinstance(w, str)]
+    except (OSError, ValueError, TypeError):
+        waiting = []
+    done = resolved(waiting, st.get("transcript")) if done is None else done
+    out = [(t, "dialog") for w, t in dialog_times(ws_id, waiting) if w not in done]
+    if st.get("failed") is True and isinstance(st.get("said_at"), (int, float)) and not replied(ws_id, st):
+        out.append((st["said_at"], "failed"))
+    return sorted(out)
+
+
+def undone(st, stuck):
+    """The stalls the sweep may still mark: those that began after the last one he ruled on."""
+    return [s for s in stuck if s[0] > (st.get("auto_done") or 0)]
+
+
+def his_mark(st, stuck, ws):
+    """He set, changed or cleared the mark: it's his now, and nothing the workspace is stuck on gets the hook's ⭐."""
+    auto = st.pop("auto", None)
+    ruled = [s[0] for s in stuck] + ([auto["since"]] if auto else [])
+    if stage_now(ws, st.get("icon")) == LATER.lower():  # stalls() lists nothing in Later, and what's there can still stand.
+        ruled.append(time.time())
+    if ruled:
+        st["auto_done"] = max(ruled + [st.get("auto_done") or 0])
+
+
+def settle_auto(ws_id, st, ws, mark, stuck=None):
+    """The mark to write for a workspace whose name holds `mark`, under its lock and before `priority` is cached again:
+    the same one, or None when it's the hook's own ⭐ and the stall is over. `auto` stays in `st` then, and the caller
+    drops it once the name is written: a ⭐ left by a failed write is still the hook's, never taken for his. `stuck` is
+    stalls()'s answer when the caller has it."""
+    auto, was = st.get("auto"), st.get("priority")
+    if was in MARKS and mark != was and (auto or not mark):
+        his_mark(st, stalls(ws_id, st, ws) if stuck is None else stuck, ws)
+        return mark
+    if not auto:
+        return mark
+    if mark != "high":  # The hook's write never landed, or its ⭐ is off already.
+        st.pop("auto")
+        return mark
+    # The second of two dialogs, when it's as old, keeps the ⭐ after he answers the first. An API-error stop doesn't:
+    # the sweep decides whether it earns one (login failures, outages).
+    left = undone(st, stalls(ws_id, st, ws) if stuck is None else stuck)
+    stands = next((s for s in left
+                   if s[0] == auto["since"] or (s[1] == "dialog" and time.time() - s[0] >= STALL_AFTER)), None)
+    if stands:
+        st["auto"] = dict(auto, since=stands[0], kind=stands[1])
+        return mark
+    if not any(s[0] <= auto["since"] for s in left):  # Else an older API-error stop still waits for the sweep's look.
+        st["auto_done"] = max(st.get("auto_done") or 0, auto["since"])
+    return None
+
+
+def write_off(ws_id, since):
+    """An outage's stop never gets a ⭐ of its own; the workspace's next stall can."""
+    with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # An event runs: the next sweep looks again.
+        st = load_names(ws_id)
+        st["auto_done"] = max(st.get("auto_done") or 0, since)
+        save_names(ws_id, st)
+
+
+def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, look=False):
+    blocked = os.path.exists(os.path.join(STATE, ws_id + ".blocked"))
+    mine = kind == "submit" and owners(prompt)
+    chap = False
+    known = load_names(ws_id)
+    answered_stop = replied(ws_id, known)
+    # A check-in's Peek or Review holds until his next own prompt, whatever later turns end on. Both
+    # times are marks main() writes before the turn goes on, so the order the children run in
+    # doesn't matter; `checkin_review` in the state file mirrors it for readers.
+    since = checkin_mark(ws_id).get("review")
+    sticky = bool(since) and not mine and (owner_time(ws_id) or 0) < since
+    replay = swept
+    if swept and kind == "stop" and answered_stop:
+        # He answered that stop and his prompt's apply hasn't run: a new turn runs, so the stop never comes back.
+        kind, line = "resume", ""
+    if kind == "resume" and (known.get("failed") or known.get("dead")) and not answered_stop:
+        kind, replay = "failed", True  # The turn failed, so the approval was a background subagent's: still Quick.
+    elif kind == "resume" and known.get("last_kind") == "stop" and not answered_stop:
+        # The turn already ended, so the approval was a background subagent's: go back to
+        # what the turn ended on, not Running.
+        # Not once he answered it: then the approval is the new turn's (round-2 review, 2026-12-13).
+        kind, line, replay = "stop", known.get("line", ""), True
+    if kind == "stop":
+        line = as_peek(held(known, line), stamp)
+    ws = next((w for w in cli("ws", "list", "--local") if w["id"] == ws_id), None)
+    # An automation run's first prompt arrives while its workspace still has only the tag
+    # ParaDev gave it. Until he answers the run, its page is a report, not a request: it ends
+    # in the stage its last line says, and Review only when that line asks for it (user,
+    # 2026-12-03: six cron runs "sitting around mostly just in review").
+    first_run = (kind == "submit" and ws is not None and "automation" not in known
+                 and (ws.get("tags") or "").lower() == AUTOMATION)
+    cron = bool(known.get("automation")) or first_run
+    answered = bool(known.get("answered")) or (cron and mine and not first_run)
+    page = (kind == "page" or (known.get("page") and not mine)) and not (cron and not answered)
+    seen = False
+    if page and kind != "page":
+        shown = page_open(ws_id)
+        seen = bool(shown)
+        if shown is False and known.get("page_seen"):
+            page = False  # He had the page open and closed it: he's seen it.
+    if kind == "failed" and swept and known.get("limit") and not known.get("dead"):
+        line = USAGE_LIMIT  # The sweep replays the failure with the turn's line: it was a usage limit.
+    target = target_of(kind, line, blocked, page)
+    # A Done whose reply has an `Unverified:` line still needs his look, so it files as Review (user,
+    # 2026-12-13). A replay (a sweep, a cleared approval) reads the stop's saved verdict.
+    if kind == "stop":
+        look = look if not replay else bool(known.get("look"))
+        if look and target == DONE:
+            target = REVIEW
+    # A task notification or a teammate's message that wakes an agent waiting on the user leaves
+    # the workspace where it waits. Moving it to Running and back filed it again each time, and a
+    # lead ending 12 turns on one Quick filed it 12 times. A stop that changes the
+    # ending moves it as usual.
+    if kind == "submit" and not mine and not chap and not blocked and known.get("last_kind") == "stop" \
+            and not answered_stop:
+        waits = stage_of(known.get("line", ""))
+        # A Standby stop, accepted or refused, is no question to him, so it never holds a woken session.
+        if waits in (GRILL, QUICK, REVIEW, PEEK):
+            target = waits
+    # A held check-in sits in Peek while its work goes on (a Running or Peek stop, or a turn woken after one), and in
+    # Review once a stop says it finished: he closes a workspace from Review.
+    if sticky and not blocked and kind != "failed" and target not in (GRILL, QUICK):
+        working = stage_of(line) in RUNS if kind == "stop" else bool(known.get("run_line"))
+        target = PEEK if working else REVIEW
+    # A workspace he parked in Later stays there until he writes to it himself.
+    if ws and not mine and stage_now(ws, known.get("icon")) == LATER.lower():
+        log(f"{ws_id[:8]} {kind} -> kept in {LATER} | {ws['name']} | {line[:80]}")
+        return
+    if ws and stage_now(ws, load_names(ws_id).get("icon")) != target.lower():
+        time.sleep(MOVE_DELAY)  # A newer event that lands meanwhile wins below.
+    lock = open(os.path.join(STATE, ws_id + ".lock"), "a+")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    latest = os.path.join(STATE, ws_id + ".latest")
+    if os.path.exists(latest) and float(open(latest).read() or 0) > stamp:
+        log(f"{ws_id[:8]} {kind} skipped: a newer event already ran")
+        return
+    with open(latest, "w") as f:
+        f.write(repr(stamp))
+
+    # `ws get` leaves out tags, so read this workspace's row from the list.
+    ws = next((w for w in cli("ws", "list", "--local") if w["id"] == ws_id), None)
+    if not ws:
+        log(f"{ws_id[:8]} {kind} skipped: not in this Mac's workspace list")
+        return
+    foldered = in_folders(ws)
+    st = load_names(ws_id)
+    # The name is the setting: the mark read here, under the lock, is the workspace's priority. A slow apply reads
+    # the name again before it writes (below).
+    mark, bare = split_mark(ws["name"])
+    _, base, suffix = split_name(bare, st.get("icon"))
+    listed, read_base, read_at = ws["name"], base, time.time()
+    release = foldered_project(ws) and bool(RELEASE.search(base)) and not st.get("autopinned")
+    if release:
+        st["autopinned"] = True
+        log(f"{ws_id[:8]} pinned: a release workspace | {base}")
+    now = time.time()
+    st.setdefault("seen_at", 0 if "last_set" in st else now)
+    st.setdefault("last_set", base)
+    if base != st["last_set"]:
+        # The title policy names a workspace just after its first prompt, and a real name
+        # replacing its failure label isn't one to hold either.
+        if now - st["seen_at"] < SETTLE or placeholder(st["last_set"]):
+            log(f"{ws_id[:8]} named: {st['last_set']} -> {base}")
+        else:  # He renamed it by hand.
+            st.update(manual=True, replies=0, shift=False, renamed_at=now)
+            log(f"{ws_id[:8]} renamed by hand: {st['last_set']} -> {base}")
+        if not has_emoji(base) and transcript:
+            base = add_emoji(base, owner_prompts(transcript)[0])
+    # The title policy's failure label: try for a real name, at most every 10 minutes.
+    if placeholder(base) and transcript and now - st.get("repair_at", 0) > 600:
+        st["repair_at"] = time.time()
+        first, last = owner_prompts(transcript)
+        new = repaired(first, last) if first else None
+        log(f"{ws_id[:8]} repair: {base} -> {new or 'none'}")
+        if new:
+            base, st["manual"] = new, False
+    st["automation"], st["answered"] = cron, answered
+    st["page"] = bool(page)
+    st["page_seen"] = bool(page) and kind != "page" and (seen or bool(st.get("page_seen")))
+    if kind == "resume" and not replay and answered_stop and (st.get("failed") or st.get("dead")):
+        # He answered the failure and the new turn's dialog closed before his submit's apply ran: the turn runs.
+        st.pop("failed", None)
+        st.pop("dead", None)
+    if kind == "failed":
+        st["failed"] = True  # A replay files it as failed again, not as the submit before it.
+        if not replay:
+            st["said_at"] = stamp
+    if kind in ("stop", "submit"):
+        st["last_kind"] = kind
+        st["line"] = line
+        st["look"] = bool(look) and kind == "stop"
+        if not replay:
+            st.pop("dead", None)  # A new turn: the session runs again.
+            st.pop("failed", None)
+            st["said_at"] = stamp
+    if sticky:
+        st["checkin_review"] = since
+    else:
+        st.pop("checkin_review", None)
+    if not swept:  # The sweep only redraws: it isn't a check-in.
+        waited = st.get("waiting_since")
+        track_run(st, kind, line, mine or chap, now)
+        if kind == "stop" and stage_of(line) in RUNS:
+            track_done(st, ws_id, line, now)
+        if sticky and target == REVIEW:  # The tag counts his wait, not a run's countdown.
+            st.pop("due_at", None)
+            st.pop("done", None)
+            st["waiting_since"] = waited or now
+    if swept and target == PEEK and not st.get("due_at"):  # as_peek moved a line the sweep found in Review.
+        st["due_at"] = due_at(line, st.get("said_at") or now)
+    if target in (RUN, PEEK, STANDBY):
+        # A page published mid-turn files the workspace in Running; the wait an earlier Grill or
+        # Quick started is over, so the name stops counting it.
+        # Standby waits on the watcher, not on him, so it shows no wait either.
+        st.pop("waiting_since", None)
+    if kind == "submit":
+        st["woke"] = not (mine or chap)
+    elif kind == "stop" and stage_of(line) not in RUNS:
+        st.pop("run_line", None)
+    elif kind == "stop" and line != st.get("run_line"):
+        st["run_line"], st["run_at"] = line, now
+    if transcript:
+        st["transcript"] = transcript
+    if mine:
+        st["replies"] = st.get("replies", 0) + 1
+        st["shift"] = st.get("shift") or bool(SHIFT.search(prompt))
+        st["asked"] = bool(ASK_RENAME.search(prompt))
+    if kind == "stop" and transcript and st.pop("asked", False) and has_emoji(base):
+        new = asked_name(base, owner_prompts(transcript)[1], agent_before(transcript))
+        log(f"{ws_id[:8]} rename asked: {base} -> {new or 'keep'}")
+        if new:
+            st["history"] = (st.get("history", []) + [base])[-5:]
+            base, st["manual"], st["renamed_at"] = new, False, now
+            st.update(replies=0, shift=False)
+    if (kind == "stop" and transcript and st.get("shift") and st.get("replies", 0) >= CHECK_EVERY
+            and now - st.get("renamed_at", 0) > HOLD and has_emoji(base)):
+        first, last = owner_prompts(transcript)
+        new = renamed(base, first, last, st.get("manual"), st.get("history", [])[-3:], agent_before(transcript))
+        log(f"{ws_id[:8]} rename check: {base} -> {new or 'keep'}")
+        st.update(replies=0, shift=False)
+        if new:
+            st["history"] = (st.get("history", []) + [base])[-5:]
+            base, st["manual"], st["renamed_at"] = new, False, now
+    folder = target
+    last_set = base
+    if time.time() - read_at > RECHECK_AFTER:
+        # Haiku or a slow CLI ran since the read, and ParaDev takes his edits without this lock: a mark he typed or
+        # deleted meanwhile stands, and so does a topic he renamed, over the one Haiku made. A read that fails or
+        # names nothing writes nothing: main()'s retry runs the event again from a fresh read (.latest is this stamp).
+        try:
+            got = cli("ws", "get", ws_id, "--local")
+        except Exception as e:
+            lock.close()
+            raise RuntimeError(f"name check failed, nothing written: {e}")
+        fresh = got.get("name") if isinstance(got, dict) else None
+        if not isinstance(fresh, str) or not fresh:
+            lock.close()
+            raise RuntimeError("name check read no name, nothing written")
+        if fresh != listed:
+            listed = fresh
+            mark, bare = split_mark(fresh)
+            his = split_name(bare, st.get("icon"))[1]
+            if his != read_base:
+                log(f"{ws_id[:8]} renamed during the event: kept {his} over {base}")
+                base, last_set = his, read_base  # The next event sees his rename as one by hand.
+    marked, mark = mark, settle_auto(ws_id, st, ws, mark)
+    if marked and not mark:
+        log(f"{ws_id[:8]} auto ⭐ off: the stall is over | {base}")
+    pin = release or (bool(mark) and foldered and not st.get("auto"))
+    if pin and not release:
+        log(f"{ws_id[:8]} pinned: marked {mark} | {base}")
+    if pin:
+        ws["tags"], foldered = PINNED.lower(), False
+    if mark:
+        st["priority"] = mark
+    else:
+        st.pop("priority", None)
+    # "Running until 6:30" keeps its countdown even when a page or dialog outranks Running; his
+    # reply starts a new turn, so the time the last one promised no longer stands.
+    st["tag"] = name_tag(st, now)
+    args, icon = [], None
+    if pin:
+        args += ["--tag", PINNED]
+    if not foldered:
+        st["icon"] = icon = folder.split()[0]
+        if (ws.get("tags") or "").lower() == AUTOMATION:
+            args.append("--clear-tags")  # Its own "Automation" folder in every project.
+    elif (ws.get("tags") or "").lower() != folder.lower():  # ParaDev stores tags lowercased.
+        args += ["--tag", folder]
+    name = compose(mark, icon, base, st["tag"])
+    st["last_set"] = last_set
+    save_names(ws_id, st)
+    if listed != name:
+        args += ["--name", name]
+    if args:
+        cli("ws", "update", ws_id, "--local", *args)
+    # The name holds no stage icon in a folder, so a kept one would read the name's own emoji as the stage's ("🔥 Hot
+    # path") and refile it on every sweep. Only once the write went through: a failed one leaves the icon on screen.
+    dropped = not mark and st.pop("auto", None)  # The name is written, so no ⭐ of the hook's is left on it.
+    if foldered and "icon" in st:
+        dropped = st.pop("icon")
+    if dropped:
+        save_names(ws_id, st)
+    log(f"{ws_id[:8]} {kind} -> {folder} | {name} | {'changed' if args else 'same'} | {line[:80]}")
+    if first_run:
+        try:
+            supersede(ws_id, base)
+        except Exception as e:
+            log(f"{ws_id[:8]} supersede error: {e}")
+    return folder  # Missed-stop recovery reads it; the early returns, which file nothing, give None.
+
+
+def answered_run(st):
+    """Whether he wrote to an automation run. Runs from before the hook kept that flag are
+    read from the transcript: any prompt of his after the automation's own counts."""
+    if "answered" in st:
+        return st["answered"]
+    path = st.get("transcript")
+    if not path or not os.path.exists(path):
+        return True  # Can't tell, so leave it open.
+    first, last = owner_prompts(path)
+    return any(p != first for p in last)
+
+
+def dirty(path):
+    """Whether a worktree has uncommitted changes, which archiving would delete."""
+    if not path or not os.path.isdir(path):
+        return False
+    out = subprocess.run(["git", "-C", path, "status", "--porcelain"], capture_output=True, text=True)
+    return out.returncode != 0 or bool(out.stdout.strip())
+
+
+def superseded(w, st):
+    """An earlier run of the same automation closes when he never answered it, its agent
+    stopped, he didn't park or pin it, and its worktree holds no uncommitted work."""
+    return (not w.get("archivedAt") and st.get("last_kind") == "stop"
+            and stage_of(st.get("line", "")) not in RUNS and not answered_run(st)
+            and in_folders(w) and stage_now(w, st.get("icon")) != LATER.lower()
+            and not dirty(w.get("worktreePath")))
+
+
+def supersede(ws_id, name):
+    """A new automation run replaces the earlier runs' workspaces, so each automation keeps
+    one open."""
+    autos = [a for a in cli("automations", "list") or [] if a.get("name") == name]
+    olds = set()
+    for a in autos:
+        olds |= {r.get("v2WorkspaceId") for r in cli("automations", "logs", a["id"]) or []}
+    olds.discard(ws_id)
+    olds.discard(None)
+    spaces = {w["id"]: w for w in cli("ws", "list", "--local")}
+    for old in sorted(olds & set(spaces)):
+        if superseded(spaces[old], load_names(old)):
+            cli("ws", "archive", old, "--local")
+            log(f"{old[:8]} archived: superseded by {ws_id[:8]} | {spaces[old]['name']}")
+
+
+
+
+def usage_failure(event, now):
+    """A generic 429 alone does not establish that the subscription ran out."""
+    if event.get("error") == "usage_limit_reached":
+        return True
+    if event.get("error") not in (None, "", "rate_limit", "rate_limit_error", "rate_limit_exceeded"):
+        return False
+    try:
+        with open(event["transcript_path"], "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 65536))
+            rows = f.read().splitlines(keepends=True)
+        for raw in reversed(rows):
+            if not raw.endswith(b"\n"):
+                continue
+            row = json.loads(raw)
+            if row.get("isSidechain") or row.get("type") not in ("assistant", "user"):
+                continue
+            when = stamp_of(row.get("timestamp"))
+            return (row["type"] == "assistant" and row.get("isApiErrorMessage") is True
+                    and row.get("apiError") == "usage_limit_reached" and when is not None
+                    and 0 <= now - when < 60 and row.get("sessionId") == event.get("session_id"))
+    except (KeyError, OSError, AttributeError, ValueError, TypeError):
+        pass
+    return False
+
+
+
+
+def main():
+    kind = sys.argv[1] if len(sys.argv) > 1 else ""
+    if kind == "sweep":
+        return sweep()
+    if kind == "priority":
+        return priority_command(sys.argv[2:])
+    event = json.loads(sys.stdin.read() or "{}")
+    ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
+    if kind not in ("submit", "stop", "blocked", "resume", "page", "failed") or not ws_id \
+            or not os.environ.get("SUPERSET_TERMINAL_ID") or headless(event):
+        return
+    if kind == "page" and not PAGE.search((event.get("tool_input") or {}).get("command") or ""):
+        return
+    # A stop this hook already sent back once (below) is applied as it stands.
+    retry = bool(event.get("stop_hook_active"))
+    os.makedirs(STATE, exist_ok=True)
+    stamp, parent = time.time(), os.getppid()
+    if kind in ("blocked", "resume") and nested(parent):
+        return  # A `claude -p` a Bash tool started asks no one; its refusals never resume.
+    marker = os.path.join(STATE, ws_id + ".blocked")
+    tool_name = event.get("tool_name") or ("Elicitation:" + str(event.get("mcp_server_name")))
+    tool, by_name = mark_of(tool_name, event.get("tool_input"))
+    try:
+        waiting = json.load(open(marker))
+        if waiting and not all(isinstance(t, str) for t in waiting):
+            waiting = [json.dumps(waiting, sort_keys=True)]  # The one-tool marker from before.
+    except (FileNotFoundError, ValueError):
+        waiting = []
+    times = dialog_times(ws_id, waiting)
+    if kind == "blocked":
+        if by_name:  # Asked again, perhaps after one he refused: it counts from now.
+            times = [(k, t) for k, t in times if k != tool]
+        # AskUserQuestion fires both PreToolUse and PermissionRequest; one answer clears both.
+        if not (by_name and tool in waiting):
+            waiting.append(tool)
+    elif kind == "resume":
+        done = [tool] if tool in waiting else []
+        # Only a tool that waited clears it: a background subagent's tools keep running.
+        if not done:
+            return
+        for w in done:
+            waiting.remove(w)
+    elif kind == "submit" and owners(event.get("prompt")):
+        waiting = []  # He's at the terminal; whatever was open, he's dealt with it.
+        try:  # Now, not in the child: an older event's apply that runs first must see he answered (apply, replied).
+            touch(os.path.join(STATE, ws_id + ".mine"), stamp)
+        except OSError as e:
+            log(f"{ws_id[:8]} mine mark error: {e}")
+    if kind == "submit" and owner_wrote(event.get("prompt")):
+        try:  # Now, not in the child: a quick stop must see it (the check-in, the sticky Review).
+            note_owner(ws_id, stamp)
+        except OSError as e:
+            log(f"{ws_id[:8]} owner mark error: {e}")
+    if kind in ("stop", "submit") and waiting:
+        done = resolved(waiting, event.get("transcript_path"))
+        waiting = [w for w in waiting if w not in done]
+    if waiting:
+        try:  # Before the marker, so an entry there never reads an earlier dialog's time.
+            tmp = f"{marker}_at.tmp.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(pair_times(waiting, times, stamp), f)
+            os.replace(tmp, marker + "_at")
+        except OSError as e:
+            log(f"{ws_id[:8]} dialog time error: {e}")
+        with open(marker, "w") as f:
+            json.dump(waiting, f)
+    elif os.path.exists(marker):
+        close_dialogs(marker)
+    # Read the reply now: by the time the child runs, the next turn may have started.
+    text = reply_text(event) if kind == "stop" else ""
+    wrote = last_line(event, text) if kind == "stop" else ""
+    line = as_peek(wrote)  # Before every check below, so a Review that files as Peek answers to Peek's rules.
+    if kind == "stop" and stage_of(line) == RUN:
+        try:
+            line = as_peek(line, held=held_for_look(ws_id))  # A Running stop under a check-in's hold files as Peek.
+        except Exception as e:  # A hook must never break the session.
+            log(f"{ws_id[:8]} review hold error: {e}")
+    # Agents end Running turns on a time already past, a UTC clock, or none, and then the sidebar
+    # shows a wrong time and session-watch can't tell when they're late. Send
+    # the turn back once to fix its last line; Claude Code sets stop_hook_active on the retry.
+    # At most once per SEND_BACK_GAP per workspace: on 2026-11-23 one session ended 37
+    # turns in an hour on "STATE: running", and each was sent back.
+    owed = standby = None
+    also = f" Also: {owed}" if owed else ""
+    sent = os.path.join(STATE, ws_id + ".sentback")
+    recent = os.path.exists(sent) and time.time() - os.path.getmtime(sent) < SEND_BACK_GAP
+    if kind == "stop" and not retry and (not recent or standby not in (None, "unregistered")) and not waiting \
+            and not nested(parent):
+        stands = held(load_names(ws_id), line)
+        now = time.strftime("%-I:%M %p")
+        form = "format" in RULES
+        shape = shape_problem(line, text) if form and line == stands else None
+        misfiled = ending_problem(line, text) if form and line == stands and opened(line) else None
+        problem = None
+        if stands and not opened(stands):
+            if form:
+                problem = "no opening"
+                reason = ("Your reply's last line starts with none of the openings in ~/.claude/CLAUDE.md "
+                          "(Grill:, Quick:, Review:, Peek until H:MM:, Running until H:MM:, Done:, Later:), so the "
+                          "sidebar can't file this workspace. Add one last line that starts with the opening "
+                          f"that fits. It is {now} now. Don't redo any work. (session-stage hook)")
+        elif shape:
+            problem = "shape"
+            reason = (f"Your reply's ending is hard to scan: {shape} Rewrite only the ending, don't "
+                      "redo any work. (session-stage hook)")
+        elif misfiled:
+            problem, why = misfiled
+            reason = f"Your last line files this turn in the wrong section: {why} It is {now} now. (session-stage hook)"
+        elif "waker" in RULES:
+            says = "Peek" if stage_of(stands) == PEEK else "Running"
+            problem = eta_problem(stands) if stage_of(stands) in RUNS else None
+            meant = says if line == wrote else (
+                "Running under a check-in that waits on his look, so it files as Peek" if stage_of(wrote) == RUN
+                else "Review and names your next check, so it files as Peek")
+            reason = (f"Your last line says {meant}, but {problem}. It is {now} now. End the turn "
+                      f"again with the last line `{says} until H:MM:` naming when the work should "
+                      "be done, within the next few hours, with a background command or Monitor that wakes "
+                      "you by then. Don't redo any work. (session-stage hook)")
+            if not problem and line == stands and stage_of(stands) in RUNS and event.get("transcript_path"):
+                try:
+                    alarm = waker_running(event["transcript_path"])
+                except Exception as e:  # A hook must never break the session.
+                    log(f"{ws_id[:8]} waker check error: {e}")
+                    alarm = True
+                if not alarm:
+                    problem = "no timer"
+                    reason = (f"Your last line says {meant}, but no timer is running that wakes you by "
+                              "then. The work itself (a land, deploy, test run or `heavy` call) is never "
+                              "the only waker, since a hung run never ends. Start one with the Bash tool's "
+                              "run_in_background that ends by your stated time, and give it the event's "
+                              "test so it also ends when the thing you wait on happens: `end=$(( $(date +%s) "
+                              "+ <seconds> )); until [ $(date +%s) -ge $end ]; do <test> && break; sleep 30; "
+                              "done`. Work you started in the background wakes you itself, so then the plain "
+                              "clock loop is enough. Then end the turn again. It is "
+                              f"{now} now. Don't redo any work. (session-stage hook)")
+        if problem:
+            print(json.dumps({"decision": "block", "reason": reason + also}))
+            open(sent, "w").close()
+            log(f"{ws_id[:8]} stop sent back: {problem} | {stands[:80]}")
+            return
+    # A long run checks in with him once he's around (see the docstring; user, 2026-12-11).
+    if kind == "stop" and not retry and not waiting and "checkin" in RULES:
+        stands = held(load_names(ws_id), line)
+        try:
+            why = checkin_reason(ws_id, load_names(ws_id), stands, event.get("transcript_path"), time.time())
+        except Exception as e:  # A hook must never break the session.
+            log(f"{ws_id[:8]} check-in error: {e}")
+            why = None
+        if why and not nested(parent):  # Last: nested() walks the process tree.
+            save_checkin(ws_id, {"at": time.time(), "pending": True})
+            print(json.dumps({"decision": "block", "reason": checkin_ask(why, time.strftime("%-I:%M %p"))}))
+            log(f"{ws_id[:8]} stop sent back: check-in, {why} | {stands[:80]}")
+            return
+    # A Grill or Quick that asks how something looks, with no page since his last prompt, goes back once per
+    # prompt, with its own marker (visual_question above; user, 2026-12-14).
+    if kind == "stop" and not retry and not waiting and event.get("transcript_path") and "mock" in RULES:
+        stands = held(load_names(ws_id), line)
+        if line == stands and stage_of(stands) in (GRILL, QUICK):
+            try:
+                due = mock_due(text, event["transcript_path"])
+            except Exception as e:  # A hook must never break the session.
+                log(f"{ws_id[:8]} mock check error: {e}")
+                due = None
+            mark = os.path.join(STATE, ws_id + ".mockback")
+            try:
+                with open(mark) as f:
+                    asked = f.read()
+            except OSError:
+                asked = ""
+            if due and asked != str(due[0]) and not nested(parent):
+                with open(mark, "w") as f:
+                    f.write(str(due[0]))
+                publish = "`paradev pages publish`"
+                print(json.dumps({"decision": "block", "reason": (
+                    f"Your {stage_of(stands).split()[-1]} asks how something looks (\"{due[1]}\") and this turn "
+                    "shows no mock. Before asking, put a quick, scrappy mock on a page: an HTML or SVG sketch, "
+                    "a hacked render, or a marked-up screenshot, one labeled frame per option, low fidelity is "
+                    f"fine. Publish it with {publish}, name it in the question, and end the turn again. If no "
+                    "picture could help this decision, add a line `No mock: <why>` above the last line instead. "
+                    "(session-stage hook)" + also)}))
+                log(f"{ws_id[:8]} stop sent back: no mock | {due[1][:60]} | {stands[:80]}")
+                return
+    # A Done or Review after UI edits with no Verify page since goes back once per edit, with its
+    # own marker, so the line checks above don't use it up.
+    if kind == "stop" and not retry and not waiting and not nested(parent) and event.get("transcript_path") \
+            and "verify" in RULES:
+        stands = held(load_names(ws_id), line)
+        if stage_of(stands) in (DONE, REVIEW) and "Unverified:" not in text:
+            due = review = None
+            try:
+                edit, page_ts, where = verify_scan(event["transcript_path"])
+                due = edit if edit and edit[0] > page_ts else None
+            except Exception as e:  # A hook must never break the session.
+                log(f"{ws_id[:8]} verify check error: {e}")
+            mark = os.path.join(STATE, ws_id + ".verifyback")
+            if due and (open(mark).read() if os.path.exists(mark) else "") != due[0]:
+                with open(mark, "w") as f:
+                    f.write(due[0])
+                how = ("that shows the change working (screenshots or a short video of the built app) with "
+                       "`paradev pages publish`.")
+                print(json.dumps({"decision": "block", "reason": (
+                    f"This session edited UI ({os.path.basename(due[1])}) after its last Verify page, "
+                    f"and the turn ends Done or Review. Publish a Verify page {how} Put \"verify\" in its --title, "
+                    "open it in the sidebar, and end with `Review:` naming it. If nothing can show the "
+                    "change, add a line `Unverified: <what>, needs <fixture>` above the last line "
+                    "instead. (session-stage hook)" + also)}))
+                log(f"{ws_id[:8]} stop sent back: no verify page | {due[1]} | {stands[:80]}")
+                return
+    # While a check-in waits on him, the last line says what to look at (see the docstring).
+    if kind == "stop" and not retry and not waiting and "checkin" in RULES:
+        stands = held(load_names(ws_id), line)
+        try:
+            ends = stage_of(stands)
+            holding = ends in (DONE, LATER) and held_for_look(ws_id)
+        except Exception as e:  # A hook must never break the session.
+            log(f"{ws_id[:8]} review hold error: {e}")
+            holding = False
+        if holding and not nested(parent):
+            where = "Review"
+            print(json.dumps({"decision": "block", "reason": (
+                f"He hasn't answered your check-in yet, so the sidebar keeps this workspace in {where}, and "
+                "your last line has to tell him what to look at. End the turn again with a last line that starts "
+                "`Review:` and names it (the check-in, what's new since, or what's ready for him). Use `Peek until H:MM:` with your "
+                "waker while any work runs, and `Review:` once nothing is left. After his reply, go back to "
+                f"`Running until H:MM:`. It is {time.strftime('%-I:%M %p')} now. Don't redo any work. "
+                "(session-stage hook)" + also)}))
+            log(f"{ws_id[:8]} stop sent back: held in {where} | {stands[:80]}")
+            return
+    # A turn that waits on him with a clock timer still running, and nothing else the session started still
+    # running, goes back once per set of timers: the timer would only wake the session to re-read its whole
+    # context and end on the same line. Last of the send-backs, since a retry gets none: it never takes a stop
+    # from another check.
+    if kind == "stop" and not retry and not waiting and event.get("transcript_path") and "timers" in RULES:
+        stands = held(load_names(ws_id), line)
+        if line == stands and stage_of(stands) in (GRILL, QUICK, REVIEW, DONE, LATER):
+            try:
+                timers = idle_timers(event["transcript_path"])
+            except Exception as e:  # A hook must never break the session.
+                log(f"{ws_id[:8]} idle timer check error: {e}")
+                timers = []
+            mark = os.path.join(STATE, ws_id + ".timerback")
+            key = "\n".join(sorted(timers))
+            try:
+                with open(mark) as f:
+                    asked = f.read()
+            except OSError:
+                asked = ""
+            if timers and asked != key and not nested(parent):
+                with open(mark, "w") as f:
+                    f.write(key)
+                print(json.dumps({"decision": "block", "reason": (
+                    f"Your last line says {stage_of(stands).split()[-1]}, but {len(timers)} clock "
+                    f"timer{'s' if len(timers) > 1 else ''} still run{'' if len(timers) > 1 else 's'} and nothing "
+                    "else you started is running, so it would only wake you to re-read this session and end on the "
+                    "same line. Stop it with TaskStop: his reply wakes you. If you're waiting on something outside "
+                    "this session (a PR, a cloud lane, another session's land), replace it with one loop that ends "
+                    "when that happens or at the deadline: `end=$(( $(date +%s) + <seconds> )); until [ $(date +%s) "
+                    "-ge $end ]; do <test> && break; sleep 30; done`, and end on `Running until H:MM:`. It is "
+                    f"{time.strftime('%-I:%M %p')} now. Don't redo any work. (session-stage hook)" + also)}))
+                log(f"{ws_id[:8]} stop sent back: idle timer under {stage_of(stands)} | {stands[:80]}")
+                return
+    if kind == "stop":
+        try:
+            answer_checkin(ws_id, held(load_names(ws_id), line), stamp)
+        except Exception as e:  # A hook must never break the session.
+            log(f"{ws_id[:8]} check-in answer error: {e}")
+    if os.fork():
+        return  # The turn continues; the child does the CLI work.
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2):  # Claude Code waits for the hook's output to close.
+        os.dup2(null, fd)
+    child(ws_id, kind, line, stamp, event, parent, bool(waiting), kind == "submit" and owners(event.get("prompt")),
+          look=kind == "stop" and bool(UNVERIFIED.search(text)))
+    os._exit(0)
+
+
+def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False):
+    """The forked child's work: files the event (apply), and opens a page just published."""
+    if nested(parent):
+        log(f"{ws_id[:8]} {kind} skipped: a nested claude")
+        return
+    if kind == "failed" and usage_failure(event, stamp):
+        line = USAGE_LIMIT  # Before the notice: a usage limit isn't an ask, so it must not alert High.
+    # A loaded Mac can stall the ParaDev CLI for minutes, and a lost update leaves the wrong
+    # stage until the next event, so try again; a newer event that lands meanwhile wins.
+    opened_page = kind != "page"
+    for wait in RETRY_WAITS:
+        time.sleep(wait)
+        try:
+            if not opened_page:
+                open_page(ws_id, event.get("tool_response"))
+                opened_page = True
+            apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look)
+            break
+        except Exception as e:  # A hook must never break the session.
+            log(f"{ws_id[:8]} {kind} error: {e}")
+
+
+DEAD_AFTER = 15 * 60  # A transcript this quiet, with no Claude process, is a dead session.
+
+
+def claude_cwds():
+    """Working directories of every Claude Code process on this Mac. Claude retitles its
+    process to its version ("2.1.333"), so match the executable's path, not the name."""
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=30).stdout
+    rows = [(p, c.strip()) for p, _, c in (l.strip().partition(" ") for l in out.splitlines())]
+    pids = [p for p, c in rows if c.endswith("/claude")]
+    if not pids:
+        return []
+    out = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fn"],
+                         capture_output=True, text=True, timeout=30).stdout
+    return [l[1:] for l in out.splitlines() if l.startswith("n/")]
+
+
+def claude_in(ws, cwds):
+    """Whether a Claude Code process runs in the workspace's worktree."""
+    root = (ws.get("worktreePath") or "").rstrip("/")
+    return bool(root) and any(c == root or c.startswith(root + "/") for c in cwds)
+
+
+def dead(st, ws, cwds, now):
+    """True when the workspace shows Running but no Claude runs in it and its transcript has
+    gone quiet: the process died mid-turn (2026-11-27: one sat in Running 3 days)."""
+    running = st.get("last_kind") == "submit" or \
+        (st.get("last_kind") == "stop" and stage_of(st.get("line", "")) in RUNS)
+    # A failed turn already waits in Quick.
+    if not running or not (ws.get("worktreePath") or "").rstrip("/") or st.get("dead") or st.get("failed"):
+        return False
+    if claude_in(ws, cwds):
+        return False
+    t = st.get("transcript")
+    return not (t and os.path.exists(t) and now - os.path.getmtime(t) < DEAD_AFTER)
+
+
+MISSED_AFTER = 10 * 60  # Past the stop child's last retry (RETRY_WAITS and MOVE_DELAY).
+
+
+def stamp_of(ts):
+    """A transcript timestamp ("2026-01-01T00:00:00.000Z") as epoch seconds, or None."""
+    try:
+        return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def missed_stop(path, since, now):
+    """(when, reply) for a turn that ended after the last event this hook applied, or None.
+    On 2026-12-09 a Stop and your reply before it both ran this hook and left no trace,
+    and a page published 15 seconds before the stop filed the workspace in Running, where it
+    sat a day on a Review line. The turn's end is the transcript's turn_duration record; a
+    prompt after it means a new turn is running."""
+    if not path or not os.path.exists(path):
+        return None
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 1_000_000))
+        lines = f.read().decode(errors="ignore").splitlines()
+    end = None
+    for raw in reversed(lines):
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        kind = o.get("type")
+        if end is None:
+            # Only turn_duration: a stop this hook sends back writes a stop_hook_summary too.
+            if kind == "system" and o.get("subtype") == "turn_duration":
+                end = stamp_of(o.get("timestamp"))
+                if end is None or end <= since + 5 or now - end < MISSED_AFTER:
+                    return None
+            elif kind == "user" and not o.get("isMeta") and not o.get("isCompactSummary") \
+                    and isinstance((o.get("message") or {}).get("content"), str):
+                return None  # A prompt after the last turn's end: a turn is running.
+            continue
+        if kind == "assistant":
+            content = (o.get("message") or {}).get("content") or []
+            text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+            if text.strip():
+                return end, text
+    return None
+
+
+def redraw(ws_id, ws):
+    """Rewrites only the tag on the name, under the workspace's lock. It skips when an event
+    renamed or refiled the workspace since `ws list` read it, or he renamed it during the sweep
+    (a mark typed by hand): `ws get` reads the name again first. The next sweep tries again."""
+    with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = load_names(ws_id)
+        mark, bare = split_mark(ws["name"])
+        head, base, _ = split_name(bare, st.get("icon"))
+        if base != st.get("last_set") or (head and head != st.get("icon")):
+            return
+        st["tag"] = name_tag(st, time.time())
+        name = compose(mark, head, base, st["tag"])
+        if name != ws["name"]:
+            fresh = (cli("ws", "get", ws_id, "--local") or {}).get("name") or ws["name"]
+            if fresh != ws["name"]:
+                return log(f"{ws_id[:8]} redraw skipped: renamed during the sweep | {fresh}")
+            cli("ws", "update", ws_id, "--local", "--name", name)
+        save_names(ws_id, st)
+        log(f"{ws_id[:8]} redrawn | {name}")
+
+
+def replay_state(ws_id):
+    """(name state, a stamp just after the last event's) read together under the workspace's lock, for a sweep that
+    files a workspace again; None while an event holds the lock, since that event files it itself. Read apart, an old
+    stop could go back with a stamp newer than the prompt that answered it."""
+    with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        latest = os.path.join(STATE, ws_id + ".latest")
+        with open(latest) if os.path.exists(latest) else open(os.devnull) as f:
+            last = float(f.read() or 0)
+        return load_names(ws_id), last + 0.001
+
+
+def same_turn(a, b):
+    """Whether two reads of a name state hold the same last event: a failed turn or a new stop with the same line
+    is another one."""
+    keys = ("last_kind", "line", "said_at", "failed", "dead")
+    return all(a.get(k) == b.get(k) for k in keys)
+
+
+def unfiled_turn(ws_id):
+    """(kind, line, at, stamp) of the last turn note_stop and note_line kept for a workspace no event has filed, else None:
+    every event that reached it failed, such as those sent while the host didn't answer (2026-12-18: six workspaces sat
+    in no folder all day). `at` is when it ended, `stamp` just after the last event's, as in replay_state. `.latest` is
+    read first: an event writes its turn before its stamp, so a stamp read here has its turn in the files below."""
+    try:
+        with open(os.path.join(STATE, ws_id + ".latest")) as f:
+            last = float(f.read() or 0)
+    except (OSError, ValueError):
+        last = 0
+    turns = []
+    for path in glob.glob(os.path.join(STATE, glob.escape(ws_id) + ".*.stop.lock")):
+        try:
+            with open(path) as f:
+                got = json.load(f)
+            prompt, stop = float(got.get("prompt") or 0), float(got.get("stop") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):  # Empty: the terminal's turns wrote nothing.
+            continue
+        if prompt > stop:
+            turns.append((prompt, "submit", ""))
+        elif stop:
+            turns.append((stop, "stop", f"{path[:-len('.stop.lock')]}.{got.get('session')}.line"))
+    if not turns:
+        return None
+    at, kind, line = max(turns)
+    if kind == "stop":  # Only the newest turn's line counts: with it unreadable, the next sweep tries again.
+        try:
+            with open(line) as f:
+                line = f.read()
+        except OSError:
+            return None
+    return kind, line, at, max(at, last + 0.001)
+
+
+def sweep():
+    """Run every few minutes: catches what happens with no hook event, a page he closes while
+    the agent sits idle, a refused dialog after the last stop, and a session whose Claude process
+    died while it showed Running."""
+    started = time.time()
+    try:
+        spaces = {w["id"]: w for w in cli("ws", "list", "--local")}
+    except Exception as e:
+        return log(f"sweep error: {e}")
+    live = set(spaces)
+
+    def repair(ws_id, **how):
+        """A mark's repair, never waiting on an event that holds the lock, and none after REPAIR_BUDGET. True when it
+        ran or failed, so the row is done for this sweep."""
+        if time.time() - started > REPAIR_BUDGET:
+            log(f"{ws_id[:8]} mark repair left to the next sweep: the sweep is past {REPAIR_BUDGET} s")
+            return False
+        try:
+            remark(ws_id, block=False, **how)
+        except Busy:
+            log(f"{ws_id[:8]} mark repair left to the next sweep: an event holds the workspace")
+        except Exception as e:
+            log(f"{ws_id[:8]} mark sweep error: {e}")
+        return True
+    saved = {os.path.basename(p)[:-len(".name.json")] for p in glob.glob(os.path.join(STATE, "*.name.json"))}
+    for ws_id in sorted(live - saved):  # A mark on a workspace no event has filed yet (he marked it first).
+        if split_mark(spaces[ws_id].get("name"))[0]:
+            repair(ws_id)
+        elif in_folders(spaces[ws_id]) and (spaces[ws_id].get("tags") or "").lower() in ("", AUTOMATION):
+            try:
+                turn = unfiled_turn(ws_id)
+                if turn:
+                    kind, line, at, stamp = turn
+                    log(f"{ws_id[:8]} never filed: applying its last {kind} | {line[:80]}")
+                    apply(ws_id, kind, line, stamp)
+                    with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        fresh = load_names(ws_id)
+                        # The wait began when the turn ended, not now; a newer event's wait is its own.
+                        if fresh.get("waiting_since") and fresh.get("said_at") == stamp:
+                            fresh["waiting_since"] = at
+                            save_names(ws_id, fresh)
+            except Exception as e:
+                log(f"{ws_id[:8]} never filed error: {e}")
+    try:
+        cwds = claude_cwds()
+    except Exception as e:
+        cwds = None
+        log(f"sweep: can't list Claude processes: {e}")
+    if cwds == []:
+        # This sweep itself runs inside session-watch, beside live sessions, so no Claude
+        # process at all means the read failed, not that every session died.
+        cwds = None
+        log("sweep: found no Claude processes; skipping the dead-session check")
+    over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
+    for path in glob.glob(os.path.join(STATE, "*.name.json")):
+        ws_id = os.path.basename(path)[:-len(".name.json")]
+        if ws_id not in live:
+            continue
+        st = load_names(ws_id)
+        # Before the two-day skip: a session that died stays in Running however long ago.
+        if cwds is not None and dead(st, spaces[ws_id], cwds, time.time()):
+            try:
+                got = replay_state(ws_id)
+                if not got or not same_turn(got[0], st):
+                    log(f"{ws_id[:8]} dead check skipped: an event ran since the sweep read it")
+                    continue
+                apply(ws_id, "failed", "", got[1])
+                fresh = load_names(ws_id)
+                fresh["dead"] = True
+                save_names(ws_id, fresh)
+                log(f"{ws_id[:8]} dead: no Claude process, moved to {QUICK}")
+                if fresh.get("auto"):
+                    over[ws_id] = None
+            except Exception as e:
+                log(f"{ws_id[:8]} dead sweep error: {e}")
+            continue
+        if stage_now(spaces[ws_id], st.get("icon")) in (RUN.lower(), PEEK.lower()):
+            try:
+                latest = os.path.join(STATE, ws_id + ".latest")
+                last = float(open(latest).read() or 0) if os.path.exists(latest) else 0
+                missed = missed_stop(st.get("transcript"), last, time.time())
+                if missed:
+                    when, text = missed
+                    line = last_line({}, text)
+                    log(f"{ws_id[:8]} missed stop: applying the turn that ended at "
+                        f"{time.strftime('%H:%M', time.localtime(when))} | {line[:80]}")
+                    filed = apply(ws_id, "stop", line, when, transcript=st.get("transcript"),
+                                  look=bool(UNVERIFIED.search(text or "")))
+                    # A Standby filed asleep waits on no one, and one apply skipped belongs to a newer event; filed
+                    # anywhere else (refused, held in Review, behind a dialog), it waits like any other stop.
+                    if stage_of(line) not in RUNS and not (stage_of(line) == STANDBY and filed in (None, STANDBY)):
+                        # The wait began when the turn ended, not now.
+                        with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX)
+                            fresh = load_names(ws_id)
+                            fresh["waiting_since"] = when
+                            save_names(ws_id, fresh)
+                    continue
+            except Exception as e:
+                log(f"{ws_id[:8]} missed stop error: {e}")
+        marker = os.path.join(STATE, ws_id + ".blocked")
+        try:
+            waiting = json.load(open(marker)) if os.path.exists(marker) else []
+            done = resolved(waiting, st.get("transcript"))
+        except (OSError, ValueError, TypeError):  # Half written, or the one-tool marker from before.
+            done = set()
+        # What it's stuck on, before any repair below ends this row: each API-error stop counts toward an outage.
+        now, here, stuck = time.time(), cwds is not None and claude_in(spaces[ws_id], cwds), []
+        try:
+            if here or cwds is None:  # With its Claude process gone, as after a reboot: no ⭐, and no part in an outage.
+                stuck = stalls(ws_id, st, spaces[ws_id], done)
+            if here:
+                stopped.update({ws_id: s[0] for s in stuck if s[1] == "failed"})
+        except Exception as e:
+            log(f"{ws_id[:8]} stall check error: {e}")
+        # Before the two-day skip: a mark he typed, deleted, or put after the stage icon, which no hook event saw, and
+        # a marked workspace in a stage folder, whatever put it there (a drag, a pin that failed), except Later.
+        mark = split_mark(spaces[ws_id]["name"])[0]
+        parked = stage_now(spaces[ws_id], st.get("icon")) == LATER.lower()
+        if parked and mark != st.get("priority") and not (st.get("auto") and mark == "high"):
+            # Only he moves a workspace out of Later: a mark he changed there is cached, never pinned (land review).
+            with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                fresh = load_names(ws_id)
+                settle_auto(ws_id, fresh, spaces[ws_id], mark)
+                if mark:
+                    fresh["priority"] = mark
+                else:
+                    fresh.pop("priority", None)
+                save_names(ws_id, fresh)
+            log(f"{ws_id[:8]} priority: {mark or 'normal'}, parked in Later")
+        elif (mark != st.get("priority") or (mark and not _lead_mark(spaces[ws_id]["name"])[0])
+                or (mark and in_folders(spaces[ws_id]) and not st.get("auto"))) and repair(ws_id):
+            continue
+        # Also before the two-day skip: a stall that outlasted STALL_AFTER, and one that ended with no event, such as a
+        # refused dialog or a drag to Later.
+        try:
+            if st.get("auto") and not (mark and settle_auto(ws_id, dict(st), spaces[ws_id], mark, stuck)):
+                # With no mark, a write that timed out: `auto` left there would claim his next ⭐.
+                over[ws_id] = None if here or cwds is None else []
+            if here:
+                aged = [] if mark else [s for s in undone(st, stuck) if now - s[0] >= STALL_AFTER]
+                if aged:
+                    due.append((ws_id, next((s for s in aged if s[1] == "dialog"), aged[0])))
+        except Exception as e:
+            log(f"{ws_id[:8]} stall check error: {e}")
+        ws = spaces[ws_id]
+        iconed = bool(split_name(split_mark(ws["name"])[1], st.get("icon"))[0])
+        # A workspace that belongs in a stage folder but sits in none, with a stage icon or without, files at any age,
+        # once: projects that showed icons got folders on 2026-12-18, and his quiet sessions there should file too.
+        unfiled = in_folders(ws) and (iconed or (ws.get("tags") or "").lower() in ("", AUTOMATION))
+        if time.time() - os.path.getmtime(path) > 2 * 86400 and not unfiled:
+            continue  # Quiet for two days.
+        if st.get("last_kind") not in ("stop", "submit"):
+            continue
+        # A drag into or out of Pinned has no hook event: add or drop the stage icon.
+        changed = foldered_project(ws) and iconed == in_folders(ws) or unfiled
+        # A Review that names its own next check, filed before as_peek existed.
+        if st["last_kind"] == "stop" and as_peek(st.get("line", ""), st.get("said_at")) != st.get("line", ""):
+            changed = True
+        if done:
+            changed = True  # The marker changes only once the replay below will run, so a skipped one finds it again.
+        if st.get("page"):
+            shown = page_open(ws_id)
+            if shown and not st.get("page_seen"):
+                with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    fresh = load_names(ws_id)
+                    fresh["page_seen"] = True
+                    save_names(ws_id, fresh)
+            elif shown is False and st.get("page_seen"):
+                changed = True
+        # The tag moves with the clock, not with an event: a countdown, a wait. A redraw alone
+        # renames in place, one CLI call, so a sweep over every running row stays quick.
+        if not changed and name_tag(st, time.time()) != st.get("tag", ""):
+            try:
+                redraw(ws_id, ws)
+            except Exception as e:
+                log(f"{ws_id[:8]} redraw error: {e}")
+        if changed:
+            try:
+                # Just after the last event's stamp, so any event newer than that still wins, and only the turn
+                # that stamp belongs to.
+                got = replay_state(ws_id)
+                if not got or not same_turn(got[0], st):
+                    log(f"{ws_id[:8]} sweep skipped: an event ran since the sweep read it")
+                    continue
+                if done:  # Read again: a dialog that opened since the sweep's read stays in it.
+                    try:
+                        left = [w for w in json.load(open(marker)) if w not in done]
+                    except (FileNotFoundError, ValueError):
+                        left = []
+                    if left:
+                        with open(marker, "w") as f:
+                            json.dump(left, f)
+                    else:
+                        close_dialogs(marker)
+                # A failure he has answered since (his retry) is over: replay what came before it, which
+                # files as he left it (land review, 2026-12-13).
+                again = ("failed" if (st.get("failed") or st.get("dead")) and not replied(ws_id, st)
+                         else st["last_kind"])
+                apply(ws_id, again, st.get("line", ""), got[1], swept=True)
+                log(f"{ws_id[:8]} swept")
+            except Exception as e:
+                log(f"{ws_id[:8]} sweep error: {e}")
+    for ws_id, stuck in over.items():
+        if load_names(ws_id).get("auto"):  # Not when the replay above took it off.
+            repair(ws_id, stuck=stuck)
+    login = False
+    for ws_id, stall in due:
+        # The fullest window that holds this stop: each starts at a stop up to STORM_WINDOW before it.
+        together = max((sum(0 <= t - first < STORM_WINDOW for t in stopped.values())
+                        for first in stopped.values() if 0 <= stall[0] - first < STORM_WINDOW), default=0)
+        if stall[1] == "failed" and together > STORM:
+            log(f"{ws_id[:8]} no auto ⭐: {together} sessions stopped on API errors together")
+            write_off(ws_id, stall[0])
+        elif stall[1] == "failed" and login:
+            log(f"{ws_id[:8]} no auto ⭐: a Claude login failed in the last {STORM_WINDOW // 60} minutes")
+        else:
+            repair(ws_id, auto=stall)
+
+
+if __name__ == "__main__":
+    main()

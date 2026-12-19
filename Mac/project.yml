@@ -28,6 +28,12 @@ targets:
     sources:
       - Sources
       - Resources
+      # The Pipeline item's reading, bundled beside the scripts in Resources that import it. A folder with includes,
+      # so an export without cloudboard/ still builds.
+      - path: ../cloudboard
+        includes: [fleet.py]
+        buildPhase: resources
+        optional: true
       - Icon/AppIcon.icon
     settings:
       base:

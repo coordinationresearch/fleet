@@ -1,7 +1,6 @@
 import Foundation
 
-/// The pace that wastes nothing and the pace that doesn't run dry, in points an hour (the user, 2026-12-04:
-/// no weekly quota should expire unused). cswap spends the account that resets soonest first, so every
+/// The pace that wastes nothing and the pace that doesn't run dry, in points an hour. cswap spends the account that resets soonest first, so every
 /// reset is a deadline: the points left on it and on every account resetting before it must be gone by then.
 /// `docs/plans/zero-waste.md` has the plan.
 struct Band: Equatable, Sendable, Codable {

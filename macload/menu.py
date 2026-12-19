@@ -35,6 +35,7 @@ no Desktop folder permission.
 import datetime
 import fcntl
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -561,7 +562,10 @@ def mac_list(hosts=None, here=None):
                     "color": f.get("color") or PALETTE[i % len(PALETTE)],
                     "symbol": f.get("symbol") or ("laptopcomputer" if role == "daily" else "desktopcomputer"),
                     "ssh": f.get("ssh"), "here": key == here})
-    return [m for m in out if m["role"] == "daily"] + [m for m in out if m["role"] != "daily"]
+    out = [m for m in out if m["role"] == "daily"] + [m for m in out if m["role"] != "daily"]
+    return out
+
+
 
 
 def legacy_worker(macs):

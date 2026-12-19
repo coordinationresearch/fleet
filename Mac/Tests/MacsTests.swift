@@ -360,6 +360,29 @@ final class HealthAlertTests: XCTestCase {
         XCTAssertEqual(HealthAlert.text(m.health!.checks![0], name: "Atlas").body, "Logged out. Stops new sessions there until it passes.")
     }
 
+    func testAnUnreadCheckIsntCountedAsPassing() throws {
+        let h = try mac(#"{"time":1800000000,"checks":[{"name":"Sync","ok":true},{"name":"Keychain","ok":null},{"name":"Disk","ok":false}]}"#).health!
+        XCTAssertEqual(HealthAlert.passing(h), 1)
+    }
+
+    func testTheMedicsCaptionWritesItsTimesHere() throws {
+        let now = 1_800_000_000.0
+        let m = try mac(#"{"time":1800000000,"checks":[{"name":"Sync","ok":false,"medic":{"since":1799998200,"state":"watching","text":"session by","at":1800001800,"ws":null}},{"name":"Disk","ok":false,"medic":{"since":null,"state":"session","text":"session since","at":1799998200,"ws":"b6cf-1"}},{"name":"Guard","ok":false},{"name":"Screen","ok":false,"medic":{"text":"waiting on you","ws":"../x"}}]}"#)
+        let c = m.health!.checks!
+        func when(_ t: Double) -> String { Format.when(Date(timeIntervalSince1970: t), now: Date(timeIntervalSince1970: now)) }
+        XCTAssertEqual(HealthAlert.medic(c[0], now: now), "since \(when(now - 1800)) · session by \(when(now + 1800))")
+        XCTAssertNil(HealthAlert.session(c[0]))
+        XCTAssertEqual(HealthAlert.medic(c[1], now: now), "session since \(when(now - 1800))")
+        XCTAssertEqual(HealthAlert.session(c[1])?.absoluteString, "paradev://v2-workspace/b6cf-1")
+        XCTAssertNil(HealthAlert.medic(c[2], now: now))
+        XCTAssertEqual(HealthAlert.medic(c[3], now: now), "waiting on you")
+        XCTAssertNotNil(HealthAlert.failing(m, now: now).first { $0.name == "Disk" }?.medic)
+        let stale = HealthAlert.failing(m, now: now + HealthAlert.freshFor + 1)
+        XCTAssertEqual(stale.count, 5)
+        XCTAssertTrue(stale.allSatisfy { $0.medic == nil }, "a check that stopped running says nothing about the medic")
+        XCTAssertNil(HealthAlert.session(c[3]), "an id with anything but letters, digits and dashes opens nothing")
+    }
+
     func testAStaleCheckCountsAsAFailureButNotTheCorner() throws {
         let m = try mac(#"{"time":1000,"checks":[{"name":"Claude login","ok":false,"stops":["sessions"]}]}"#)
         XCTAssertFalse(HealthAlert.corner(m, now: 1000 + 3600))

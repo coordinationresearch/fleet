@@ -197,8 +197,7 @@ enum Format {
     static func signed(_ percent: Int) -> String {
         percent > 0 ? "+\(percent)%" : percent < 0 ? "\u{2212}\(-percent)%" : "0%"
     }
-    /// A multiple of a target as its distance from it: 1.7 is "+70%", 0.6 is "−40%" (user, 2026-12-13: "1.7×" said
-    /// nothing about what it aimed at).
+    /// A multiple of a target as its distance from it: 1.7 is "+70%", 0.6 is "−40%".
     static func vsTarget(_ ratio: Double) -> String { signed(percentOver(ratio)) }
     /// A ratio's distance from 1 in whole percent, clamped so a wild reading can't trap Int(): -100 to +99,900.
     static func percentOver(_ ratio: Double) -> Int {

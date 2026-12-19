@@ -33,6 +33,9 @@ UI hold, by the memory gate and at 10 per core. A run that passes 20 s is never 
 numbered slot like any job and gives express back once it holds one. Histories live in
 ~/.local/state/mac-load/express (express_key, express_verdict).
 
+While a run waits to start, it keeps a run-<ns>-<pid>.wait marker in the slot folder, removed when the
+command starts or heavy exits (WaitMarker). hostload.waiting_runs lists the live ones.
+
 Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
 link to the other Mac dropped mid-run.
 """
@@ -47,6 +50,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -314,6 +318,26 @@ def held_elsewhere(path):
         os.close(fd)
 
 
+def unlink_if_free(path):
+    """Deletes path only after this process opens it and takes its flock, and keeps the flock through the unlink. A
+    file it can't open or lock (another process holds it, or this one is out of descriptors) stays."""
+    try:
+        # Nonblocking, so a FIFO named like a marker can't hang the waiter that prunes; only a plain file is deleted.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def hold_age(seconds):
     """"45 s", "12 min", "1 h 5 min", as ui-hold status prints a hold's age."""
     seconds = max(0, int(seconds))
@@ -351,6 +375,141 @@ def land_waiting(folder, mine=None):
     return found
 
 
+class WaitMarker:
+    """A live record of this run while it waits to start, so a watcher of long waits can count them before they end:
+    run-<ns>-<pid>.wait in the slot folder, under this process's flock, holding
+    {"v": 1, "pid", "since", "mac", "where", "cmd", "land"}. hostload.waiting_runs reads them.
+
+    begin(where) makes it the first time a run waits, and later calls rewrite where in place. end() removes it once
+    the command starts (here, in express, or on another Mac's started line), and run_main removes it when heavy
+    exits. After end(), begin does nothing: express_watch's tries for a slot come while the command runs. While it exists, TERM, HUP and INT remove it first and then do what they did before, so a stopped heavy
+    leaves none. A SIGKILLed heavy leaves its file, but the kernel frees the flock, so waiting_runs skips it, and the
+    next marker made in the folder deletes it. The land queue's land-<ns>-<pid>.wait markers are separate (Slots.queue)
+    and unchanged. Nothing here ever fails a run: an error only loses the record. Inert until main() sets command."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    STALE = 60.0  # seconds: an older marker whose flock is free is a dead run's, safe to delete
+
+    def __init__(self, folder=None):
+        self.folder = folder
+        self.command = None
+        self.ended = False
+        self.lock, self.since, self.where = None, None, None
+        self.previous = {}
+        self.guard = threading.RLock()
+
+    def arm(self, command):
+        self.command, self.ended = as_text(command)[:120], False
+
+    def begin(self, where):
+        if self.command is None or self.ended:
+            return
+        with self.guard:
+            try:
+                if self.lock is None:
+                    self.make()
+                if self.lock is not None and where != self.where:
+                    self.where = where
+                    self.write()
+            except Exception:  # noqa: BLE001 - the record never changes a run
+                pass
+
+    def make(self):
+        folder = self.folder or SLOT_DIR
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.prune(folder)
+        ns = time.time_ns()
+        lock = FileLock(os.path.join(folder, f"run-{ns:020d}-{os.getpid()}.wait"))
+        if not lock.take():
+            return
+        self.lock, self.since, self.where = lock, ns / 1e9, None
+        self.catch()
+
+    def prune(self, folder):
+        now = time.time()
+        for name in os.listdir(folder):
+            match = hostload.RUN_WAIT.fullmatch(name)
+            if not match or now - int(match.group(1)) / 1e9 < self.STALE:
+                continue
+            unlink_if_free(os.path.join(folder, name))
+
+    def write(self):
+        here = None
+        try:
+            here = hostload.this_mac()
+        except Exception:  # noqa: BLE001
+            pass
+        body = json.dumps({"v": 1, "pid": os.getpid(), "since": round(self.since, 3), "mac": here,
+                           "where": self.where, "cmd": self.command, "land": bool(hostload.LAND[0])})
+        fd = self.lock.fd
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, body.encode(), 0)
+
+    def catch(self):
+        """Puts on_signal in front of TERM, HUP and INT. Only the main thread may set a handler. A signal heavy was
+        started ignoring (INT under nohup or a background shell) stays ignored: heavy goes on waiting, so its marker
+        stays too."""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig in self.SIGNALS:
+            current = signal.getsignal(sig)
+            if current != self.on_signal and current != signal.SIG_IGN:
+                self.previous[sig] = current
+                signal.signal(sig, self.on_signal)
+
+    def uncatch(self):
+        """Gives each signal back its handler from before catch(), unless something set its own since (stream()),
+        which gives on_signal back when it ends; on_signal then only passes the signal on."""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig, handler in list(self.previous.items()):
+            if signal.getsignal(sig) == self.on_signal:
+                signal.signal(sig, handler)
+                del self.previous[sig]
+
+    def on_signal(self, signum, frame):
+        self.drop()
+        handler = self.previous.get(signum, signal.SIG_DFL)
+        if callable(handler):
+            return handler(signum, frame)
+        if handler == signal.SIG_IGN:
+            return None
+        signal.signal(signum, signal.SIG_DFL)  # as before: the signal ends heavy
+        os.kill(os.getpid(), signum)
+        return None
+
+    def drop(self):
+        """Removes the file while its flock is held, so no reader or pruner sees it free in between."""
+        with self.guard:
+            lock, self.lock = self.lock, None
+            if lock is None:
+                return
+            try:
+                os.unlink(lock.path)
+            except OSError:
+                pass
+            try:
+                lock.release()
+            except OSError:
+                pass
+
+    def end(self):
+        self.ended = True
+        self.drop()
+        try:
+            self.uncatch()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @property
+    def live(self):
+        return self.lock is not None
+
+
+# One per heavy process: main() arms it with the command, the waits begin it, the starts end it.
+WAIT = WaitMarker()
+
+
 class Slots:
     """This Mac's slots. A plain UI hold leaves them as they are: builds run beside it at nice 10 (user,
     2026-12-08). While an exclusive hold (a pixel or timing capture, hostload.exclusive) holds the Mac, every slot
@@ -376,6 +535,8 @@ class Slots:
         self.held = held if held is not None else (lambda: hostload.local_load(with_resources=False)["held"])
         self.here = None
         self.why, self.saving = None, None
+        # Why no slot here is ever taken: this Mac is rented and the command isn't on its list (heavy's main).
+        self.elsewhere = None
         self.offscreen, self.out, self.told = offscreen, out, False
         self.ui = ui
         self.land = hostload.LAND[0] if land is None else land
@@ -384,7 +545,11 @@ class Slots:
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
         whatever the command), or a hold stops this command (an exclusive one, or any for a UI run), unless the
-        command is an offscreen check."""
+        command is an offscreen check, or this Mac is rented and the command off its list (elsewhere)."""
+        if self.elsewhere:
+            self.why = self.elsewhere
+            self.unqueue()
+            return None
         held = self.held()
         beside = False
         if held:
@@ -403,10 +568,7 @@ class Slots:
                 self.told = True
                 self.out(f"{hold_why}, but {self.offscreen} renders offscreen, so it takes a slot when there is room.")
         self.why = None
-        os.makedirs(self.folder, mode=0o700, exist_ok=True)
-        turn = FileLock(os.path.join(self.folder, "take.lock"))
-        while not turn.take():
-            time.sleep(0.05)
+        turn = self.take_turn()
         try:
             self.count = self.counter()
             files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
@@ -474,14 +636,22 @@ class Slots:
             self.here = hostload.this_mac() or ""
         return self.here or None
 
+    def take_turn(self):
+        """take.lock, held. Every try takes it in turn, so a heavy stopped while it holds take.lock stalls every try
+        here: the first try that finds it held begins this run's WaitMarker, so the stall shows."""
+        os.makedirs(self.folder, mode=0o700, exist_ok=True)
+        turn = FileLock(os.path.join(self.folder, "take.lock"))
+        if not turn.take():
+            WAIT.begin(f"a slot on {mac_name(self.here_mac())}: another heavy holds take.lock")
+            while not turn.take():
+                time.sleep(0.05)
+        return turn
+
     def queue_in_turn(self):
         """queue() from outside take()'s turn: it takes take.lock first."""
         if self.marker:
             return
-        os.makedirs(self.folder, mode=0o700, exist_ok=True)
-        turn = FileLock(os.path.join(self.folder, "take.lock"))
-        while not turn.take():
-            time.sleep(0.05)
+        turn = self.take_turn()
         try:
             self.queue()
         finally:
@@ -683,6 +853,7 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             why = getattr(slots, "why", None)
             out(f"{why}; waiting." if why else f"all {slots.count} of {mac_name(snap['here'])}'s slots are held; waiting.")
         waited = True
+        WAIT.begin(wait_where(slots, holding, snap))
         sleep(POLL)
         if can_move:
             snap = snapshot(True)
@@ -717,6 +888,17 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             parts = [f"still waiting for {waiting_for} after {int(last - started)} s"] + ([why] if why else []) + \
                 ([loads(snap)] if can_move else []) + ([refused_now] if refused_now else [])
             out("; ".join(parts) + ".")
+
+
+def wait_where(slots, holding, snap):
+    """What a waiting run waits for, for its WaitMarker: "a slot on Atlas: <why>", "a worker", or "another Mac:
+    <battery saver line>"."""
+    why = getattr(slots, "why", None)
+    if getattr(slots, "saving", None):
+        return "another Mac" + (f": {why}" if why else "")
+    if holding:
+        return "a worker"
+    return f"a slot on {mac_name(snap.get('here'))}" + (f": {why}" if why else "")
 
 
 def refusal_kind(phrase):
@@ -803,6 +985,7 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
 
 
 def run_here(command, slot, slots, here_mac):
+    WAIT.end()  # before run_child puts its own signal handlers in
     PLACED.update(where="here", at=time.monotonic())
     say(f"slot {slot} of {shown_count(slots)} on {mac_name(here_mac)}, at nice 10.")
     started = time.monotonic()
@@ -1250,7 +1433,8 @@ def express_for(command, mode, serve, offloaded, slots, here_mac=None):
     """The run's Express, or None for a command that never uses it: --there, the other Mac's side of an offload or
     an offloaded run, a UI command, a desk test, or a cwd it can't key, and None after any error, so the run goes on
     as it did before express. Puts the key and the verdict in PLACED."""
-    if mode == "there" or serve is not None or offloaded or drives_ui(command) or getattr(hostload, "DESK", [None])[0]:
+    if mode == "there" or serve is not None or offloaded or drives_ui(command) or getattr(hostload, "DESK", [None])[0] \
+            or getattr(slots, "elsewhere", None):
         return None
     try:
         key = express_key(command, os.getcwd())
@@ -1309,6 +1493,7 @@ def run_express(command, express, slots, here_mac):
     PLACED.update(where="here", at=time.monotonic(), lane="express")
     PLACED.setdefault("why", "express")
     try:
+        WAIT.end()  # before run_child puts its own signal handlers in
         say(f"slot 1 of 1 (express) on {mac_name(here_mac)}, at nice 10: this command's last {EXPRESS_RUNS} runs each "
             f"took under {EXPRESS_LIMIT:g} s.")
     except BaseException:
@@ -1502,6 +1687,9 @@ def offload(info, there_mac, command):
         # With no prepare step, an offloaded npm test fails with 127 after the started line, which
         # would read as the command's own result.
         raise StayHere(f"{project} isn't in projects.json, so the other Mac can't prepare it")
+    # From here until its started line there (stream), the run waits on that Mac: the copy, the prepare step and its
+    # slot, which the placement log's queued counts.
+    WAIT.begin(f"{name}, sent there")
     commit, changed = snapshot_commit(info["top"], f"heavy snapshot of {info['branch']}")
     say(f"sending {info['branch']} at {commit[:10]}" + (" (with uncommitted changes)" if changed else "")
         + f" to {name}.")
@@ -1555,16 +1743,44 @@ def offload(info, there_mac, command):
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
 
 
+class StartedScan:
+    """Finds the other Mac's started line (MARKER) in an offload's stderr as it arrives, in reads of any size."""
+
+    KEEP = 4096  # bytes kept from before the marker, so a marker split across two reads is still found
+
+    def __init__(self):
+        self.tail = b""
+        self.started = False  # the marker arrived: the command runs there
+        self.line = None  # the started line, from the marker to its newline (or its first 4 KB), once whole
+
+    def feed(self, chunk):
+        """True for the read that brings the marker, else False."""
+        if self.line is not None:
+            return False
+        # Search what was kept and the whole read before trimming: one read can bring the marker and over 4 KB after it.
+        self.tail += chunk
+        at = self.tail.find(MARKER)
+        if at < 0:
+            self.tail = self.tail[-self.KEEP:]
+            return False
+        first = not self.started
+        self.started = True
+        self.tail = self.tail[at:]
+        if b"\n" in self.tail or len(self.tail) > self.KEEP:
+            self.line = self.tail.split(b"\n", 1)[0]
+            self.tail = b""
+        return first
+
+
 def stream(argv, first, name, mirror):
     """Runs the ssh command with live output and a heartbeat on its stdin. Closing that stdin, as
     when heavy is stopped, is what stops the command on the other Mac."""
     started = time.monotonic()
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    seen = {"started": False, "line": False}
+    scan = StartedScan()
     done = threading.Event()
 
     def pump():
-        tail = b""
         out = sys.stderr.buffer
         while True:
             chunk = os.read(process.stderr.fileno(), 65536)
@@ -1572,20 +1788,14 @@ def stream(argv, first, name, mirror):
                 return
             out.write(chunk)
             out.flush()
-            if not seen["line"]:
-                # Until the marker shows, the last 4 KB; after it, the started line from the marker on.
-                tail = tail + chunk if seen["started"] else (tail + chunk)[-4096:]
-                at = tail.find(MARKER)
-                if at >= 0:
-                    seen["started"] = True
-                    if "started_there" not in PLACED:
-                        PLACED["started_there"] = time.monotonic()
-                    tail = tail[at:]
-                    if b"\n" in tail or len(tail) > 4096:
-                        seen["line"] = True
-                        state = started_mirror(tail.split(b"\n", 1)[0])
-                        if state:
-                            PLACED["mirror"] = state
+            if scan.line is None:
+                if scan.feed(chunk) and "started_there" not in PLACED:
+                    PLACED["started_there"] = time.monotonic()
+                    WAIT.end()
+                if scan.line is not None:
+                    state = started_mirror(scan.line)
+                    if state:
+                        PLACED["mirror"] = state
 
     def beat():
         while not done.wait(HEARTBEAT):
@@ -1605,6 +1815,7 @@ def stream(argv, first, name, mirror):
         except OSError:
             pass
         say(f"stopped; {name} stops the command when the link closes.")
+        WAIT.drop()  # os._exit runs no cleanup
         os._exit(128 + signum)
 
     reader = threading.Thread(target=pump, daemon=True)
@@ -1627,7 +1838,7 @@ def stream(argv, first, name, mirror):
         except (OSError, ValueError):
             pass
     reader.join(timeout=5)
-    if not seen["started"]:
+    if not scan.started:
         raise OffloadError(f"{name} didn't start the command (exit {code})")
     if code == LOST:
         say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
@@ -2030,16 +2241,24 @@ def main(argv):
     if not command:
         print(USAGE, file=sys.stderr)
         return 2
-    if serve is not None or os.environ.get("MAC_LOAD_OFFLOADED"):
-        hostload.add_builders()  # a builds-only Mac finds its own slots
-    elif hostload.BUILDERS and mode != "here":
-        hostload.add_builders((safe_repo_info(os.getcwd()) or {}).get("project") or "", command)
+    if serve is None:
+        # The other Mac's side of an offload keeps no marker: the sender's covers its wait (WaitMarker).
+        WAIT.arm(command)
+    if serve is None and not os.environ.get("MAC_LOAD_OFFLOADED") and mode != "here" \
+            and any(hostload.rented(mac) for mac in hostload.MACS):
+        # The rented Macs this command may go to (hostload.ALLOWED), this one too when it is rented.
+        hostload.allow_rented((safe_repo_info(os.getcwd()) or {}).get("project") or "", command)
     name = refused(command)
     if name:
         say(f"run {name} directly; it waits on its own lock, and a slot held through that wait blocks "
             "other sessions' builds and suites.")
         return 2
     offloaded = os.environ.get("MAC_LOAD_OFFLOADED") == "1"
+    # On a rented Mac, a command off its list goes to another Mac as from a held one and never runs here:
+    # no quick type check, Python-only run or express slot here, Slots refuses, and a command that must run where it
+    # started and a UI check its UI Mac can't take exit 3. --here is a person's own choice and runs it, as on any Mac.
+    elsewhere = mode == "auto" and serve is None and not offloaded and hostload.off_list(hostload.this_mac()) and \
+        f"{mac_name(hostload.this_mac())} is rented and runs only the commands its hosts.json lists"
     if mode != "auto":
         PLACED["why"] = f"--{mode}"
     if serve is None:
@@ -2057,14 +2276,15 @@ def main(argv):
     reason = local_reason(command)
     announce = True
     if reason and mode != "here":
-        if mode == "there":
+        if mode == "there" or elsewhere:
             say(reason.replace(", so it runs here", ", so it can't move", 1).replace(" runs here", " can't move", 1)
-                + " (--there exits 3)")
+                + (f"; {elsewhere}, so it doesn't run (exit 3)" if elsewhere else " (--there exits 3)"))
             return 3
         say(reason)
         PLACED["why"] = "local: " + local_kind(command)
         mode, announce = "here", False
     slots = Slots(slot_count(here_mac), ui=bool(drives_ui(command)))
+    slots.elsewhere = elsewhere or None
     # The express slot first: a command proven short reads no other Mac and takes no take.lock.
     express = express_for(command, mode, serve, offloaded, slots, here_mac)
     if express is not None and express.take():
@@ -2073,6 +2293,9 @@ def main(argv):
     saver_on = None
 
     def run_here_after_wait():
+        if slots.elsewhere:
+            say(f"{slots.elsewhere}, so it doesn't run; exit 3.")
+            return 3
         where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on, express=express)
         if where == "express":
             return run_express(command, express, slots, here_mac)
@@ -2095,7 +2318,8 @@ def main(argv):
     if where == "here":
         return run_here(command, found, slots, here_mac)
     # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
-    targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]] if mode == "there" else [])
+    targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"] and not hostload.off_list(m)]
+                                  if mode == "there" else [])
     PLACED.setdefault("why", "a worker had room")
     for target in targets:
         try:
@@ -2182,7 +2406,10 @@ def log_placement(entry, path=None, archive=None):
 def run_main(argv):
     import resource
     started = time.monotonic()
-    code = main(argv)
+    try:
+        code = main(argv)
+    finally:
+        WAIT.end()  # a run that waited and never started (an error, a refusal, a give-up, an interrupt)
     try:
         if PLACED.get("where"):
             peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS

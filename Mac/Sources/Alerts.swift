@@ -85,7 +85,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         self.delivered = delivered
         super.init()
         #if os(macOS)
-        // The phone's copy of the stores makes one too (UsageStore's), and must leave the app's own notification
+        // The phone's copy of the stores makes one too (QuotasStore's), and must leave the app's own notification
         // delegate and categories alone.
         UNUserNotificationCenter.current().delegate = self
         UNUserNotificationCenter.current().setNotificationCategories(Self.categories)
@@ -510,10 +510,15 @@ nonisolated enum HealthAlert {
         guard let h = mac.health else { return [] }
         var out = (h.checks ?? []).filter { $0.ok == false }
         if !fresh(h, now: now) {
+            // The medic's notes were merged when the check last ran, so they're as old as it is.
+            for i in out.indices { out[i].medic = nil }
             out.insert(.init(name: "Health check", ok: false, detail: h.time.map { "last ran " + Format.time(Date(timeIntervalSince1970: $0)) } ?? "never ran"), at: 0)
         }
         return out
     }
+
+    /// How many checks pass. One with no answer isn't counted: it wasn't read, or doesn't run on that Mac.
+    static func passing(_ h: MacsReading.Health) -> Int { (h.checks ?? []).count { $0.ok == true } }
 
     /// Whether the menu bar marks this Mac: a fresh check with a failure that stops work there.
     static func corner(_ mac: MacsReading.Mac, now: Double) -> Bool {
@@ -524,6 +529,19 @@ nonisolated enum HealthAlert {
     static func work(_ stops: [String]) -> String {
         let words = ["sessions": "new sessions", "builds": "builds", "ui": "agent UI"]
         return stops.compactMap { words[$0] }.joined(separator: ", ")
+    }
+
+    /// The medic's caption under a failing row: "since 10:25am · session by 11:25am". Nil when it said nothing.
+    static func medic(_ c: MacsReading.Health.Check, now: Double) -> String? {
+        guard let m = c.medic, let text = m.text, !text.isEmpty else { return nil }
+        func when(_ t: Double) -> String { Format.when(Date(timeIntervalSince1970: t), now: Date(timeIntervalSince1970: now)) }
+        return [m.since.map { "since " + when($0) }, text + (m.at.map { " " + when($0) } ?? "")].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    /// The medic's session in ParaDev, for an id that is only letters, digits and dashes.
+    static func session(_ c: MacsReading.Health.Check) -> URL? {
+        guard let ws = c.medic?.ws, !ws.isEmpty, ws.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }) else { return nil }
+        return URL(string: "paradev://v2-workspace/" + ws)
     }
 
     static func text(_ c: MacsReading.Health.Check, name: String) -> (title: String, body: String) {

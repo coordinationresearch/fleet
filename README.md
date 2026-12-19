@@ -54,6 +54,37 @@ Only repositories you list move. Copy `macload/projects.example.json` to `macloa
 
 To have Claude Code use it, add a line to your `CLAUDE.md`: "Run builds, tests and typechecks as `heavy -- <command>`."
 
+## Stage hook: see what each session waits on
+
+A Claude Code hook for [ParaDev](https://github.com/ParadevAI/Paradev) that files every workspace by what it waits on. Each agent ends its turn on a line that starts with one of seven openings, and the hook reads that line when the turn stops:
+
+| Opening | The workspace |
+|---|---|
+| `Grill:` | 🔥 two or more decisions for you, asked in a fixed format |
+| `Quick:` | ✋ one decision or one step only you can do, answerable in seconds |
+| `Review:` | 👀 finished work to look at |
+| `Peek until 2:10:` | 🔍 something to look at while the agent keeps working; counts down |
+| `Running until 2:10:` | 🏃 working, nothing needed; counts down, with `done ~3:30` when it can tell |
+| `Done:` | ✅ closable |
+| `Later:` | ✋ a park the agent proposes; only you park a workspace in 💤 Later |
+
+```
+✋ Quick
+   🔧 Fix login  ⏳ 40m
+🏃 Running
+   🚀 Build wave  🟢 12m · done ~3:30
+```
+
+A turn that ends without an opening, or breaks a rule, goes back to the agent once with the reason: a Quick over two sentences, a Done that still asks something, a Running time with no timer behind it, a Grill outside the format, UI changes with no Verify page, a question about looks with no mock, a long run with no check-in. Each rule can be switched off. Dialogs and failed turns file as Quick, a page the agent publishes files as Review, and Claude Haiku renames a workspace when its work moves to something else.
+
+It needs ParaDev and Claude Code. The workspaces file into stage folders for the projects you name, and every other workspace gets the stage icon before its name. [coordinationresearch/paradev](https://github.com/coordinationresearch/paradev) is a ParaDev build with a sidebar made for these stages: folders in a fixed order, counts per stage, and a four-session grid.
+
+1. Run `hooks/install.sh`. It copies the hook to `~/.claude/hooks/fleet/`, adds its entries to `~/.claude/settings.json` (your own entries stay), and starts a launch agent that sweeps the stages every 2 minutes. `hooks/install.sh --uninstall` takes all three out again.
+2. Paste `hooks/ending-a-turn.md` into `~/.claude/CLAUDE.md`, so agents know the openings and rules.
+3. Copy `hooks/stage.example.json` to `~/.config/fleet/stage.json`: `folders` lists the ParaDev projects that get stage folders, `rules` the send-backs to keep, `rename` turns Haiku's renames off (they spend your quota), and `archive` names a folder that keeps the hook's log by day.
+
+[Chappy's Dev Fleet](https://chappyasel.notion.site/fleet) has the reasoning behind each rule, and a single-file version of the hook that works without ParaDev. `hooks/agent-brief.py`, `hooks/answer-removal-check.py` and `hooks/account-moves.py` are smaller hooks the installer leaves unwired; each one's docstring says what it does and which event it goes on.
+
 ## Fan and power controls (optional)
 
 Fleet shows fan speeds and power mode without these. To change them from the app, each Mac needs a helper that runs as root. Nothing installs one until you run its installer, and the Macs popover's "Copy install command" gives you the line for each Mac. Read the scripts first.
@@ -95,6 +126,7 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 ## Where data lives
 
 - `~/.local/share/fleet/mac-load/logs/load/`: one JSON line per minute per Mac, kept until you delete it.
+- `~/.local/state/session-stage/`: the stage hook's state and log.
 - `~/Library/Application Support/Fleet/`: Quotas' spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
 Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar and `cswap` locally, and reads other Macs over your own SSH.

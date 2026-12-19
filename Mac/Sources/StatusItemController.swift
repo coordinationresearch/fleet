@@ -18,7 +18,7 @@ enum QuotasItem {
     /// 1×, and where it sits in the band:
     /// under the floor, where points will expire; inside; over the ceiling.
     @MainActor
-    static func pace(_ store: UsageStore) -> (ratio: Double, zone: Band.Zone)? {
+    static func pace(_ store: QuotasStore) -> (ratio: Double, zone: Band.Zone)? {
         guard let rate = store.pickedRate, let band = store.band, band.floor > 0.05 else { return nil }
         return (min(band.ratio(rate.perHour), 9.9), band.zone(rate.perHour))
     }
@@ -30,9 +30,9 @@ enum QuotasItem {
 @MainActor
 final class StatusItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let store: UsageStore
+    private let store: QuotasStore
 
-    init(store: UsageStore, target: AnyObject, action: Selector) {
+    init(store: QuotasStore, target: AnyObject, action: Selector) {
         self.store = store
         item.button?.target = target
         item.button?.action = action
@@ -75,7 +75,7 @@ final class StatusItemController {
     }
 
     /// QuotasItem.pace in its band's color: amber under the floor, green inside, red over the ceiling.
-    static func pace(_ store: UsageStore) -> (ratio: Double, color: NSColor)? {
+    static func pace(_ store: QuotasStore) -> (ratio: Double, color: NSColor)? {
         QuotasItem.pace(store).map { p in
             (p.ratio, color(p.zone))
         }

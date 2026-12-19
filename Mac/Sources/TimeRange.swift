@@ -28,8 +28,7 @@ enum TimeRange: Int, CaseIterable, Sendable, Identifiable, Comparable {
         }
     }
 
-    /// The ranges every picker offers: 2h, 24h, 7d, 30d, 90d (the user, 2026-12-01: 30m and 12h drew about what
-    /// 2h and 24h do, and 6mo outran most of the data). The other cases stay for what they still key, such as
+    /// The ranges every picker offers: 2h, 24h, 7d, 30d, 90d. The other cases stay for what they still key, such as
     /// live.py's buckets.
     static let picks: [TimeRange] = [.h2, .d1, .d7, .d30, .d90]
 
@@ -133,8 +132,7 @@ struct RangeTiles: View {
 }
 
 /// The bars a Pipeline chart that follows the picked range draws: 10-minute slots for 2h, clock hours for 24h, and a
-/// day each from 7d, 90 at most (user, 2026-12-13: Leverage and the waiting charts kept 7 days to 6 weeks whatever
-/// the range).
+/// day each from 7d, 90 at most.
 enum RangeGrain: Equatable {
     case slot, hour, day
 

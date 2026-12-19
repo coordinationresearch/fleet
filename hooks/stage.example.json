@@ -1,0 +1,6 @@
+{
+  "folders": [],
+  "rules": ["format", "waker", "timers", "verify", "mock", "checkin"],
+  "rename": true,
+  "archive": null
+}

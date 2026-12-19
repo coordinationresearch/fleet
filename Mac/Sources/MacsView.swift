@@ -5,7 +5,7 @@ import SwiftUI
 /// then the picked one. A Mac's controls come
 /// first (fans, power mode, simulators), then a line of state chips (thermal, power, watchdog, locks), the
 /// history graph, and collapsible sections: CPU and Memory open; GPU, Sensors, Disk, Network, heavy jobs,
-/// heavy runs and the "Using" list closed, each header keeping numbers and a small graphic. Heavy jobs opens
+/// heavy runs and the Apps list closed, each header keeping numbers and a small graphic. Heavy now opens
 /// itself while something runs outside heavy. Stop sits behind a ••• menu so a stray click can't stop anything.
 struct MacsView: View {
     var store: MacsStore
@@ -86,15 +86,13 @@ struct MacsView: View {
 
     private var picked: Row { pickedRentedKey.map { .rented($0) } ?? (picksLand ? .land : .mac(store.selected ?? "")) }
 
-    /// A click picks the Mac and, on the Mac, opens Screen Sharing to another Mac in the same click (user, 2026-12-15:
-    /// "I would love for all these to be one click"; from 2026-12-09 it took a double-click). The second click of a
-    /// double-click opens nothing more, so it doesn't start a second connection. On the phone a tap only picks: a long
-    /// press opens the peek there.
-    private func click(_ mac: MacsReading.Mac) {
-        rolling { pick(.mac(mac.key)) }
-        #if os(macOS)
-        if !Platform.doubleClick, let share = store.screenShareURL(mac) { Platform.open(share) }
-        #endif
+    /// One click picks the row, so its numbers show below, and a double-click opens its screen. One handler, so the first click picks with no wait for a
+    /// second. macOS counts a double-click by time and distance, not by row, so the second click opens only a row the
+    /// first one picked. On the phone a tap only picks: a long press opens the peek there.
+    private func click(_ row: Row, open: () -> Void) {
+        let again = row == picked
+        rolling { pick(row) }
+        if again, Platform.doubleClick { open() }
     }
 
     private func pick(_ row: Row) {
@@ -174,7 +172,7 @@ struct MacsView: View {
             macStatus(mac, shown, quiet)
         }
         .machineRow(picked: on)
-        .onTapGesture { click(mac) }
+        .onTapGesture { click(.mac(mac.key)) { if let share = store.screenShareURL(mac) { store.openShare(share) } } }
         .tip(rowTip(quiet))
     }
 
@@ -254,8 +252,7 @@ struct MacsView: View {
                         Button(Self.screenWord) { Platform.open(share) }
                     }
                     #if os(macOS)
-                    // Find My answers for a Mac that's asleep or off the tailnet (user, 2026-12-07: "other ways to
-                    // check for sign of life"). It and the ssh command are the Mac's alone (docs/plans/fleet-iphone.md,
+                    // Find My answers for a Mac that's asleep or off the tailnet. It and the ssh command are the Mac's alone (docs/plans/fleet-iphone.md,
                     // technical call 3).
                     Button("Find My") { Platform.open(URL(fileURLWithPath: "/System/Applications/FindMy.app")) }
                     if let ssh = mac.ssh {
@@ -300,8 +297,7 @@ struct MacsView: View {
     /// The range every section's chart draws, 10 minutes to 90 days, as range tiles: each the picked Mac's average CPU
     /// busy over that range, as the land servers' tiles give their utilization over the same pick.
     /// 10 minutes draws Fleet's own readings, every 2 seconds for the open Mac. Past 7 days the charts read mac-load's hourly rollup (`sample.py --hourly`), every 30 minutes.
-    /// One week of records, read every 30 minutes and topped up every minute, fills every range (user, 2026-11-27:
-    /// a chart in every section, one picker for all of them).
+    /// One week of records, read every 30 minutes and topped up every minute, fills every range.
     private func rangeRow(_ mac: MacsReading.Mac) -> some View {
         let tick = Int((store.updatedAt?.timeIntervalSince1970 ?? 0) / 60)
         let old = store.historyAge(mac.key, range: range)
@@ -426,7 +422,13 @@ struct MacsView: View {
                     Spacer(minLength: 0)
                 }
             }
-            if let f = mac.fans, f.installed == true, host != nil {
+            if mac.isRented, mac.fans?.installed != true, rpm.isEmpty {
+                // A rented Mac is a virtual machine with no fans to read or set, so it gets no install command.
+                label("Fans") {
+                    unit("unknown")
+                    Spacer(minLength: 0)
+                }
+            } else if let f = mac.fans, f.installed == true, host != nil {
                 let mode = f.mode ?? (f.pinned == true ? "pinned" : "auto")
                 label("Fans") {
                     Picker("", selection: Binding(get: { mode }, set: { new in
@@ -722,7 +724,10 @@ struct MacsView: View {
                          tLevel > 0 ? Text("throttling").foregroundStyle(Header.ink(tLevel)) : nil,
                          over ? Text("over adapter").foregroundStyle(Theme.amber) : nil,
                          (batt?.level ?? 0) > 0 ? battText : nil] as [Text?]).compactMap { $0 }
+        // A rented Mac that reads no temperature says so, never an empty header (AGENTS.md, Item design).
+        let noTemp = mac.isRented && s?.cpu_temp == nil && s?.gpu_temp == nil
         let routine = ([(batt?.level ?? 0) > 0 ? nil : battText, cpuHot > 0 ? nil : cpuTemp,
+                        noTemp ? Text("temp unknown").foregroundStyle(.secondary) : nil,
                         p?.sys_w.map { Header.num(String(format: "%.0f W", $0), "draw") }] as [Text?]).compactMap { $0 }
         section("Sensors", lines: Header.lines(warnings + routine, keep: max(1, warnings.count)),
                 level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0, batt?.level ?? 0),
@@ -734,6 +739,12 @@ struct MacsView: View {
             trend([.init(metric: .sysW, name: "System", color: .primary.opacity(0.75),
                          heat: p?.adapter_w.map { TrendChart.drawHeat(adapterW: $0, base: .primary.opacity(0.75)) }), .init(metric: .cpuW, name: "CPU", color: Color(nsColor: MacsItem.cpuColor)),
                    .init(metric: .gpuW, name: "GPU", color: Color(nsColor: MacsItem.gpuColor)), .init(metric: .inW, name: "Adapter in", color: Color(nsColor: .systemYellow))], .watts)
+            if noTemp {
+                label("Temp") {
+                    unit("unknown")
+                    Spacer(minLength: 0)
+                }
+            }
             if s?.cpu_temp != nil || s?.gpu_temp != nil {
                 label("Temp") {
                     if let t = s?.cpu_temp { gauge("CPU", t, of: 105, String(format: "%.0f°", t), level: cpuHot) }
@@ -854,6 +865,9 @@ struct MacsView: View {
         }
     }
 
+    /// Wide enough for a check's name on one line or two ("SSH to other Macs"), which the other sections' column cuts.
+    private static let healthNames: CGFloat = 84
+
     /// The health check's failures, what each stops, the worker's own repairs, and tools behind the other Macs.
     @ViewBuilder
     private func health(_ mac: MacsReading.Mac, all: [MacsReading.Mac]) -> some View {
@@ -864,25 +878,38 @@ struct MacsView: View {
             let lvl = HealthAlert.corner(mac, now: now) ? 2 : failing.isEmpty ? 0 : 1
             // Failing names each check, dropping the last names whole when they don't fit.
             let parts: [Text] = failing.isEmpty
-                ? [Header.num("\(h.checks?.count ?? 0)", "checks pass")] + (behind.isEmpty ? [] : [Header.num("\(behind.count)", "behind")])
+                ? [Header.num("\(HealthAlert.passing(h))", "checks pass")] + (behind.isEmpty ? [] : [Header.num("\(behind.count)", "behind")])
                 : [Header.num("\(failing.count)", "failing", Header.ink(lvl))] + failing.map { Text($0.name) }
             section("Health", lines: Header.lines(parts), level: lvl) {
                 ForEach(failing, id: \.name) { c in
-                    label(c.name) {
-                        Text([c.detail, (c.stops ?? []).isEmpty ? nil : "stops " + HealthAlert.work(c.stops ?? [])]
-                            .compactMap { ($0 ?? "").isEmpty ? nil : $0 }.joined(separator: " · "))
-                            .font(.caption2).foregroundStyle(HealthAlert.stopping(c) ? Theme.red : Theme.amber).lineLimit(2)
+                    label(c.name, width: Self.healthNames) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text([c.detail, (c.stops ?? []).isEmpty ? nil : "stops " + HealthAlert.work(c.stops ?? [])]
+                                .compactMap { ($0 ?? "").isEmpty ? nil : $0 }.joined(separator: " · "))
+                                .foregroundStyle(HealthAlert.stopping(c) ? Theme.red : Theme.amber).lineLimit(2)
+                            if let line = HealthAlert.medic(c, now: now) {
+                                if let url = HealthAlert.session(c) {
+                                    Button { Platform.open(url) } label: {
+                                        Text(line + " ↗").foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Text(line).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                        }
+                        .font(.caption2)
                         Spacer(minLength: 0)
                     }
                 }
                 if let r = h.repairs, !r.isEmpty {
-                    label("Repaired") { Text(r.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(2); Spacer(minLength: 0) }
+                    label("Repaired", width: Self.healthNames) { Text(r.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(2); Spacer(minLength: 0) }
                 }
                 if !behind.isEmpty {
-                    label("Behind") { Text(behind.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(3); Spacer(minLength: 0) }
+                    label("Behind", width: Self.healthNames) { Text(behind.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(3); Spacer(minLength: 0) }
                 }
                 if let t = h.time {
-                    label("Checked") { Text(Format.time(Date(timeIntervalSince1970: t))).font(.caption2).foregroundStyle(.tertiary); Spacer(minLength: 0) }
+                    label("Checked", width: Self.healthNames) { Text(Format.time(Date(timeIntervalSince1970: t))).font(.caption2).foregroundStyle(.tertiary); Spacer(minLength: 0) }
                 }
             }
         }
@@ -995,7 +1022,7 @@ struct MacsView: View {
         // The command goes last and goes first when space runs out: its first two words name it.
         let top = (heavy.first?.cmd ?? other.first?.cmd).map { $0.split(separator: " ").prefix(2).map { $0.split(separator: "/").last.map(String.init) ?? "" }.joined(separator: " ") }
         let longest = heavy.compactMap(\.secs).max()
-        section("Heavy jobs", lines: heavy.isEmpty && other.isEmpty ? [Text("none")] : Header.lines(([
+        section("Heavy now", lines: heavy.isEmpty && other.isEmpty ? [Text("none")] : Header.lines(([
             other.isEmpty ? nil : Header.num("\(other.count)", "untracked", Theme.amber),
             heavy.isEmpty ? nil : Header.num("\(heavy.count)", "running"),
             longest.map { Text("longest ") + Header.num(Self.ago($0)) }, top.map { Text($0) }] as [Text?]).compactMap { $0 }),
@@ -1046,7 +1073,7 @@ struct MacsView: View {
             let linux = p.here_linux > 0 ? Header.num("\(p.here_linux)", "Linux here", linuxLevel > 0 ? Theme.amber : .primary) : nil
             let counts = [Header.num("\(p.here)", "here", hostColor(mac)), Header.num("\(p.there)", otherName, thereColor),
                           Header.num("\(p.cloud)", "cloud", Color(nsColor: .cloudYellow))]
-            section("Heavy runs, last hour", lines: total == 0 ? [Text("none")] : Header.lines(
+            section("Heavy, last hour", lines: total == 0 ? [Text("none")] : Header.lines(
                         linuxLevel > 0 ? [linux!] + counts : counts + [linux].compactMap { $0 }),
                     level: linuxLevel,
                     accessory: total == 0 ? nil : AnyView(Stacked(parts: parts, total: Double(total)).frame(width: 40))) {
@@ -1139,7 +1166,7 @@ struct MacsView: View {
         let rows = Self.useRows(mac, tab: tab)
         let top = max(rows.map(\.value).max() ?? 1, tab == "CPU" ? 100 : 0.0001)
         let host = showsLast ? nil : store.actionHost(mac)
-        section("Using", lines: rows.isEmpty ? [Text("nothing read")] : Header.lines(rows.prefix(3).map { Header.num($0.text, $0.label) }),
+        section("Apps", lines: rows.isEmpty ? [Text("nothing read")] : Header.lines(rows.prefix(3).map { Header.num($0.text, $0.label) }),
                 accessory: nil) {
             HStack {
                 Spacer()
@@ -1210,9 +1237,10 @@ struct MacsView: View {
     private func hostColor(_ mac: MacsReading.Mac) -> Color { Color(nsColor: MacsItem.hostColor(mac.color)) }
 
     /// A row: its name on the left, then a bar and its numbers, or controls.
-    private func label(_ name: String, @ViewBuilder _ content: () -> some View) -> some View {
-        HStack(spacing: 8) {
-            Text(name).font(.caption).foregroundStyle(.secondary).frame(width: 48 * widen, alignment: .leading)
+    private func label(_ name: String, width: CGFloat = 48, @ViewBuilder _ content: () -> some View) -> some View {
+        HStack(alignment: width > 48 ? .firstTextBaseline : .center, spacing: 8) {
+            Text(name).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: width > 48)
+                .frame(width: width * widen, alignment: .leading)
             content()
         }
     }

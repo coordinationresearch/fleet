@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -29,7 +30,6 @@ import projects  # noqa: E402
 
 # The live battery saver mode never reaches these tests, so they pass on the daily Mac in Out or Check-in mode too.
 # The Saver tests below fake a mode, and HostloadSaver calls the real reader through REAL_SAVER_STATE.
-heavy.hostload.BUILDERS = {}  # nor do builders.json's rented Macs: Builders below names its own
 REAL_SAVER_STATE = heavy.hostload.saver_state
 REAL_SNAPSHOT = heavy.hostload.snapshot
 REAL_LOCAL_SNAPSHOT = heavy.local_snapshot
@@ -40,6 +40,8 @@ heavy.hostload.SAVER_LAST = os.path.join(tempfile.mkdtemp(), "saver-last.json")
 heavy.hostload.PROCS = os.environ["MAC_LOAD_PROCS"] = os.path.join(tempfile.mkdtemp(), "process-table.json")
 heavy.hostload.SAVER_NOW = os.environ["MAC_LOAD_SAVER_NOW"] = os.path.join(tempfile.mkdtemp(), "saver-now.json")
 heavy.EXPRESS_DIR = tempfile.mkdtemp()  # the express slot's history: a scratch folder, never ~/.local/state/mac-load
+# A test that calls main() arms the wait marker: its files go to a scratch folder, never this Mac's heavy-slots.
+heavy.WAIT.folder = tempfile.mkdtemp()
 
 
 def snap(choice, mine=5.2, theirs=0.4, here="Server"):
@@ -891,6 +893,412 @@ class LandQueue(unittest.TestCase):
         self.assertEqual(heavy.hostload.room(dict(full, land_free=False)), 0)
         self.assertEqual(heavy.hostload.room(dict(full, daily_busy=True)), 0)
         self.assertEqual(heavy.hostload.room({"per_core": 1.0, "room": 0}), 0, "a copy without the reading")
+
+
+def dead_pid():
+    """A pid no process has now: a child that already exited and was reaped."""
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+class WaitMarkers(unittest.TestCase):
+    """A run that waits to start keeps a run-<ns>-<pid>.wait marker in the slot folder (WaitMarker), which
+    hostload.waiting_runs reads for a watcher of long waits."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.marker = heavy.WaitMarker(self.folder)
+        self.marker.command = "npm run build"
+        self.addCleanup(self.marker.end)
+
+    def runs(self):
+        return sorted(n for n in os.listdir(self.folder) if n.startswith("run-"))
+
+    def test_inert_until_armed(self):
+        idle = heavy.WaitMarker(self.folder)
+        idle.begin("a slot on this Mac")
+        self.assertFalse(idle.live)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_wait_leaves_one_marker_and_its_end_none(self):
+        before = time.time()
+        self.marker.begin("a slot on this Mac: all 2 slots are held")
+        names = self.runs()
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], rf"^run-\d{{20}}-{os.getpid()}\.wait$")
+        with open(os.path.join(self.folder, names[0])) as f:
+            body = json.load(f)
+        self.assertEqual(body["v"], 1)
+        self.assertEqual(body["pid"], os.getpid())
+        self.assertEqual(body["cmd"], "npm run build")
+        self.assertEqual(body["where"], "a slot on this Mac: all 2 slots are held")
+        self.assertGreaterEqual(body["since"], before - 1)
+        self.assertFalse(body["land"])
+        self.assertTrue(heavy.held_elsewhere(os.path.join(self.folder, names[0])) or self.marker.live)
+        self.marker.end()
+        self.assertEqual(self.runs(), [])
+        self.assertFalse(self.marker.live)
+
+    def test_a_later_wait_rewrites_the_same_marker(self):
+        self.marker.begin("a slot on this Mac")
+        first = self.runs()
+        since = heavy.hostload.waiting_runs(self.folder)[0]["since"]
+        self.marker.begin("the worker, sent there")
+        self.assertEqual(self.runs(), first, "one marker per run, its name and start kept")
+        found = heavy.hostload.waiting_runs(self.folder)
+        self.assertEqual([(w["where"], w["since"]) for w in found], [("the worker, sent there", since)])
+
+    def test_the_reader_counts_a_live_marker_past_its_age(self):
+        self.marker.begin("a slot on this Mac")
+        now = time.time()
+        self.assertEqual(len(heavy.hostload.waiting_runs(self.folder, now=now)), 1)
+        self.assertEqual(heavy.hostload.waiting_runs(self.folder, now=now, over=300), [], "under 300 s")
+        found = heavy.hostload.waiting_runs(self.folder, now=now + 400, over=300)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["pid"], os.getpid())
+        self.assertGreaterEqual(found[0]["secs"], 399)
+        self.assertEqual(found[0]["cmd"], "npm run build")
+
+    def test_the_reader_skips_a_dead_pid_and_a_free_flock(self):
+        old = time.time_ns() - 600 * 10**9
+        dead = os.path.join(self.folder, f"run-{old:020d}-{dead_pid()}.wait")
+        lock = heavy.FileLock(dead)
+        self.assertTrue(lock.take(), "even with its flock held, a dead pid doesn't count")
+        self.addCleanup(lock.release)
+        free = os.path.join(self.folder, f"run-{old:020d}-{os.getppid()}.wait")
+        with open(free, "w") as f:
+            f.write("{}")  # a live pid, but nobody holds the flock: a killed heavy's pid reused
+        self.assertEqual(heavy.hostload.waiting_runs(self.folder, over=300), [])
+        self.assertTrue(os.path.exists(dead) and os.path.exists(free), "the reader deletes nothing")
+
+    def test_an_unreadable_folder_is_an_error_and_an_absent_one_is_no_runs(self):
+        self.assertEqual(heavy.hostload.waiting_runs(os.path.join(self.folder, "absent")), [])
+        blocked = os.path.join(self.folder, "a-file")
+        open(blocked, "w").close()
+        with self.assertRaises(OSError):
+            heavy.hostload.waiting_runs(blocked)
+        # The CLI the fleet conductor runs over ssh says so with a nonzero exit, never an empty list.
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home, True)
+        state = os.path.join(home, ".local/state/mac-load")
+        os.makedirs(state)
+        script = os.path.join(os.path.dirname(heavy.hostload.__file__), "hostload.py")
+        env = dict(os.environ, HOME=home)
+        p = subprocess.run(["/usr/bin/python3", script, "--waits", "--over", "300"], capture_output=True, text=True,
+                           env=env, timeout=60)
+        self.assertEqual((p.returncode, json.loads(p.stdout)["waiting"]), (0, []), p.stderr)
+        open(os.path.join(state, "heavy-slots"), "w").close()
+        p = subprocess.run(["/usr/bin/python3", script, "--waits", "--over", "300"], capture_output=True, text=True,
+                           env=env, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout)
+        got = json.loads(p.stdout)
+        self.assertIsNone(got["waiting"])
+        self.assertIn("NotADirectoryError", got["error"])
+
+    def test_a_marker_mid_rewrite_still_counts_by_its_name(self):
+        self.marker.begin("a slot on this Mac")
+        os.ftruncate(self.marker.lock.fd, 0)
+        found = heavy.hostload.waiting_runs(self.folder)
+        self.assertEqual([(w["pid"], w["where"]) for w in found], [(os.getpid(), None)])
+
+    def test_a_new_marker_prunes_old_dead_ones_only(self):
+        old = time.time_ns() - 600 * 10**9
+        stale = os.path.join(self.folder, f"run-{old:020d}-{dead_pid()}.wait")
+        fresh = os.path.join(self.folder, f"run-{time.time_ns():020d}-{dead_pid()}.wait")
+        land = os.path.join(self.folder, f"land-{old:020d}-{dead_pid()}.wait")
+        for path in (stale, fresh, land):
+            with open(path, "w") as f:
+                f.write("1")
+        self.marker.begin("a slot on this Mac")
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.exists(fresh), "a marker under a minute old may be mid-creation")
+        self.assertTrue(os.path.exists(land), "land markers are land_waiting's to clear")
+
+    def test_pruning_spares_a_held_marker_it_cannot_open(self):
+        # Another heavy's marker, past STALE and under its flock. This heavy can't open it (out of descriptors, say).
+        old = time.time_ns() - 600 * 10**9
+        held = os.path.join(self.folder, f"run-{old:020d}-{os.getppid()}.wait")
+        lock = heavy.FileLock(held)
+        self.assertTrue(lock.take())
+        self.addCleanup(lock.release)
+        real_open = os.open
+
+        def no_fds(path, *args, **kwargs):
+            if path == held:
+                raise OSError(24, "Too many open files")
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(heavy.os, "open", no_fds):
+            self.marker.begin("a slot on this Mac")
+        self.assertTrue(os.path.exists(held), "only a marker whose flock this heavy took is deleted")
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_an_ended_marker_stays_ended(self):
+        # express_watch tries for a slot while the command runs; a wait on take.lock then is no wait to start.
+        self.marker.begin("a slot on this Mac")
+        self.marker.end()
+        self.marker.begin("a slot on this Mac: another heavy holds take.lock")
+        self.assertEqual(self.runs(), [])
+        self.assertFalse(self.marker.live)
+
+    def blocked_on_take_lock(self, attempt):
+        """Runs attempt in a thread while this test holds take.lock, and returns the run markers seen meanwhile."""
+        turn = heavy.FileLock(os.path.join(self.folder, "take.lock"))
+        self.assertTrue(turn.take())
+        result = {}
+        with mock.patch.object(heavy, "WAIT", self.marker):
+            worker = threading.Thread(target=lambda: result.setdefault("value", attempt()))
+            worker.start()
+            deadline = time.monotonic() + 5
+            # The marker is ready once the reader sees it whole: named, locked and written.
+            seen = []
+            while time.monotonic() < deadline and not (seen and seen[0].get("where")):
+                time.sleep(0.02)
+                seen = heavy.hostload.waiting_runs(self.folder)
+            turn.release()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        return seen, result.get("value")
+
+    def test_pruning_leaves_an_old_fifo_and_never_hangs(self):
+        # Land review: a blocking open of an old FIFO stalled every new waiter.
+        path = os.path.join(self.folder, "run-%020d-%d.wait" % (int((time.time() - 600) * 1e9), 1))
+        os.mkfifo(path)
+        self.addCleanup(os.unlink, path)
+        done = []
+        pruner = threading.Thread(target=lambda: done.append(heavy.unlink_if_free(path)))
+        pruner.start()
+        pruner.join(5)
+        self.assertFalse(pruner.is_alive(), "pruning hung on a FIFO")
+        self.assertEqual(done, [False])
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_fifo_named_like_a_marker_doesnt_hang_the_reader(self):
+        # Land review: a blocking open of a FIFO with no writer never returned.
+        path = os.path.join(self.folder, "run-%020d-%d.wait" % (int((time.time() - 600) * 1e9), os.getpid()))
+        os.mkfifo(path)
+        self.addCleanup(os.unlink, path)
+        done = []
+        reader = threading.Thread(target=lambda: done.append(heavy.hostload.waiting_runs(self.folder, over=300)))
+        reader.start()
+        reader.join(5)
+        self.assertFalse(reader.is_alive(), "the reader hung on a FIFO")
+        self.assertEqual(done, [[]])
+
+    def test_a_try_blocked_on_take_lock_marks_its_wait(self):
+        slots = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _t: None)
+        self.addCleanup(slots.release)
+        seen, number = self.blocked_on_take_lock(slots.take)
+        self.assertEqual([w["pid"] for w in seen], [os.getpid()])
+        self.assertIn("take.lock", seen[0]["where"] or "")
+        self.assertEqual(number, 1, "the try goes on as before once take.lock is free")
+
+    def test_a_land_job_blocked_on_take_lock_marks_its_wait(self):
+        slots = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _t: None, land=True)
+        self.addCleanup(slots.unqueue)
+        seen, _ = self.blocked_on_take_lock(slots.queue_in_turn)
+        self.assertEqual([w["pid"] for w in seen], [os.getpid()])
+        self.assertIsNotNone(slots.marker, "queued once take.lock is free")
+
+    def test_land_jobs_queue_as_before_beside_a_run_marker(self):
+        self.marker.begin("a slot on this Mac")
+        self.assertEqual(heavy.land_waiting(self.folder), [], "a run marker is no place in the land queue")
+        regular = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _t: None)
+        self.assertEqual(regular.take(), 1, "no job yields to a run marker")
+        land = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _t: None, land=True)
+        land.take()  # the reserved slot
+        queued = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _t: None, land=True)
+        self.assertIsNone(queued.take())
+        self.assertEqual(len([n for n in os.listdir(self.folder) if n.startswith("land-")]), 1)
+        self.assertEqual(len(self.runs()), 1, "the run marker is untouched by the land queue")
+        regular.release()
+        self.assertEqual(queued.take(), 1)
+        self.assertEqual([n for n in os.listdir(self.folder) if n.startswith("land-")], [])
+        land.release()
+        queued.release()
+
+    def test_a_signal_removes_the_marker_then_does_what_it_did(self):
+        # An earlier test's main() may have left the module's WAIT in front: this marker passes the signal to it.
+        before = {sig: signal.getsignal(sig) for sig in heavy.WaitMarker.SIGNALS}
+        self.marker.begin("a slot on this Mac")
+        self.assertEqual(signal.getsignal(signal.SIGINT), self.marker.on_signal)
+        with self.assertRaises(KeyboardInterrupt):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(1)
+        self.assertEqual(self.runs(), [])
+        self.marker.end()
+        self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before, "handlers given back")
+
+    def test_an_ignored_signal_stays_ignored(self):
+        saved = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGHUP, saved)
+        self.marker.begin("a slot on this Mac")
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        os.kill(os.getpid(), signal.SIGHUP)
+        time.sleep(0.1)
+        self.assertEqual(len(self.runs()), 1, "heavy goes on waiting, so the marker stays")
+
+    def test_end_leaves_a_handler_set_since_in_place(self):
+        self.marker.begin("the worker, sent there")
+        mine = lambda _s, _f: None  # noqa: E731 - stream()'s stop, say
+        saved = signal.signal(signal.SIGTERM, mine)
+        try:
+            self.marker.end()
+            self.assertIs(signal.getsignal(signal.SIGTERM), mine)
+        finally:
+            signal.signal(signal.SIGTERM, saved)
+
+    def test_place_marks_a_wait_and_a_free_slot_marks_none(self):
+        self.addCleanup(heavy.PLACED.clear)
+        with mock.patch.object(heavy, "WAIT", self.marker):
+            run_place("here", [snap("here")], FakeSlots(0))
+            self.assertEqual(self.runs(), [], "a slot at the first try is no wait")
+            seen, clock = [], Clock()
+
+            def sleep(seconds):
+                seen.append(self.runs())
+                clock.sleep(seconds)
+            heavy.place("here", lambda _c: snap("here"), FakeSlots(2), sleep=sleep, clock=clock, jitter=lambda: 0.0,
+                        out=lambda _t: None)
+        self.assertEqual(len(seen[0]), 1, "a marker while it waits")
+        where = heavy.hostload.waiting_runs(self.folder)[0]["where"]
+        self.assertTrue(where.startswith("a slot on "), where)
+
+    def test_an_exception_after_a_wait_leaves_none(self):
+        def fails(_argv):
+            heavy.WAIT.begin("a slot on this Mac")
+            self.assertEqual(len(self.runs()), 1)
+            raise RuntimeError("boom")
+        with mock.patch.object(heavy, "WAIT", self.marker), mock.patch.object(heavy, "main", fails):
+            with self.assertRaises(RuntimeError):
+                heavy.run_main(["true"])
+        self.assertEqual(self.runs(), [])
+
+    def test_an_offload_ends_its_marker_at_the_started_line(self):
+        self.addCleanup(heavy.PLACED.clear)
+        heavy.PLACED.pop("started_there", None)
+        self.marker.begin("Atlas, sent there")
+        script = (f"test -n \"$(ls {shlex.quote(self.folder)} | grep '^run-')\" || exit 3; "
+                  "printf 'heavy: started on Atlas in ~/m, in its mirror from before.\\n' >&2; sleep 0.3; "
+                  f"test -z \"$(ls {shlex.quote(self.folder)} | grep '^run-')\" || exit 4; exit 0")
+        with mock.patch.object(heavy, "WAIT", self.marker), mock.patch.object(heavy, "say"):
+            self.assertEqual(heavy.stream(["sh", "-c", script], b"{}\n", "Atlas", "m"), 0,
+                             "a marker before the started line, none after")
+        self.assertFalse(self.marker.live)
+
+    def test_the_started_line_counts_with_more_than_4_kb_after_it_in_one_read(self):
+        scan = heavy.StartedScan()
+        self.assertFalse(scan.feed(b"copying\n" * 10))
+        chunk = b"heavy: started on Atlas in ~/m, in its mirror from before.\n" + b"x" * 5000 + b"\n"
+        self.assertTrue(scan.feed(chunk), "the chunk with the marker starts the run")
+        self.assertTrue(scan.started)
+        self.assertEqual(scan.line, b"heavy: started on Atlas in ~/m, in its mirror from before.")
+        self.assertFalse(scan.feed(b"more output\n"), "only the first marker counts")
+
+    def test_the_started_line_split_across_reads(self):
+        scan = heavy.StartedScan()
+        self.assertFalse(scan.feed(b"y" * 6000 + b"heavy: star"))
+        self.assertTrue(scan.feed(b"ted on Atlas in ~/m"))
+        self.assertIsNone(scan.line, "the line isn't whole yet")
+        scan.feed(b", fresh.\nnext\n")
+        self.assertEqual(scan.line, b"heavy: started on Atlas in ~/m, fresh.")
+
+    def test_an_offload_with_long_output_after_its_started_line_ends_its_marker(self):
+        self.addCleanup(heavy.PLACED.clear)
+        heavy.PLACED.pop("started_there", None)
+        self.marker.begin("Atlas, sent there")
+        script = ("import os, time; os.write(2, b'heavy: started on Atlas in ~/m, in its mirror from before.\\n' "
+                  "+ b'x' * 5120 + b'\\n'); time.sleep(0.3)")
+        with mock.patch.object(heavy, "WAIT", self.marker), mock.patch.object(heavy, "say"), \
+                mock.patch.object(heavy.sys, "stderr", mock.Mock()):
+            self.assertEqual(heavy.stream([sys.executable, "-c", script], b"{}\n", "Atlas", "m"), 0)
+        self.assertFalse(self.marker.live)
+        self.assertIn("started_there", heavy.PLACED)
+
+
+class WaitMarkersLive(unittest.TestCase):
+    """A real heavy whose one slot is held: its marker while it waits, and none once it starts or is stopped."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        scratch = [self.folder] + [tempfile.mkdtemp() for _ in range(3)]
+        for folder in scratch:
+            self.addCleanup(shutil.rmtree, folder, True)
+        _, logs, express, holds = scratch
+        self.env = dict(os.environ, HEAVY_SLOTS="1", MAC_LOAD_SLOT_DIR=self.folder, MAC_LOAD_PLACEMENTS=logs,
+                        MAC_LOAD_EXPRESS=express, MAC_LOAD_HOLD_DIR=holds,
+                        MAC_LOAD_SAVER_LAST=heavy.hostload.SAVER_LAST)
+        path = os.path.join(self.folder, "slot1.lock")
+        self.holder = subprocess.Popen([sys.executable, "-c", (
+            "import fcntl, os, time\n"
+            f"fd = os.open({path!r}, os.O_RDWR | os.O_CREAT)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('held', flush=True)\ntime.sleep(120)\n")],
+            stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.stop, self.holder)
+        self.assertEqual(self.holder.stdout.readline().strip(), "held")
+
+    def stop(self, process):
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        for stream in (process.stdout, process.stderr):
+            if stream:
+                stream.close()
+
+    def start(self, *command):
+        runner = subprocess.Popen([sys.executable, os.path.join(ROOT, "heavy"), "--here", "--", *command],
+                                  env=self.env, stderr=subprocess.PIPE, text=True,
+                                  preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        self.addCleanup(self.stop, runner)
+        said = []
+        for line in runner.stderr:
+            said.append(line)
+            if "waiting." in line:
+                break
+        self.assertIn("waiting.", "".join(said))
+        # FileLock.take publishes the file with only a pid before write() fills it in, and waiting_runs counts that
+        # state (test_a_marker_mid_rewrite_still_counts_by_its_name), so poll until the record is whole.
+        deadline = time.monotonic() + 10
+        found = []
+        while time.monotonic() < deadline:
+            found = heavy.hostload.waiting_runs(self.folder)
+            if [w["pid"] for w in found] == [runner.pid] and found[0]["cmd"] and found[0]["where"]:
+                break
+            time.sleep(0.05)
+        self.assertEqual([w["pid"] for w in found], [runner.pid])
+        self.assertEqual(found[0]["cmd"], " ".join(command))
+        self.assertTrue(found[0]["where"].startswith("a slot on "), found[0])
+        return runner
+
+    def runs(self):
+        return [n for n in os.listdir(self.folder) if n.startswith("run-")]
+
+    def test_a_run_that_starts_leaves_none(self):
+        runner = self.start("true")
+        self.stop(self.holder)
+        runner.stderr.read()
+        self.assertEqual(runner.wait(timeout=30), 0)
+        self.assertEqual(self.runs(), [])
+
+    def test_term_leaves_none_and_still_ends_heavy(self):
+        runner = self.start("true")
+        runner.send_signal(signal.SIGTERM)
+        self.assertEqual(runner.wait(timeout=10), -signal.SIGTERM, "the signal still ends heavy as before")
+        self.assertEqual(self.runs(), [])
+
+    def test_int_leaves_none(self):
+        runner = self.start("true")
+        runner.send_signal(signal.SIGINT)
+        self.assertEqual(runner.wait(timeout=10), 130)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_killed_run_is_not_counted(self):
+        runner = self.start("true")
+        runner.kill()
+        runner.wait(timeout=10)
+        self.assertEqual(len(self.runs()), 1, "SIGKILL runs no cleanup")
+        self.assertEqual(heavy.hostload.waiting_runs(self.folder), [])
 
 
 
@@ -2150,7 +2558,6 @@ class SharedSaver(unittest.TestCase):
 # ---------------------------------------------------------------- the express slot
 
 import io  # noqa: E402
-import threading  # noqa: E402
 
 REAL_MEMORY = heavy.hostload.memory
 REAL_EXPRESS_LOAD = heavy.express_load
@@ -2175,8 +2582,9 @@ def seed(key, n=3, secs=0.05, folder=None):
 
 
 def open_gates(test, memory=None, load=1.0):
-    """Express's memory and load gates, which read the live Mac otherwise, set for one test."""
+    """Express's memory, load and UI hold gates, which read the live Mac otherwise, set for one test."""
     for target, name, value in ((heavy.hostload, "memory", lambda: dict(memory or {})),
+                                (heavy.hostload, "holds", lambda *a, **k: []),
                                 (heavy, "express_load", lambda: load)):
         patcher = mock.patch.object(target, name, value)
         patcher.start()

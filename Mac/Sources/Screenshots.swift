@@ -12,7 +12,7 @@ enum Screenshots {
         return URL(fileURLWithPath: args[i + 1])
     }
 
-    static func run(store: UsageStore, to dir: URL) async {
+    static func run(store: QuotasStore, to dir: URL) async {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fixture = Readers.home.appendingPathComponent("macs.json")
         guard let data = try? Data(contentsOf: fixture), let reading = try? JSONDecoder().decode(MacsReading.self, from: data) else {
@@ -28,7 +28,7 @@ enum Screenshots {
         }
         await store.refreshUsage()
         await store.refreshSpend()
-        popover(PopoverView(store: store, scrolls: false), "quotas")
+        popover(QuotasView(store: store, scrolls: false), "quotas")
 
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key

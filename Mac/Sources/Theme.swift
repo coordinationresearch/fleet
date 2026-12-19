@@ -121,7 +121,6 @@ struct UsageBar: View {
     }
 }
 
-
 extension PlatformColor {
     /// Amber for menu bar text and tints: systemOrange is too pale on a light menu bar, so light mode gets a darker one.
     static let barAmber = dynamic("barAmber", light: PlatformColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1), dark: .systemOrange)

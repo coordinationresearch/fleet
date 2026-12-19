@@ -88,8 +88,7 @@ struct Fold<Content: View>: View {
                     SectionTitle(name)
                     FoldChevron(open: open)
                     Spacer(minLength: 8)
-                    // A closed fold says what's in it; an open one shows its rows, so the summary would repeat them
-                    //.
+                    // A closed fold says what's in it; an open one shows its rows, so the summary would repeat them.
                     if !open {
                         Group {
                             if let accessory { accessory }

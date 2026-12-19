@@ -22,8 +22,7 @@ enum SessionKind: Int, CaseIterable, Sendable, Codable, CodingKeyRepresentable {
 
     var color: Color {
         if let c = Self.overrides[self] { return c }
-        // Brightest for what matters most: Yours, then Subagents, Cloud, Headless (user, 2026-12-07: "the ones that
-        // are yours are by far the most important"; 100%, 80% and 60%). Headless was grey, then mint, that day.
+        // Brightest for what matters most: Yours, then Subagents, Cloud, Headless. Headless was grey, then mint, that day.
         return switch self {
         case .yours: Color(nsColor: .cloudYellow)
         case .subagent: Color(nsColor: .systemMint).opacity(0.8)

@@ -805,6 +805,154 @@ class PowerRouting(unittest.TestCase):
         self.assertIn("room", r)
 
 
+class RentedOffload(unittest.TestCase):
+    """A worker with room sends a run to a rented Mac at most CLEAR_RATIO of its load per core, from RENTED_FLOOR
+    per core (user, 2026-12-18), and to no other Mac; the daily, held and saver paths stay as they were."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(hostload.MACS, {"Rented": {"name": "the rented Mac", "role": "worker", "rented": True}})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # As heavy's main fills it for a command on the rented Macs' lists (allow_rented).
+        allowed = mock.patch.object(hostload, "ALLOWED", {"Rented", "Rented2"})
+        allowed.start()
+        self.addCleanup(allowed.stop)
+
+    def test_a_worker_with_room_sends_to_a_clear_rented_mac(self):
+        mine = mac(3.0, room=2)
+        self.assertTrue(hostload.rented("Rented"))
+        self.assertFalse(hostload.rented("Server"))
+        self.assertEqual(hostload.choose_among(mine, {"Rented": mac(1.5, room=4)}), ("there", "Rented"))
+        self.assertEqual(hostload.choose_among(mine, {"Rented": mac(1.6, room=4)}), ("here", None),
+                         "over half this Mac's load")
+        refused = hostload.refusals(mine, {"Rented": mac(1.6, room=4)}, "here", None)
+        self.assertEqual(refused["Rented"], "not needed: this Mac has room for 2 more, and it is over 0.5 of this "
+                                            "Mac's 3.0 per core")
+
+    def test_only_from_the_floor(self):
+        clear = {"Rented": mac(0.1, room=4)}
+        self.assertEqual(hostload.choose_among(mac(0.8, room=2), clear), ("here", None), "under 1.0 per core")
+        self.assertEqual(hostload.refusals(mac(0.8, room=2), clear, "here", None)["Rented"],
+                         "not needed: this Mac has room for 2 more, under 1 per core")
+        self.assertEqual(hostload.choose_among(mac(1.0, room=2), {"Rented": mac(0.5, room=4)}), ("there", "Rented"))
+
+    def test_never_to_the_owners_own_macs(self):
+        mine = mac(3.0, room=2)
+        self.assertEqual(hostload.choose_among(mine, {"Server": mac(0.2, room=4)}), ("here", None))
+        theirs = {"Server": mac(0.2, room=4, free_gb=60.0), "Rented": mac(1.0, room=4, free_gb=20.0)}
+        self.assertEqual(hostload.choose_among(mine, theirs), ("there", "Rented"), "the rented Mac, not the emptier one")
+        self.assertEqual(hostload.refusals(mine, theirs, "there", "Rented")["Server"],
+                         "not needed: this Mac has room for 2 more")
+
+    def test_never_to_one_that_cant_take_it(self):
+        mine = mac(3.0, room=2)
+        sick = {"stopping": {"disk": ["builds"]}, "stops": ["builds"], "failing": ["disk"]}
+        for why, r in {"silent": None, "gated": mac(0.2, room=0, mem_gate="swap over 25% of RAM"),
+                       "full": mac(0.2, room=0), "failing health": mac(0.2, room=4, health=sick),
+                       "held": mac(0.2, room=4, held=[{"what": "x", "exclusive": True}]),
+                       "in a saver mode": mac(0.2, room=4, saver="out"), "on battery": mac(0.2, room=4, on_battery=True),
+                       }.items():
+            self.assertEqual(hostload.choose_among(mine, {"Rented": r}), ("here", None), why)
+        # A sender whose cores aren't saturated isn't overloaded at 9 per core; a rented Mac at 4.5 with its cores
+        # saturated is, though it reads half the sender's load.
+        self.assertEqual(hostload.choose_among(mac(9.0, room=2), {"Rented": mac(4.5, room=4, cpu_saturated=True)}),
+                         ("here", None), "overloaded")
+        self.assertEqual(hostload.choose_among(mac(9.0, room=2), {"Rented": mac(4.5, room=4)}), ("there", "Rented"))
+
+    def test_never_to_one_off_its_allowlist(self):
+        # A rented Mac takes only a command its patterns take (allow_rented, ALLOWED); off them, a worker with room
+        # keeps the run, and a full one waits for a slot of its own.
+        off = {"name": "a rented Mac", "role": "worker", "rented": True, "ssh": "off",
+               "projects": {"fleet": ["scripts/mac\\.sh test(?!\\S)"]}}
+        with mock.patch.dict(hostload.MACS, {"Off": off}):
+            self.assertTrue(hostload.rented("Off"))
+            self.assertFalse(hostload.takes_builds("Off"))
+            self.assertEqual(hostload.choose_among(mac(3.0, room=2), {"Off": mac(0.2, room=4)}), ("here", None))
+            self.assertEqual(hostload.choose_among(mac(3.0, room=0), {"Off": mac(0.2, room=4)}), ("here", None),
+                             "a full worker queues here")
+            self.assertEqual(hostload.refusals(mac(3.0, room=0), {"Off": mac(0.2, room=4)}, "here", None)["Off"],
+                             "runs only the commands its hosts.json lists")
+            hostload.allow_rented("fleet", ["xcodebuild", "-scheme", "Fleet"])
+            self.assertNotIn("Off", hostload.ALLOWED)
+            hostload.allow_rented("planner", ["scripts/mac.sh", "test"])
+            self.assertNotIn("Off", hostload.ALLOWED)
+            hostload.allow_rented("fleet", ["scripts/mac.sh", "test"])
+            self.assertIn("Off", hostload.ALLOWED)
+            self.assertTrue(hostload.takes_builds("Off"))
+            self.assertEqual(hostload.choose_among(mac(3.0, room=2), {"Off": mac(0.2, room=4)}), ("there", "Off"))
+
+    def test_an_off_list_run_on_the_rented_mac_itself_goes_elsewhere(self):
+        # The lead's call 1: as from a held Mac, to the best Mac that fits, else busy; never here.
+        mine = mac(0.2, room=4, off_list=True)
+        theirs = {"Atlas": mac(2.0, room=1), "Server": mac(0.5, room=1)}
+        self.assertEqual(hostload.choose_among(mine, theirs), ("there", "Atlas"))
+        self.assertEqual(hostload.choose_among(mine, {"Atlas": mac(2.0, room=0)}), ("busy", None))
+        self.assertEqual(hostload.choose_among(mac(0.2, room=4), {"Atlas": mac(2.0, room=0)}), ("here", None))
+        refused = hostload.refusals(mine, {"Atlas": mac(2.0, room=1), "Server": mac(0.5, room=1)}, "there", "Atlas")
+        self.assertFalse(refused["Server"].startswith("not needed"), refused)
+
+    def test_other_mac_never_names_one_off_its_list(self):
+        # The slice 3 deep review: --there sends to other_mac(), and Forge's first other Mac is the rented one.
+        macs = {"A": {"role": "worker"}, "R": {"role": "worker", "rented": True}, "B": {"role": "worker"}}
+        with mock.patch.dict(hostload.MACS, macs, clear=True):
+            with mock.patch.object(hostload, "ALLOWED", set()):
+                self.assertEqual(hostload.other_mac("A"), "B")
+            with mock.patch.object(hostload, "ALLOWED", {"R"}):
+                self.assertEqual(hostload.other_mac("A"), "R")
+
+    def test_snapshot_marks_an_off_list_run_on_the_rented_mac(self):
+        # A fresh copy of hostload: heavy's tests swap the shared module's snapshot for fakes.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hostload_snapshot_test", hostload.__file__)
+        h = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(h)
+        h.MACS["Rented"] = {"name": "the rented Mac", "role": "worker", "rented": True}
+        with mock.patch.object(h, "this_mac", return_value="Rented"), \
+                mock.patch.object(h, "local_load", return_value=mac(0.2, room=4)), \
+                mock.patch.object(h, "remote_load", return_value=None), \
+                mock.patch.object(h, "ALLOWED", set()):
+            snap = h.snapshot()
+            self.assertTrue(snap["mine"].get("off_list"))
+            self.assertEqual(snap["choice"], "busy")
+        with mock.patch.object(h, "this_mac", return_value="Rented"), \
+                mock.patch.object(h, "local_load", return_value=mac(0.2, room=4)), \
+                mock.patch.object(h, "remote_load", return_value=None), \
+                mock.patch.object(h, "ALLOWED", {"Rented"}):
+            snap = h.snapshot()
+            self.assertFalse(snap["mine"].get("off_list"))
+            self.assertEqual(snap["choice"], "here")
+
+    def test_a_signed_build_stays_off_a_rented_mac_that_cant_sign(self):
+        with mock.patch.dict(hostload.MACS, {"Rented": dict(hostload.MACS["Rented"], signs=False)}), \
+                mock.patch.dict(os.environ, {"HEAVY_SIGNS": "1"}):
+            self.assertEqual(hostload.choose_among(mac(3.0, room=2), {"Rented": mac(0.2, room=4)}), ("here", None))
+
+    def test_refusals_name_the_load_cutoff(self):
+        mine = mac(3.0, room=2)
+        with mock.patch.dict(hostload.MACS, {"Rented2": {"name": "another rented Mac", "role": "worker", "rented": True}}):
+            theirs = {"Rented": mac(1.0, room=1), "Rented2": mac(1.6, room=4, free_gb=60.0)}
+            self.assertEqual(hostload.choose_among(mine, theirs), ("there", "Rented"))
+            self.assertEqual(hostload.refusals(mine, theirs, "there", "Rented")["Rented2"],
+                             "at 1.6 per core, over 0.5 of this Mac's 3.0")
+        # The daily Mac sends a run by rank, whatever its own room: the rank explanation stays.
+        theirs = {"Server": mac(0.2, room=1, free_gb=10.0), "Rented": mac(0.2, room=4, free_gb=40.0)}
+        self.assertEqual(hostload.choose_among(mac(1.0, room=1), theirs, daily=True), ("there", "Rented"))
+        self.assertEqual(hostload.refusals(mac(1.0, room=1), theirs, "there", "Rented", daily=True)["Server"],
+                         "the rented Mac has more free memory")
+
+    def test_daily_held_and_saver_choices_are_unchanged(self):
+        theirs = {"Atlas": mac(2.0, room=1, free_gb=40.0), "Rented": mac(0.2, room=4, free_gb=20.0)}
+        self.assertEqual(hostload.choose_among(mac(3.0, room=1), theirs, daily=True), ("there", "Atlas"),
+                         "the daily Mac ranks by free memory, rented or not")
+        self.assertEqual(hostload.choose_among(mac(3.0, room=1), {"Rented": mac(2.9, room=4)}, daily=True),
+                         ("there", "Rented"), "and has no CLEAR_RATIO")
+        held = mac(3.0, room=2, held=[{"what": "x", "exclusive": True}])
+        self.assertEqual(hostload.choose_among(held, theirs), ("there", "Atlas"))
+        self.assertEqual(hostload.choose_among(mac(3.0, room=2, saver="out"), theirs), ("there", "Atlas"))
+        self.assertEqual(hostload.choose_among(mac(3.0, room=0), theirs), ("there", "Atlas"),
+                         "a full worker picks by rank, as before")
+
+
 class PowerTick(unittest.TestCase):
     """Round 2, findings 1 to 3: nice.py writes power.json every 15 s with the adapter's two-tick hysteresis;
     readers take it while under POWER_MAX_AGE old; thermal trusts macOS's current level."""

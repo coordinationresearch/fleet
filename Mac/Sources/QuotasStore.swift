@@ -6,7 +6,7 @@ import Observation
 /// on stale data; spend every 30 minutes.
 @MainActor
 @Observable
-final class UsageStore {
+final class QuotasStore {
     private(set) var claude: [Sub] = []
     private(set) var others: [Sub] = []
     private(set) var days: [Day] = []
@@ -184,12 +184,14 @@ final class UsageStore {
         let now = Date.now
         let hasCswap = Readers.hasCswap
         let turnedOn = await Readers.servicesOn()
+        // claude-swap reads Claude whatever CodexBar has on.
+        let on = hasCswap ? turnedOn.union([.claude]) : turnedOn
+        // Before the reads, which can take half a minute: a restart may have put back accounts turned off since.
+        if !on.contains(.claude) { forgetClaude(now: now) }
         async let c = Readers.claude(now: now, on: turnedOn)
         async let x = Readers.provider(.codex, now: now, on: turnedOn)
         async let d = Readers.provider(.devin, now: now, on: turnedOn)
         let (claudeSubs, codex, devin) = await (c, x, d)
-        // claude-swap reads Claude whatever CodexBar has on.
-        let on = hasCswap ? turnedOn.union([.claude]) : turnedOn
         // The Macs whose logins this refresh read, for the login alerts: a kept reading is shown, but never alerted on.
         var answered: Set<String> = []
         if let claudeSubs {
@@ -209,7 +211,6 @@ final class UsageStore {
         let ids = [Sub.Kind.codex, .devin].filter { on.contains($0) }.map { Sub(name: $0.rawValue, kind: $0, weekUsed: 0).id } + apart.ids
         // Keep the last good reading for a sub whose read failed this time.
         others = Self.others(ids, fresh: fresh, kept: others)
-        if !on.contains(.claude) { claude = [] }
         var read = Set(services.map(\.kind))
         if claudeSubs != nil { read.insert(.claude) }
         for kind in read { readAt[kind] = now }
@@ -226,41 +227,56 @@ final class UsageStore {
             if !answeredSubs.isEmpty { history.record(answeredSubs, at: now) }
             expected = expectedBars(now: now)
             others = Self.spendLines(others, read: Set(fresh.map(\.id)), history: history, now: now)
-            curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
-            version += 1
-            let steps = burnLog.read(now: now)
-            let lastHour = burnLog.lastHour(now: now)
-            claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; return s }
-            burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
-            burnSteps = steps
-            // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.
-            let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
-            band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? [burn?.perHour[TimeRange.d1.minutes] ?? 0] : forecast, now: now)
-            // Today's reading closes the line at now, where the forecast starts.
-            pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-Sub.week - 3600)), ids: claude.map(\.id), now: now)
-                .filter { $0.hour < 0 } + [Runway.Point(hour: 0, left: claude.reduce(0) { $0 + 100 - $1.weekUsed })]
-            let next = Fleet(
-                subs: claude,
-                burnPerDay: claude.reduce(0) { $0 + history.consumed($1, since: now.addingTimeInterval(-Sub.week), now: now) } / 7,
-                // cswap's log reads every few minutes and goes back weeks; Fleet's history is the fallback.
-                lastDay: burn.map { ($0.perHour[TimeRange.d1.minutes] ?? 0) * 24 }
-                    ?? claude.reduce(0) { $0 + history.consumed($1, since: now.addingTimeInterval(-24 * 3600), now: now) })
-            rolling { fleet = next }
-            let claudeSamples = history.weeklySamples(.claude)
-            let claudeWindows = Need.windows(claudeSamples)
-            weeksSince = claudeSamples.map(\.point.at).min()
-            let codexWindows = Need.windows(history.weeklySamples(.codex))
-            weeks = Need.weeks(claudeWindows, now: now)
-            let c = Unused.byDay(claudeWindows, now: now), x = Unused.byDay(codexWindows, now: now)
-            unused = Dictionary(uniqueKeysWithValues: Set(c.keys).union(x.keys).map { ($0, UnusedDay(claude: c[$0] ?? 0, codex: x[$0] ?? 0)) })
-            // The same 14 local days as the spend's last 14, today's part included.
-            let since = Calendar.current.date(byAdding: .day, value: -13, to: Calendar.current.startOfDay(for: now))!
-            pointsUsed14d = (Unused.used(claudeWindows, from: since, to: now), Unused.used(codexWindows, from: since, to: now))
+            settle(now: now)
             alerts.check(fleet: fleet, rates: runwayRates(minutes: TimeRange.d1.minutes, now: now),
                          devin: others.first { $0.kind == .devin }, claude: claude,
                          // When the readings came in, not when the refresh began: the login rule's clock starts here.
                          logins: Alerts.LoginReads(own: claudeSubs != nil, macs: answered), now: .now)
         }
+    }
+
+    /// Claude turned off here: its accounts go, with all that was worked out from them, even when nothing else answers
+    /// this refresh. A reading put back at launch would otherwise leave its runway up for good.
+    func forgetClaude(now: Date) {
+        guard !claude.isEmpty || !fleet.subs.isEmpty else { return }
+        claude = []
+        settle(now: now)
+    }
+
+    /// Everything worked out from `claude`, `others` and the logs after a read.
+    func settle(now: Date) {
+        curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
+        let steps = burnLog.read(now: now)
+        let lastHour = burnLog.lastHour(now: now)
+        claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; return s }
+        burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
+        burnSteps = steps
+        // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.
+        let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
+        band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? [burn?.perHour[TimeRange.d1.minutes] ?? 0] : forecast, now: now)
+        // Today's reading closes the line at now, where the forecast starts.
+        pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-Sub.week - 3600)), ids: claude.map(\.id), now: now)
+            .filter { $0.hour < 0 } + [Runway.Point(hour: 0, left: claude.reduce(0) { $0 + 100 - $1.weekUsed })]
+        let next = Fleet(
+            subs: claude,
+            burnPerDay: claude.reduce(0) { $0 + history.consumed($1, since: now.addingTimeInterval(-Sub.week), now: now) } / 7,
+            // cswap's log reads every few minutes and goes back weeks; Fleet's history is the fallback.
+            lastDay: burn.map { ($0.perHour[TimeRange.d1.minutes] ?? 0) * 24 }
+                ?? claude.reduce(0) { $0 + history.consumed($1, since: now.addingTimeInterval(-24 * 3600), now: now) })
+        rolling { fleet = next }
+        let claudeSamples = history.weeklySamples(.claude)
+        let claudeWindows = Need.windows(claudeSamples)
+        weeksSince = claudeSamples.map(\.point.at).min()
+        let codexWindows = Need.windows(history.weeklySamples(.codex))
+        weeks = Need.weeks(claudeWindows, now: now)
+        let c = Unused.byDay(claudeWindows, now: now), x = Unused.byDay(codexWindows, now: now)
+        unused = Dictionary(uniqueKeysWithValues: Set(c.keys).union(x.keys).map { ($0, UnusedDay(claude: c[$0] ?? 0, codex: x[$0] ?? 0)) })
+        // The same 14 local days as the spend's last 14, today's part included.
+        let since = Calendar.current.date(byAdding: .day, value: -13, to: Calendar.current.startOfDay(for: now))!
+        pointsUsed14d = (Unused.used(claudeWindows, from: since, to: now), Unused.used(codexWindows, from: since, to: now))
+        // Last, after everything the charts read: they redraw only when this moves. Bumped before `fleet` it let
+        // SwiftUI draw the runway once for no subs and keep that until the next refresh, 5 minutes on.
+        version += 1
     }
 
 
@@ -271,7 +287,7 @@ final class UsageStore {
     nonisolated static let spendEvery: TimeInterval = 15 * 60
 
     /// Whether a spend read may start: none started on this Mac in the last 15 minutes. A read takes 40 to 70% of a
-    /// core for minutes, and on 2026-12-10 each of 58 installs relaunched Fleet on all three Macs and started two.
+    /// core for minutes, and on 2026-12-10 each of a day's installs relaunched Fleet on every Mac and started two.
     nonisolated static func spendDue(lastStart: Date?, now: Date) -> Bool {
         guard let lastStart else { return true }
         return now.timeIntervalSince(lastStart) >= spendEvery || lastStart > now
@@ -404,7 +420,7 @@ final class UsageStore {
     }
 }
 
-extension UsageStore {
+extension QuotasStore {
     /// What the Quotas popover and item read, as one value: `state` takes it, `apply` shows it in another copy of the
     /// popover. A stored property in neither this nor `localOnly` fails a
     /// test, so nothing the popover shows can be left out of it. Each source is dated inside it: each provider's last
@@ -486,4 +502,5 @@ extension UsageStore {
         curves = s.curves
         version += 1
     }
+
 }

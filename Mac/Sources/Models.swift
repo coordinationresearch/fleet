@@ -37,7 +37,7 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
         s.extras.append(emptyBalanceLine)
         return s
     }
-    /// The line a balance at zero shows, which `UsageStore.spendLine` drops once nothing was spent in 7 days.
+    /// The line a balance at zero shows, which `QuotasStore.spendLine` drops once nothing was spent in 7 days.
     var emptyBalanceLine: String { kind == .devin ? "\(Format.money(0)) extra usage left" : "0 credits" }
     /// The name as shown: capitalized, and all capitals for a short one, such as an acronym. A dashed name is who,
     /// then where: "dev-xy" shows as "Dev XY", the first word a name and only the rest read as acronyms.
@@ -60,7 +60,7 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var email: String?
     /// When this sub's own read last answered, for a sub read apart from the rest of its kind, such as a second Codex
     /// account: a failed read keeps its last reading, so this says how old that is. Nil for the others, which
-    /// `UsageStore.readAt` dates by kind.
+    /// `QuotasStore.readAt` dates by kind.
     var readAt: Date?
     /// No weekly window yet: it starts with the account's first message.
     var unstarted: Bool { weekReset == nil && weekUsed <= 0 && !needsLogin }
@@ -131,8 +131,7 @@ struct Fleet: Equatable, Sendable, Codable {
     var percentLeft: Int { capacity > 0 ? Int((subs.reduce(0) { $0 + $1.left } / capacity * 100).rounded()) : 0 }
     /// How far the week's spending runs past even pace, the pace ticks on the bars, as a percent of the subs' week:
     /// +22 means 22% more spent than spreading each sub evenly over its window would have, -8 that 8% less. The menu
-    /// bar's and the header's first number, so it reads against a target of 0 (user, 2026-12-13: "24%" gave no basis
-    /// for good or bad). Nil until a readable sub has a pace.
+    /// bar's and the header's first number, so it reads against a target of 0. Nil until a readable sub has a pace.
     var overPace: Int? {
         let paced = subs.filter { $0.pace != nil && !$0.needsLogin }
         guard !paced.isEmpty else { return nil }

@@ -43,8 +43,7 @@ struct Burn: Equatable, Sendable, Codable {
         darkens(minutes) ? Self.windows.first { $0 > minutes && !darkens($0) } ?? Self.windows.max()! : minutes
     }
 
-    /// The picked window's rate, which the runway, Pace and the menu bar all read (user, 2026-12-10: the menu bar
-    /// read the last 4 hours at 0.9× while the runway drew the last 2 hours' rate). Nil while it's unknown.
+    /// The picked window's rate, which the runway, Pace and the menu bar all read. Nil while it's unknown.
     func rate(picked minutes: Int) -> (minutes: Int, perHour: Double)? {
         let m = rateWindow(minutes)
         guard capacity > 0, stopped == nil, !darkens(m), let r = perHour[m] else { return nil }

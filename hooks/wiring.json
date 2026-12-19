@@ -1,0 +1,107 @@
+{
+  "Elicitation": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py blocked",
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "ElicitationResult": [
+    {
+      "hooks": [
+        {
+          "command": "if [ -e \"$HOME/.local/state/session-stage/${SUPERSET_WORKSPACE_ID:-none}.blocked\" ]; then /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py resume; else cat >/dev/null; fi",
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "PermissionRequest": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py blocked",
+          "timeout": 10,
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "hooks": [
+        {
+          "command": "if [ -e \"$HOME/.local/state/session-stage/${SUPERSET_WORKSPACE_ID:-none}.blocked\" ]; then /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py resume; else cat >/dev/null; fi",
+          "timeout": 10,
+          "type": "command"
+        }
+      ]
+    },
+    {
+      "hooks": [
+        {
+          "command": "in=$(cat); case \"$in\" in *\"pages publish\"*) printf '%s' \"$in\" | /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py page;; esac",
+          "type": "command"
+        }
+      ],
+      "matcher": "Bash"
+    }
+  ],
+  "PostToolUseFailure": [
+    {
+      "hooks": [
+        {
+          "command": "if [ -e \"$HOME/.local/state/session-stage/${SUPERSET_WORKSPACE_ID:-none}.blocked\" ]; then /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py resume; else cat >/dev/null; fi",
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "PreToolUse": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py blocked",
+          "timeout": 10,
+          "type": "command"
+        }
+      ],
+      "matcher": "AskUserQuestion|ExitPlanMode"
+    }
+  ],
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py stop",
+          "timeout": 10,
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "StopFailure": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py failed",
+          "type": "command"
+        }
+      ]
+    }
+  ],
+  "UserPromptSubmit": [
+    {
+      "hooks": [
+        {
+          "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py submit",
+          "timeout": 10,
+          "type": "command"
+        }
+      ]
+    }
+  ]
+}

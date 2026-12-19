@@ -142,7 +142,12 @@ struct MacsReading: Codable, Equatable {
             var stops: [String]?
             /// What the check's script wants told (Alerts.scriptAlerts): nil when its state couldn't be read.
             var alerts: [Alert]?
+            /// What the health medic is doing about a failing row (check.py's merge_medic): nil when it says nothing.
+            var medic: Medic?
         }
+        /// `text` in the medic's words, then the time `at` that ends it ("session by" + 4:30pm). A number, not a clock in
+        /// the text: the medic's Mac can be in another time zone. `ws` is the session's ParaDev workspace.
+        struct Medic: Codable, Equatable { var since: Double?; var state: String?; var text: String?; var at: Double?; var ws: String? }
         /// One problem a script reports: its id `[a-z0-9-]`, and when it began, which tells a problem that went and came
         /// back while Fleet wasn't reading from one that stood all along.
         struct Alert: Codable, Equatable { var id: String; var title: String; var body: String; var since: Double? }
@@ -226,6 +231,11 @@ struct MacsReading: Codable, Equatable {
         var disk_guard: DiskGuard?
         var health: Health?
         var memguard: Memguard?
+
+        /// Whether it's a rented Mac; the public build has none.
+        var isRented: Bool {
+            return false
+        }
 
         var reachable: Bool { status != "unreachable" && per_core != nil }
         /// The top number's level: the entry's, or hostload's busy (2) and overloaded (4) marks.
@@ -325,7 +335,9 @@ struct MacsReading: Codable, Equatable {
 @Observable
 final class MacsStore {
     private(set) var reading: MacsReading? {
-        didSet { if !powerPress.isEmpty { settlePowerPresses() } }
+        didSet {
+            if !powerPress.isEmpty { settlePowerPresses() }
+        }
     }
     private(set) var updatedAt: Date?
     private(set) var problem: String?
@@ -391,6 +403,8 @@ final class MacsStore {
     /// On the phone, the Screen button's link to a Mac by its label (the phone's screen app on that Mac), or nil
     /// while that app doesn't take links. It stands in for Screen Sharing's address.
     @ObservationIgnored var screenLink: (@MainActor (String) -> URL?)?
+    /// Opens a Mac's screen address; a test records it instead.
+    @ObservationIgnored var openShare: @MainActor (URL) -> Void = { Platform.open($0) }
     /// Called with this Mac's Energy tab groups after each full read, for the battery log.
     @ObservationIgnored var onHereEnergy: (([(label: String, watts: Double)]) -> Void)?
     /// Who runs the power, fans, Stop and Shut down presses: this Mac through `menu.py act`, or another runner.
@@ -769,7 +783,7 @@ extension MacsStore {
     static let localOnly: Set<String> = {
         var names: Set<String> = [
             "acting", "lastAction", "powerPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "screenCheckedAt",
-            "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink",
+            "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink", "openShare",
             "controlRunner",
         ]
         return names
@@ -818,6 +832,7 @@ extension MacsStore {
         longProblems = h.longProblems
         hourlyAt = h.hourlyAt
     }
+
 
     /// Puts back the history last written to the feed, at a restart, unless the first reads finished before this. False
     /// when the Macs' part stayed as it is.
