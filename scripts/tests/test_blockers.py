@@ -109,6 +109,23 @@ class Ledger(unittest.TestCase):
         self.assertAlmostEqual(c["working"], 0.5)
         self.assertAlmostEqual(c["compute"], 0.5, msg="two waits at once hold one session, and none after it stopped")
 
+    def test_a_session_is_held_up_once_and_only_while_it_works(self):
+        lines = [line(0, "aaaaaaaa", "submit", "Running"), line(0, "bbbbbbbb", "submit", "Running"),
+                 line(30, "aaaaaaaa", "stop", "Done")]
+        c = self.run_ledger(lines, waits=[(T0, 300, "aaaaaaaa"), (T0, 300, "aaaaaaaa")], all_hours=True)
+        self.assertAlmostEqual(c["compute"], 300 / 3600, msg="a build queued while the cap held a command")
+        c = self.run_ledger(lines, waits=[(T0, 3600, "aaaaaaaa")], all_hours=True)
+        self.assertAlmostEqual(c["compute"], 0.5, msg="none of b's working time after a stopped")
+        c = self.run_ledger(lines, waits=[(T0, 300, "aaaaaaaa"), (T0, 300), (T0, 300)], all_hours=True)
+        self.assertAlmostEqual(c["compute"], 600 / 3600, msg="waits with no workspace take what the known ones leave")
+        self.assertEqual(self.run_ledger(lines, waits=[(T0, 300, "cccccccc")], all_hours=True)["compute"], 0)
+
+    def test_a_row_that_isnt_an_object_is_skipped(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
+            f.write('null\n[1]\n{"t": 1}\nhalf {\n"x"\n')
+            f.flush()
+            self.assertEqual(list(blockers.read_jsonl([f.name])), [{"t": 1}])
+
     def test_a_long_wait_counts_in_each_hour_it_spans(self):
         events, _ = blockers.stage_events([line(0, "aaaaaaaa", "submit", "Running")])
         hour = (T0 // 3600 + 1) * 3600  # a whole epoch hour in any time zone
@@ -118,7 +135,10 @@ class Ledger(unittest.TestCase):
     def test_build_waits_count_both_macs_and_start_with_the_run(self):
         rows = [{"t": T0 + 8774, "secs": 8774, "waited": 336, "queued": 8405}, {"t": T0 + 100, "secs": 100, "waited": 40},
                 {"t": T0 + 100, "secs": 100, "waited": 0, "queued": 30}, {"t": T0, "secs": 9, "waited": None}]
-        self.assertEqual(blockers.build_waits(rows), [(T0, 8741), (T0, 40), (T0, 30)])
+        self.assertEqual(blockers.build_waits(rows), [(T0, 8741, None), (T0, 40, None), (T0, 30, None)])
+        named = {"t": T0 + 100, "secs": 100, "waited": 40, "workspace": "aaaaaaaa-0000"}
+        self.assertEqual(blockers.build_waits([named]), [(T0, 40, "aaaaaaaa")])
+
 
 
 class Macs(unittest.TestCase):
@@ -153,6 +173,57 @@ class Macs(unittest.TestCase):
                              (None, ["this Mac's stage log", "Atlas stage log"]))
         finally:
             blockers.STAGE_LOG = orig
+
+    def test_another_macs_log_is_read_from_where_the_last_read_ended(self):
+        import shutil
+        import subprocess
+        import tempfile
+        from unittest import mock
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        log = os.path.join(home, ".local/state/session-stage/log")
+        os.makedirs(os.path.dirname(log))
+        sent = []
+
+        def there(cmd, text=True, timeout=None):
+            r = subprocess.run(["/bin/zsh", "-fc", cmd[-1]], capture_output=True, env={"HOME": home, "PATH": "/usr/bin:/bin:/sbin"})
+            sent.append(int(r.stdout.split(b"\n", 2)[1]) if r.returncode == 0 else None)
+            return r
+
+        def write(text, mode="w"):
+            with open(log, mode) as f:
+                f.write(text)
+
+        def read():
+            return "".join(blockers.remote_lines("atlas") or ["-"])
+        with mock.patch.object(blockers, "tracked", there), mock.patch.object(blockers, "REMOTE_LOGS", home + "/kept"), \
+                mock.patch.object(blockers, "local_clock", lambda lines, zone: lines):
+            self.assertEqual(read(), "-", "no log there")
+            write("one é\ntw")
+            self.assertEqual(read(), "one é\ntw")
+            write("o\n", "a")
+            self.assertEqual(read(), "one é\ntwo\n")
+            self.assertEqual(read(), "one é\ntwo\n")
+            write("a new log, longer than the old\n")
+            self.assertEqual(read(), "a new log, longer than the old\n")
+            write("short\n")
+            self.assertEqual(read(), "short\n")
+        self.assertEqual(sent, [None, 0, 9, 11, 0, 0], "the bytes each read kept")
+        self.assertEqual(os.listdir(home + "/kept"), ["atlas"])
+
+    def test_a_read_cut_short_is_no_reading_and_keeps_the_copy(self):
+        import subprocess
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as kept:
+            with open(kept + "/atlas", "w") as f:
+                f.write("one\n")
+            for out in (b"", b"/zoneinfo/UTC\n4\n\x1f\x8b", b"/zoneinfo/UTC\nx\n"):
+                with mock.patch.object(blockers, "REMOTE_LOGS", kept), mock.patch.object(
+                        blockers, "tracked", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, b"")):
+                    self.assertIsNone(blockers.remote_lines("atlas"), out)
+            with open(kept + "/atlas") as f:
+                self.assertEqual(f.read(), "one\n")
 
     def test_another_macs_clock_moves_to_this_ones_at_each_dates_offset(self):
         lines = ["2026-07-01 10:00:00 aaaaaaaa stop -> x Quick | n\n", "2026-12-01 10:00:00 aaaaaaaa stop -> x Quick | n\n",

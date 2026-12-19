@@ -153,7 +153,7 @@ struct MacsView: View {
         .tip([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role]
             .compactMap { $0 }.joined(separator: " · "))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if let share = store.screenShareURL(mac) { Platform.open(share) } }
+        .onTapGesture(count: 2) { if let share = store.screenShareURL(mac) { store.openShare(share) } }
     }
 
     /// How long ago `ts` was.
@@ -249,7 +249,7 @@ struct MacsView: View {
                 if let q = quiet, q.answered != nil { ReachStrip(quiet: q) }
                 HStack(spacing: 8) {
                     if let share = store.screenShareURL(mac) {
-                        Button(Self.screenWord) { Platform.open(share) }
+                        Button(Self.screenWord) { store.openShare(share) }
                     }
                     #if os(macOS)
                     // Find My answers for a Mac that's asleep or off the tailnet. It and the ssh command are the Mac's alone (docs/plans/fleet-iphone.md,
@@ -418,7 +418,7 @@ struct MacsView: View {
         VStack(alignment: .leading, spacing: 5) {
             if let share = store.screenShareURL(mac) {
                 label("Screen") {
-                    Button(Self.screenButton(mac.name)) { Platform.open(share) }.controlSize(.small)
+                    Button(Self.screenButton(mac.name)) { store.openShare(share) }.controlSize(.small)
                     Spacer(minLength: 0)
                 }
             }

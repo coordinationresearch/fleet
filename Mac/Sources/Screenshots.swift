@@ -28,7 +28,6 @@ enum Screenshots {
         }
         await store.refreshUsage()
         await store.refreshSpend()
-        popover(QuotasView(store: store, scrolls: false), "quotas")
 
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key
@@ -43,6 +42,8 @@ enum Screenshots {
             exit(1)
         }
         popover(PipelineView(store: pipeline, scrolls: false), "pipeline")
+        // With the live reading, as App.swift hands it over, so the Spend card shows as it does in the app.
+        popover(QuotasView(store: store, live: pipeline.live, scrolls: false), "quotas")
         let pipelineItem = PipelineItemController.image(pipeline.reading, macs: pipeline.live.series?.macs, waiting: pipeline.waitingNow)
 
         // In the menu bar's order, left to right.

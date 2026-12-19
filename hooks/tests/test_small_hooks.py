@@ -142,6 +142,7 @@ class AccountMovesProfiles(unittest.TestCase):
         self.assertEqual((os.stat(self.profile).st_mtime_ns, os.stat(self.default).st_mtime_ns), before)
         self.assertIn("1-b_example.com: 0 account moves missing", self.moves("--check"))
 
+
     def test_a_profiles_own_known_accounts_join_the_pairs(self):
         data = dict(self.profile_data, knownAccounts={"d": {"organizations": {"od": "D"}}})
         write_json(self.profile, data)

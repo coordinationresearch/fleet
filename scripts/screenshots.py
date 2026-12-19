@@ -267,9 +267,17 @@ def pipeline(home):
         top[-1] = now_working
         sub = [round(x * 1.5) for x in top]
         usd = [round(x * 0.04, 3) for x in top]
+        # Spend in buckets over each window up to 7 days, as live.py keeps it, so the Spend card draws every pick.
+        buckets = {"30": [sum(usd[i:i + 2]) for i in range(n - 30, n, 2)], "120": [sum(usd[i:i + 5]) for i in range(0, n, 5)]}
+        for window, size in ((720, 30), (1440, 60), (10080, 420)):
+            buckets[str(window)] = [round(sum(now_working * 0.04 * (0.5 + 0.5 * work(NOW - (window - m) * 60)) for m in range(b, b + size)), 3)
+                                    for b in range(0, window, size)]
+        totals = {k: round(sum(v), 2) for k, v in buckets.items()}
         put(out + "live-%s.json" % mac.lower(), json.dumps({
             "host": mac, "now": NOW, "start": NOW - (n - 1) * 60, "top": top, "headless": [x // 2 for x in top], "sub": sub,
-            "codex": [0] * n, "usd": usd, "usd_min": {"30": sum(usd[-30:]), "120": sum(usd)}, "covered_min": 10140}))
+            "codex": [0] * n, "usd": usd, "usd_min": totals, "usd_buckets_min": buckets, "covered_min": 10140,
+            "fable_min": {k: round(v * 0.18, 2) for k, v in totals.items()},
+            "fable_buckets_min": {k: [round(x * 0.18, 3) for x in v] for k, v in buckets.items()}, "fable_covered_min": 10140}))
     # starts.py on each Mac: sessions started by hour over 30 days, by kind (0 yours, 1 headless, 2 subagent).
     for k, (mac, _, _, _, size) in enumerate(MACS):
         at, kind, ids = [], [], []

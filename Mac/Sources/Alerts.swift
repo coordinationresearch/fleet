@@ -398,12 +398,13 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
 
     /// The alerts that need your hands: battery running out and Low Power failing to switch on, a Claude login
     /// relogin couldn't fix, the wake and Check-in nudges, Out mode ending (pinned-priority decision 13), session watch
-    /// going blind and ParaDev upkeep's problems (docs/plans/alert-router.md). Only these
+    /// going blind, ParaDev upkeep's problems (docs/plans/alert-router.md) and an automation whose rerun failed too. Only these
     /// post a banner and reach the outbox, so the phone. Every other alert (Fable leads, the Macs' health, disk and
     /// memory, the land servers, Devin, buying subs, Claude running dry) keeps its flags and shows only in its menu bar
     /// item. A kind ending in a dot covers every key under it. The phone's push service takes these alone (AlertOutbox).
     nonisolated static let bannerKinds = ["alert.battery.", "alert.low-power-failed", "alert.login.", wakeNudgeID,
-                                          "saver.check-in-done", "saver.out-ended", "alert.session-watch.", "alert.upkeep."]
+                                          "saver.check-in-done", "saver.out-ended", "alert.session-watch.", "alert.upkeep.",
+                                          "alert.automations."]
 
     nonisolated static func banners(_ key: String) -> Bool {
         bannerKinds.contains { $0.hasSuffix(".") ? key.hasPrefix($0) : key == $0 }

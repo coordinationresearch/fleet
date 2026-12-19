@@ -1828,6 +1828,14 @@ class PlacementLog(unittest.TestCase):
         heavy.PLACED["where"] = "cloud"
         self.assertIsNone(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None)["waited"])
 
+    def test_names_the_workspace_that_ran_it(self):
+        heavy.PLACED["where"] = "here"
+        with mock.patch.dict(os.environ, {"SUPERSET_WORKSPACE_ID": "aaaaaaaa-0000"}):
+            self.assertEqual(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None)["workspace"], "aaaaaaaa-0000")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SUPERSET_WORKSPACE_ID", None)
+            self.assertNotIn("workspace", heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None))
+
     def test_run_main_measures_the_wait_from_its_start_to_the_command(self):
         logged = []
         def fake_main(_argv):

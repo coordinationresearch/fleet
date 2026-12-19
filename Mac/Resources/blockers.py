@@ -33,6 +33,8 @@ import collections
 import datetime as dt
 import fcntl
 import glob
+import gzip
+import hashlib
 import json
 import math
 import os
@@ -41,6 +43,7 @@ import socket
 import subprocess
 import threading
 import time
+import zlib
 
 HOME = os.path.expanduser("~")
 STAGE_LOG = os.path.join(HOME, ".local/state/session-stage/log")
@@ -156,18 +159,51 @@ def end_reads():
             pass
 
 
+REMOTE_LOGS = os.path.join(HOME, ".local/state/fleet/stage-logs")  # each other Mac's log as last read here
+# Prints its time zone, how many of the reader's bytes still start this log (all or none), then the rest, gzipped. It
+# opens the log once, so a log replaced meanwhile never mixes two files, and any failed read exits nonzero.
+REMOTE_TAIL = """/usr/bin/python3 -c '
+import gzip, hashlib, os, sys
+n = %d
+with open(os.path.expanduser("~/.local/state/session-stage/log"), "rb") as f:
+    log = f.read()
+if hashlib.md5(log[:n]).hexdigest() != "%s":
+    n = 0
+sys.stdout.buffer.write(("%%s\\n%%d\\n" %% (os.readlink("/etc/localtime"), n)).encode() + gzip.compress(log[n:], 1))'"""
+
+
 def remote_lines(alias, timeout=30):
-    """One other Mac's stage log lines on this Mac's clock, or None when it doesn't answer or names no time zone."""
+    """One other Mac's stage log lines on this Mac's clock, or None when it doesn't answer or names no time zone. The
+    log only grows, so a read fetches what came after the copy kept from the last one: Atlas's was 1.5 MB on
+    2026-12-19, and over a busy connection the whole of it ran past the timeout."""
+    kept = os.path.join(REMOTE_LOGS, re.sub(r"[^\w.-]", "_", alias))
+    try:
+        with open(kept, "rb") as f:
+            have = f.read()
+    except OSError:
+        have = b""
     try:
         r = tracked(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", alias,
-                            "readlink /etc/localtime; cat ~/.local/state/session-stage/log"], capture_output=True,
-                           text=True, timeout=timeout)
+                     REMOTE_TAIL % (len(have), hashlib.md5(have).hexdigest())], text=False, timeout=timeout)
         if r.returncode != 0:
             return None
-        link, _, rest = r.stdout.partition("\n")
-        zone = zone_name(link)
-        return local_clock(rest.splitlines(keepends=True), zone) if zone else None
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        link, start, more = r.stdout.split(b"\n", 2)
+        zone, more = zone_name(link.decode()), gzip.decompress(more)
+        log = have[:int(start)] + more
+    except (OSError, EOFError, ValueError, KeyError, zlib.error, subprocess.SubprocessError):
+        return None
+    if more:
+        mine = f"{kept}.{os.getpid()}.{threading.get_ident()}"
+        try:
+            os.makedirs(REMOTE_LOGS, exist_ok=True)
+            with open(mine, "wb") as f:
+                f.write(log)
+            os.replace(mine, kept)
+        except OSError:
+            pass
+    try:
+        return local_clock(log.decode(errors="replace").splitlines(keepends=True), zone) if zone else None
+    except (KeyError, ValueError):
         return None
 
 
@@ -245,11 +281,11 @@ def limit_ticks(rows):
 def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None, all_hours=False,
            live=None, seen=None, width=None):
     """{day: {bucket: session-hours}} over [start, end), or keyed by each `width`-second bin's start epoch when
-    width is given. waits are (start epoch, seconds) of heavy waits (build_waits). live is the workspaces that still exist (None:
+    width is given. waits are (start epoch, seconds[, workspace]) of compute waits (compute_waits). live is the workspaces that still exist (None:
     all of them) and seen each one's last line."""
     key = (lambda t: dt.date.fromtimestamp(t).isoformat()) if width is None else (lambda t: int(t // width) * width)
     days = collections.defaultdict(lambda: collections.Counter())
-    working, waiting = collections.Counter(), collections.Counter()  # hours by tick
+    working = collections.defaultdict(collections.Counter)  # hours by tick, then workspace
     awake = awake_ticks(events)
     for ws, es in events.items():
         for i, (t, event, state) in enumerate(es):
@@ -275,29 +311,62 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
                     kind = "tokens"
                 days[key(stamp)][kind] += TICK / 3600
                 if kind == "working":
-                    working[tick] += TICK / 3600
-    for t, secs in waits:
-        at, stop = max(t, start), min(t + secs, end)
-        while at < stop:  # a piece a tick, so a long wait counts in each hour it spans
-            tick = int(at // TICK) + 1
-            to = min(stop, tick * TICK)
-            waiting[tick] += (to - at) / 3600
-            at = to
+                    working[tick][ws] += TICK / 3600
+    spans = collections.defaultdict(list)
+    for t, secs, *ws in waits:
+        spans[ws[0] if ws else None].append((t, t + secs))
+    waiting = collections.defaultdict(collections.Counter)  # hours by tick, then workspace (None: not logged)
+    for ws, held in spans.items():
+        for t, stop in merged(held) if ws else held:
+            at, stop = max(t, start), min(stop, end)
+            while at < stop:  # a piece a tick, so a long wait counts in each hour it spans
+                tick = int(at // TICK) + 1
+                to = min(stop, tick * TICK)
+                waiting[tick][ws] += (to - at) / 3600
+                at = to
     for tick, held in waiting.items():
-        if working[tick]:  # he was answering then, or every hour counts: working holds only those ticks
-            days[key(tick * TICK if width is None else tick * TICK - 1)]["compute"] += min(held, working[tick])
+        here = working.get(tick)
+        if here:  # he was answering then, or every hour counts: working holds only those ticks
+            # A session is held up for at most the time it worked. A wait with no workspace takes what those leave.
+            known = sum(min(h, here[ws]) for ws, h in held.items() if ws)
+            days[key(tick * TICK if width is None else tick * TICK - 1)]["compute"] += \
+                known + min(held[None], sum(here.values()) - known)
     return days
 
 
+def merged(spans):
+    """[(start, stop)] with the overlaps joined: two waits at once hold one session once."""
+    out = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def workspace_key(r):
+    """A row's workspace as the stage log writes it, its first 8 characters, or None when the row names none."""
+    ws = r.get("workspace")
+    return ws[:8] if isinstance(ws, str) and ws else None
+
+
 def build_waits(rows):
-    """(start epoch, seconds) of each placement's wait to start. A row is written when its run ends (`t`) and `secs`
-    holds the whole run, waits first."""
+    """(start epoch, seconds, workspace) of each placement's wait to start. A row is written when its run ends (`t`) and
+    `secs` holds the whole run, waits first. heavy names the workspace since 2026-12-19; before, it's None."""
     out = []
     for r in rows:
         secs = (r.get("waited") or 0) + (r.get("queued") or 0)
         if secs > 0:
-            out.append((r["t"] - max(r.get("secs") or 0, secs), secs))
+            out.append((r["t"] - max(r.get("secs") or 0, secs), secs, workspace_key(r)))
     return out
+
+
+def compute_waits():
+    """Every wait on compute this Mac logged, for `ledger`."""
+    files = lambda d: read_jsonl(sorted(glob.glob(os.path.join(d, "*.jsonl"))))  # noqa: E731
+    waits = build_waits(files(PLACEMENTS))
+    return waits
 
 
 def now_counts(events, live):
@@ -639,7 +708,7 @@ def fleet_reading(days=90, now=None):
     if live is None:
         missing.append("ParaDev")
     limits, down = limit_ticks(read_jsonl([BLOCKED]))
-    waits = build_waits(read_jsonl(sorted(glob.glob(os.path.join(PLACEMENTS, "*.jsonl")))))
+    waits = compute_waits()
     cols = ("working", "owner", "systems", "tokens", "compute")
     row = lambda c: {k: round(c.get(k, 0), 2) for k in cols}  # noqa: E731
     ledger_days = ledger(events, limits, down, waits, start, end, False, live, seen)
@@ -668,9 +737,11 @@ def read_jsonl(paths):
             with open(path) as f:
                 for line in f:
                     try:
-                        yield json.loads(line)
+                        row = json.loads(line)
                     except ValueError:
-                        pass
+                        continue
+                    if isinstance(row, dict):
+                        yield row
         except OSError:
             pass
 
@@ -710,7 +781,7 @@ def main(argv=None):
     events, seen = stage_events(lines)
     live = live_workspaces()
     limits, down = limit_ticks(read_jsonl([BLOCKED]))
-    waits = build_waits(read_jsonl(sorted(glob.glob(os.path.join(PLACEMENTS, "*.jsonl")))))
+    waits = compute_waits()
     days = ledger(events, limits, down, waits, start, end, args.all_hours, live, seen)
     if args.json:
         print(json.dumps({d: {k: round(v, 1) for k, v in c.items()} for d, c in sorted(days.items())}))

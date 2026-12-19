@@ -14,6 +14,9 @@ Four rates come out of that, each one to push down: rubber stamps per Quick and 
 Review reply and per Done reply, and nursing messages. The sorting is word patterns, so it is rough. Prompts scripts
 and other sessions send (AUTOMATED) don't count. It reads this Mac's transcripts only, so sessions that ran on other
 Macs are left out.
+
+word_kinds() splits one message's words into new direction, corrections, and approvals or nudges, a sentence
+at a time. leverage.py runs it on every Mac.
 """
 import collections
 import datetime as dt
@@ -119,6 +122,71 @@ def kind(row):
     if WRONG.search(text):
         return "correction"
     return "direction"
+
+
+# A sentence ends at . ! or ? before a space, or at a line break.
+SENTENCE = re.compile(r"(?<=[.!?])\s+|\n+")
+# A sentence that names something wrong. Wider than WRONG, since a sentence is short, except a bare "should" or
+# "still": in a message of new ideas "it should still show the cost" asks for something new.
+FIX = re.compile(
+    r"(wrong|broken|\bbreaks?\b|\b(doesn|doens|isn|didn|wasn|aren|hasn|can)'?t\b|does not|is not|not working|\bbug(s|gy)?\b"
+    r"|still (see|show|look|need|not|is|has|does|doe?s?n'?t|don'?t|isn'?t|broken|wrong|missing|too|feel|seem|fail|stuck)"
+    r"|instead|should(n'?t| not)|\bwhy\b|nothing (happen|changed)|no change|missing|ugly|fake|weird|janky|laggy|worse"
+    r"|terrible|horrend|embarrass|awful|annoying|frozen|crash|\btoo [a-z]+|fuck|bad\b|fail|\bfix|make sure|get rid of"
+    r"|\bremove|no need|not (quite|really|what|right|clear|enough|happy)|don'?t (like|want|need|see)|\bmatch|cohesive"
+    r"|consistent\b|unify|\blost\b|^\W*(um,? )?no\b|i meant\b|intentional|hard to|non-?standard|egregious|clean (it )?up"
+    r"|what happened|needs? to be (more )?clear)", re.I)
+# A sentence of its own that approves: "q1 agreed", "Okay, very nice.", "rest looks good", "ship it".
+GOOD = re.compile(r"^\W*(q\d+\b[:.]?\s*)?(y|yes|yep|yeah|yup|ok(ay)?|nice|great|perfect|ag\w*ed|sure|go|good|lgtm"
+                  r"|(the )?rest looks good|looks good|this works|let'?s (go|ship|do it|get going)|ship|accept|run the"
+                  r"|go with your|your rec|show me|continue|keep going)\b|^\W*[a-d]\W*$|^q\d+\b", re.I)
+# Text a script or another session typed into a session, which isn't his and counts in no kind. A restart or a usage
+# limit puts the same note in every session it stopped: 82 sessions after one restart on 2026-12-18.
+NOT_HIS = re.compile(r"\A(\S+ (restarted|lost power) at|Continue the interrupted task|Rule change|Routed from)")
+
+
+def not_his(text):
+    """Whether a script or another session typed the message."""
+    return bool(NOT_HIS.search(text))
+
+
+def approval(text):
+    """Whether a whole message is an approval or a nudge: kind()'s rubber-stamp or nursing without the ask, or a short
+    reply that starts like one ("contie", "show me again", "'yes")."""
+    # "Yes. The chart is broken." and "Build a chart" are for the sentence rule.
+    short = (len(text) <= 40 and "?" not in text and not FIX.search(text) and len(SENTENCE.split(text)) == 1
+             and not re.match(r"\W*(go|build|merge|land|ship) (a|an|the|another|new)\b", text, re.I))
+    # "Continue. The chart is broken." is too, but "why did you stop?" names nothing wrong with the work.
+    nudge = NURSE.search(text) and not any(FIX.search(s) and not NURSE.search(s) for s in SENTENCE.split(text))
+    return bool(YES.match(text) or (short and YES_START.match(text)) or (nudge and len(text) < 120)
+                or (short and len(text.split()) <= 4 and re.match(r"^\W*(cont\w*|show me|mock|idk|ag\w*ed)\b", text, re.I)))
+
+
+def word_kinds(text, first=False):
+    """[direction, corrections, approvals]: the words of one typed message by what they did, summing to its word count,
+    or all zero when he didn't type it (not_his).
+    An approval or nudge is a whole short message. Anything else is sorted a sentence at a time, so one "wrong" in a
+    long message of new ideas marks only its own sentence, and a first message that reports a bug is a correction.
+    One that quotes code or a command is new direction, whatever it says is broken."""
+    out = [0, 0, 0]
+    text = text.strip()
+    if not_his(text):
+        return out
+    if not first and approval(text):
+        out[2] = len(text.split())
+        return out
+    code = "`" in text
+    for s in SENTENCE.split(text):
+        words = s.split()
+        if code:
+            out[0] += len(words)
+        elif FIX.search(s):
+            out[1] += len(words)
+        elif len(words) <= 6 and not first and GOOD.match(s):
+            out[2] += len(words)
+        else:
+            out[0] += len(words)
+    return out
 
 
 def rates(rows):

@@ -11,6 +11,7 @@ Claude Code runs it as a hook (wiring.json):
       minutes, then "🔴 8m late"), with "· done ~3:30" when the line gives a finish. Every other stage shows how long
       it has waited on the user ("⏳ 40m"). An ending that breaks one of the config's `rules` goes back to the agent
       once, with the reason, at most every 30 minutes (the "Ending a turn" rule the openings come from).
+      A Done doesn't file while another session in the workspace is mid-turn or waits on a Running time still ahead.
   PermissionRequest, PreToolUse on AskUserQuestion or ExitPlanMode, and Elicitation -> `blocked`: a dialog waits on
       the user mid-turn, so the stage is Quick until every waiting tool runs or he writes himself.
   PostToolUse, PostToolUseFailure and ElicitationResult -> `resume`, only while a dialog is open: that tool ran,
@@ -430,10 +431,13 @@ def has_emoji(name):
     return bool(name) and ord(name[0]) > 0x2000
 
 
+def policy_path():
+    return os.path.expanduser("~/.superset/title-policy/name.py")
+
+
 def policy():
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "title_policy", os.path.expanduser("~/.superset/title-policy/name.py"))
+    spec = importlib.util.spec_from_file_location("title_policy", policy_path())
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -447,6 +451,18 @@ def placeholder(name):
         return name in {f"{e} {label}" for _, e, label in policy().TOPICS}
     except Exception:
         return False
+
+
+def unchosen(ws, base, first):
+    """Whether nobody picked this plain name: ParaDev titled the workspace itself (its branch then ends in the
+    workspace's id, and the title runs past the policy's 18 characters: a short one could be the user's own), or the name is exactly the prompt's first five words or 18 characters, as a tool that starts a
+    session without a title cuts it. A name given to `ws create`, such as an automation's "Nightly triage", is neither,
+    and nor is one that only begins like the prompt."""
+    if has_emoji(base) or base == ws.get("branch"):
+        return False
+    cuts = (" ".join(first.split()[:5])[:60].rstrip(), " ".join(first[:18].split()))
+    own = len(base) > 18 and str(ws.get("branch") or "").endswith("-" + ws["id"][:8])
+    return own or " ".join(base.split()) in cuts
 
 
 def valid_name(n):
@@ -518,6 +534,21 @@ def asked_name(base, last, before=""):
         "update, fixes, issues, UI or stuff.")
     n = retry_name(prompt, haiku(prompt))
     return n if n and n.lower() != "keep" and n != base else None
+
+
+def titled(first):
+    """The installed title policy's own name for the session's first prompt, or None without one or when it only has
+    a failure label. Run as ParaDev runs it: name.py ends itself after 16 seconds."""
+    if not RENAME or not os.path.exists(policy_path()):
+        return None
+    try:
+        ask = f"{policy().MARKER}\n<user-prompt>\n{first[:4000]}\n</user-prompt>"
+        out = subprocess.run(["/usr/bin/python3", policy_path(), "claude", ask], capture_output=True, text=True,
+                             timeout=20).stdout
+        n = json.loads(out)["title"]
+    except Exception:
+        return None
+    return n if valid_name(n) else None
 
 
 def repaired(first, last):
@@ -1539,6 +1570,85 @@ def target_of(kind, line, blocked, page):
     return REVIEW if page and (stage == DONE or parked) else stage
 
 
+def agent_in(tid, by):
+    """Whether a Claude or Codex process that started by then runs in that terminal. A later one is a new session, not
+    the one whose turn is asked about. False when ps can't say."""
+    try:
+        # Not `comm`, which ps cuts at 16 characters beside another column: ~/.local/bin/claude would never match.
+        out = subprocess.run(["ps", "-axwwE", "-o", "lstart=,command="], capture_output=True, text=True, errors="replace",
+                             timeout=10, env={**os.environ, "LC_ALL": "C"}).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for l in out.splitlines():
+        m = re.match(r"\s*(\w{3} \w{3} [ \d]\d \d\d:\d\d:\d\d \d{4})\s+(?:\S*/)?(?:claude|codex)\s", l)
+        if m and re.search(rf"\sSUPERSET_TERMINAL_ID={re.escape(tid)}(\s|$)", l) \
+                and time.mktime(time.strptime(m.group(1), "%a %b %d %H:%M:%S %Y")) <= by:
+            return True
+    return False
+
+
+def others_at_work(ws_id, now):
+    """The terminal of a session in this workspace that's mid-turn, or that ended its turn on a Running or Peek time
+    still ahead, else None. The session that just stopped on a Done is neither. Only one whose agent still runs counts,
+    so a session that died mid-turn holds nothing."""
+    for path in sorted(glob.glob(os.path.join(STATE, glob.escape(ws_id) + ".*.stop.lock"))):
+        base = path[:-len(".stop.lock")]
+        try:
+            with open(path) as f:
+                got = json.load(f)
+            prompt, stop = float(got.get("prompt") or 0), float(got.get("stop") or 0)
+            line = ""
+            if prompt <= stop:
+                with open(f"{base}.{got.get('session')}.line") as f:
+                    line = f.read()
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        if (prompt > stop or stage_of(line) in RUNS and (due_at(line, stop) or 0) > now) \
+                and agent_in(base[len(os.path.join(STATE, ws_id)) + 1:], max(prompt, stop)):
+            return base[len(os.path.join(STATE, ws_id)) + 1:]
+    return None
+
+
+def stopped_since(ws_id, at):
+    """Whether any session in this workspace ended a turn after that time, filed or not."""
+    for path in glob.glob(os.path.join(STATE, glob.escape(ws_id) + ".*.stop.lock")):
+        try:
+            with open(path) as f:
+                if float(json.load(f).get("stop") or 0) > at:
+                    return True
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
+def held_done(ws_id, last):
+    """Takes the Done that others_at_work held, {"line", "at", "look"}, once it should file: nothing was filed and no
+    session stopped after it, and none works here any more, so the other one died or was closed. Else None. Renamed
+    before it's read, so one a stop writes meanwhile is never the one dropped, and each is used once."""
+    path = os.path.join(STATE, ws_id + ".held")
+    taken = f"{path}.sweep.{os.getpid()}"
+    try:
+        os.rename(path, taken)
+    except FileNotFoundError:
+        return None
+    try:
+        with open(taken) as f:
+            got = json.load(f)
+        if got["at"] < last or stopped_since(ws_id, got["at"]):
+            return None
+        if others_at_work(ws_id, time.time()):
+            try:
+                os.link(taken, path)   # back for the next sweep, unless a newer one is there
+            except FileExistsError:
+                pass
+            return None
+        return got
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        os.remove(taken)
+
+
 SAFE_ID = re.compile(r"[\w-]{1,80}")
 RECHECK_AFTER = 1  # seconds: an apply slower than this reads the name again before it writes.
 STALL_AFTER = 10 * 60  # seconds on one dialog or API-error stop before the sweep's own ⭐.
@@ -1849,6 +1959,17 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
     if sticky and not blocked and kind != "failed" and target not in (GRILL, QUICK):
         working = stage_of(line) in RUNS if kind == "stop" else bool(known.get("run_line"))
         target = PEEK if working else REVIEW
+    # One session's Done never files a workspace another session still works in: on 2026-12-19 a test session's Done
+    # put it in Done over a build that was mid-turn, and he asked why. The other one's own stop files it.
+    if kind == "stop" and target == DONE:
+        other = others_at_work(ws_id, time.time())
+        if other:
+            log(f"{ws_id[:8]} {kind} -> Done held: terminal {other[:8]} still works here | {line[:80]}")
+            tmp = os.path.join(STATE, f"{ws_id}.held.tmp.{os.getpid()}")
+            with open(tmp, "w") as f:   # for the sweep, in case the other one never stops
+                json.dump({"line": line, "at": stamp, "look": bool(look)}, f)
+            os.replace(tmp, os.path.join(STATE, ws_id + ".held"))
+            return RUN
     # A workspace he parked in Later stays there until he writes to it himself.
     if ws and not mine and stage_now(ws, known.get("icon")) == LATER.lower():
         log(f"{ws_id[:8]} {kind} -> kept in {LATER} | {ws['name']} | {line[:80]}")
@@ -1893,14 +2014,16 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             log(f"{ws_id[:8]} renamed by hand: {st['last_set']} -> {base}")
         if not has_emoji(base) and transcript:
             base = add_emoji(base, owner_prompts(transcript)[0])
-    # The title policy's failure label: try for a real name, at most every 10 minutes.
-    if placeholder(base) and transcript and now - st.get("repair_at", 0) > 600:
-        st["repair_at"] = time.time()
+    # The title policy's failure label, or a plain name nobody chose: try for a real name, at most every 10 minutes.
+    if transcript and now - st.get("repair_at", 0) > 600 and os.path.exists(transcript) and (
+            placeholder(base) or not (has_emoji(base) or cron or st.get("manual"))):
         first, last = owner_prompts(transcript)
-        new = repaired(first, last) if first else None
-        log(f"{ws_id[:8]} repair: {base} -> {new or 'none'}")
-        if new:
-            base, st["manual"] = new, False
+        if first and (placeholder(base) or unchosen(ws, base, first)):
+            st["repair_at"] = time.time()
+            new = (None if placeholder(base) else titled(first)) or repaired(first, last)
+            log(f"{ws_id[:8]} repair: {base} -> {new or 'none'}")
+            if new:
+                base, st["manual"] = new, False
     st["automation"], st["answered"] = cron, answered
     st["page"] = bool(page)
     st["page_seen"] = bool(page) and kind != "page" and (seen or bool(st.get("page_seen")))
@@ -2414,11 +2537,12 @@ DEAD_AFTER = 15 * 60  # A transcript this quiet, with no Claude process, is a de
 
 
 def claude_cwds():
-    """Working directories of every Claude Code process on this Mac. Claude retitles its
-    process to its version ("2.1.333"), so match the executable's path, not the name."""
+    """Working directories of every Claude Code process on this Mac. ps's comm is the name a process was started with:
+    a full path from a resume or a wrapper, plain "claude" from a shell (2026-12-19), so match its last part. Not ucomm:
+    Claude retitles that to its version ("2.1.333")."""
     out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=30).stdout
     rows = [(p, c.strip()) for p, _, c in (l.strip().partition(" ") for l in out.splitlines())]
-    pids = [p for p, c in rows if c.endswith("/claude")]
+    pids = [p for p, c in rows if os.path.basename(c) == "claude"]
     if not pids:
         return []
     out = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fn"],
@@ -2653,6 +2777,11 @@ def sweep():
             try:
                 latest = os.path.join(STATE, ws_id + ".latest")
                 last = float(open(latest).read() or 0) if os.path.exists(latest) else 0
+                kept = held_done(ws_id, last)
+                if kept:
+                    log(f"{ws_id[:8]} held Done: nothing else works here now | {kept['line'][:80]}")
+                    apply(ws_id, "stop", kept["line"], max(kept["at"], last), transcript=st.get("transcript"), look=kept["look"])
+                    continue
                 missed = missed_stop(st.get("transcript"), last, time.time())
                 if missed:
                     when, text = missed
@@ -2663,7 +2792,9 @@ def sweep():
                                   look=bool(UNVERIFIED.search(text or "")))
                     # A Standby filed asleep waits on no one, and one apply skipped belongs to a newer event; filed
                     # anywhere else (refused, held in Review, behind a dialog), it waits like any other stop.
-                    if stage_of(line) not in RUNS and not (stage_of(line) == STANDBY and filed in (None, STANDBY)):
+                    # So does a Done held for another session (RUN).
+                    if stage_of(line) not in RUNS and filed != RUN and not (
+                            stage_of(line) == STANDBY and filed in (None, STANDBY)):
                         # The wait began when the turn ended, not now.
                         with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
                             fcntl.flock(lock, fcntl.LOCK_EX)

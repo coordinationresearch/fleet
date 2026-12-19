@@ -14,7 +14,7 @@ struct BlockersReading: Codable, Equatable {
         var tokens: Double
         var compute: Double
 
-        /// Builds' waits. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
+        /// Builds' waits and the load cap's holds. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
         var queued: Double { min(compute, working) }
         /// Working with no build waiting.
         var busy: Double { working - queued }

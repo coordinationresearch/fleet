@@ -2361,6 +2361,8 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
             "waited": None if waited is None else round(waited), "why": PLACED.get("why"),
             **({"actions": PLACED["actions"]} if PLACED.get("actions") else {}),
+            # The ParaDev workspace that ran it, so blockers.py counts its waits against that session.
+            **({"workspace": os.environ["SUPERSET_WORKSPACE_ID"]} if os.environ.get("SUPERSET_WORKSPACE_ID") else {}),
             # An offload's Mac, and the seconds from sending it to its started line there: the copy, the prepare
             # step and the wait for a slot on that Mac, which waited (the wait here) leaves out.
             **({"to": hostload.mac_label(PLACED["to"])} if where == "there" and PLACED.get("to") else {}),

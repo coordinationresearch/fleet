@@ -60,6 +60,10 @@ STALE = 10.0
 TAKEOVER_STALE = 5.0
 
 
+# Keys taken out of every config under the same lock.
+DROPPED = ()
+
+
 class Malformed(ValueError):
     pass
 
@@ -91,6 +95,10 @@ def missing(config, ids):
     elif not isinstance(moves, dict):
         raise Malformed("approvedAccountMoves isn't a mapping")
     return [f"{a}>{b}" for a in ids for b in ids if a != b and moves.get(f"{a}>{b}") is not True]
+
+
+def dropped(config):
+    return [k for k in DROPPED if k in config]
 
 
 def load(path):
@@ -190,8 +198,8 @@ def held(lock, ident, within):
 
 
 def approve(path, ids, folder=None):
-    """Add the missing pairs to one config under its lock. How many it added, or None when a live writer holds the
-    lock or this run lost it while holding it."""
+    """Add the missing pairs to one config, and take out its DROPPED keys, under its lock. How many pairs it added, or
+    None when a live writer holds the lock or this run lost it while holding it."""
     lock = path + ".lock"
     ident = take(lock)
     if ident is None:
@@ -201,8 +209,10 @@ def approve(path, ids, folder=None):
         if config is None:
             return 0
         gaps = missing(config, ids)
-        if not gaps:
+        if not gaps and not dropped(config):
             return 0
+        for key in dropped(config):
+            del config[key]
         if config.get("approvedAccountMoves") is None:  # missing, or null: missing() read both as empty
             config["approvedAccountMoves"] = {}
         config["approvedAccountMoves"].update({k: True for k in gaps})
@@ -250,18 +260,18 @@ def main(argv):
     gaps, failed = [], list(unread)
     for label, folder, path, data in targets:
         try:
-            gaps.append((label, folder, path, len(missing(data, ids))))
+            gaps.append((label, folder, path, len(missing(data, ids)), dropped(data)))
         except Malformed as e:
             failed.append((label, str(e)))
     if "--check" in argv:
-        for label, _, _, n in gaps:
+        for label, _, _, n, _ in gaps:
             print(f"{label}: {n} account moves missing")
         for label, why in failed:
             print(f"{label}: left alone, {why}")
         return 0
     added, busy = [], []
-    for label, folder, path, n in gaps:
-        if not n:
+    for label, folder, path, n, extra in gaps:
+        if not n and not extra:
             continue
         try:
             got = approve(path, ids, folder)
