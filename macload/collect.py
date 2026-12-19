@@ -322,19 +322,32 @@ def heavy_jobs(table, folder=HEAVY_SLOTS):
     return jobs
 
 
-def untracked_jobs():
-    """Builds and test runs that hold no heavy slot (hostload.untracked_jobs), or [] without hostload.
-    hostload sits beside this file in the installed copy (install.sh) and in MACLOAD_REL,
-    where it is when this file arrives over ssh on stdin."""
+def load_hostload():
+    """hostload, which sits beside this file in the installed copy (install.sh) and in MACLOAD_REL, where it is when
+    this file arrives over ssh on stdin. Raises ImportError on a Mac without it."""
     for folder in (os.path.dirname(os.path.realpath(__file__)) if "__file__" in globals() else "",
                    os.path.join(HOME, MACLOAD_REL)):
         if folder and os.path.isfile(os.path.join(folder, "hostload.py")) and folder not in sys.path:
             sys.path.insert(0, folder)
+    import hostload
+    return hostload
+
+
+def untracked_jobs():
+    """Builds and test runs that hold no heavy slot (hostload.untracked_jobs), or [] without hostload. From the shared
+    process table builds_state() reads too, so the two cost one ps."""
     try:
-        import hostload
-        return hostload.untracked_jobs(hostload.process_rows())
+        return load_hostload().process_table()["untracked"]
     except Exception:  # noqa: BLE001 - the menu still shows heavy's own jobs
         return []
+
+
+def builds_state():
+    """hostload.builds_state(), or None without it or on an error, which the Macs item shows as unknown."""
+    try:
+        return load_hostload().builds_state()
+    except Exception:  # noqa: BLE001 - the rest of the reading still counts
+        return None
 
 
 # ---------------------------------------------------------------- process table
@@ -1263,7 +1276,7 @@ def watchdog():
         return None
 
 
-REUSED = ("groups", "mem_groups", "energy_groups", "locks", "sims", "heavy", "untracked")
+REUSED = ("groups", "mem_groups", "energy_groups", "locks", "sims", "heavy", "untracked", "builds")
 
 
 def collect(with_macmon=False, reuse=None):
@@ -1343,6 +1356,7 @@ def collect(with_macmon=False, reuse=None):
     if reuse is None:
         result["heavy"] = heavy_jobs(table)
         result["untracked"] = untracked_jobs()
+        result["builds"] = builds_state()
     if with_macmon:
         result["fans"] = fan_state()
     result.update(powermode_state())

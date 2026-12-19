@@ -12,8 +12,8 @@ struct MacsView: View {
     var scrolls = true
     /// Every section open, for snapshots.
     var expandAll = false
-    /// Sections clicked away from their default, by name.
-    @State private var toggled: Set<String> = []
+    /// Sections clicked away from their default, by name; the README picture starts some flipped.
+    @State var toggled: Set<String> = []
     @State private var tab = "CPU"
     /// The Mac whose screen peek is open (ScreenPeek), and the wait before it opens.
     @State private var peeking: String?
@@ -146,11 +146,15 @@ struct MacsView: View {
         let last = m.quiet?[mac.key]?.ts
         return HeroLine(value: mac.reachable ? MacsItem.loadText(mac.per_core) : last.map(Self.since) ?? "–",
                         valueColor: mac.reachable ? tint(mac.loadLevel) : .primary,
-                        label: mac.reachable ? "per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "")
+                        label: mac.reachable ? "load per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "")
                             : last == nil ? "\(mac.name) hasn't answered yet" : "since \(mac.name) answered") {
-            if let t = mac.readings?.cpu?.uptime_s { Text("up " + Self.ago(t)).font(.caption).monospacedDigit().foregroundStyle(.tertiary) }
+            // Every Mac's builds waiting, the number the tiles' amber points at.
+            if let w = m.waiting, w.count > 0 {
+                Text("\(w.count)\(w.partial ? "+" : "") build\(w.count == 1 && !w.partial ? "" : "s") waiting").font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.amber)
+            }
         }
-        .tip([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role]
+        .tip([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role,
+              mac.readings?.cpu?.uptime_s.map { "up " + Self.ago($0) }]
             .compactMap { $0 }.joined(separator: " · "))
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { if let share = store.screenShareURL(mac) { store.openShare(share) } }
@@ -165,32 +169,38 @@ struct MacsView: View {
         let off = !mac.reachable
         let quiet = off ? m.quiet?[mac.key] : nil
         let shown = quiet?.entry ?? mac
-        return MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
-                          perCore: shown.reachable ? shown.per_core : nil, loadLevel: shown.loadLevel,
-                          freeGB: shown.reachable ? shown.free_gb : nil, freeLevel: shown.freeLevel,
-                          dim: off, picked: on) {
-            macStatus(mac, shown, quiet)
+        let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
+        let stops = stopLines(mac, off: off)
+        return VStack(alignment: .leading, spacing: 1) {
+            MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
+                       perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
+                       dim: off, picked: on) {
+                macStatus(mac, quiet)
+            }
+            // What stops work there, in red on its own line: the only health failures the list shows.
+            ForEach(stops, id: \.self) { Text($0).font(.caption2).foregroundStyle(Theme.red).lineLimit(1).padding(.leading, 20 * widen) }
         }
         .machineRow(picked: on)
         .onTapGesture { click(.mac(mac.key)) { if let share = store.screenShareURL(mac) { store.openShare(share) } } }
         .tip(rowTip(quiet))
     }
 
-    /// A Mac's status, what's wrong first: its badge, a failed screen check, the guard's shield, a reading's age, then
-    /// its health at the edge.
+    /// A Mac's status: why it takes no more builds or how many it has room for, a reading's age, and the builds
+    /// waiting there at the right. The guard's shield, the thermometer and the health count moved to the Mac's own
+    /// sections.
     @ViewBuilder
-    private func macStatus(_ mac: MacsReading.Mac, _ shown: MacsReading.Mac, _ quiet: MacsReading.Quiet?) -> some View {
-        if let b = mac.badge {
-            Image(systemName: b == "throttling" ? "thermometer.high" : "bolt.fill")
-                .font(.system(size: 9)).foregroundStyle(MacsReading.thermalLevel(mac.readings?.sensors?.thermal) >= 2 ? Theme.red : Theme.amber).tip(b)
-        }
-        if let age = mac.stale_s {
-            Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(.secondary)
-                .tip("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
-        }
+    private func macStatus(_ mac: MacsReading.Mac, _ quiet: MacsReading.Quiet?) -> some View {
         if mac.reachable {
-            // One width for the check and the count, so the shields beside them line up.
-            healthMark(mac).fixedSize().frame(minWidth: 16 * widen, alignment: .trailing)
+            let b = mac.builds
+            Text(b?.words ?? "room unknown").foregroundStyle((b?.room ?? 0) > 0 ? .primary : .secondary)
+            if let age = mac.stale_s {
+                Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(.secondary)
+                    .tip("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
+            }
+            Spacer(minLength: 4)
+            if let w = mac.waiting, w > 0 {
+                Text("\(w) waiting").fontWeight(.semibold).foregroundStyle(Theme.amber).fixedSize()
+            }
         } else if let ts = quiet?.ts {
             HStack(spacing: 3) {
                 Image(systemName: "clock").font(.system(size: 9))
@@ -200,6 +210,15 @@ struct MacsView: View {
         } else {
             Text("no reading yet").foregroundStyle(.secondary)
         }
+    }
+
+    /// One line for each thing that stops work on a Mac: a fresh health failure that stops some ("Disk stops builds"),
+    /// and a failed screen check, which has its own probe and so still shows while the load read doesn't answer.
+    private func stopLines(_ mac: MacsReading.Mac, off: Bool) -> [String] {
+        let now = Date().timeIntervalSince1970
+        var out = !off && HealthAlert.corner(mac, now: now)
+            ? HealthAlert.failing(mac, now: now).filter(HealthAlert.stopping).map { "\($0.name) stops \(HealthAlert.work($0.stops ?? []))" } : []
+        return out
     }
 
 
@@ -844,23 +863,6 @@ struct MacsView: View {
                         Spacer(minLength: 0)
                     }
                 }
-            }
-        }
-    }
-
-    /// A green check when every health check passes, else the number failing: red when one stops work there.
-    @ViewBuilder
-    private func healthMark(_ mac: MacsReading.Mac) -> some View {
-        if mac.health != nil {
-            let now = Date().timeIntervalSince1970
-            let failing = HealthAlert.failing(mac, now: now)
-            if failing.isEmpty {
-                Image(systemName: "checkmark").font(.caption2.weight(.bold)).foregroundStyle(Theme.green)
-            } else {
-                let lvl = HealthAlert.corner(mac, now: now) ? 2 : 1
-                Text("\(failing.count)").font(.caption2.weight(.bold)).monospacedDigit()
-                    .padding(.horizontal, 4).background(color(lvl).opacity(0.2), in: Capsule()).foregroundStyle(color(lvl))
-                    .tip("Failing: " + failing.map(\.name).joined(separator: ", "))
             }
         }
     }

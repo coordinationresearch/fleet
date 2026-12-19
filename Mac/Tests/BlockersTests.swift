@@ -98,6 +98,32 @@ final class BlockersTests: XCTestCase {
     }
 
 
+    func testMoreSaysWhichWhyAndHowSure() throws {
+        let json = #"""
+        {"days": [], "now": null, "replies": null, "missing": [], "more": {"pick": "owner", "sure": "likely", "days": 3,
+         "hours": {"owner": 90, "systems": 6, "tokens": 0, "compute": 4}, "dry": null, "burn": 16.25, "ceiling": 12.01}}
+        """#
+        var m = try XCTUnwrap(JSONDecoder().decode(BlockersReading.self, from: Data(json.utf8)).more)
+        XCTAssertEqual([m.title, m.confidence], ["Most needed: your time", "likely"])
+        XCTAssertEqual(m.why, "90% of the hours sessions were held up, last 3 days")
+        XCTAssertEqual(m.warning, "Tokens next: going 35% too fast to last until the next reset")
+        m.ceiling = 16.2
+        XCTAssertEqual(m.warning, "Tokens next: going 1% too fast to last until the next reset", "just over still warns")
+        m.ceiling = 0
+        XCTAssertEqual(m.warning, "Tokens next: every account is spent until a reset")
+        m.ceiling = 12.01
+        m.burn = 11
+        XCTAssertNil(m.warning)
+        m.sure = "close"
+        XCTAssertEqual(m.confidence, "close with working systems")
+        m = .init(pick: "tokens", sure: "likely", days: 3, hours: m.hours, dry: 31.4, burn: 16, ceiling: 12)
+        XCTAssertEqual(m.why, "Every account is spent in about 31 h at the usual pace")
+        XCTAssertNil(m.warning, "the pick already says it")
+        let old = #"{"days": [], "now": null, "replies": null, "missing": []}"#
+        XCTAssertNil(try JSONDecoder().decode(BlockersReading.self, from: Data(old.utf8)).more)
+    }
+
+
     func testBinsBeforeTheStageLogAreUnknown() {
         // The log began 20 minutes before the last slot ended: the 10 slots before that are unknown, not zero.
         let r = BlockersReading(days: [], hours: bins(24, width: 3600, owner: 1), slots: bins(12, width: 600, owner: 1),

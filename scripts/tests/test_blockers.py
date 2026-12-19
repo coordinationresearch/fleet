@@ -85,6 +85,16 @@ class Ledger(unittest.TestCase):
         self.assertEqual(self.run_ledger(lines)["working"], 0)
         self.assertAlmostEqual(self.run_ledger(lines, all_hours=True)["working"], 0.5)
 
+    def test_a_session_left_over_a_day_is_parked(self):
+        events, seen = blockers.stage_events([line(0, "aaaaaaaa", "stop", "Quick")])
+        got = blockers.ledger(events, start=T0, end=T0 + 3 * 86400, all_hours=True, seen={"aaaaaaaa": T0 + 3 * 86400})
+        self.assertAlmostEqual(sum(c["owner"] for c in got.values()), 24, delta=0.2)
+
+    def test_a_second_stop_doesnt_start_the_day_over(self):
+        events, seen = blockers.stage_events([line(0, "aaaaaaaa", "stop", "Quick"), line(12 * 60, "aaaaaaaa", "stop", "Review")])
+        got = blockers.ledger(events, start=T0, end=T0 + 3 * 86400, all_hours=True, seen={"aaaaaaaa": T0 + 3 * 86400})
+        self.assertAlmostEqual(sum(c["owner"] for c in got.values()), 24, delta=0.2)
+
     def test_a_deleted_workspace_waits_until_its_last_line(self):
         lines = [line(0, "ffffffff", "stop", "Review"), f"{line(20, 'ffffffff', 'x', 'y')[:28]} redrawn | name"]
         self.assertAlmostEqual(self.run_ledger(lines, all_hours=True, live=set())["owner"], 20 / 60)
@@ -608,6 +618,29 @@ class Batch(unittest.TestCase):
                 self.assertIsNone(blockers.last_prompt(macs, run("0 -\n")))
             finally:
                 blockers.OWNER_MARKS = orig
+
+
+class MoreOf(unittest.TestCase):
+    def day(self, **kw):
+        return dict({"owner": 0, "systems": 0, "tokens": 0, "compute": 0}, **kw)
+
+    def test_the_longest_hold_is_picked_and_says_how_sure(self):
+        days = [self.day(owner=10, systems=3)] * 3
+        self.assertEqual([blockers.more_of(days)[k] for k in ("pick", "sure", "days")], ["owner", "clear", 3])
+        # A Mac's unread log could hold hours of any kind, so a lead of three times isn't clear and of ten is.
+        self.assertEqual(blockers.more_of(days, missing=["Mini stage log"])["sure"], "likely")
+        self.assertEqual(blockers.more_of([self.day(owner=30, systems=3)] * 3, missing=["Mini stage log"])["sure"], "clear")
+        self.assertEqual(blockers.more_of([self.day(owner=10, compute=8)] * 3)["sure"], "close")
+        self.assertEqual(blockers.more_of([self.day(owner=90), self.day(owner=5, compute=9)])["sure"], "likely")
+
+    def test_nothing_held_up_recommends_nothing(self):
+        self.assertIsNone(blockers.more_of([self.day()] * 3))
+
+    def test_accounts_about_to_run_dry_come_first(self):
+        days = [self.day(owner=10)] * 3
+        self.assertEqual(blockers.more_of(days, {"dry": 30, "burn": 9, "ceiling": 5})["pick"], "tokens")
+        self.assertEqual(blockers.more_of(days, {"dry": 90, "burn": 9, "ceiling": 5})["pick"], "owner")
+
 
 
 if __name__ == "__main__":

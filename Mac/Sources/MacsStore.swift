@@ -231,6 +231,9 @@ struct MacsReading: Codable, Equatable {
         var disk_guard: DiskGuard?
         var health: Health?
         var memguard: Memguard?
+        /// Builds on this Mac (hostload's builds_state): how many wait, how many more would start, and why none would.
+        /// Nil from a mac-load copy before 2026-12-19, or when its read failed: the item shows it as unknown.
+        var builds: Builds?
 
         /// Whether it's a rented Mac; the public build has none.
         var isRented: Bool {
@@ -240,8 +243,35 @@ struct MacsReading: Codable, Equatable {
         var reachable: Bool { status != "unreachable" && per_core != nil }
         /// The top number's level: the entry's, or hostload's busy (2) and overloaded (4) marks.
         var loadLevel: Int { load_level ?? per_core.map { MacsReading.level($0, 2, 4) } ?? 0 }
+        /// Builds waiting there, or nil when unknown.
+        var waiting: Int? { reachable ? builds?.waiting : nil }
+        /// Memory in use from its own reading: app, wired and compressed over the RAM, as Activity Monitor's Memory Used.
+        var memUsed: Double? {
+            guard let m = readings?.memory, let t = m.total, t > 0, m.app != nil || m.wired != nil || m.compressed != nil else { return nil }
+            return min(100, ((m.app ?? 0) + (m.wired ?? 0) + (m.compressed ?? 0)) / t * 100)
+        }
         /// The bottom number's level: amber under 16 GB free, red under 8.
         var freeLevel: Int { free_level ?? free_gb.map(MacsReading.freeLevel) ?? 0 }
+    }
+
+    /// hostload's builds_state for one Mac. `full` names, in heavy's order, each reason it starts no more builds.
+    struct Builds: Codable, Equatable {
+        var waiting: Int?
+        var room: Int?
+        var full: [String]?
+
+        /// The list's words for it: "room for 2", "full on load, hot", or "room unknown" when nothing says.
+        var words: String {
+            let full = full ?? []
+            if full.isEmpty { return room.map { "room for \($0)" } ?? "room unknown" }
+            let main = ["load": "load", "memory": "memory", "jobs": "slots"].compactMap { k, v in full.contains(k) ? (k, v) : nil }
+                .sorted { full.firstIndex(of: $0.0)! < full.firstIndex(of: $1.0)! }.map(\.1)
+            let more = full.compactMap { Self.others[$0] }
+            return ([main.isEmpty ? "full" : "full on " + main.joined(separator: " and ")] + more).joined(separator: ", ")
+        }
+
+        private static let others = ["heat": "hot", "adapter": "over adapter", "battery": "on battery", "saver": "battery saver",
+                                     "held": "held for UI", "health": "health check"]
     }
 
     /// What's known about a Mac that doesn't answer (menu.py's quiet).
@@ -290,6 +320,26 @@ struct MacsReading: Codable, Equatable {
         var out = self
         out.macs = macs.filter { $0.here == true } + macs.filter { $0.here != true }
         return out
+    }
+
+    /// A Mac's CPU and memory in use now, 0 to 100: its own reading, else the newest point of its history while that
+    /// point is under 2 minutes old (a single-Mac refresh doesn't add one). Nil when it doesn't answer or neither has a
+    /// fresh number, so an old point never reads as now.
+    func usage(_ m: Mac, now: Date = .now) -> (cpu: Double?, mem: Double?) {
+        guard m.reachable else { return (nil, nil) }
+        let point = histories?[m.key]?.last.flatMap { p -> [Double?]? in
+            guard let t = p.first ?? nil, now.timeIntervalSince1970 - t < 120 else { return nil }
+            return p
+        }
+        func at(_ i: Int) -> Double? { point.flatMap { $0.indices.contains(i) ? $0[i] : nil } }
+        return (m.readings?.cpu?.usage ?? at(1), m.memUsed ?? at(3))
+    }
+
+    /// Every Mac's builds waiting, and whether some Mac didn't say (it doesn't answer, or its mac-load copy is older),
+    /// so the count is only a floor. Nil when no Mac says.
+    var waiting: (count: Int, partial: Bool)? {
+        let known = macs.compactMap(\.waiting)
+        return known.isEmpty ? nil : (known.reduce(0, +), known.count < macs.count)
     }
 
     func series(_ key: String, _ i: Int) -> [Double] {

@@ -22,7 +22,7 @@ struct BatteryView: View {
     private var longUnit: Calendar.Component { minutes > Self.weekMinutes ? .day : .hour }
 
     /// Sections clicked closed; each starts open, and a flip holds for as long as Fleet runs.
-    @State private var closed: Set<String> = []
+    @State var closed: Set<String> = []
     @Environment(\.popoverWiden) private var widen
     @Environment(\.controlsOn) private var controlsOn
 

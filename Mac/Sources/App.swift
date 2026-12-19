@@ -106,19 +106,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: QuotasView(store: store, live: live))
         store.start()
-        // Created second, so it sits to the left of the usage item.
+        // Created third, so it sits left of the usage item.
+        macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
+        macsPopover.behavior = .transient
+        macsPopover.delegate = self
+        macsPopover.contentViewController = NSHostingController(rootView: MacsView(store: macs))
+        macs.start()
+        // Created last, so it sits leftmost, left of the Macs item.
         pipelineItem = PipelineItemController(store: pipeline, target: self, action: #selector(togglePipeline))
         pipelinePopover.behavior = .transient
         pipelinePopover.delegate = self
         pipelinePopover.contentViewController = NSHostingController(rootView: PipelineView(store: pipeline))
         pipeline.live.subs = { [unowned self] in max(self.store.claude.count, 1) }
         pipeline.start()
-        // Created last, so it sits leftmost, where WorkerStats was.
-        macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
-        macsPopover.behavior = .transient
-        macsPopover.delegate = self
-        macsPopover.contentViewController = NSHostingController(rootView: MacsView(store: macs))
-        macs.start()
         hotKeys = [
             HotKey(keyCode: kVK_ANSI_RightBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.togglePopover() },
             HotKey(keyCode: kVK_ANSI_LeftBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleMacs() },

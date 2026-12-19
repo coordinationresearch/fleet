@@ -49,12 +49,20 @@ enum Readers {
         case output(Data), failed, timedOut, tooBig
     }
 
+    /// Whether a command is one of the readers' Python scripts, or names the Desktop: what `capture` refuses under XCTest.
+    /// A worker's test build is ad hoc signed, so macOS asks about the Desktop again for each build, and that prompt
+    /// keeps new sessions off the Mac while it's up (Forge, about 3 hours on 2026-12-19).
+    static func readsTheOwnersFiles(_ path: String, _ args: [String]) -> Bool {
+        ([path] + args).contains { $0.range(of: #"\bpython3\b|\bDesktop\b"#, options: .regularExpression) != nil }
+    }
+
     /// Runs a command as `run` does and says why when there's no output. It always comes back: past `timeout`, or past
     /// `limit` bytes, the command gets SIGTERM, then SIGKILL `grace` seconds later, and nothing more is read, so neither a
     /// command that ignores SIGTERM nor a child of its own that still holds stdout keeps the caller waiting.
     static func capture(_ path: String, _ args: [String], timeout: TimeInterval = 120, limit: Int = .max,
                         grace: TimeInterval = 5, environment: [String: String?] = [:]) async -> Captured {
         #if os(macOS)
+        if Archive.testing, readsTheOwnersFiles(path, args) { return .failed }
         if path == "/usr/bin/python3", !pythonReady() { return .failed }
         return await Task.detached { wait(path, args, timeout: timeout, limit: limit, grace: grace, environment: environment) }.value
         #else
@@ -147,6 +155,8 @@ enum Readers {
     /// hosts.json, so the other Macs need nothing installed. Returns the output of each Mac that answered,
     /// this Mac first, then the others in hosts.json's order.
     static func onEveryMac(_ script: String, args: [String] = [], timeout: TimeInterval = 60) async -> [Data] {
+        // capture refuses Python under XCTest; this comes before the read of the script itself.
+        if Archive.testing { return [] }
         let others = Host.others(Host.all())
         let code = (try? Data(contentsOf: URL(fileURLWithPath: script)))?.base64EncodedString() ?? ""
         let tail = args.map { " " + $0 }.joined()

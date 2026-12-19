@@ -516,6 +516,43 @@ class LocalReuse(unittest.TestCase):
         self.assertIn("readings", data)
 
 
+class BuildsState(unittest.TestCase):
+    """hostload.builds_state: what the Macs item says about builds on a Mac."""
+
+    def state(self, waits=(), held=(), health=None, **reading):
+        r = dict({"room": 2, "overloaded": False, "daily_busy": False, "mem_gate": None, "free_gb": 30, "ram_gb": 64,
+                  "thermal": "nominal", "adapter_deficit": 0.0, "adapter_busy": False, "on_battery": False}, **reading)
+        waits = {"side_effect": waits} if isinstance(waits, Exception) else {"return_value": list(waits)}
+        with mock.patch.object(hostload, "waiting_runs", **waits), mock.patch.object(hostload, "resources", return_value=r), \
+                mock.patch.object(hostload, "holds", return_value=list(held)), \
+                mock.patch.object(hostload, "with_screen", return_value=health):
+            return hostload.builds_state("Server")
+
+    def test_room_and_waiting(self):
+        self.assertEqual(self.state(waits=[{}, {}]), {"waiting": 2, "room": 2, "full": []})
+        self.assertEqual(self.state()["waiting"], 0)
+        self.assertIsNone(self.state(waits=PermissionError("x"))["waiting"], "an unreadable folder isn't an empty queue")
+
+    def test_why_there_is_no_room(self):
+        for want, given in ((["load"], {"overloaded": True, "room": 0}), (["load"], {"daily_busy": True, "room": 0}),
+                            (["memory"], {"mem_gate": "swap at 30 GB", "room": 0}), (["memory"], {"free_gb": 1, "room": 0}),
+                            (["jobs"], {"room": 0}), (["heat"], {"thermal": "serious"}), (["battery"], {"on_battery": True}),
+                            (["adapter"], {"adapter_busy": True}), (["saver"], {"saver": "out", "room": 0}),
+                            (["held"], {"held": [{"what": "x", "exclusive": True}]}),
+                            (["health"], {"health": {"stops": ["builds"], "stopping": {"Disk": ["builds"]}}}),
+                            (["heat", "load", "memory"],
+                             {"thermal": "critical", "overloaded": True, "mem_gate": "swap", "room": 0})):
+            got = self.state(**given)
+            self.assertEqual((got["full"], got["room"]), (want, 0), given)
+        self.assertEqual(self.state(overloaded=True, room=1)["full"], [], "overloaded with nothing running still takes one")
+
+    def test_collect_carries_it_or_none(self):
+        with mock.patch.object(hostload, "builds_state", return_value={"waiting": 0, "room": 1, "full": []}):
+            self.assertEqual(collect.builds_state()["room"], 1)
+        with mock.patch.object(hostload, "builds_state", side_effect=RuntimeError("x")):
+            self.assertIsNone(collect.builds_state())
+
+
 class CollectGuard(unittest.TestCase):
     def test_readings_failure_keeps_the_rest(self):
         # Finding 2: an error building the readings leaves readings_error and every other field.

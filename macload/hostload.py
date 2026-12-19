@@ -1634,6 +1634,36 @@ def health_stops(r, work):
     return [name for name, stops in (h.get("stopping") or {}).items() if work in stops]
 
 
+def builds_state(mac=None):
+    """What Fleet's Macs item shows about builds on this Mac: {"waiting", "room", "full"}. waiting is how many heavy
+    runs wait here (waiting_runs), None when their folder can't be listed. room is how many more jobs heavy would
+    start now, and full says in refusal()'s order why that's 0: "held", "saver", "heat", "adapter", "battery",
+    "health", "load", "memory" or "jobs"."""
+    mac = mac or this_mac()
+    try:
+        waiting = len(waiting_runs())
+    except OSError:
+        waiting = None
+    r = resources(mac)
+    r["held"], r["health"] = holds(), with_screen(health())
+    full = []
+    if reading_held(r):
+        full.append("held")
+    if r.get("saver") in SAVER_MODES:
+        full.append("saver")
+    if power_busy(r):
+        full.append("heat" if power_hits(r)["thermal"] else "battery" if r.get("on_battery") else "adapter")
+    if health_stops(r, "builds"):
+        full.append("health")
+    if r["overloaded"] and r["room"] < 1 or r.get("daily_busy"):
+        full.append("load")
+    if gated(r):
+        full.append("memory")
+    if not full and r["room"] < 1:
+        full.append("memory" if r.get("free_gb") is not None and r["free_gb"] < JOB_GB else "jobs")
+    return {"waiting": waiting, "room": 0 if full else r["room"], "full": full}
+
+
 # Another Mac's load, its core count, its live UI holds, and its resources, in one round trip. A copy of this
 # file older than 2026-11-19 ignores --probe and prints only the holds.
 # mac-load's folder, relative to home: the source the sampler, heavy and the hooks run from.

@@ -21,7 +21,8 @@ struct PipelineView: View {
     /// day for 30d and longer (90 at most).
     @AppStorage("pipelineRange") private var rangeMinutes = TimeRange.h2.minutes
     private var range: TimeRange { TimeRange(rawValue: rangeMinutes) ?? .h2 }
-    @State private var toggled: Set<String> = []
+    /// Sections clicked away from their default, by name; the README picture starts some flipped.
+    @State var toggled: Set<String> = []
     /// The Merged bar under the pointer, as its offset from the newest slot (0), whose breakdown shows beside the popover.
     @State private var mergeHover: Int?
     @State private var contentHeight: CGFloat = 500

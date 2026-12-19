@@ -26,7 +26,7 @@ let screen = NSSize(width: 1728, height: 1117)
 let scale: CGFloat = 2
 let barHeight: CGFloat = 33
 // Left to right, as the app's items sit in the menu bar.
-let items = ["macs", "pipeline", "quotas", "battery"]
+let items = ["pipeline", "macs", "quotas", "battery"]
 
 func image(_ name: String) -> NSImage? { NSImage(contentsOf: renders.appendingPathComponent(name)) }
 

@@ -1094,12 +1094,12 @@ final class QuotasTests: XCTestCase {
         var m = try guarded(free: 93, problems: ["x"]), calm = try guarded(free: 130, problems: [])
         m.here = true
         calm.here = true
-        // Low disk marks the graph's corner on every Mac, and never widens the item.
+        // Low disk shows in the Disk section; the item's tile keeps its tint and width.
         for here in [true, false] {
             m.here = here
             calm.here = here
-            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].flag, 1)
-            XCTAssertEqual(MacsItemController.columns([calm], now: now)[0].flag, 0)
+            XCTAssertEqual(MacsItem.flag(m, now: now), 1)
+            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].tint, 0)
             XCTAssertEqual(MacsItemController.columns([m], now: now)[0].x.upperBound,
                            MacsItemController.columns([calm], now: now)[0].x.upperBound, accuracy: 0.5)
         }

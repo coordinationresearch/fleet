@@ -12,6 +12,23 @@ enum Screenshots {
         return URL(fileURLWithPath: args[i + 1])
     }
 
+    /// Sections flipped from their defaults, so the four popovers end at about the same height in fleet.jpg.
+    /// FLEET_SHOTS_FLIP overrides them, for trying others.
+    static var macs: Set<String> { flips("macs", ["Controls"]) }
+    static var pipeline: Set<String> { flips("pipeline", ["Working", "Workspaces"]) }
+    static var battery: Set<String> { flips("battery", ["Energy"]) }
+    /// Quotas' one closed card, Pace band, opens with every other card.
+    static var quotasCards: Bool { flips("quotas", []).contains("Pace band") }
+    private static func flips(_ name: String, _ standard: Set<String>) -> Set<String> {
+        guard let all = ProcessInfo.processInfo.environment["FLEET_SHOTS_FLIP"] else { return standard }
+        // "macs=CPU,Memory;pipeline=Workspaces"
+        for part in all.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if kv.count == 2, kv[0] == Substring(name) { return Set(kv[1].split(separator: ",").map(String.init)) }
+        }
+        return standard
+    }
+
     static func run(store: QuotasStore, to dir: URL) async {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let fixture = Readers.home.appendingPathComponent("macs.json")
@@ -32,32 +49,32 @@ enum Screenshots {
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key
         if let first = reading.macs.first { await macs.readLong(first) }
-        popover(MacsView(store: macs, scrolls: false), "macs")
+        popover(MacsView(store: macs, scrolls: false, toggled: Self.macs), "macs")
 
         let battery = demoBattery(now: .now)
-        popover(BatteryView(store: battery, macs: macs), "battery")
+        popover(BatteryView(store: battery, macs: macs, closed: Self.battery), "battery")
 
         guard let pipeline = demoPipeline(now: .now) else {
             FileHandle.standardError.write(Data("No pipeline/ readings in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
             exit(1)
         }
-        popover(PipelineView(store: pipeline, scrolls: false), "pipeline")
+        popover(PipelineView(store: pipeline, scrolls: false, toggled: Self.pipeline), "pipeline")
         // With the live reading, as App.swift hands it over, so the Spend card shows as it does in the app.
-        popover(QuotasView(store: store, live: pipeline.live, scrolls: false), "quotas")
+        popover(QuotasView(store: store, live: pipeline.live, scrolls: false).environment(\.cardsOpen, Self.quotasCards), "quotas")
         let pipelineItem = PipelineItemController.image(pipeline.reading, macs: pipeline.live.series?.macs, waiting: pipeline.waitingNow)
 
         // In the menu bar's order, left to right.
         let bar = HStack(spacing: 14) {
-            Image(nsImage: MacsItemController.image(reading))
             Image(nsImage: pipelineItem)
+            Image(nsImage: MacsItemController.image(reading))
             Image(nsImage: StatusItemController.image(claude: store.claude, others: store.others, expected: store.expected, burn: StatusItemController.pace(store)))
             Image(nsImage: BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState))
         }
         write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: dir.appendingPathComponent("menubar.png"))
         // Each item alone, on a clear background, for scripts/compose.swift to set in a menu bar over a wallpaper.
         let items: [(String, NSImage)] = [
-            ("macs", MacsItemController.image(reading)),
             ("pipeline", pipelineItem),
+            ("macs", MacsItemController.image(reading)),
             ("quotas", StatusItemController.image(claude: store.claude, others: store.others, expected: store.expected, burn: StatusItemController.pace(store))),
             ("battery", BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState)),
         ]

@@ -11,6 +11,8 @@ enum MacsItem {
     static let gpuColor = PlatformColor(srgbRed: 48 / 255, green: 192 / 255, blue: 80 / 255, alpha: 1)
     static let memColor = PlatformColor(srgbRed: 240 / 255, green: 160 / 255, blue: 48 / 255, alpha: 1)
     static let samples = 18
+    /// Memory in use past this share is drawn red: heavy's memory gate closes a Mac with under a fifth of its RAM free.
+    static let memRed: Double = 80
 
     /// hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
     static func hostColor(_ name: String?) -> PlatformColor {
@@ -57,11 +59,11 @@ extension Host {
 }
 
 #if os(macOS)
-/// The Macs menu bar item: one small graph per hosts.json Mac, this Mac leftmost, then the others in `macs` order. Each
-/// graph is the last 3 minutes' CPU as a fill, with GPU and memory as lines. Beside it, load per core over available memory in GB. The graph's background turns amber or red with load, and
-/// the whole graph goes grey when the Mac doesn't answer. Every warning shows as one rounded top-left corner on the graph,
-/// at the worst level of the Mac's warnings, so the item keeps its width: amber or red as the
-/// popover's health mark, disk guard under its floor (red under 40 GB), throttling, or drawing more than the adapter gives.
+/// The Macs menu bar item: one 19 pt tile per Mac in hosts.json, rented ones too, this Mac leftmost, then the others in
+/// `macs` order, as the popover's rows. Each tile has the load per core over two bars on 0 to 100%: CPU in use (blue)
+/// and memory in use (orange, red over 80%, where heavy stops sending builds). The tile turns amber while builds wait on
+/// that Mac and red while a health failure stops work there, and goes grey with "–" when the Mac doesn't answer. Every
+/// state recolors the tile, so the item keeps its width.
 @MainActor
 final class MacsItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -101,15 +103,15 @@ final class MacsItemController {
 
     static func tooltip(_ r: MacsReading?) -> String? {
         guard let r, !r.macs.isEmpty else { return nil }
+        let now = Date().timeIntervalSince1970
         return r.macs.map { m in
             guard m.reachable, let pc = m.per_core else { return "\(m.name): doesn't answer" + (m.error.map { " (\($0))" } ?? "") }
-            var s = "\(m.name): \(m.status), \(String(format: "%.1f", pc)) per core"
-            if let f = m.free_gb { s += String(format: ", %.0f GB available", f) }
-            if let b = m.badge { s += ", \(b)" }
-            if DiskAlert.badge(m, now: Date().timeIntervalSince1970) != nil, let g = m.disk_guard?.free_gib {
-                s += String(format: ", %.0f GB disk free after cleanup", g)
-            }
-            let now = Date().timeIntervalSince1970
+            let use = r.usage(m)
+            var s = "\(m.name): \(String(format: "%.1f", pc)) per core"
+            if let c = use.cpu { s += String(format: ", %.0f%% CPU", c) }
+            if let u = use.mem { s += String(format: ", %.0f%% memory", u) }
+            if let b = m.builds { s += ", " + b.words }
+            if let w = m.waiting, w > 0 { s += ", \(w) waiting" }
             if HealthAlert.corner(m, now: now) {
                 s += ", failing " + HealthAlert.failing(m, now: now).filter(HealthAlert.stopping).map(\.name).joined(separator: ", ")
             }
@@ -119,125 +121,68 @@ final class MacsItemController {
 
     nonisolated static func levelColor(_ level: Int) -> NSColor { level >= 2 ? .systemRed : level == 1 ? .barAmber : .labelColor }
 
-    /// This Mac's graph; the other Macs' bars take 11 pt, so the Mac in front of the user stands out
-    ///.
-    nonisolated static let graphW: CGFloat = 26, otherGraphW: CGFloat = 11, gap: CGFloat = 1, spacing: CGFloat = 3, height: CGFloat = 22
+    nonisolated static let tileW: CGFloat = 19, spacing: CGFloat = 2, height: CGFloat = 22
     nonisolated(unsafe) static let font: NSFont = {
-        let f = NSFont.systemFont(ofSize: 9, weight: .bold, width: .condensed)
+        let f = NSFont.systemFont(ofSize: 10, weight: .bold, width: .condensed)
         let d = f.fontDescriptor.addingAttributes([.featureSettings: [[NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
                                                                         NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector]]])
-        return NSFont(descriptor: d, size: 9) ?? .monospacedDigitSystemFont(ofSize: 9, weight: .bold)
+        return NSFont(descriptor: d, size: 10) ?? .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
     }()
-    /// The number column fits "8.8" and "88" in every Mac, so the item doesn't shift as numbers change.
-    nonisolated static let numberW: CGFloat = ["8.8", "88"].map { ceil(NSAttributedString(string: $0, attributes: [.font: font]).size().width) }.max()!
-
-    nonisolated static func freeText(_ gb: Double?) -> String { gb.map { "\(Int($0.rounded()))" } ?? "--" }
 
     struct Column {
         var key: String
         var mac: MacsReading.Mac
-        var top: NSAttributedString
-        var bottom: NSAttributedString
-        var numW: CGFloat
-        var graphW: CGFloat = MacsItemController.graphW
         var x: Range<CGFloat>
-        /// The corner's level: 0 for none, 1 amber, 2 red.
-        var flag = 0
+        /// The tile's tint: 0 none, 1 amber (builds wait there), 2 red (a failure stops work there).
+        var tint = 0
+    }
+
+    /// The tile's tint for a Mac: red while a fresh health failure stops work there, amber while builds wait on it.
+    nonisolated static func tint(_ m: MacsReading.Mac, now: Double) -> Int {
+        guard m.reachable else { return 0 }
+        if HealthAlert.corner(m, now: now) { return 2 }
+        return (m.waiting ?? 0) > 0 ? 1 : 0
     }
 
     /// Each Mac's place in the item, left to right: this one first, then the others in `macs` order, the same order as
-    /// the popover's rows. hosts.json lists the Macs most powerful first. A rented Mac has a row in
-    /// the popover and no column, as before it moved to hosts.json, so the item doesn't widen.
+    /// the popover's rows. hosts.json lists the Macs most powerful first, rented ones last.
     nonisolated static func columns(_ all: [MacsReading.Mac], now: Double = Date().timeIntervalSince1970) -> [Column] {
-        let owned = all.filter { !$0.isRented }
-        let macs = owned.filter { $0.here == true } + owned.filter { $0.here != true }
-        var x: CGFloat = 0
+        let macs = all.filter { $0.here == true } + all.filter { $0.here != true }
         return macs.enumerated().map { i, m in
-            let off = !m.reachable
-            func text(_ s: String, _ level: Int) -> NSAttributedString {
-                NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: off ? NSColor.secondaryLabelColor : levelColor(level)])
-            }
-            let top = text(MacsItem.loadText(m.per_core), m.loadLevel)
-            let bottom = text(freeText(m.free_gb), m.freeLevel)
-            let numW = max(numberW, ceil(max(top.size().width, bottom.size().width)))
-            let gw = m.here == true ? graphW : otherGraphW
-            let w = gw + gap + numW
-            let start = x
-            x += w + (i == macs.count - 1 ? 0 : spacing)
-            return Column(key: m.key, mac: m, top: top, bottom: bottom, numW: numW, graphW: gw, x: start..<(start + w),
-                          flag: MacsItem.flag(m, now: now))
+            let x = CGFloat(i) * (tileW + spacing)
+            return Column(key: m.key, mac: m, x: x..<(x + tileW), tint: tint(m, now: now))
         }
     }
 
-    nonisolated static func width(_ macs: [MacsReading.Mac]) -> CGFloat { columns(macs).last?.x.upperBound ?? graphW }
+    nonisolated static func width(_ macs: [MacsReading.Mac]) -> CGFloat { columns(macs).last?.x.upperBound ?? tileW }
 
     static func image(_ r: MacsReading?) -> NSImage {
-        let h = height
         let cols = columns(r?.macs ?? [])
-        let gy: CGFloat = 3, gh: CGFloat = 16
-        return NSImage.bar(NSSize(width: width(r?.macs ?? []), height: h)) { _ in
+        func fill(_ rect: NSRect, _ color: NSColor, _ radius: CGFloat) {
+            color.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+        }
+        return NSImage.bar(NSSize(width: width(r?.macs ?? []), height: height)) { _ in
             if cols.isEmpty {
-                NSColor.labelColor.withAlphaComponent(0.12).setFill()
-                NSBezierPath(roundedRect: NSRect(x: 0, y: gy, width: graphW, height: gh), xRadius: 2, yRadius: 2).fill()
+                fill(NSRect(x: 0, y: 1, width: tileW, height: 20), NSColor.labelColor.withAlphaComponent(0.09), 3)
                 return true
             }
             for c in cols {
-                let m = c.mac, off = !m.reachable, x0 = c.x.lowerBound, graphW = c.graphW
-                let lvl = off ? 0 : m.loadLevel
-                let bg: NSColor = off ? NSColor.gray.withAlphaComponent(0.18)
-                    : lvl == 0 ? NSColor.labelColor.withAlphaComponent(0.12) : levelColor(lvl).withAlphaComponent(0.22)
-                bg.setFill()
-                NSBezierPath(roundedRect: NSRect(x: x0, y: gy, width: graphW, height: gh), xRadius: 2, yRadius: 2).fill()
-
-                let cpu = r?.series(m.key, 1) ?? [], gpu = r?.series(m.key, 2) ?? [], mem = r?.series(m.key, 3) ?? []
-                func path(_ values: [Double], closed: Bool) -> NSBezierPath {
-                    let p = NSBezierPath()
-                    let vs = values.count == 1 ? [values[0], values[0]] : Array(values.suffix(MacsItem.samples))
-                    let step = (graphW - 1) / CGFloat(MacsItem.samples - 1)
-                    let pts = vs.enumerated().map { i, v in
-                        NSPoint(x: x0 + graphW - 0.5 - CGFloat(vs.count - 1 - i) * step, y: gy + CGFloat(min(100, max(0, v))) / 100 * gh)
-                    }
-                    guard let first = pts.first, let last = pts.last else { return p }
-                    if closed { p.move(to: NSPoint(x: first.x, y: gy)); p.line(to: first) } else { p.move(to: first) }
-                    pts.dropFirst().forEach { p.line(to: $0) }
-                    if closed { p.line(to: NSPoint(x: last.x, y: gy)); p.close() }
-                    return p
+                let m = c.mac, off = !m.reachable, x = c.x.lowerBound
+                let back: NSColor = off ? NSColor.gray.withAlphaComponent(0.18)
+                    : c.tint == 2 ? NSColor.systemRed.withAlphaComponent(0.34)
+                    : c.tint == 1 ? NSColor.barAmber.withAlphaComponent(0.30) : NSColor.labelColor.withAlphaComponent(0.09)
+                fill(NSRect(x: x, y: 1, width: tileW, height: 20), back, 3)
+                let n = NSAttributedString(string: off ? "–" : MacsItem.loadText(m.per_core),
+                                           attributes: [.font: font, .foregroundColor: off ? NSColor.secondaryLabelColor : NSColor.labelColor])
+                n.draw(at: NSPoint(x: x + (tileW - n.size().width) / 2, y: 8.6))
+                let use = r?.usage(m) ?? (cpu: nil, mem: nil)
+                let mem = use.mem.map { $0 > MacsItem.memRed ? NSColor.systemRed : MacsItem.memColor } ?? MacsItem.memColor
+                for (y, v, color) in [(5.6, use.cpu, MacsItem.cpuColor), (2.4, use.mem, mem)] {
+                    let bar = NSRect(x: x + 2, y: y, width: tileW - 4, height: 2.4)
+                    fill(bar, NSColor.labelColor.withAlphaComponent(0.14), 1)
+                    if let v, v > 0 { fill(NSRect(x: bar.minX, y: y, width: max(1, bar.width * CGFloat(min(100, max(0, v))) / 100), height: 2.4), color, 1) }
                 }
-                if m.here != true {
-                    // The other Macs show three bars of the latest CPU, GPU and memory, which read at 11 pt where a 17 pt graph didn't.
-                    let barW: CGFloat = 2.5, barGap = (graphW - 2 - 3 * barW) / 2
-                    for (i, (values, color)) in [(cpu, MacsItem.cpuColor), (gpu, MacsItem.gpuColor), (mem, MacsItem.memColor)].enumerated() {
-                        guard let v = values.last else { continue }
-                        let bh = max(1, CGFloat(min(100, max(0, v))) / 100 * gh)
-                        (off ? NSColor.gray : color).setFill()
-                        NSBezierPath(rect: NSRect(x: x0 + 1 + CGFloat(i) * (barW + barGap), y: gy, width: barW, height: bh)).fill()
-                    }
-                } else if !cpu.isEmpty {
-                    (off ? NSColor.gray : MacsItem.cpuColor).withAlphaComponent(off ? 0.3 : 0.8).setFill()
-                    path(cpu, closed: true).fill()
-                }
-                // A halo in the menu bar's own color keeps each line readable over the CPU fill and an amber background.
-                for (values, color) in [(gpu, MacsItem.gpuColor), (mem, MacsItem.memColor)] where m.here == true && !values.isEmpty {
-                    let p = path(values, closed: false)
-                    p.lineJoinStyle = .round
-                    if !off { NSColor.textBackgroundColor.withAlphaComponent(0.85).setStroke(); p.lineWidth = 2.75; p.stroke() }
-                    (off ? NSColor.gray : color).setStroke()
-                    p.lineWidth = 1.5
-                    p.stroke()
-                }
-                if c.flag > 0 {
-                    // Clipped to the graph's own rounded rect, so the corner keeps its rounding.
-                    NSGraphicsContext.saveGraphicsState()
-                    NSBezierPath(roundedRect: NSRect(x: x0, y: gy, width: graphW, height: gh), xRadius: 2, yRadius: 2).addClip()
-                    let p = NSBezierPath()
-                    p.move(to: NSPoint(x: x0, y: gy + gh)); p.line(to: NSPoint(x: x0 + 7, y: gy + gh)); p.line(to: NSPoint(x: x0, y: gy + gh - 7)); p.close()
-                    levelColor(c.flag).setFill()
-                    p.fill()
-                    NSGraphicsContext.restoreGraphicsState()
-                }
-                let nx = x0 + graphW + gap
-                c.top.draw(at: NSPoint(x: nx + c.numW - c.top.size().width, y: h / 2 - 0.5))
-                c.bottom.draw(at: NSPoint(x: nx + c.numW - c.bottom.size().width, y: h / 2 - c.bottom.size().height + 0.5))
             }
             return true
         }

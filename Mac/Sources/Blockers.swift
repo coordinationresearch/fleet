@@ -63,6 +63,50 @@ struct BlockersReading: Codable, Equatable {
         var id: Date { start }
     }
 
+    /// What to get more of, from the last few days (blockers.py `more_of`): which, never how much.
+    struct More: Codable, Equatable {
+        /// "owner", "systems", "tokens" or "compute".
+        var pick: String
+        /// "clear", "likely" or "close".
+        var sure: String
+        var days: Int
+        /// Session-hours held up, by the same four names.
+        var hours: [String: Double]
+        /// Hours until every Claude account is spent at the usual pace, nil when a reset comes first.
+        var dry: Double?
+        /// Points an hour over the last 4 hours, and the most that lasts to the next reset.
+        var burn: Double?
+        var ceiling: Double?
+        /// A source that didn't read.
+        var unread: String?
+
+        static let names = ["owner": "your time", "systems": "working systems", "tokens": "tokens", "compute": "compute"]
+        static let parts = ["owner": "You", "systems": "Systems", "tokens": "Tokens", "compute": "Compute"]
+
+        var title: String { "Most needed: \(Self.names[pick] ?? pick)" }
+        var part: String { Self.parts[pick] ?? "" }
+        var confidence: String {
+            let next = hours.filter { $0.key != pick }.max { $0.value < $1.value }?.key
+            return sure == "close" ? "close with \(next.flatMap { Self.names[$0] } ?? "the next")" : sure
+        }
+
+        /// Why: its share of the hours sessions were held up, or when the tokens run out.
+        var why: String {
+            if pick == "tokens", let dry { return "Every account is spent in about \(Int(dry.rounded())) h at the usual pace" }
+            let all = hours.values.reduce(0, +)
+            return "\(BlockersReading.percent(all > 0 ? (hours[pick] ?? 0) / all : nil)) of the hours sessions were held up, last \(days) days"
+        }
+
+        /// Tokens going faster than lasts to the next reset, while something else is needed most.
+        var warning: String? {
+            guard pick != "tokens", let burn, let ceiling, burn > ceiling else { return nil }
+            guard ceiling > 0 else { return "Tokens next: every account is spent until a reset" }
+            return "Tokens next: going \(max(1, Int(((burn / ceiling - 1) * 100).rounded())))% too fast to last until the next reset"
+        }
+    }
+
+    /// Nil from a reading saved before 2026-12-19, or with nothing held up.
+    var more: More? = nil
     var days: [Day]
     /// Nil from a reading saved before the range followed the picker.
     var hours: [Bin]? = nil
@@ -313,6 +357,27 @@ struct WaitingNow: Codable, Equatable {
     }
 }
 
+/// What to get more of, how sure that is, and why.
+struct MoreRow: View {
+    var more: BlockersReading.More
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                Circle().fill(BlockersReading.color(more.part)).frame(width: 7, height: 7)
+                Text(more.title).font(.callout.weight(.semibold))
+                Text(more.confidence).font(.caption).foregroundStyle(.secondary)
+            }
+            Text(more.why).font(.caption).foregroundStyle(.secondary)
+            if let w = more.warning { Text(w).font(.caption).foregroundStyle(Theme.amber) }
+            if let u = more.unread { Text("\(u.prefix(1).uppercased() + u.dropFirst()): unknown").font(.caption).foregroundStyle(Theme.amber) }
+        }
+        .monospacedDigit()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+
 /// The open Blockers section: who holds the sessions now, the picked range's slots, hours or days stacked by what
 /// held them as shares of each bar, and the reply rates against the week before. A bar is 100% since 2026-12-15: an
 /// hours axis left the plot's top half empty, and the daily total barely moves (user:
@@ -325,6 +390,7 @@ struct BlockersPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if let m = reading.more { MoreRow(more: m) }
             VStack(alignment: .leading, spacing: 4) {
                 now
                 if let b = waiting?.known?.batch {

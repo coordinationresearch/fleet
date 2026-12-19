@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// One machine in the Macs popover's list, whoever owns it: its name, a load bar, load per core, free memory, and a
-/// status at the right, each in the same column on every row.
+/// One machine in the Macs popover's list, whoever owns it: its name, CPU in use over memory in use, load per core,
+/// and a status at the right, each in the same column on every row.
 struct MachineRow<Status: View>: View {
     var symbol: String
     var symbolSize: CGFloat = 10
@@ -9,10 +9,9 @@ struct MachineRow<Status: View>: View {
     var name: String
     /// Load per core, nil when it's unknown.
     var perCore: Double?
-    var loadLevel = 0
-    var freeGB: Double?
-    var freeLevel = 0
-    /// A last reading from a machine that no longer answers: grey numbers over an empty meter.
+    /// The bars, top first, each 0 to 100 or nil when unknown: CPU and memory for a Mac.
+    var bars: [UseBar.Fill] = []
+    /// A last reading from a machine that no longer answers: grey numbers over empty bars.
     var dim = false
     var picked = false
     @ViewBuilder var status: Status
@@ -25,18 +24,17 @@ struct MachineRow<Status: View>: View {
                 Text(name).font(.caption).fontWeight(picked ? .semibold : .regular).foregroundStyle(dim ? .secondary : .primary).lineLimit(1)
             }
             .frame(width: 88 * widen, alignment: .leading)
-            PlainMeter(perCore: dim ? 0 : perCore ?? 0)
-            number(perCore.map(MacsItem.loadText), loadLevel).frame(width: 24 * widen, alignment: .trailing)
-            number(freeGB.map { String(format: "%.0f GB", $0) }, freeLevel).frame(width: 42 * widen, alignment: .trailing)
+            VStack(spacing: 2) {
+                ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b) }
+            }
+            .frame(width: 72 * widen)
+            Text(perCore.map(MacsItem.loadText) ?? "–").font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
+                .foregroundStyle(dim || perCore == nil ? .secondary : .primary)
+                .frame(width: 24 * widen, alignment: .trailing)
             HStack(spacing: 4) { status }
                 .font(.caption2).monospacedDigit().lineLimit(1)
-                .frame(width: 112 * widen, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-    }
-
-    private func number(_ text: String?, _ level: Int) -> some View {
-        Text(text ?? "–").font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
-            .foregroundStyle(dim || text == nil ? .secondary : level > 0 ? Theme.level(level) : .primary)
     }
 }
 
@@ -50,18 +48,33 @@ extension View {
     }
 }
 
-/// Load per core as one full-length bar on 0 to 4, so half is amber's 2 and full is red's 4, colored by its level. Every
-/// row's bar is the same length.
-struct PlainMeter: View {
-    var perCore: Double
+/// One thin bar on a true 0 to 100% scale, as the menu bar item's tiles draw it. An unknown value leaves only the track.
+struct UseBar: View {
+    struct Fill: Equatable {
+        var value: Double?
+        var color: Color
+    }
+
+    var fill: Fill
+
     var body: some View {
-        let c = perCore >= 4 ? Theme.red : perCore >= 2 ? Theme.amber : Theme.green
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track)
-                Capsule().fill(c).frame(width: max(perCore > 0 ? 6 : 0, g.size.width * min(perCore / 4, 1)))
+                if let v = fill.value, v > 0 {
+                    Capsule().fill(fill.color).frame(width: max(3, g.size.width * min(v, 100) / 100))
+                }
             }
         }
-        .frame(height: 6)
+        .frame(height: 4)
+    }
+}
+
+extension UseBar.Fill {
+    /// CPU in use, blue as in the item.
+    static func cpu(_ v: Double?) -> Self { .init(value: v, color: Color(nsColor: MacsItem.cpuColor)) }
+    /// Memory in use, orange, red past the item's 80%.
+    static func memory(_ v: Double?) -> Self {
+        .init(value: v, color: (v ?? 0) > MacsItem.memRed ? Theme.red : Color(nsColor: MacsItem.memColor))
     }
 }

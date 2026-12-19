@@ -10,7 +10,8 @@
 A bottleneck is where work waits, so this counts session-hours by what each session waited on, in 5-minute ticks:
 
 - working: the session's turn runs, or it ended "Running until".
-- owner: it stopped on Quick, Grill or Review and you haven't answered.
+- owner: it stopped on Quick, Grill or Review and you haven't answered, for its first 24 hours there (PARKED). One
+  left longer is parked and counts nowhere.
 - systems: it stopped on an API error or a lapsed login, or a dialog holds it mid-turn (the stage log's
   `failed` and `blocked` lines).
 - tokens: Claude reported a usage limit or session-watch saw one during the same stop.
@@ -53,6 +54,7 @@ BLOCKED = os.path.join(HOME, ".local/state/session-watch/blocked.jsonl")
 PLACEMENTS = os.path.join(HOME, ".local/share/fleet/mac-load/logs/placements")
 TICK = 300
 MAX_WORKING = 6 * 3600
+PARKED = 24 * 3600  # leverage.py's WAIT_CAP
 PARADEV = os.path.join(HOME, ".superset/bin/paradev")
 HOSTS = [os.path.join(HOME, ".local/share/fleet/mac-load/hosts.json")]
 OWNER = {"Quick", "Grill", "Review"}
@@ -288,8 +290,10 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
     working = collections.defaultdict(collections.Counter)  # hours by tick, then workspace
     awake = awake_ticks(events)
     for ws, es in events.items():
+        asked = None  # when this stretch of waiting on him began: a second stop in it doesn't start his day over
         for i, (t, event, state) in enumerate(es):
             b = bucket(event, state)
+            asked = (t if asked is None else asked) if b == "owner" else None
             if b is None:
                 continue
             if i + 1 < len(es):
@@ -298,6 +302,8 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
                 stop = end if live is None or ws in live else (seen or {}).get(ws, t)
             if b == "working":
                 stop = min(stop, t + MAX_WORKING)
+            elif b == "owner":
+                stop = min(stop, asked + PARKED)
             if event == "limit" or (b == "systems" and limits and any(t <= at < stop for at in limits.get(ws, ()))):
                 b = "tokens"
             for tick in range(int(max(t, start) // TICK) + 1, int(min(stop, end) // TICK) + 1):
@@ -367,6 +373,33 @@ def compute_waits():
     files = lambda d: read_jsonl(sorted(glob.glob(os.path.join(d, "*.jsonl"))))  # noqa: E731
     waits = build_waits(files(PLACEMENTS))
     return waits
+
+
+MORE_DAYS = 3  # recent enough that a Mac bought this week already shows
+DRY_HOURS = 48
+def more_of(days, ahead=None, missing=()):
+    """What to get more of, from the last MORE_DAYS days' ledgers ([{bucket: session-hours}]): the one that held
+    sessions up longest, or tokens when the accounts run dry within DRY_HOURS, since that stops every session. None
+    without any hours. It says which, never how much: nothing here measures what an hour of each would buy.
+
+    `sure` is "clear" when it led on every day with twice the next one's hours, five times when a Mac's log didn't read,
+    "close" when the next one is within a quarter of it, else "likely"."""
+    names = ("owner", "systems", "tokens", "compute")
+    hours = {k: sum(d.get(k, 0) for d in days) for k in names}
+    ranked = sorted(names, key=lambda k: -hours[k])
+    dry = (ahead or {}).get("dry")
+    if dry is not None and dry <= DRY_HOURS:
+        pick, sure = "tokens", "likely"  # a forecast
+    elif hours[ranked[0]] > 0:
+        pick, following = ranked[0], hours[ranked[1]]
+        led = all(d.get(pick, 0) > 0 and d.get(pick, 0) == max(d.get(k, 0) for k in names) for d in days)
+        sure = "close" if following > 0.75 * hours[pick] else \
+            "clear" if led and following * (5 if missing else 2) <= hours[pick] else "likely"
+    else:
+        return None
+    return {"pick": pick, "sure": sure, "days": len(days), "hours": {k: round(v, 1) for k, v in hours.items()},
+            "dry": None if dry is None else round(dry, 1),
+            "burn": (ahead or {}).get("burn"), "ceiling": (ahead or {}).get("ceiling")}
 
 
 def now_counts(events, live):
@@ -692,10 +725,11 @@ def fleet_reading(days=90, now=None):
     """Fleet's reading: session-hours by bucket in the hours the user was answering, for each of the last `days`
     days, the last 24 clock hours and the last 12 ten-minute slots, so the chart follows the Pipeline's picked range;
     when the stage log begins; the sessions in each state now; and the reply rates for the last 7 days and the 7
-    before, how often he acts on each kind of alert (responses.py), and his batches and breaks (rhythm.py). `missing`
+    before, how often he acts on each kind of alert (responses.py), his batches and breaks (rhythm.py), what to get more of (more_of). `missing`
     names what couldn't be read, so the popover shows it as unknown rather than as zero."""
     import replies
     import rhythm
+    began = time.monotonic()
     alerts = None
     end = now or dt.datetime.now().timestamp()
     today = dt.date.fromtimestamp(end)
@@ -721,14 +755,21 @@ def fleet_reading(days=90, now=None):
         first = int(end // width) * width - width * (n - 1)
         got = ledger(events, limits, down, waits, first, end, False, live, seen, width=width)
         bins[name] = [dict({"start": first + width * i}, **row(got.get(first + width * i, {}))) for i in range(n)]
+    # The last MORE_DAYS times 24 hours, so this morning isn't judged on a few hours.
+    recent = [dict(sum(ledger(events, limits, down, waits, end - 86400 * (i + 1), end - 86400 * i, False, live, seen).values(),
+                       collections.Counter())) for i in reversed(range(MORE_DAYS))]
+    ahead = None
+    logs = [m for m in missing if m.endswith("stage log")]
+    more = None if lines is None else more_of(recent, ahead, logs)
     rows = replies.collect(14)
+    spent = None
     week = end - 7 * 86400
     return {"days": out_days, **bins, "first": min((es[0][0] for es in events.values() if es), default=None),
             # A Mac that didn't answer may hold sessions in any state, so the counts are unknown, not partial.
             "now": None if missing else now_counts(events, live),
             "replies": {"week": replies.rates([r for r in rows if r["t"] >= week]),
                         "prior": replies.rates([r for r in rows if r["t"] < week])},
-            "alerts": alerts, "rhythm": rhythm.reading(today), "missing": missing}
+            "more": more, "friction": spent, "alerts": alerts, "rhythm": rhythm.reading(today), "missing": missing}
 
 
 def read_jsonl(paths):

@@ -271,11 +271,44 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(MacsItemController.levelColor(2), .systemRed)
         XCTAssertEqual(MacsItem.loadText(4.3), "4.3")
         XCTAssertEqual(MacsItem.loadText(12.4), "12")
-        XCTAssertEqual(MacsItemController.freeText(18.4), "18")
         XCTAssertEqual(MacsItem.hostColor("teal"), .systemTeal)
         XCTAssertEqual(MacsItem.hostColor("nope"), .systemGray)
     }
 
+
+    func testBuildsWordsAndTileTint() throws {
+        typealias B = MacsReading.Builds
+        XCTAssertEqual(B(waiting: 0, room: 2, full: []).words, "room for 2")
+        XCTAssertEqual(B(waiting: 4, room: 0, full: ["heat", "load"]).words, "full on load, hot")
+        XCTAssertEqual(B(waiting: 0, room: 0, full: ["memory", "load"]).words, "full on memory and load")
+        XCTAssertEqual(B(waiting: 0, room: 0, full: ["held"]).words, "full, held for UI")
+        XCTAssertEqual(B(waiting: nil, room: nil, full: nil).words, "room unknown")
+        // A reading from mac-load before 2026-12-19 has no builds, and reads as unknown, never as none waiting.
+        var m = try JSONDecoder().decode(MacsReading.Mac.self,
+                                         from: Data(#"{"key": "M", "name": "M", "status": "calm", "level": 0, "per_core": 1}"#.utf8))
+        XCTAssertNil(m.waiting)
+        XCTAssertEqual(MacsItemController.tint(m, now: 0), 0)
+        m.builds = B(waiting: 2, room: 0, full: ["load"])
+        XCTAssertEqual(MacsItemController.tint(m, now: 0), 1)
+        XCTAssertEqual(MacsReading(macs: [m, m]).waiting?.count, 4)
+        XCTAssertEqual(MacsReading(macs: [m, m]).waiting?.partial, false)
+        var quiet = m
+        quiet.status = "unreachable"
+        XCTAssertNil(quiet.waiting, "a Mac that doesn't answer has no count")
+        XCTAssertNil(MacsReading(macs: [quiet]).waiting)
+        XCTAssertEqual(MacsReading(macs: [m, quiet]).waiting?.partial, true, "a Mac that didn't say makes the count a floor")
+        // CPU and memory from the Mac's own reading, else the history's newest point.
+        m.readings = .init(cpu: .init(usage: 40), memory: .init(total: 100, app: 50, wired: 10, compressed: 25))
+        XCTAssertEqual(MacsReading(macs: [m]).usage(m).cpu, 40)
+        XCTAssertEqual(MacsReading(macs: [m]).usage(m).mem, 85)
+        let t = Date(timeIntervalSince1970: 1000)
+        XCTAssertEqual(MacsReading(macs: [m], histories: ["M": [[990, 70, 0, 30]]]).usage(m, now: t).mem, 85, "a fresh reading beats a point")
+        m.readings = .init(cpu: nil, memory: .init(total: 100))
+        XCTAssertNil(MacsReading(macs: [m]).usage(m).mem, "RAM alone isn't 0% used")
+        XCTAssertEqual(MacsReading(macs: [m], histories: ["M": [[990, 70, 0, 30]]]).usage(m, now: t).mem, 30)
+        XCTAssertEqual(MacsReading(macs: [m], histories: ["M": [[990, 70, 0, 30]]]).usage(m, now: t).cpu, 70)
+        XCTAssertNil(MacsReading(macs: [m], histories: ["M": [[700, 70, 0, 30]]]).usage(m, now: t).mem, "a 5-minute-old point isn't now")
+    }
 
 
     func testUsingTabsCarryStopToTheGroupTheyName() throws {
