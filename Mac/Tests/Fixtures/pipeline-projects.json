@@ -1,0 +1,6 @@
+{
+  "_comment": "Invented projects for PipelineProjectsTests: two with merge bars, in file order, and one heavy alone knows.",
+  "tidepool": {"origins": ["someone/tidepool"], "folders": ["tidepool"], "main_clone": "~/code/tidepool", "lands": "main"},
+  "lantern": {"origins": ["someone/lantern"], "main_clone": "~/code/lantern", "npm_ci": ["."]},
+  "orchard": {"origins": ["someone/orchard"], "main_clone": "~/code/orchard", "lands": "prs", "color": "pink"}
+}

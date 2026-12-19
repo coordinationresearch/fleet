@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 
 /// `Fleet Dev --screenshots <dir>` draws the README's pictures offscreen and quits. scripts/screenshots.py runs it
-/// in a made-up home folder, so no real account, Mac or battery shows.
+/// in a made-up home folder, so no real account, Mac, battery, project or workspace shows.
 @MainActor
 enum Screenshots {
     static var directory: URL? {
@@ -38,8 +38,17 @@ enum Screenshots {
         let battery = demoBattery(now: .now)
         popover(BatteryView(store: battery, macs: macs), "battery")
 
+        guard let pipeline = demoPipeline(now: .now) else {
+            FileHandle.standardError.write(Data("No pipeline/ readings in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
+            exit(1)
+        }
+        popover(PipelineView(store: pipeline, scrolls: false), "pipeline")
+        let pipelineItem = PipelineItemController.image(pipeline.reading, macs: pipeline.live.series?.macs, waiting: pipeline.waitingNow)
+
+        // In the menu bar's order, left to right.
         let bar = HStack(spacing: 14) {
             Image(nsImage: MacsItemController.image(reading))
+            Image(nsImage: pipelineItem)
             Image(nsImage: StatusItemController.image(claude: store.claude, others: store.others, expected: store.expected, burn: StatusItemController.pace(store)))
             Image(nsImage: BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState))
         }
@@ -47,6 +56,7 @@ enum Screenshots {
         // Each item alone, on a clear background, for scripts/compose.swift to set in a menu bar over a wallpaper.
         let items: [(String, NSImage)] = [
             ("macs", MacsItemController.image(reading)),
+            ("pipeline", pipelineItem),
             ("quotas", StatusItemController.image(claude: store.claude, others: store.others, expected: store.expected, burn: StatusItemController.pace(store))),
             ("battery", BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState)),
         ]
@@ -54,6 +64,35 @@ enum Screenshots {
             write(Image(nsImage: image), to: parts.appendingPathComponent("item-\(name).png"), clear: true)
         }
         NSApp.terminate(nil)
+    }
+
+    /// The Pipeline from the readings scripts/screenshots.py wrote in pipeline/, each as its script prints it: fleet.py,
+    /// merges.py, flow.py, blockers.py (--fleet and --waiting), and live.py and starts.py on each Mac. Nil without them.
+    private static func demoPipeline(now: Date) -> PipelineStore? {
+        let dir = Readers.home.appendingPathComponent("pipeline")
+        func data(_ name: String) -> Data? { try? Data(contentsOf: dir.appendingPathComponent(name)) }
+        func read<T: Decodable>(_ name: String, as type: T.Type) -> T? { data(name).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
+        func each<T: Decodable>(_ prefix: String, as type: T.Type) -> [T] {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            return names.filter { $0.hasPrefix(prefix) }.sorted().compactMap { read($0, as: T.self) }
+        }
+        guard let reading = read("fleet.json", as: PipelineReading.self) else { return nil }
+        let store = PipelineStore()
+        let series = LiveSeries.merge(each("live-", as: LiveReading.self), cloud: [])
+        store.apply(PipelineStore.State(reading: reading, updatedAt: now.addingTimeInterval(-40), problem: nil,
+                                        blockers: read("blockers.json", as: BlockersReading.self), blockersAt: now.addingTimeInterval(-300),
+                                        blockersFailed: false, live: LiveStore.State(series: series, pace: nil, day: [], readAt: now.addingTimeInterval(-10))))
+        let readings = each("starts-", as: SessionReading.self)
+        let starts = SessionStart.canonical(SessionReading.merge(readings, hosts: Host.all()))
+        let at = now.addingTimeInterval(-120)
+        store.apply(PipelineStore.HistoryState(history: read("merges.json", as: MergeHistory.self), historyAt: at, historyFailed: false,
+                                               flow: read("flow.json", as: FlowReading.self), flowAt: at, flowFailed: false,
+                                               sessions: SessionHours.from(starts, now: now), sessionDays: SessionDays.from(starts, now: now),
+                                               starts: starts, sessionsAt: at, sessionMacs: readings.map(\.host), sessionsFailed: false))
+        let waiting = data("waiting.json")
+        store.showWaiting(WaitingNow.parse(waiting))
+        store.showWorkspaces(WaitingNow.lists(waiting))
+        return store
     }
 
     /// A laptop on battery at 62%, after a day mostly on the charger.

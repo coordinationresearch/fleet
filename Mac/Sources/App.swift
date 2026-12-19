@@ -33,14 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     lazy var store = QuotasStore()
     private var statusItem: StatusItemController?
     private let popover = NSPopover()
-    // The public build draws the Pipeline item once its files are public (FLEET_PIPELINE).
-    #if !FLEET_PUBLIC || FLEET_PIPELINE
     let pipeline = PipelineStore()
     private var pipelineItem: PipelineItemController?
     private var live: LiveStore { pipeline.live }
-    #else
-    private let live = LiveStore()
-    #endif
     private let pipelinePopover = NSPopover()
     let macs = MacsStore()
     private var macsItem: MacsItemController?
@@ -111,7 +106,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: QuotasView(store: store, live: live))
         store.start()
-        #if !FLEET_PUBLIC || FLEET_PIPELINE
         // Created second, so it sits to the left of the usage item.
         pipelineItem = PipelineItemController(store: pipeline, target: self, action: #selector(togglePipeline))
         pipelinePopover.behavior = .transient
@@ -119,10 +113,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pipelinePopover.contentViewController = NSHostingController(rootView: PipelineView(store: pipeline))
         pipeline.live.subs = { [unowned self] in max(self.store.claude.count, 1) }
         pipeline.start()
-        #else
-        live.subs = { [unowned self] in max(self.store.claude.count, 1) }
-        live.start()
-        #endif
         // Created last, so it sits leftmost, where WorkerStats was.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
         macsPopover.behavior = .transient
@@ -134,9 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             HotKey(keyCode: kVK_ANSI_LeftBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleMacs() },
             HotKey(keyCode: kVK_ANSI_Minus, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleBattery() },
         ]
-        #if !FLEET_PUBLIC || FLEET_PIPELINE
         hotKeys.append(HotKey(keyCode: kVK_ANSI_I, modifiers: cmdKey | controlKey) { [weak self] in self?.togglePipeline() })
-        #endif
         #if !DEBUG
         // Start at login, like the menu bar apps it sits beside.
         // The login item remembers the app's path, so when the app moves (Quotas.app became
@@ -176,7 +164,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
     }
 
-    #if !FLEET_PUBLIC || FLEET_PIPELINE
     @objc private func togglePipeline() {
         guard let button = pipelineItem?.button else { return }
         toggle(pipelinePopover, from: button) { [pipeline] in
@@ -184,7 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             Task { await pipeline.readSessions(ifOlderThan: 120) }
         }
     }
-    #endif
 
     /// Closes every popover at once, for a window that opens over them.
     private func closePopovers() {

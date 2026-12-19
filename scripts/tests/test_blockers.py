@@ -1,0 +1,543 @@
+"""Tests for scripts/blockers.py. Run: python3 -m unittest scripts/tests/test_blockers.py"""
+import datetime as dt
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("blockers", os.path.join(HERE, "..", "..", "Mac", "Resources", "blockers.py"))
+blockers = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(blockers)
+
+DAY = dt.datetime(2026, 12, 9, 10, 0)
+T0 = DAY.timestamp()
+
+
+def line(minutes, ws, event, state):
+    t = (DAY + dt.timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    return f"{t} {ws} {event} -> ✋ {state} | name | changed | text"
+
+
+class Ledger(unittest.TestCase):
+    def run_ledger(self, lines, **kw):
+        events, seen = blockers.stage_events(lines)
+        return blockers.ledger(events, start=T0, end=T0 + 3600, seen=seen, **kw)["2026-12-09"]
+
+    def test_a_width_keys_the_ledger_by_bin(self):
+        # Working from 10:00 to 10:30 lands in the 10:00-10:10, 10:10-10:20 and 10:20-10:30 slots.
+        events, seen = blockers.stage_events([line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Done")])
+        got = blockers.ledger(events, start=T0, end=T0 + 3600, all_hours=True, seen=seen, width=600)
+        self.assertEqual(sorted(got), [T0, T0 + 600, T0 + 1200])
+        self.assertAlmostEqual(sum(c["working"] for c in got.values()), 0.5)
+
+    def test_owner_wait_then_working(self):
+        c = self.run_ledger([
+            line(0, "aaaaaaaa", "stop", "Quick"),
+            line(30, "aaaaaaaa", "submit", "Running"),
+            line(40, "aaaaaaaa", "stop", "Done"),
+        ])
+        self.assertAlmostEqual(c["owner"], 0.5)
+        self.assertAlmostEqual(c["working"], 10 / 60)
+
+    def test_running_stop_counts_as_working_and_dialogs_as_systems(self):
+        c = self.run_ledger([
+            line(0, "bbbbbbbb", "stop", "Running"),
+            line(20, "bbbbbbbb", "blocked", "Quick"),
+            line(25, "bbbbbbbb", "submit", "Running"),
+            line(30, "cccccccc", "stop", "Grill"),
+            line(35, "cccccccc", "submit", "Running"),
+        ], all_hours=True)
+        self.assertAlmostEqual(c["systems"], 5 / 60)
+        self.assertAlmostEqual(c["owner"], 5 / 60)
+
+    def test_limit_between_scans_ends_on_the_next_turn(self):
+        c = self.run_ledger([
+            line(0, "dddddddd", "failed", "Quick").replace("text", "usage_limit_reached"),
+            line(10, "dddddddd", "submit", "Running"),
+            line(15, "dddddddd", "failed", "Quick"),
+            line(20, "dddddddd", "stop", "Done"),
+        ], all_hours=True)
+        self.assertAlmostEqual(c["tokens"], 10 / 60)
+        self.assertAlmostEqual(c["systems"], 5 / 60)
+        self.assertAlmostEqual(c["working"], 5 / 60)
+
+    def test_scan_after_failure_in_same_tick_does_not_label_previous_stop(self):
+        lines = [line(0, "dddddddd", "failed", "Quick"), line(6, "dddddddd", "failed", "Quick"),
+                 line(13, "dddddddd", "submit", "Running")]
+        limits, _ = blockers.limit_ticks([{"t": T0 + 7 * 60, "stops": [{"ws": "dddddddd", "kind": "limit"}]}])
+        c = self.run_ledger(lines, limits=limits, all_hours=True)
+        self.assertAlmostEqual(c["tokens"], 5 / 60)
+        self.assertAlmostEqual(c["systems"], 5 / 60)
+
+    def test_limit_ticks_turn_a_failed_stop_into_tokens(self):
+        lines = [line(0, "dddddddd", "failed", "Quick"), line(15, "dddddddd", "stop", "Done")]
+        rows = [{"t": T0 + 300 * k, "stops": [{"ws": "dddddddd-full-id", "kind": "limit"}]} for k in range(1, 4)]
+        limits, down = blockers.limit_ticks(rows)
+        c = self.run_ledger(lines, limits=limits, down=down, all_hours=True)
+        self.assertAlmostEqual(c["tokens"], 0.25)
+        self.assertEqual(c["systems"], 0)
+
+    def test_only_hours_he_answered_count_unless_all_hours(self):
+        lines = [line(0, "eeeeeeee", "stop", "Running"), line(30, "eeeeeeee", "stop", "Done")]
+        self.assertEqual(self.run_ledger(lines)["working"], 0)
+        self.assertAlmostEqual(self.run_ledger(lines, all_hours=True)["working"], 0.5)
+
+    def test_a_deleted_workspace_waits_until_its_last_line(self):
+        lines = [line(0, "ffffffff", "stop", "Review"), f"{line(20, 'ffffffff', 'x', 'y')[:28]} redrawn | name"]
+        self.assertAlmostEqual(self.run_ledger(lines, all_hours=True, live=set())["owner"], 20 / 60)
+        self.assertAlmostEqual(self.run_ledger(lines, all_hours=True, live={"ffffffff"})["owner"], 1)
+
+    def test_working_counts_six_hours_at_most(self):
+        events, _ = blockers.stage_events([line(0, "abababab", "stop", "Running")])
+        days = blockers.ledger(events, start=T0, end=T0 + 86400, all_hours=True)
+        self.assertAlmostEqual(sum(c["working"] for c in days.values()), 6)
+
+    def test_heavy_waits_add_to_compute(self):
+        busy = [line(0, "aaaaaaaa", "submit", "Running")]
+        c = self.run_ledger(busy, waits=[(T0 + 60, 1800), (T0 - 900, 600)], all_hours=True)
+        self.assertAlmostEqual(c["compute"], 0.5)
+        c = self.run_ledger(busy, waits=[(T0 - 600, 1200), (T0 + 3000, 1200)], all_hours=True)
+        self.assertAlmostEqual(c["compute"], 1200 / 3600, msg="only the parts inside the window")
+        self.assertEqual(self.run_ledger(busy, waits=[(T0, 60)])["compute"], 0, "he answered nothing then")
+
+    def test_compute_is_at_most_the_sessions_working(self):
+        lines = [line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Done")]
+        c = self.run_ledger(lines, waits=[(T0, 3600), (T0, 1200)], all_hours=True)
+        self.assertAlmostEqual(c["working"], 0.5)
+        self.assertAlmostEqual(c["compute"], 0.5, msg="two waits at once hold one session, and none after it stopped")
+
+    def test_a_long_wait_counts_in_each_hour_it_spans(self):
+        events, _ = blockers.stage_events([line(0, "aaaaaaaa", "submit", "Running")])
+        hour = (T0 // 3600 + 1) * 3600  # a whole epoch hour in any time zone
+        got = blockers.ledger(events, waits=[(hour + 1800, 7200)], start=hour, end=hour + 4 * 3600, all_hours=True, width=3600)
+        self.assertEqual([round(got[hour + 3600 * i]["compute"], 3) for i in range(4)], [0.5, 1, 0.5, 0])
+
+    def test_build_waits_count_both_macs_and_start_with_the_run(self):
+        rows = [{"t": T0 + 8774, "secs": 8774, "waited": 336, "queued": 8405}, {"t": T0 + 100, "secs": 100, "waited": 40},
+                {"t": T0 + 100, "secs": 100, "waited": 0, "queued": 30}, {"t": T0, "secs": 9, "waited": None}]
+        self.assertEqual(blockers.build_waits(rows), [(T0, 8741), (T0, 40), (T0, 30)])
+
+
+class Macs(unittest.TestCase):
+    def test_another_macs_log_joins_in_time_order_and_a_silent_one_is_named(self):
+        here = [line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Quick")]
+        there = [line(10, "aaaaaaaa", "stop", "Running"), line(5, "bbbbbbbb", "stop", "Quick")]
+        logs = {"atlas": there, "ember": None}
+        orig = blockers.STAGE_LOG
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as f:
+            f.write("\n".join(here) + "\n")
+        try:
+            blockers.STAGE_LOG = f.name
+            lines, missing = blockers.stage_lines([("Atlas", "atlas"), ("Ember", "ember")], read=logs.get)
+        finally:
+            blockers.STAGE_LOG = orig
+            os.unlink(f.name)
+        self.assertEqual(missing, ["Ember stage log"])
+        events, seen = blockers.stage_events(lines)
+        self.assertEqual([e[1] for e in events["aaaaaaaa"]], ["submit", "stop", "stop"])
+        self.assertEqual([e[2] for e in events["aaaaaaaa"]], ["Running", "Running", "Quick"])
+        self.assertEqual(seen["aaaaaaaa"], T0 + 30 * 60)
+        self.assertIn("bbbbbbbb", events)
+
+    def test_a_silent_local_log_still_reads_the_others(self):
+        orig = blockers.STAGE_LOG
+        try:
+            blockers.STAGE_LOG = "/nonexistent/stage/log"
+            lines, missing = blockers.stage_lines([("Atlas", "atlas")], read={"atlas": ["x\n"]}.get)
+            self.assertEqual((lines, missing), (["x\n"], ["this Mac's stage log"]))
+            self.assertEqual(blockers.stage_lines([("Atlas", "atlas")], read=lambda a: None),
+                             (None, ["this Mac's stage log", "Atlas stage log"]))
+        finally:
+            blockers.STAGE_LOG = orig
+
+    def test_another_macs_clock_moves_to_this_ones_at_each_dates_offset(self):
+        lines = ["2026-07-01 10:00:00 aaaaaaaa stop -> x Quick | n\n", "2026-12-01 10:00:00 aaaaaaaa stop -> x Quick | n\n",
+                 "junk\n"]
+        moved = blockers.local_clock(lines, "America/New_York", here="America/Los_Angeles")
+        self.assertEqual([m[:19] for m in moved[:2]], ["2026-07-01 07:00:00", "2026-12-01 07:00:00"])
+        self.assertEqual(blockers.local_clock(lines, "Europe/London", here="America/Los_Angeles")[0][:19], "2026-07-01 02:00:00")
+        self.assertEqual(blockers.local_clock(lines, "Europe/London", here="America/Los_Angeles")[1][:19], "2026-12-01 02:00:00")
+        self.assertEqual(moved[2], "junk\n")
+        self.assertIs(blockers.local_clock(lines, "America/Los_Angeles", here="America/Los_Angeles"), lines)
+
+    def test_without_hosts_json(self):
+        orig = blockers.HOSTS
+        try:
+            blockers.HOSTS = ["/nonexistent/hosts.json"]
+            # One Mac needs no hosts.json: its own log and marks are the whole count, and nothing is missing.
+            self.assertEqual(blockers.other_macs(), [])
+            self.assertNotIn("hosts.json", blockers.stage_lines()[1])
+        finally:
+            blockers.HOSTS = orig
+
+    def test_this_mac_is_left_out_of_the_others(self):
+        orig = blockers.HOSTS
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            f.write('{"Laptop": {"label": "Nova", "hostnames": ["Nova"], "ssh": "laptop"},'
+                    ' "Atlas": {"label": "Atlas", "hostnames": ["Atlas"], "ssh": "atlas"}}')
+        try:
+            blockers.HOSTS = [f.name]
+            self.assertEqual(blockers.other_macs("Nova.local"), [("Atlas", "atlas")])
+        finally:
+            blockers.HOSTS = orig
+            os.unlink(f.name)
+
+
+class Waiting(unittest.TestCase):
+    """waiting_reading: the count beside the menu bar's second dot."""
+
+    def setUp(self):
+        import tempfile
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = os.path.join(self.folder.name, "state", "waiting-last.json")
+
+    def read(self, now, got, offline=(), lists=None):
+        hosts = [{"id": h, "name": h.title(), "online": "no" if h in offline else "yes"} for h in got]
+        got = {h: w if w is None else {"waits": w, "workspaces": (lists or {}).get(h, [])} for h, w in got.items()}
+        return blockers.waiting_reading(now, hosts, got.get, self.path)
+
+    def count(self, got):
+        return {k: v for k, v in got.items() if k != "macs"}
+
+    def test_counts_every_mac_and_drops_day_old_reviews(self):
+        self.assertEqual(self.count(self.read(T0, {"ember": []})), {"count": 0, "oldest": None, "until": T0 + blockers.HOLD, "held": {}, "missing": []})
+        got = {"atlas": [["quick", T0], ["review", T0 - 60]], "ember": [["grill", T0 + 60]]}
+        self.assertEqual(self.count(self.read(T0 + 3600, got)), {"count": 3, "oldest": T0 - 60, "until": T0 + 3600 + blockers.HOLD, "held": {}, "missing": []})
+        late = self.read(T0 + 25 * 3600, got)
+        self.assertEqual((late["count"], late["oldest"]), (2, T0))
+
+    def test_a_sleeping_mac_keeps_its_last_reading_however_old(self):
+        self.read(T0, {"atlas": [["quick", T0]], "ember": []})
+        for hours in (1, 9, 72):
+            now = T0 + hours * 3600
+            got = self.read(now, {"atlas": None, "ember": [["grill", T0]]}, offline=["atlas"])
+            self.assertEqual(self.count(got), {"count": 2, "oldest": T0, "until": now + blockers.HOLD, "held": {"Atlas": T0}, "missing": []})
+
+    def test_an_online_mac_that_stops_answering_is_unknown_after_the_hold(self):
+        self.read(T0, {"atlas": [["quick", T0]], "ember": []})
+        got = self.read(T0 + 540, {"atlas": None, "ember": []})
+        self.assertEqual((got["count"], got["until"]), (1, T0 + blockers.HOLD), "good for the minute left, not ten more")
+        got = self.read(T0 + blockers.HOLD + 1, {"atlas": None, "ember": []})
+        self.assertEqual((got["count"], got["missing"]), (None, ["Atlas"]))
+        back = self.read(T0 + 9000, {"atlas": None, "ember": []}, offline=["atlas"])
+        self.assertEqual(back["count"], 1, "its last reading outlives the misses, for when it turns out asleep")
+
+    def test_a_local_mac_that_stops_answering_is_unknown_after_the_hold(self):
+        # ParaDev calls this Mac "local": it holds like any online Mac, not like a sleeping one.
+        hosts = [{"id": "atlas", "name": "Atlas", "online": "local"}]
+        blockers.waiting_reading(T0, hosts, {"atlas": {"waits": [["quick", T0]], "workspaces": []}}.get, self.path)
+        got = blockers.waiting_reading(T0 + 540, hosts, {"atlas": None}.get, self.path)
+        self.assertEqual((got["count"], got["until"]), (1, T0 + blockers.HOLD))
+        got = blockers.waiting_reading(T0 + blockers.HOLD + 1, hosts, {"atlas": None}.get, self.path)
+        self.assertEqual((got["count"], got["missing"]), (None, ["Atlas"]))
+
+    def test_a_mac_never_read_or_no_list_of_macs_is_unknown(self):
+        self.assertEqual(self.read(T0, {"atlas": None}, offline=["atlas"])["missing"], ["Atlas"])
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        for junk in ("[]", "{", '{"atlas": 3}', '{"atlas": {"at": "x"}}',
+                     '{"atlas": {"at": 1, "waits": [["review", "bad"]]}}', '{"atlas": {"at": 1, "waits": [3]}}'):
+            with open(self.path, "w") as f:
+                f.write(junk)
+            self.assertIsNone(self.read(T0, {"atlas": None}, offline=["atlas"])["count"], junk)
+        with open(self.path, "w") as f:
+            f.write('{"atlas": {"at": 1, "waits": [["review", 1], ["quick", 1, "ws1"]]}}')
+        self.assertEqual(self.read(T0, {"atlas": None}, offline=["atlas"])["count"], 1, "rows saved before ids, and with them")
+        self.assertEqual(blockers.waiting_reading(T0, [], path=self.path)["missing"], ["ParaDev"])
+
+    def test_a_slower_poll_keeps_a_newer_polls_reading(self):
+        self.read(T0, {"atlas": [["quick", T0]]})
+        two = [["quick", T0], ["grill", T0 + 5]]
+        hosts = [{"id": "atlas", "name": "Atlas", "online": "yes"}]
+
+        def slow(answer):
+            def read(_):
+                blockers.waiting_reading(T0 + 710, hosts, lambda _: {"waits": two, "workspaces": []}, self.path)  # a newer poll finishes first
+                return answer
+            return read
+        for answer in (None, {"waits": [["quick", T0]], "workspaces": []}):
+            self.read(T0, {"atlas": [["quick", T0]]})
+            got = blockers.waiting_reading(T0 + 700, hosts, slow(answer), self.path)
+            self.assertEqual((got["count"], got["until"]), (2, T0 + 700 + blockers.HOLD), answer)
+            with open(self.path) as f:
+                self.assertEqual(json.load(f)["atlas"]["at"], T0 + 710, answer)
+
+    def test_a_rename_that_drops_the_wait_keeps_its_start(self):
+        old = T0 - 30 * 3600
+        self.assertEqual(self.read(T0, {"atlas": [["review", old, "ws1", False]]})["count"], 0, "a day-old Review")
+        self.assertEqual(self.read(T0 + 120, {"atlas": [["review", T0 + 100, "ws1", True]]})["count"], 0, "renamed, no wait")
+        self.assertEqual(self.read(T0 + 240, {"atlas": [["review", T0 + 200, "ws1", False]]})["count"], 1, "the hook's wait wins")
+        self.read(T0 + 300, {"atlas": [["review", old, "ws1", False]]})
+        self.assertEqual(self.read(T0 + 360, {"atlas": [["quick", T0 + 340, "ws1", True]]})["count"], 1, "a new stage starts anew")
+
+    def test_leaving_ends_a_paradev_call_still_running(self):
+        import stat
+        from unittest import mock
+        fake = os.path.join(self.folder.name, "paradev")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho $$ > "$0.pid"\nexec sleep 30\n')
+        os.chmod(fake, stat.S_IRWXU)
+        self.addCleanup(setattr, blockers, "READS", set())
+        count = {"count": 1, "oldest": T0, "until": T0 + 600, "held": {}, "missing": []}
+        with mock.patch.object(blockers, "PARADEV", fake), mock.patch.object(blockers, "waiting_reading", return_value=count), \
+                mock.patch.object(blockers, "stage_lines", return_value=([], [])), \
+                mock.patch.object(blockers, "last_prompt", return_value=(T0, "aaaaaaaa")):
+            self.assertIsNone(blockers.waiting_with_batch(blockers.time.time(), patience=0.5)["batch"])
+            with open(fake + ".pid") as f:
+                pid = int(f.read())
+            os.kill(pid, 0)
+            blockers.end_reads()
+            for _ in range(40):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                blockers.time.sleep(0.05)
+            else:
+                self.fail("the paradev call outlived end_reads")
+            self.assertIsNone(blockers.live_workspaces(), "and none starts after")
+
+    def test_a_stalled_log_read_costs_the_batch_not_the_count(self):
+        import threading
+        from unittest import mock
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        count = {"count": 1, "oldest": T0, "until": T0 + 600, "held": {}, "missing": []}
+        with mock.patch.object(blockers, "waiting_reading", return_value=count), \
+                mock.patch.object(blockers, "stage_lines", side_effect=lambda: gate.wait(30) and ([], [])), \
+                mock.patch.object(blockers, "live_workspaces", return_value=set()), \
+                mock.patch.object(blockers, "last_prompt", return_value=(T0, "aaaaaaaa")):
+            got = blockers.waiting_with_batch(blockers.time.time(), patience=0.2)
+            self.assertEqual(got, dict(count, batch=None))
+            gate.set()
+            got = blockers.waiting_with_batch(blockers.time.time(), patience=5)
+            self.assertEqual((got["count"], got["batch"]["new"]), (1, 0))
+
+    def test_a_failed_paradev_call_is_no_reading_not_an_empty_one(self):
+        import stat
+        fake = os.path.join(self.folder.name, "paradev")
+        orig = blockers.PARADEV
+        self.addCleanup(setattr, blockers, "PARADEV", orig)
+        blockers.PARADEV = fake
+        for body, want in (("echo 'Error: Host is not online' >&2; exit 1", None), ("echo '[]'; exit 1", None),
+                           ("echo nonsense", None), ("echo '{}'", None), ("echo '[]'", []),
+                           ("""echo '[{"id": "w1", "tags": "✋ quick", "name": "X ⏳ 45m", "updatedAt": "2026-12-17T19:45:00.000Z"}, """
+                            """{"id": "w2", "tags": "🏃 running", "name": "👀 Y", "updatedAt": "2026-12-17T19:45:00.000Z"}, """
+                            """{"id": "w3", "tags": "👀 review", "name": "Z", "updatedAt": "2026-12-17T19:45:00.000Z"}, """
+                            """{"id": "w4", "type": "local", "tags": "", "name": "local", "updatedAt": "2026-12-17T19:45:00.000Z"}]'""",
+                            [["quick", 1797534000.0, "w1", False], ["review", 1797536700.0, "w3", True]])):
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(fake, stat.S_IRWXU)
+            got = blockers.host_waits("atlas")
+            self.assertEqual(got and got["waits"], want, body)
+        self.assertEqual(got["workspaces"], [{"stage": "quick", "since": 1797534000.0, "name": "X", "id": "w1"},
+                                             {"stage": "running", "since": None, "name": "👀 Y", "id": "w2"},
+                                             {"stage": "review", "since": 1797536700.0, "name": "Z", "id": "w3"}])
+
+    def test_every_workspace_comes_with_its_stage_and_a_held_mac_keeps_its_list(self):
+        one = [{"stage": "grill", "since": T0, "name": "A"}, {"stage": None, "since": None, "name": "B"}]
+        got = self.read(T0, {"atlas": [["grill", T0]], "ember": []}, lists={"atlas": one})
+        self.assertEqual(got["macs"], [{"id": "atlas", "name": "Atlas", "at": T0, "workspaces": one}, {"id": "ember", "name": "Ember", "at": T0, "workspaces": []}])
+        got = self.read(T0 + 3600, {"atlas": None, "ember": []}, offline=["atlas"])
+        self.assertEqual((got["count"], got["macs"][0]), (1, {"id": "atlas", "name": "Atlas", "at": T0, "workspaces": one}), "asleep, so it can't move")
+        with open(self.path) as f:
+            saved = json.load(f)
+        saved["atlas"]["workspaces"] = [{"stage": "nope", "since": T0, "name": "A"}]
+        with open(self.path, "w") as f:
+            json.dump(saved, f)
+        got = self.read(T0 + 7200, {"atlas": None, "ember": []}, offline=["atlas"])
+        self.assertEqual((got["count"], [(m["name"], m["workspaces"] is None) for m in got["macs"]]), (1, [("Atlas", True), ("Ember", False)]),
+                         "a damaged list costs the list, not the count, and says the Mac has none")
+        got = self.read(T0 + 9 * 3600, {"atlas": None, "ember": [["quick", T0]]})
+        self.assertEqual((got["count"], got["macs"][0]), (None, {"id": "atlas", "name": "Atlas", "at": None, "workspaces": None}), "unread, named")
+
+    def test_a_renamed_wait_keeps_its_start_in_the_list_too(self):
+        old = T0 - 3600
+        ws = lambda since: [{"stage": "quick", "since": since, "name": "A", "id": "ws1"}]  # noqa: E731
+        self.read(T0, {"atlas": [["quick", old, "ws1", False]]}, lists={"atlas": ws(old)})
+        got = self.read(T0 + 120, {"atlas": [["quick", T0 + 100, "ws1", True]]}, lists={"atlas": ws(T0 + 100)})
+        self.assertEqual(got["macs"][0]["workspaces"][0]["since"], old)
+
+    def test_a_saved_list_prints_no_age_for_a_stage_not_waiting(self):
+        old = [{"stage": "running", "since": T0, "name": "A"}, {"stage": "quick", "since": T0, "name": "B"}]
+        self.read(T0, {"atlas": []}, lists={"atlas": old})
+        got = self.read(T0 + 60, {"atlas": None}, offline=["atlas"])
+        self.assertEqual([w["since"] for w in got["macs"][0]["workspaces"]], [None, T0])
+        with open(self.path) as f:
+            saved = json.load(f)
+        saved["atlas"]["workspaces"] = [{"name": "A", "since": None}]
+        with open(self.path, "w") as f:
+            json.dump(saved, f)
+        got = self.read(T0 + 120, {"atlas": None}, offline=["atlas"])
+        self.assertEqual(got["macs"][0]["workspaces"], [{"name": "A", "since": None}], "a row with no stage key reads as no stage")
+
+    def test_a_damaged_stage_in_the_saved_list_never_stops_the_poll(self):
+        self.read(T0, {"atlas": [["quick", T0]]})
+        with open(self.path) as f:
+            saved = json.load(f)
+        saved["atlas"]["workspaces"] = [{"stage": ["grill"], "since": T0, "name": "A"}]
+        with open(self.path, "w") as f:
+            json.dump(saved, f)
+        got = self.read(T0 + 60, {"atlas": None}, offline=["atlas"])
+        self.assertEqual((got["count"], got["macs"]), (1, [{"id": "atlas", "name": "Atlas", "at": None, "workspaces": None}]))
+        saved["atlas"]["workspaces"] = [{"stage": "grill", "since": float("inf"), "name": "A"}]
+        with open(self.path, "w") as f:
+            json.dump(saved, f)
+        got = self.read(T0 + 120, {"atlas": None}, offline=["atlas"])
+        self.assertIsNone(got["macs"][0]["workspaces"], "an endless time would print Infinity, which Swift can't read")
+
+    def test_a_bad_time_on_a_workspace_not_waiting_costs_only_its_age(self):
+        import stat
+        fake = os.path.join(self.folder.name, "paradev")
+        orig = blockers.PARADEV
+        self.addCleanup(setattr, blockers, "PARADEV", orig)
+        blockers.PARADEV = fake
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\necho '[{\"id\": \"w1\", \"tags\": \"✋ quick\", \"name\": \"X\", \"updatedAt\": \"2026-12-17T19:45:00.000Z\"}, "
+                    "{\"id\": \"w2\", \"tags\": \"🏃 running\", \"name\": 5, \"updatedAt\": null}]'\n")
+        os.chmod(fake, stat.S_IRWXU)
+        got = blockers.host_waits("atlas")
+        self.assertEqual((len(got["waits"]), got["workspaces"][1]["since"], got["workspaces"][1]["name"]), (1, None, ""))
+
+    def test_an_offline_host_named_like_an_online_one_is_the_install_it_moved_off(self):
+        self.read(T0, {"old": [["quick", T0]], "new": []})
+        hosts = [{"id": "old", "name": "Nova", "online": "no"}, {"id": "new", "name": "Nova", "online": "local"},
+                 {"id": "atlas", "name": "Atlas", "online": "no"}]
+        got = blockers.waiting_reading(T0 + 60, hosts, {"new": {"waits": [], "workspaces": []}, "old": None, "atlas": None}.get,
+                                       self.path)
+        self.assertEqual((got["count"], [m["id"] for m in got["macs"]]), (None, ["new", "atlas"]),
+                         "the old host's quick isn't counted; an offline Mac with no twin still is a Mac")
+
+    def test_while_both_hosts_named_alike_are_offline_the_one_read_last_stands(self):
+        self.read(T0, {"old": [["quick", T0]]})
+        self.read(T0 + 3600, {"new": [["grill", T0 + 3600]]})
+        hosts = [{"id": "old", "name": "Nova", "online": "no"}, {"id": "new", "name": "Nova", "online": "no"}]
+        got = blockers.waiting_reading(T0 + 4000, hosts, {}.get, self.path)
+        self.assertEqual((got["count"], [m["id"] for m in got["macs"]]), (1, ["new"]), "the Mac asleep, not the install it left")
+        hosts = [{"id": "a", "name": "Nova", "online": "no"}, {"id": "b", "name": "Nova", "online": "no"}]
+        self.assertEqual([h["id"] for h in blockers.current(hosts)], ["b"], "never read: exactly one stands, never both")
+
+    def test_stage_of_reads_folders_then_icons(self):
+        for ws, want in (({"tags": "🔍 peek", "name": "🐦 X"}, "peek"), ({"tags": "⚙️ running", "name": "X"}, "running"),
+                         ({"tags": "📌 pinned", "name": "🚨 ✅ 🐦 X"}, "done"), ({"tags": "📌 pinned", "name": "⚙️ X"}, "running"),
+                         ({"tags": None, "name": "🐦 X"}, None), ({"tags": "", "name": ""}, None),
+                         ({"tags": "⏸ standby", "name": "X"}, "standby")):
+            self.assertEqual(blockers.stage_of(ws), want, ws)
+
+
+class Batch(unittest.TestCase):
+    """He last typed at minute 10, to aaaaaaaa."""
+    LAST = (T0 + 600, "aaaaaaaa")
+
+    def batch(self, lines, at=70, live=None, last=LAST):
+        events, seen = blockers.stage_events(lines)
+        return blockers.batch_now(events, set(seen) if live is None else live, last, T0 + at * 60)
+
+    def test_counts_only_workspaces_that_came_to_him_since_he_left(self):
+        got = self.batch([
+            line(5, "eeeeeeee", "stop", "Quick"),  # waited when he left
+            line(5, "bbbbbbbb", "stop", "Quick"), line(20, "bbbbbbbb", "submit", "Running"),
+            line(25, "bbbbbbbb", "stop", "Quick"),  # so did this one: its own agent woke it
+            line(30, "cccccccc", "stop", "Review"),  # new
+            line(40, "dddddddd", "stop", "Running"),
+        ])
+        self.assertEqual((got["new"], got["ready"], got["since"]), (1, False, self.LAST[0]))
+
+    def test_the_session_he_just_answered_is_new_when_it_stops_again(self):
+        # The hook marks his prompt at minute 10, then logs its submit line.
+        self.assertEqual(self.batch([line(5, "aaaaaaaa", "stop", "Quick"), line(11, "aaaaaaaa", "submit", "Running"),
+                                     line(30, "aaaaaaaa", "stop", "Quick")])["new"], 1)
+
+    def test_only_the_session_he_answered_can_come_back_as_new(self):
+        # bbbbbbbb waited too, and its own agent woke it before the hook logged his prompt to aaaaaaaa.
+        got = self.batch([line(5, "aaaaaaaa", "stop", "Quick"), line(5, "bbbbbbbb", "stop", "Quick"),
+                          line(10.1, "bbbbbbbb", "submit", "Running"), line(10.5, "aaaaaaaa", "submit", "Running"),
+                          line(20, "bbbbbbbb", "stop", "Quick")])
+        self.assertEqual(got["new"], 0)
+
+    def test_a_fresh_ask_after_a_review_that_had_gone_stale_is_new(self):
+        day = 24 * 60
+        lines = [line(0, "bbbbbbbb", "stop", "Review"), line(2 * day + 5, "bbbbbbbb", "submit", "Running"),
+                 line(2 * day + 9, "bbbbbbbb", "stop", "Quick")]
+        self.assertEqual(self.batch(lines, at=2 * day + 20, last=(T0 + 2 * day * 60, "aaaaaaaa"))["new"], 1)
+
+    def test_a_review_over_a_day_old_makes_no_batch(self):
+        lines = [line(20 + i, f"{i:08x}", "stop", "Review") for i in range(blockers.BATCH_READY)]
+        self.assertTrue(self.batch(lines)["ready"])
+        got = self.batch(lines, at=2 * 24 * 60)
+        self.assertEqual((got["new"], got["ready"], got["ready_at"]), (0, False, None))
+
+    def test_old_asks_that_stop_again_add_nothing_to_the_forecast(self):
+        lines = [l for i in range(6) for l in (line(5, f"{i:08x}", "stop", "Quick"), line(200, f"{i:08x}", "submit", "Running"),
+                                               line(210 + i, f"{i:08x}", "stop", "Quick"))]
+        got = self.batch(lines, at=230)
+        self.assertEqual((got["new"], got["ready_at"]), (0, None))
+
+    def test_ready_at_the_threshold_and_a_forecast_below_it(self):
+        lines = [line(20 + i, f"{i:08x}", "stop", "Quick") for i in range(blockers.BATCH_READY)]
+        got = self.batch(lines)
+        self.assertEqual((got["ready"], got["ready_at"]), (True, None))
+        got = self.batch(lines[:6])  # 6 came in 3 hours, so the 2 still short take an hour
+        self.assertFalse(got["ready"])
+        self.assertAlmostEqual(got["ready_at"], T0 + 70 * 60 + 3600)
+
+    def test_no_forecast_with_nothing_coming_and_unknown_without_a_source(self):
+        self.assertIsNone(self.batch([line(5, "aaaaaaaa", "stop", "Running")])["ready_at"])
+        self.assertIsNone(self.batch([line(30, "aaaaaaaa", "stop", "Quick")], last=None))
+        events, _ = blockers.stage_events([line(30, "aaaaaaaa", "stop", "Quick")])
+        self.assertIsNone(blockers.batch_now(events, None, self.LAST, T0 + 3600))
+
+    def test_a_deleted_workspace_isnt_new(self):
+        self.assertEqual(self.batch([line(30, "aaaaaaaa", "stop", "Quick")], live=set())["new"], 0)
+
+    def test_the_remote_mark_tells_an_empty_folder_from_one_that_doesnt_read(self):
+        with tempfile.TemporaryDirectory() as home:
+            def ask():
+                r = subprocess.run(["/bin/zsh", "-fc", blockers.NEWEST_MARK], capture_output=True, text=True,
+                                   env=dict(os.environ, HOME=home))
+                return r.returncode, r.stdout.strip()
+            d = os.path.join(home, ".local/state/session-stage")
+            self.assertEqual(ask(), (0, "0 -"))
+            os.makedirs(d)
+            self.assertEqual(ask(), (0, "0 -"))
+            for name, at in (("aaaaaaaa-1.owner", T0), ("bbbbbbbb-1.owner", T0 + 60), ("owner.last", T0 + 999)):
+                open(os.path.join(d, name), "w").close()
+                os.utime(os.path.join(d, name), (at, at))
+            code, out = ask()
+            self.assertEqual((code, float(out.split()[0]), out.split()[1]), (0, T0 + 60, "bbbbbbbb-1.owner"))
+            os.chmod(d, 0o000)
+            try:
+                self.assertNotEqual(ask()[0], 0)
+            finally:
+                os.chmod(d, 0o700)
+
+    def test_last_prompt_is_the_newest_mark_and_unknown_when_a_mac_doesnt_answer(self):
+        orig = blockers.OWNER_MARKS
+        with tempfile.TemporaryDirectory() as d:
+            for name, at in (("aaaaaaaa-1.owner", T0), ("bbbbbbbb-1.owner", T0 - 60), ("owner.last", T0 + 999)):
+                path = os.path.join(d, name)
+                open(path, "w").close()
+                os.utime(path, (at, at))
+            blockers.OWNER_MARKS = d
+            try:
+                def run(out, code=0):
+                    return lambda *a, **k: subprocess.CompletedProcess(a, code, out, "")
+                macs = [("Atlas", "atlas")]
+                self.assertEqual(blockers.last_prompt(macs, run("0 -\n")), (T0, "aaaaaaaa"))
+                self.assertEqual(blockers.last_prompt(macs, run(f"{int(T0) + 60}.5 cccccccc-1.owner\n")), (T0 + 60.5, "cccccccc"))
+                self.assertIsNone(blockers.last_prompt(macs, run("", 255)))
+                self.assertIsNone(blockers.last_prompt(macs, run("")))
+                blockers.OWNER_MARKS = os.path.join(d, "none")
+                self.assertIsNone(blockers.last_prompt(macs, run("0 -\n")))
+            finally:
+                blockers.OWNER_MARKS = orig
+
+
+if __name__ == "__main__":
+    unittest.main()

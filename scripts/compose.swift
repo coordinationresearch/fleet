@@ -2,9 +2,9 @@
 //
 //     swift scripts/compose.swift <renders> <wallpaper> <out> [--full]
 //
-// <renders> is what `Fleet Dev --screenshots` wrote: macs.png, quotas.png, battery.png, and in parts/ each item alone
-// (item-*.png) and each popover on a clear background (pop-*.png). On a 1512 by 982 point screen (a 14-inch MacBook
-// Pro) at 2x, writes <out>/fleet.jpg with all three popovers open, cropped to them and the menu bar above so it
+// <renders> is what `Fleet Dev --screenshots` wrote: macs.png, pipeline.png, quotas.png, battery.png, and in parts/ each item alone
+// (item-*.png) and each popover on a clear background (pop-*.png). On a 1728 by 1117 point screen (a 16-inch MacBook
+// Pro, wide enough for the four side by side) at 2x, writes <out>/fleet.jpg with all four popovers open, cropped to them and the menu bar above so it
 // reads at README width; --full keeps the whole screen. The menu bar's clock reads now, as the renders' times do.
 import AppKit
 import CoreImage
@@ -22,10 +22,11 @@ guard let wallpaper = NSImage(contentsOfFile: args[2]) else {
 }
 try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
 
-let screen = NSSize(width: 1512, height: 982)
+let screen = NSSize(width: 1728, height: 1117)
 let scale: CGFloat = 2
 let barHeight: CGFloat = 33
-let items = ["macs", "quotas", "battery"]
+// Left to right, as the app's items sit in the menu bar.
+let items = ["macs", "pipeline", "quotas", "battery"]
 
 func image(_ name: String) -> NSImage? { NSImage(contentsOf: renders.appendingPathComponent(name)) }
 
@@ -73,7 +74,7 @@ func drawBar(active: Set<String>) -> [String: NSRect] {
         x += text(menu, at: NSPoint(x: x, y: mid)) + 22
     }
 
-    // Right to left: the clock, Control Center, Wi-Fi, then Fleet's three items.
+    // Right to left: the clock, Control Center, Wi-Fi, then Fleet's four items.
     var right = screen.width - 18
     let format = DateFormatter()
     format.dateFormat = "EEE MMM d  h:mm a"
@@ -181,7 +182,8 @@ func drawPopover(_ name: String, at frame: NSRect) {
 }
 
 /// Where each open popover goes: the last one centered under its item and kept on screen, and the others in a row to
-/// its left, in the menu bar's order, so several open at once don't overlap.
+/// its left, in the menu bar's order, so several open at once don't overlap. A row that runs off the left edge moves
+/// right as far as the screen allows.
 func layout(_ open: [String], items frames: [String: NSRect]) -> [String: NSRect] {
     var placed: [String: NSRect] = [:]
     var nextRight: CGFloat?
@@ -192,7 +194,9 @@ func layout(_ open: [String], items frames: [String: NSRect]) -> [String: NSRect
         placed[name] = NSRect(x: x, y: screen.height - barHeight - 7 - size.height, width: size.width, height: size.height)
         nextRight = x - 18
     }
-    return placed
+    guard let left = placed.values.map(\.minX).min(), let right = placed.values.map(\.maxX).max(), left < 12 else { return placed }
+    let shift = min(12 - left, screen.width - 12 - right)
+    return placed.mapValues { $0.offsetBy(dx: shift, dy: 0) }
 }
 
 // A missing or unreadable part stops it, so a sync never publishes a picture with an item or popover left out.

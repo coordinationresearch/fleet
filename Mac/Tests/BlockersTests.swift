@@ -1,0 +1,149 @@
+import XCTest
+@testable import Quotas
+
+final class BlockersTests: XCTestCase {
+    private func day(_ d: Int, _ owner: Double) -> BlockersReading.Day {
+        .init(day: String(format: "2026-12-%02d", d), working: 1, owner: owner, systems: 0, tokens: 0, compute: 0)
+    }
+
+    /// After the stage log's first line in the first test.
+    private let base = 1_797_000_000.0
+
+    private func bins(_ n: Int, width: Double, owner: Double) -> [BlockersReading.Bin] {
+        (0..<n).map { .init(start: base + Double($0) * width, working: 1, owner: owner, systems: 0, tokens: 0, compute: 0) }
+    }
+
+    /// The menu bar's second count: a sleeping Mac keeps its last reading and says its age; an unread one names itself.
+    @MainActor func testANamedMissingMacDropsTheLastCountAtOnce() {
+        let store = PipelineStore()
+        store.showWaiting(.now(WaitingNow(count: 3, oldest: nil, until: Date.now.timeIntervalSince1970 + 600)))
+        for failed in [["blockers.py"], ["ParaDev"]] {
+            store.showWaiting(.unknown(failed))
+            XCTAssertEqual(store.waitingNow?.count, 3, "a read that didn't happen keeps the count: \(failed)")
+        }
+        store.showWaiting(.unknown(["Atlas"]))
+        XCTAssertNil(store.waitingNow)
+        XCTAssertEqual(store.waitingRead, .unknown(["Atlas"]))
+    }
+
+    func testWaitingReadsTheCountOrWhyItsUnknown() {
+        let parse = { (s: String) in WaitingNow.parse(Data(s.utf8)) }
+        XCTAssertEqual(parse(#"{"count": 3, "oldest": 5, "until": 900, "held": {}, "missing": []}"#), .now(WaitingNow(count: 3, oldest: 5, until: 900, held: [:])))
+        XCTAssertEqual(parse(#"{"count": null, "oldest": null, "held": {}, "missing": ["Atlas"]}"#), .unknown(["Atlas"]))
+        XCTAssertEqual(WaitingNow.parse(nil), .unknown(["blockers.py"]))
+        let now = Date(timeIntervalSince1970: base)
+        let w = WaitingNow(count: 3, oldest: nil, held: ["Atlas": base - 3 * 3600, "Ember": base - 60])
+        XCTAssertEqual(w.heldLines(now: now), ["Atlas read \(MacsView.ago(3 * 3600)) ago"], "an ordinary missed read says nothing")
+        XCTAssertEqual(WaitingNow.Read.unknown(["Atlas"]).warnings(), ["Atlas not listed"])
+        XCTAssertEqual(w.heldLines(now: now, short: true), ["Atlas \(MacsView.ago(3 * 3600)) old"])
+        XCTAssertEqual(WaitingNow.Read.now(w).macs(now: now), ["Atlas"], "Ember's minute-old hold shows no warning, so its log's stays")
+        XCTAssertNil(WaitingNow.Read.unknown([]).known)
+        // The script's clock decides: no second ten minutes from when the app read it.
+        let held = WaitingNow(count: 3, oldest: nil, until: base + 60)
+        XCTAssertTrue(held.fresh(now: now))
+        XCTAssertFalse(held.fresh(now: now.addingTimeInterval(61)))
+        XCTAssertFalse(WaitingNow(count: 3, oldest: nil).fresh(now: now))
+    }
+
+    /// Workspaces: the lists come with the read even when a Mac leaves the count unknown, and each Mac's row draws what
+    /// waits on him first.
+    @MainActor func testWorkspacesComeWithTheReadInStageOrder() {
+        let data = Data(#"{"count": null, "missing": ["Ember"], "macs": [{"name": "Ember", "at": null, "workspaces": null}, {"name": "Atlas", "at": 5, "workspaces": [{"stage": null, "since": 1, "name": "A"}, {"stage": "running", "since": 2, "name": "B"}, {"stage": "quick", "since": 9, "name": "C"}, {"stage": "quick", "since": 3, "name": "D"}, {"stage": "odd", "since": 1, "name": "E"}, {"stage": "quick", "since": null, "name": "F", "id": "w6"}]}]}"#.utf8)
+        XCTAssertEqual(WaitingNow.parse(data), .unknown(["Ember"]))
+        let store = PipelineStore()
+        store.showWorkspaces(WaitingNow.lists(data))
+        store.showWorkspaces(WaitingNow.lists(nil))
+        XCTAssertEqual(store.workspaces?.first, WaitingNow.MacWorkspaces(name: "Ember", at: nil, workspaces: nil), "an unread Mac reads unknown, not empty")
+        XCTAssertEqual(store.workspaces?.last?.at, 5)
+        let ws = store.workspaces?.last?.workspaces ?? []
+        XCTAssertEqual(PipelineView.ordered(ws).map(\.name), ["D", "C", "F", "B", "A", "E"], "his first, the longest wait first; an unknown stage with no stage")
+        XCTAssertNil(WaitingNow.lists(Data(#"{"count": 1, "until": 900, "held": {}, "missing": []}"#.utf8)), "an older blockers.py")
+        let review = { (since: Double?) in WaitingNow.Workspace(stage: "review", since: since, name: "R").onYou(now: self.base) }
+        XCTAssertEqual([review(base - 3600), review(base - 86400), review(nil)], [true, false, true], "a day-old Review isn't on him, as the count reads it")
+    }
+
+    func testBarsAndTotalsFollowTheRange() {
+        let start = RangeGrain.day("2026-12-05")!.timeIntervalSince1970
+        let r = BlockersReading(days: (4...10).map { day($0, $0 == 4 ? 9 : 1) },
+                                hours: bins(24, width: 3600, owner: 1), slots: bins(12, width: 600, owner: 0),
+                                first: start + 60, now: nil, replies: nil, missing: [])
+        XCTAssertEqual(r.total(\.owner, over: .h2), 0)
+        XCTAssertEqual(r.ownerShare(over: .d1), 0.5)
+        // The day before the stage log began is unknown and adds nothing.
+        XCTAssertNil(r.bars(.d7)?.first?.parts)
+        XCTAssertEqual(r.total(\.owner, over: .d7), 6)
+        // A week of days has no 90d bars.
+        XCTAssertNil(r.total(\.owner, over: .d90))
+        // A reading from before the hours and slots has nothing for 2h or 24h.
+        let old = BlockersReading(days: r.days, now: nil, replies: nil, missing: [])
+        XCTAssertNil(old.total(\.owner, over: .h2))
+        XCTAssertNil(old.ownerShare(over: .d1))
+        XCTAssertEqual(old.total(\.owner, over: .d7), 15)
+        // Without the stage log the rows are zeros, not readings: no bars known and no totals.
+        var unread = r
+        unread.missing = ["stage log"]
+        XCTAssertEqual(unread.bars(.d1)?.allSatisfy { $0.parts == nil }, true)
+        XCTAssertNil(unread.total(\.owner, over: .d1))
+    }
+
+    func testComputeComesOutOfWorkingAndNeverOverfillsABar() {
+        let day = { (working: Double, compute: Double) in
+            BlockersReading.Day(day: "2026-12-10", working: working, owner: 4, systems: 0, tokens: 0, compute: compute)
+        }
+        XCTAssertEqual([day(6, 2).busy, day(6, 2).queued], [4, 2])
+        XCTAssertEqual([day(1, 3).busy, day(1, 3).queued], [0, 1])
+        for d in [day(6, 2), day(1, 3)] {
+            XCTAssertEqual(BlockersReading.parts.reduce(0) { $0 + d[keyPath: $1.1] }, d.working + d.owner, "the stack's height stays")
+        }
+    }
+
+
+    func testBinsBeforeTheStageLogAreUnknown() {
+        // The log began 20 minutes before the last slot ended: the 10 slots before that are unknown, not zero.
+        let r = BlockersReading(days: [], hours: bins(24, width: 3600, owner: 1), slots: bins(12, width: 600, owner: 1),
+                                first: base + 6000, now: nil, replies: nil, missing: [])
+        XCTAssertEqual(r.bars(.h2)?.filter { $0.parts == nil }.count, 10)
+        XCTAssertEqual(r.total(\.owner, over: .h2), 2)
+    }
+
+    func testBatchLineSaysReadyWorkingOrWhen() throws {
+        let now = Date(timeIntervalSince1970: base)
+        let json = #"{"count": 14, "oldest": null, "batch": {"since": \#(base - 3000), "new": 4, "ready": false, "ready_at": \#(base + 1700)}}"#
+        var b = try XCTUnwrap(JSONDecoder().decode(WaitingNow.self, from: Data(json.utf8)).batch)
+        let about = Format.time(Date(timeIntervalSince1970: ((base + 1700) / 600).rounded() * 600))
+        let since = Format.time(Date(timeIntervalSince1970: base - 3000))
+        XCTAssertEqual(b.line(now: now), "4 new since \(since), next batch ~\(about)")
+        XCTAssertEqual(b.short(now: now), "batch ~\(about)")
+        let due = Date(timeIntervalSince1970: base + 3000)
+        XCTAssertEqual(b.line(now: due), "4 new since \(since), next batch soon")
+        XCTAssertEqual(b.short(now: due), "batch soon")
+        b.readyAt = nil
+        XCTAssertEqual(b.line(now: now), "4 new since \(since), none coming")
+        XCTAssertNil(b.short(now: now))
+        b.ready = true
+        XCTAssertEqual(b.line(now: now), "Batch ready: 4 new since \(since)")
+        b = .init(since: base - 60, new: 1, ready: false, readyAt: base + 1700)
+        XCTAssertEqual(b.line(now: now), "In a batch now")
+        XCTAssertNil(b.short(now: now))
+        // blockers.py from before the batch, and a Mac whose mark didn't read.
+        XCTAssertNil(try JSONDecoder().decode(WaitingNow.self, from: Data(#"{"count": 2, "oldest": 1, "batch": null}"#.utf8)).batch)
+        XCTAssertNil(try JSONDecoder().decode(WaitingNow.self, from: Data(#"{"count": 2, "oldest": 1}"#.utf8)).batch)
+    }
+
+    func testRhythmDecodes() throws {
+        let json = #"""
+        {"days": [], "now": null, "replies": null, "missing": [], "rhythm": {"prior": null, "week": {"from": "2026-12-10", "days": 7,
+         "messages": 70, "batches": 9.9, "length": 21.2, "rest": null, "hours": [1, 0.5]}}}
+        """#
+        let w = try XCTUnwrap(JSONDecoder().decode(BlockersReading.self, from: Data(json.utf8)).rhythm?.week)
+        XCTAssertEqual(RhythmRows.peak(w.hours), "12am (1 a day)")
+        var short = w
+        short.days = 7
+        XCTAssertEqual(RhythmRows.label("7 before", short), "7 before")
+        short.days = 1
+        XCTAssertEqual(RhythmRows.label("7 before", short), "1 of 7 before")
+        XCTAssertEqual(RhythmRows.peak(Array(repeating: 0, count: 12) + [3]), "12pm (3 a day)")
+        XCTAssertNil(RhythmRows.peak([0, 0]))
+        XCTAssertEqual([RhythmRows.minutes(w.length), RhythmRows.minutes(w.rest)], ["21m", "–"])
+    }
+}

@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""What holds the agent sessions up each day: you, systems, tokens, or compute.
+
+    python3 Mac/Resources/blockers.py [--days N] [--all-hours] [--json]
+    python3 Mac/Resources/blockers.py --replies [--days N] [--json]   what your replies did (replies.py)
+    python3 Mac/Resources/blockers.py --fleet     the JSON Fleet's Pipeline popover reads (fleet_reading)
+    python3 Mac/Resources/blockers.py --waiting   the sessions waiting on you now, for the Pipeline item (waiting_reading),
+                                                  and whether what's new since you left makes a batch (batch_now)
+
+A bottleneck is where work waits, so this counts session-hours by what each session waited on, in 5-minute ticks:
+
+- working: the session's turn runs, or it ended "Running until".
+- owner: it stopped on Quick, Grill or Review and you haven't answered.
+- systems: it stopped on an API error or a lapsed login, or a dialog holds it mid-turn (the stage log's
+  `failed` and `blocked` lines).
+- tokens: Claude reported a usage limit or session-watch saw one during the same stop.
+- compute: the time heavy runs waited to start (build_waits): for a slot here (`waited`) and from the send to the
+  start on another Mac (`queued`, the copy included). They fall inside working time, so the column is "of which", and
+  a 5-minute tick counts at most the sessions working in it: a session whose two builds wait at once isn't held up
+  twice. A wait shows once its run ends.
+
+Done and Later sessions count nowhere. The stage log doesn't say when a workspace was deleted, so a deleted
+workspace's last state ends at its last line of any kind (ParaDev's list says which still exist), and a working
+stretch counts 6 hours at most (MAX_WORKING), the longest "Running until" the hook takes. By default only the hours
+you were answering sessions count, since you aren't a bottleneck while asleep; --all-hours counts every hour, which is
+when tokens and compute show. The largest of owner, systems, tokens and compute is the day's bottleneck. Each Mac's
+stage hook logs only the sessions it runs, so the sessions read every Mac's log in hosts.json (stage_lines).
+Placements are this Mac's only: runs started on another Mac log there, and a run sent from here logs a copy here, so
+adding another Mac's would count those twice.
+"""
+import argparse
+import collections
+import datetime as dt
+import fcntl
+import glob
+import json
+import math
+import os
+import re
+import socket
+import subprocess
+import threading
+import time
+
+HOME = os.path.expanduser("~")
+STAGE_LOG = os.path.join(HOME, ".local/state/session-stage/log")
+OWNER_MARKS = os.path.join(HOME, ".local/state/session-stage")
+BLOCKED = os.path.join(HOME, ".local/state/session-watch/blocked.jsonl")
+# heavy's placement archive, a file a day, beside heavy where macload/install.sh puts it.
+PLACEMENTS = os.path.join(HOME, ".local/share/fleet/mac-load/logs/placements")
+TICK = 300
+MAX_WORKING = 6 * 3600
+PARADEV = os.path.join(HOME, ".superset/bin/paradev")
+HOSTS = [os.path.join(HOME, ".local/share/fleet/mac-load/hosts.json")]
+OWNER = {"Quick", "Grill", "Review"}
+ANY = re.compile(r"(\S+ \S+) ([0-9a-f]{8}) ")
+EVENT = re.compile(r"(\S+ \S+) ([0-9a-f]{8}) (submit|stop|failed|blocked|resume|start) -> \S+ (\w+)")
+
+
+def stage_events(lines):
+    """({workspace: [(epoch, event, state)]} from the stage log's transition lines, {workspace: epoch of its
+    last line of any kind})."""
+    out, seen = collections.defaultdict(list), {}
+    for line in lines:
+        m = ANY.match(line)
+        if not m:
+            continue
+        try:
+            t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            continue
+        seen[m[2]] = max(t, seen.get(m[2], t))
+        m = EVENT.match(line)
+        if m:
+            event = m[3]
+            if event == "failed" and line.rstrip().endswith((" | changed | usage_limit_reached", " | same | usage_limit_reached")):
+                event = "limit"
+            out[m[2]].append((t, event, m[4]))
+    for es in out.values():  # A workspace moved between Macs has lines in two logs.
+        es.sort(key=lambda e: e[0])
+    return out, seen
+
+
+def other_macs(hostname=None):
+    """[(label, ssh alias)] for every Mac in hosts.json but this one, or None when no hosts.json reads."""
+    short = (hostname or socket.gethostname()).split(".")[0].lower()
+    for path in HOSTS:
+        try:
+            with open(path) as f:
+                hosts = json.load(f)
+        except (OSError, ValueError):
+            continue
+        return [(h.get("label") or key, h["ssh"]) for key, h in hosts.items()
+                if h.get("ssh") and short not in [n.lower() for n in h.get("hostnames") or [key]]]
+    return []  # Without hosts.json this Mac is the only one, so its own log and marks are the whole count.
+
+
+def zone_name(link):
+    """The IANA name in /etc/localtime's target ("/var/db/timezone/zoneinfo/America/Los_Angeles"), or None."""
+    return link.split("zoneinfo/", 1)[1].strip() if "zoneinfo/" in link else None
+
+
+def local_clock(lines, zone, here=None):
+    """Another Mac's stage lines with their times moved from its time zone to this Mac's, each at its own date's
+    offset, so a workspace that moved between Macs in two zones sorts in order. A laptop travels; a desktop doesn't."""
+    from zoneinfo import ZoneInfo
+    here = here or zone_name(os.path.realpath("/etc/localtime"))
+    if zone == here:
+        return lines
+    there, local = ZoneInfo(zone), ZoneInfo(here) if here else None
+    out = []
+    for line in lines:
+        m = ANY.match(line)
+        try:
+            t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=there).astimezone(local) if m else None
+        except ValueError:
+            t = None
+        out.append(t.strftime("%Y-%m-%d %H:%M:%S") + line[len(m[1]):] if t else line)
+    return out
+
+
+# The batch's commands still running, so --waiting can end them before it exits; None once it has.
+READS = set()
+READS_LOCK = threading.Lock()
+
+
+def tracked(cmd, capture_output=True, text=True, timeout=None):
+    """subprocess.run for the batch's reads, which --waiting may leave before their timeouts: end_reads kills them."""
+    with READS_LOCK:
+        if READS is None:
+            raise OSError("leaving")
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text)
+        READS.add(p)
+    try:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    finally:
+        with READS_LOCK:
+            if READS is not None:
+                READS.discard(p)
+
+
+def end_reads():
+    """Kills the batch's reads still running and starts no more, so leaving early leaves nothing behind."""
+    global READS
+    with READS_LOCK:
+        left, READS = READS or set(), None
+    for p in left:
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
+def remote_lines(alias, timeout=30):
+    """One other Mac's stage log lines on this Mac's clock, or None when it doesn't answer or names no time zone."""
+    try:
+        r = tracked(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", alias,
+                            "readlink /etc/localtime; cat ~/.local/state/session-stage/log"], capture_output=True,
+                           text=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        link, _, rest = r.stdout.partition("\n")
+        zone = zone_name(link)
+        return local_clock(rest.splitlines(keepends=True), zone) if zone else None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def stage_lines(macs=None, read=remote_lines):
+    """(every Mac's stage log lines, this Mac's first, or None when no Mac's log reads; the names `missing` gets for
+    the logs that didn't read). The Macs are read at once, so a sleeping one costs its timeout, not more."""
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        with open(STAGE_LOG) as f:
+            lines = f.readlines()
+    except OSError:
+        lines = None
+    known = other_macs() if macs is None else macs
+    macs = known or []
+    with ThreadPoolExecutor(max_workers=max(1, len(macs or []))) as pool:
+        got = list(pool.map(lambda m: read(m[1]), macs or []))
+    missing = ([] if lines is not None else ["this Mac's stage log"]) + ([] if known is not None else ["hosts.json"])
+    for (label, _), more in zip(macs or [], got):
+        if more is None:
+            missing.append(f"{label} stage log")
+        else:
+            lines = (lines or []) + more
+    return lines, missing
+
+
+def live_workspaces():
+    """The first 8 characters of every workspace ParaDev lists on any host, or None when it doesn't answer."""
+    try:
+        hosts = json.loads(tracked([PARADEV, "hosts", "list", "--json"], capture_output=True, text=True,
+                                          timeout=60).stdout)
+        ids = set()
+        for h in hosts:
+            out = tracked([PARADEV, "ws", "list", "--host", h.get("machineId") or h["id"], "--quiet"],
+                                 capture_output=True, text=True, timeout=60).stdout
+            ids |= {line[:8] for line in out.split()}
+        return ids or None
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def bucket(event, state):
+    """What a workspace is doing after this event: working, owner, systems, or None (Done, Later)."""
+    if event in ("submit", "resume", "start"):
+        return "working"
+    if event in ("failed", "blocked", "limit"):
+        return "systems"
+    if state in ("Running", "Peek"):
+        return "working"
+    return "owner" if state in OWNER else None
+
+
+def awake_ticks(events):
+    """Ticks in hours when the user answered a session waiting on him."""
+    hours = set()
+    for es in events.values():
+        for (_, _, s1), (t2, e2, _) in zip(es, es[1:]):
+            if e2 == "submit" and s1 in OWNER:
+                hours.add(int(t2 // 3600))
+    return hours
+
+
+def limit_ticks(rows):
+    """Keep observation times intact so a scan cannot move before the failure it saw."""
+    limits, down = collections.defaultdict(list), set()
+    for r in rows:
+        tick = int(r["t"] // TICK)
+        if r.get("api_down"):
+            down.add(tick)
+        for s in r.get("stops", []):
+            if s.get("kind") == "limit":
+                limits[s["ws"][:8]].append(r["t"])
+    return limits, down
+
+
+def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None, all_hours=False,
+           live=None, seen=None, width=None):
+    """{day: {bucket: session-hours}} over [start, end), or keyed by each `width`-second bin's start epoch when
+    width is given. waits are (start epoch, seconds) of heavy waits (build_waits). live is the workspaces that still exist (None:
+    all of them) and seen each one's last line."""
+    key = (lambda t: dt.date.fromtimestamp(t).isoformat()) if width is None else (lambda t: int(t // width) * width)
+    days = collections.defaultdict(lambda: collections.Counter())
+    working, waiting = collections.Counter(), collections.Counter()  # hours by tick
+    awake = awake_ticks(events)
+    for ws, es in events.items():
+        for i, (t, event, state) in enumerate(es):
+            b = bucket(event, state)
+            if b is None:
+                continue
+            if i + 1 < len(es):
+                stop = es[i + 1][0]
+            else:
+                stop = end if live is None or ws in live else (seen or {}).get(ws, t)
+            if b == "working":
+                stop = min(stop, t + MAX_WORKING)
+            if event == "limit" or (b == "systems" and limits and any(t <= at < stop for at in limits.get(ws, ()))):
+                b = "tokens"
+            for tick in range(int(max(t, start) // TICK) + 1, int(min(stop, end) // TICK) + 1):
+                # A tick ends at tick * TICK: a day counts it there, a bin by the 5 minutes before, and the awake
+                # test reads the same hour the bin does.
+                stamp = tick * TICK if width is None else tick * TICK - 1
+                if not all_hours and int(stamp // 3600) not in awake:
+                    continue
+                kind = b
+                if b == "systems" and tick in down:
+                    kind = "tokens"
+                days[key(stamp)][kind] += TICK / 3600
+                if kind == "working":
+                    working[tick] += TICK / 3600
+    for t, secs in waits:
+        at, stop = max(t, start), min(t + secs, end)
+        while at < stop:  # a piece a tick, so a long wait counts in each hour it spans
+            tick = int(at // TICK) + 1
+            to = min(stop, tick * TICK)
+            waiting[tick] += (to - at) / 3600
+            at = to
+    for tick, held in waiting.items():
+        if working[tick]:  # he was answering then, or every hour counts: working holds only those ticks
+            days[key(tick * TICK if width is None else tick * TICK - 1)]["compute"] += min(held, working[tick])
+    return days
+
+
+def build_waits(rows):
+    """(start epoch, seconds) of each placement's wait to start. A row is written when its run ends (`t`) and `secs`
+    holds the whole run, waits first."""
+    out = []
+    for r in rows:
+        secs = (r.get("waited") or 0) + (r.get("queued") or 0)
+        if secs > 0:
+            out.append((r["t"] - max(r.get("secs") or 0, secs), secs))
+    return out
+
+
+def now_counts(events, live):
+    """{bucket: sessions} for the workspaces that exist now, by each one's last state; None without ParaDev's list."""
+    if live is None:
+        return None
+    out = collections.Counter()
+    for ws, es in events.items():
+        if ws in live and es:
+            b = bucket(es[-1][1], es[-1][2])
+            if b:
+                out[b] += 1
+    return {k: out[k] for k in ("working", "owner", "systems")}
+
+
+STALE_REVIEW = 24 * 3600
+WAITING_LAST = os.path.join(HOME, ".local/state/fleet/waiting-last.json")  # {host id: {"name", "at", "waits", "workspaces"}}
+HOLD = 600  # A Mac ParaDev calls online but didn't list keeps its last reading this long.
+# The stage hook's folders and icons (hooks/session-stage.py) that wait on him; hooks/tests/test_waiting_stages.py
+# fails when the hook's names and these part.
+WAITING_STAGES = {"🔥 grill": "grill", "✋ quick": "quick", "👀 review": "review"}
+OTHER_STAGES = {"🏃 running", "⚙️ running", "🔍 peek", "✅ done", "💤 later", "⏸ standby"}
+MARKS = ("🚨", "⭐")
+WAITED = re.compile(r"\s⏳\s+(\d+(?:\.\d)?)([mhd])(?:(\d+)m)?$")
+
+
+# Each stage icon's stage, for a workspace whose tag isn't a stage folder. Running was ⚙️ until 2026-11-22.
+ICON_STAGES = {"🔥": "grill", "✋": "quick", "👀": "review", "🏃": "running", "⚙": "running", "🔍": "peek",
+               "✅": "done", "💤": "later", "⏸": "standby"}
+
+
+def stage_of(ws):
+    """The workspace's stage as the sidebar shows it ("grill", "running", "done", ...), or None with none: its stage
+    folder, or the stage icon before its name where it has none (a pinned workspace, or a project without stage
+    folders)."""
+    tag = " ".join((ws.get("tags") or "").split()).lower()
+    if tag in WAITING_STAGES or tag in OTHER_STAGES:
+        return tag.split()[1]
+    words = [w.replace("\ufe0f", "") for w in (ws.get("name") or "").split()]
+    while words and words[0] in MARKS:
+        words.pop(0)
+    return ICON_STAGES.get(words[0]) if words else None
+
+
+def waiting_stage(ws):
+    """"grill", "quick" or "review" when the sidebar shows the workspace waiting on him, else None."""
+    stage = stage_of(ws)
+    return stage if stage in WAITING_STAGES.values() else None
+
+
+def waiting_since(ws):
+    """About when it began to wait: ParaDev's last change to it, less the wait the hook wrote in its name then."""
+    at = dt.datetime.fromisoformat(ws["updatedAt"].replace("Z", "+00:00")).timestamp()
+    m = WAITED.search(ws.get("name") or "")
+    return at - (float(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]] + int(m[3] or 0) * 60 if m else 0)
+
+
+def paradev_json(*args):
+    """A ParaDev command's list, or None when it failed: an offline Mac exits 1, which is no reading, not no sessions."""
+    try:
+        r = subprocess.run([PARADEV, *args, "--json"], capture_output=True, text=True, timeout=25)
+        got = json.loads(r.stdout) if r.returncode == 0 else None
+        return got if isinstance(got, list) else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def since_or_none(ws):
+    """waiting_since, or None when ParaDev's time doesn't read: a workspace that isn't waiting on him never costs the
+    count."""
+    try:
+        return waiting_since(ws)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def host_waits(host):
+    """{"waits": [[stage, since, id, bare]], "workspaces": [{"stage", "since", "name"}]} for one Mac, or None when
+    ParaDev didn't list it. `waits` are the workspaces waiting on him; `bare`: the name has no wait in it, so `since` is
+    only its last change (carried). `workspaces` is every workspace, its stage None when it has none (the Pipeline
+    popover's Workspaces, user, 2026-12-18), with the wait the hook writes in its name moved to `since`: None when it
+    doesn't read, and for a stage not waiting on him, whose `updatedAt` is only the last redraw of its name's tag. A project's
+    own checkout (type "local") with no stage is left out: each project has one, and it holds no session."""
+    rows = paradev_json("ws", "list", "--host", host)
+    try:
+        return None if rows is None else {
+            "waits": [[s, waiting_since(w), w["id"], not WAITED.search(w.get("name") or "")]
+                      for w in rows for s in [waiting_stage(w)] if s],
+            "workspaces": [{"stage": s, "since": since_or_none(w) if s in WAITING_STAGES.values() else None, "name": WAITED.sub("", n if isinstance(n, str) else ""),
+                            "id": w.get("id")}
+                           for w in rows for s, n in [(stage_of(w), w.get("name"))] if s or w.get("type") != "local"]}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
+
+def kept(entry):
+    """Whether one Mac's saved reading is whole, so a damaged file reads as that Mac unread."""
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    return (isinstance(entry, dict) and number(entry.get("at")) and isinstance(entry.get("waits"), list)
+            and all(isinstance(w, list) and len(w) in (2, 3) and w[0] in WAITING_STAGES.values() and number(w[1])
+                    and (len(w) == 2 or isinstance(w[2], str)) for w in entry["waits"]))
+
+
+STAGE_NAMES = set(WAITING_STAGES.values()) | {s.split()[1] for s in OTHER_STAGES}
+
+
+def listed(rows):
+    """Whether a saved list of workspaces is whole: a damaged one drops the list alone, not the Mac's count."""
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
+    stage = lambda v: v is None or isinstance(v, str) and v in STAGE_NAMES  # noqa: E731
+    return isinstance(rows, list) and all(isinstance(w, dict) and stage(w.get("stage")) and isinstance(w.get("name"), str)
+                                          and (w.get("since") is None or number(w.get("since"))) for w in rows)
+
+
+def carried(rows, was):
+    """host_waits' rows as saved, [stage, since, id]. A name with no wait in it (a rename can drop it for a day) keeps
+    the start saved for the same workspace in the same stage, so the rename isn't when it began to wait."""
+    before = {(w[2], w[0]): w[1] for w in (was or {}).get("waits", []) if len(w) > 2}
+    out = []
+    for stage, since, *rest in rows:
+        if len(rest) > 1 and rest[1] and (rest[0], stage) in before:
+            since = min(since, before[(rest[0], stage)])
+        out.append([stage, since, *rest[:1]])
+    return out
+
+
+def current(hosts, read_at=None):
+    """ParaDev's Macs with one host per name: the online one, else the one read last (`read_at`: host id to its saved
+    reading's epoch). Two hosts named alike are a Mac and the install it moved off: after a Mac moves to a new ParaDev
+    install, ParaDev keeps listing the old host, offline, beside the new one, so its last reading would count its waits
+    a second time. While the Mac sleeps both read offline, and the one read last is the live one."""
+    read_at = read_at or {}
+    rank = lambda i: (hosts[i].get("online", "yes") != "no", read_at.get(hosts[i].get("id")) or 0, i)
+    best = {}
+    for i, h in enumerate(hosts):
+        if h.get("name") not in best or rank(i) > rank(best[h.get("name")]):
+            best[h.get("name")] = i
+    return [hosts[i] for i in sorted(best.values())]
+
+
+def saved_times(path):
+    """{host id: when its saved reading was taken}, for current() to pick between hosts named alike."""
+    try:
+        with open(path) as f:
+            return {k: v["at"] for k, v in json.load(f).items() if isinstance(v, dict) and isinstance(v.get("at"), (int, float))}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def waiting_reading(now, hosts=None, read=host_waits, path=None):
+    """{"count", "oldest", "until", "held", "missing", "macs"}: the sessions the sidebar shows on Quick, Grill or Review, and
+    the epoch the longest of them stopped. `macs` is [{"id", "name", "at", "workspaces"}] for every Mac in ParaDev's order:
+    its list and when it was read, now or held, or both None for a Mac with no list (unread, or held from before lists),
+    so a partial total never reads as the whole. A Review over a day old is left out: an open review he never closed would hold the
+    count up for good (user, 2026-12-11).
+
+    It reads ParaDev alone. Until 2026-12-17 it copied every Mac's stage log over SSH, so one Mac asleep or on a slow
+    link made the count unknown. An offline Mac's sessions can't move, so its last reading stands, named in `held`
+    with its time; an online one's stands for HOLD. A Mac with neither is in `missing`, and the count is None: it may
+    hold the only session waiting on him. `until` is when the count goes stale without a newer one: HOLD after the
+    oldest reading of an online Mac in it. Polls that overlap merge under a lock, and a newer poll's reading of a Mac
+    wins over an older one's."""
+    from concurrent.futures import ThreadPoolExecutor
+    path = path or WAITING_LAST
+    hosts = current(paradev_json("hosts", "list") or [] if hosts is None else hosts, saved_times(path))
+    if not hosts:
+        return {"count": None, "oldest": None, "until": None, "held": {}, "missing": ["ParaDev"]}
+    with ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+        got = list(pool.map(lambda h: read(h["id"]), hosts))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    # Load, judge and save under one lock: a slower poll that failed a Mac would otherwise write its older copy over
+    # a newer poll's reading of it.
+    try:
+        lock = open(f"{path}.lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except OSError:
+        lock = None
+    try:
+        try:
+            with open(path) as f:
+                last = json.load(f)
+            last = {k: v for k, v in last.items() if kept(v)}
+            for v in last.values():
+                if "workspaces" in v and not listed(v["workspaces"]):
+                    del v["workspaces"]
+        except (OSError, ValueError, AttributeError):
+            last = {}
+        keep, held, missing, waits, until, macs = dict(last), {}, [], [], now + HOLD, []
+        for h, w in zip(hosts, got):
+            was = last.get(h["id"])
+            if w is not None and not (was and was["at"] > now):
+                rows = carried(w["waits"], was)
+                # A waiting workspace's start is the one carried past a rename, so its square says the same wait.
+                starts = {(r[2], r[0]): r[1] for r in rows if len(r) > 2}
+                keep[h["id"]] = {"name": h["name"], "at": now, "waits": rows,
+                                 "workspaces": [dict(x, since=starts.get((x.get("id"), x.get("stage")), x.get("since")))
+                                                for x in w["workspaces"]]}
+            # Online is anything but "no", as current() reads it: ParaDev may call this Mac "local".
+            elif was and (w is not None or h.get("online", "yes") == "no" or now - was["at"] <= HOLD):
+                if was["at"] < now:
+                    held[h["name"]] = was["at"]
+                if h.get("online", "yes") != "no":
+                    until = min(until, was["at"] + HOLD)
+            else:
+                missing.append(h["name"])
+                macs.append({"id": h["id"], "name": h["name"], "at": None, "workspaces": None})
+                continue
+            waits += keep[h["id"]]["waits"]
+            listing = keep[h["id"]].get("workspaces")
+            if listing is not None:  # a list saved before 2026-12-18's change still has redraw times on other stages
+                listing = [x if x.get("stage") in WAITING_STAGES.values() else dict(x, since=None) for x in listing]
+            macs.append({"id": h["id"], "name": h["name"], "at": None if listing is None else keep[h["id"]]["at"],
+                         "workspaces": listing})
+        try:
+            with open(f"{path}.{os.getpid()}", "w") as f:
+                json.dump(keep, f)
+            os.replace(f"{path}.{os.getpid()}", path)
+        except OSError:
+            pass
+    finally:
+        if lock:
+            lock.close()
+    stops = [t for stage, t, *_ in waits if not (stage == "review" and now - t >= STALE_REVIEW)]
+    return {"count": None if missing else len(stops), "oldest": min(stops) if stops and not missing else None,
+            "until": None if missing else until, "held": held, "missing": missing, "macs": macs}
+
+
+def waits(es, now):
+    """Whether a workspace's last event leaves it waiting on the user, a Review over a day old aside."""
+    t, event, state = es[-1]
+    return bucket(event, state) == "owner" and not (state == "Review" and now - t > STALE_REVIEW)
+
+
+# A batch of his is messages with no silence over this between them (rhythm.py's BATCH_GAP).
+BATCH_GAP = 20 * 60
+# New workspaces that make the next batch worth starting: about as long as a typical break takes to gather.
+# What waits in all never empties, so it says nothing about when to come back; what's new since you left does.
+BATCH_READY = 8
+RATE_WINDOW = 3 * 3600
+# How long --waiting waits on the batch's SSH reads before printing the count without it.
+BATCH_WAIT = 35
+
+
+# Prints the newest mark as "<epoch> <name>", "0 -" without one, and fails when the folder is there but doesn't read.
+NEWEST_MARK = ("d=~/.local/state/session-stage; [ -e $d ] || { echo 0 -; exit 0; }; cd $d && l=$(ls -t) || exit 1; "
+               "f=$(printf '%s\\n' \"$l\" | grep -m 1 '[.]owner$'); if [ -n \"$f\" ]; then stat -f '%Fm %N' \"$f\"; else echo 0 -; fi")
+
+
+def last_prompt(macs=None, run=tracked):
+    """(epoch, workspace) of his last prompt to a session on any Mac, from the stage hook's <workspace>.owner marks, or
+    None when a Mac doesn't answer or no Mac has a mark: an older time would count asks he has already seen as new."""
+    from concurrent.futures import ThreadPoolExecutor
+    macs = other_macs() if macs is None else macs
+    if macs is None:
+        return None
+    try:
+        with os.scandir(OWNER_MARKS) as files:
+            here = max(((f.stat().st_mtime, f.name[:8]) for f in files if f.name.endswith(".owner")), default=(0, ""))
+    except FileNotFoundError:
+        here = (0, "")
+    except OSError:
+        return None
+
+    def read(alias):
+        try:
+            r = run(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", alias, NEWEST_MARK],
+                    capture_output=True, text=True, timeout=30)
+            at, name = r.stdout.split()
+            return (float(at), name[:8]) if r.returncode == 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    with ThreadPoolExecutor(max_workers=max(1, len(macs))) as pool:
+        marks = [here] + list(pool.map(read, [alias for _, alias in macs]))
+    if None in marks:
+        return None
+    return max(marks) if max(marks)[0] else None
+
+
+def batch_now(events, live, last, now):
+    """{"since", "new", "ready", "ready_at"} from `last`, last_prompt's mark: when he last typed to a session, the
+    workspaces that came to wait on him since, whether they make a batch (BATCH_READY), and about when they will at the
+    rate workspaces came to him over the last RATE_WINDOW, before he left included, None once ready or with none coming. None when either source is unknown. A workspace that already
+    waited when he left isn't new, even if its agent has stopped again since, and that stop adds nothing to the rate."""
+    if live is None or last is None:
+        return None
+    last, answered = last
+    new, came = 0, set()
+    for ws, es in events.items():
+        if not es:
+            continue
+        onhim = [bucket(e, s) == "owner" for _, e, s in es]
+        past = sum(t <= last for t, _, _ in es)
+        waited = past > 0 and waits(es[:past], last) and ws[:8] != answered
+        if any(o and not was and now - RATE_WINDOW < t <= now and not (waited and t > last)
+               for (t, _, _), o, was in zip(es, onhim, [False] + onhim)):
+            came.add(ws)
+        new += ws in live and past < len(es) and not waited and waits(es, now)
+    ready = new >= BATCH_READY
+    eta = now + (BATCH_READY - new) * RATE_WINDOW / len(came) if came and not ready else None
+    return {"since": last, "new": new, "ready": ready, "ready_at": eta}
+
+
+def waiting_with_batch(now, patience=None):
+    """waiting_reading's count, with "batch" from batch_now. The count reads ParaDev alone; the batch reads the stage
+    logs and the last-prompt marks over SSH, so a slow or sleeping Mac costs only the batch: it's None when they
+    haven't all read within `patience` (BATCH_WAIT), and the item's 60-second read still gets the count."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    pool = ThreadPoolExecutor(max_workers=3)
+    logs, live, last = pool.submit(stage_lines), pool.submit(live_workspaces), pool.submit(last_prompt)
+    pool.shutdown(wait=False)
+    got = waiting_reading(now)
+    done, _ = wait([logs, live, last], timeout=max(0, (BATCH_WAIT if patience is None else patience) - (time.time() - now)))
+    batch = None
+    if len(done) == 3 and not any(f.exception() for f in done):
+        lines, missing = logs.result()
+        # A Mac whose log didn't read may hold what's new since he left, so the batch is unknown, not partial.
+        if lines is not None and not missing:
+            batch = batch_now(stage_events(lines)[0], live.result(), last.result(), now)
+    return dict(got, batch=batch)
+
+
+def fleet_reading(days=90, now=None):
+    """Fleet's reading: session-hours by bucket in the hours the user was answering, for each of the last `days`
+    days, the last 24 clock hours and the last 12 ten-minute slots, so the chart follows the Pipeline's picked range;
+    when the stage log begins; the sessions in each state now; and the reply rates for the last 7 days and the 7
+    before, how often he acts on each kind of alert (responses.py), and his batches and breaks (rhythm.py). `missing`
+    names what couldn't be read, so the popover shows it as unknown rather than as zero."""
+    import replies
+    import rhythm
+    alerts = None
+    end = now or dt.datetime.now().timestamp()
+    today = dt.date.fromtimestamp(end)
+    start = dt.datetime.combine(today - dt.timedelta(days=days - 1), dt.time()).timestamp()
+    lines, missing = stage_lines()
+    if lines is None:
+        missing.append("stage log")
+    events, seen = stage_events(lines or [])
+    live = live_workspaces()
+    if live is None:
+        missing.append("ParaDev")
+    limits, down = limit_ticks(read_jsonl([BLOCKED]))
+    waits = build_waits(read_jsonl(sorted(glob.glob(os.path.join(PLACEMENTS, "*.jsonl")))))
+    cols = ("working", "owner", "systems", "tokens", "compute")
+    row = lambda c: {k: round(c.get(k, 0), 2) for k in cols}  # noqa: E731
+    ledger_days = ledger(events, limits, down, waits, start, end, False, live, seen)
+    out_days = []
+    for i in range(days):
+        day = (today - dt.timedelta(days=days - 1 - i)).isoformat()
+        out_days.append(dict({"day": day}, **row(ledger_days.get(day, {}))))
+    bins = {}
+    for name, width, n in (("hours", 3600, 24), ("slots", 600, 12)):
+        first = int(end // width) * width - width * (n - 1)
+        got = ledger(events, limits, down, waits, first, end, False, live, seen, width=width)
+        bins[name] = [dict({"start": first + width * i}, **row(got.get(first + width * i, {}))) for i in range(n)]
+    rows = replies.collect(14)
+    week = end - 7 * 86400
+    return {"days": out_days, **bins, "first": min((es[0][0] for es in events.values() if es), default=None),
+            # A Mac that didn't answer may hold sessions in any state, so the counts are unknown, not partial.
+            "now": None if missing else now_counts(events, live),
+            "replies": {"week": replies.rates([r for r in rows if r["t"] >= week]),
+                        "prior": replies.rates([r for r in rows if r["t"] < week])},
+            "alerts": alerts, "rhythm": rhythm.reading(today), "missing": missing}
+
+
+def read_jsonl(paths):
+    for path in paths:
+        try:
+            with open(path) as f:
+                for line in f:
+                    try:
+                        yield json.loads(line)
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--days", type=int, default=7)
+    ap.add_argument("--all-hours", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--replies", action="store_true", help="sort your replies instead (replies.py)")
+    ap.add_argument("--fleet", action="store_true", help="print the reading Fleet's Pipeline popover draws")
+    ap.add_argument("--waiting", action="store_true", help="print the sessions waiting on him now, as JSON")
+    args = ap.parse_args(argv)
+    if args.waiting:
+        print(json.dumps(waiting_with_batch(dt.datetime.now().timestamp())), flush=True)
+        # The batch's reads still running would outlive os._exit, which skips their timeouts: end them first.
+        end_reads()
+        os._exit(0)
+        return
+    if args.fleet:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        print(json.dumps(fleet_reading()))
+        return
+    if args.replies:
+        import sys
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import replies
+        rows = replies.collect(args.days)
+        print(json.dumps(replies.rates(rows)) if args.json else "\n".join(replies.report(rows)))
+        return
+    end = dt.datetime.now().timestamp()
+    start = (dt.datetime.combine(dt.date.today(), dt.time()) - dt.timedelta(days=args.days - 1)).timestamp()
+    lines, missing = stage_lines()
+    if lines is None:
+        raise SystemExit(f"can't read {STAGE_LOG}")
+    events, seen = stage_events(lines)
+    live = live_workspaces()
+    limits, down = limit_ticks(read_jsonl([BLOCKED]))
+    waits = build_waits(read_jsonl(sorted(glob.glob(os.path.join(PLACEMENTS, "*.jsonl")))))
+    days = ledger(events, limits, down, waits, start, end, args.all_hours, live, seen)
+    if args.json:
+        print(json.dumps({d: {k: round(v, 1) for k, v in c.items()} for d, c in sorted(days.items())}))
+        return
+    cols = ["working", "owner", "systems", "tokens", "compute"]
+    print(f"session-hours, {'all hours' if args.all_hours else 'hours the user was answering'}"
+          " (compute is inside working)" + ("" if live else "; ParaDev didn't list workspaces, so deleted ones"
+                                             " count until now") + "".join(f"; {m} unread" for m in missing))
+    print(f"{'day':<11}" + "".join(f"{c:>9}" for c in cols) + "  bottleneck")
+    for day, c in sorted(days.items()):
+        top = max(("owner", "systems", "tokens", "compute"), key=lambda k: c[k])
+        print(f"{day:<11}" + "".join(f"{c[k]:>9.1f}" for k in cols) + f"  {top if c[top] else '-'}")
+
+
+if __name__ == "__main__":
+    main()

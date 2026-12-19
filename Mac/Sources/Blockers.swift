@@ -1,0 +1,557 @@
+import Charts
+import SwiftUI
+
+/// One reading of the bundled blockers.py (`--fleet`): what held the sessions up each day, the sessions in each state
+/// now, and what your replies did.
+struct BlockersReading: Codable, Equatable {
+    /// Session-hours in the hours the user was answering sessions. Compute is the hours builds waited to start, which
+    /// fall inside working, so the chart takes them out of it (`queued` and `busy`).
+    struct Day: Codable, Equatable {
+        var day: String
+        var working: Double
+        var owner: Double
+        var systems: Double
+        var tokens: Double
+        var compute: Double
+
+        /// Builds' waits. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
+        var queued: Double { min(compute, working) }
+        /// Working with no build waiting.
+        var busy: Double { working - queued }
+    }
+
+    /// Sessions that exist now, by their last stage. Nil when ParaDev didn't list its workspaces.
+    struct Now: Codable, Equatable {
+        var working: Int
+        var owner: Int
+        var systems: Int
+    }
+
+    /// The four numbers to push down. A share is nil when nothing answered that kind of ask.
+    struct Rates: Codable, Equatable {
+        var rubberStamp: Double?
+        var reviewCorrected: Double?
+        var doneCorrected: Double?
+        var nursing: Int
+
+        enum CodingKeys: String, CodingKey {
+            case rubberStamp = "rubber_stamp", reviewCorrected = "review_corrected", doneCorrected = "done_corrected", nursing
+        }
+    }
+
+    struct Replies: Codable, Equatable {
+        var week: Rates
+        var prior: Rates
+    }
+
+    /// One clock hour or 10-minute slot, with a day's parts.
+    struct Bin: Codable, Equatable {
+        var start: Double
+        var working: Double
+        var owner: Double
+        var systems: Double
+        var tokens: Double
+        var compute: Double
+
+        var parts: Day { Day(day: "", working: working, owner: owner, systems: systems, tokens: tokens, compute: compute) }
+    }
+
+    /// One bar of the picked range: its parts, nil before the stage log began.
+    struct Bar: Identifiable, Equatable {
+        var start: Date
+        var parts: Day?
+        var id: Date { start }
+    }
+
+    var days: [Day]
+    /// Nil from a reading saved before the range followed the picker.
+    var hours: [Bin]? = nil
+    var slots: [Bin]? = nil
+    /// The stage log's first line, epoch seconds.
+    var first: Double? = nil
+    var now: Now?
+    var replies: Replies?
+    /// His batches of messages and the breaks between them (rhythm.py). Nil without a finished day to count.
+    var rhythm: Rhythm? = nil
+    var missing: [String]
+
+    /// The last 7 finished days and the 7 before.
+    struct Rhythm: Codable, Equatable {
+        struct Week: Codable, Equatable {
+            /// Days with a kept reading, 7 when none is unknown.
+            var days: Int
+            var messages: Int
+            /// Batches a day, then the median batch and the median break between two, in minutes.
+            var batches: Double
+            var length: Double?
+            var rest: Double?
+            /// Messages a day in each clock hour from midnight.
+            var hours: [Double]
+        }
+
+        var week: Week
+        var prior: Week?
+    }
+
+    /// The picked range's bars, oldest first, nil when this reading has none at its grain.
+    func bars(_ range: TimeRange) -> [Bar]? {
+        let n = RangeGrain.count(range)
+        // Without the stage log the script's rows are zeros, not readings.
+        if missing.contains("stage log") { return bars(of: range, n).map { $0.map { Bar(start: $0.start, parts: nil) } } }
+        return bars(of: range, n)
+    }
+
+    private func bars(of range: TimeRange, _ n: Int) -> [Bar]? {
+        switch RangeGrain(range) {
+        case .slot, .hour:
+            // A bin that ended before the stage log began is unknown, not zero.
+            let width: Double = RangeGrain(range) == .slot ? 600 : 3600
+            guard let rows = RangeGrain(range) == .slot ? slots : hours, rows.count >= n else { return nil }
+            return rows.suffix(n).map { row in
+                Bar(start: Date(timeIntervalSince1970: row.start), parts: first.map { row.start + width > $0 } ?? true ? row.parts : nil)
+            }
+        case .day:
+            // A reading with fewer days than the range (one saved before 2026-12-13 held 14) has no bars for it.
+            guard days.count >= n else { return nil }
+            let began = first.map { Calendar.current.startOfDay(for: Date(timeIntervalSince1970: $0)) }
+            return days.suffix(n).compactMap { d in
+                guard let start = RangeGrain.day(d.day) else { return nil }
+                return Bar(start: start, parts: began.map { start >= $0 } ?? true ? d : nil)
+            }
+        }
+    }
+
+    /// The picked range's total of one part, nil without a known bar.
+    func total(_ part: KeyPath<Day, Double>, over range: TimeRange) -> Double? {
+        let known = (bars(range) ?? []).compactMap { $0.parts?[keyPath: part] }
+        return known.isEmpty ? nil : known.reduce(0, +)
+    }
+
+    /// Your share of the picked range's session-hours, of every part's hours.
+    func ownerShare(over range: TimeRange) -> Double? { share(\.owner, over: range) }
+
+    /// The stacked parts, bottom to top: working on the floor and him at the top, so in a bar of shares both start
+    /// from an edge and compare across bars. Compute is its own band since 2026-12-15 (user: "Is
+    /// compute the bottleneck or tokens the bottleneck?").
+    static var parts: [(String, KeyPath<Day, Double>, Color)] {
+        [("Working", \.busy, Color(nsColor: .systemBlue)),
+         ("Compute", \.queued, Color(nsColor: .systemPurple)),
+         ("Tokens", \.tokens, Color(nsColor: .systemMint)),
+         ("Systems", \.systems, Theme.red),
+         ("You", \.owner, Color(nsColor: .cloudYellow))]
+    }
+
+    static func color(_ name: String) -> Color { parts.first { $0.0 == name }?.2 ?? .secondary }
+
+    /// Each part's share of the picked range's session-hours, nil without a known bar.
+    func share(_ part: KeyPath<Day, Double>, over range: TimeRange) -> Double? {
+        let all = Self.parts.compactMap { total($0.1, over: range) }.reduce(0, +)
+        return all > 0 ? (total(part, over: range) ?? 0) / all : nil
+    }
+
+    static var script: String? { Bundle.main.path(forResource: "blockers", ofType: "py") }
+
+    /// About 30 seconds: it reads every transcript of the last 14 days for the reply rates.
+    static func read() async -> BlockersReading? {
+        // A snapshot on a worker draws Laptop's reading: `FLEET_BLOCKERS_JSON=<file>` reads it instead of running.
+        if let path = ProcessInfo.processInfo.environment["FLEET_BLOCKERS_JSON"] {
+            return (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap { try? JSONDecoder().decode(BlockersReading.self, from: $0) }
+        }
+        guard let script else { return nil }
+        return await Readers.run("/usr/bin/python3", [script, "--fleet"], timeout: 300)
+            .flatMap { try? JSONDecoder().decode(BlockersReading.self, from: $0) }
+    }
+
+    /// "1.2k h", "84 h", "3.4 h".
+    static func hours(_ h: Double) -> String {
+        h >= 1000 ? String(format: "%.1fk h", h / 1000) : h >= 10 ? "\(Int(h.rounded())) h" : String(format: "%.1f h", h)
+    }
+
+    static func percent(_ v: Double?) -> String { v.map { "\(Int(($0 * 100).rounded()))%" } ?? "–" }
+}
+
+
+/// The sessions waiting on the user now (blockers.py `--waiting`, about 3 seconds): the workspaces ParaDev's sidebar
+/// shows on Quick, Grill or Review on every Mac, less Reviews over a day old, and when the longest of them stopped.
+/// The Pipeline item draws it.
+struct WaitingNow: Codable, Equatable {
+    var count: Int
+    var oldest: Double?
+    /// When the count goes stale without a newer read, as blockers.py judges it: 10 minutes after the oldest reading of
+    /// an online Mac in it.
+    var until: Double?
+    /// The Macs ParaDev couldn't list whose last reading stands (asleep, so nothing on them moves), and its time.
+    var held: [String: Double]?
+    /// Whether what's new since he left makes a batch. Nil when a Mac's last-prompt mark didn't read.
+    var batch: Batch? = nil
+    /// One workspace in the popover's Workspaces: its stage ("grill", "running", ...; nil with
+    /// none), about when it got there (nil when ParaDev's time didn't read), and its name.
+    struct Workspace: Codable, Equatable {
+        var stage: String?
+        var since: Double?
+        var name: String
+
+        /// Whether it waits on him as the count reads it: a Review over a day old doesn't (blockers.py's STALE_REVIEW).
+        func onYou(now: Double) -> Bool {
+            stage == "review" ? since.map { now - $0 < WaitingNow.staleReview } ?? true : stage == "grill" || stage == "quick"
+        }
+    }
+
+    static let staleReview: TimeInterval = 86400
+
+    /// One Mac's list and when it was read (held while the Mac sleeps), or both nil when it has none: unread, or held
+    /// from before the lists, so its workspaces read as unknown, not as none.
+    struct MacWorkspaces: Codable, Equatable {
+        var name: String
+        var at: Double?
+        var workspaces: [Workspace]?
+    }
+
+    /// What came to wait on him since he last typed to a session (blockers.py's `batch_now`). It only shows: no
+    /// notification until a week of it says what a useful threshold is.
+    struct Batch: Codable, Equatable {
+        var since: Double
+        var new: Int
+        var ready: Bool
+        /// About when the next batch will be ready, nil once it is or with nothing coming.
+        var readyAt: Double?
+
+        enum CodingKeys: String, CodingKey { case since, new, ready, readyAt = "ready_at" }
+
+        /// The silence that ends a batch, rhythm.py's BATCH_GAP.
+        static let gap: TimeInterval = 1200
+
+        func working(now: Date = .now) -> Bool { now.timeIntervalSince1970 - since < Self.gap }
+
+        /// "~3:10pm" to the nearest 10 minutes, since the forecast is off by about that much, or "soon" once
+        /// that time has come.
+        func about(now: Date = .now) -> String? {
+            readyAt.map { t in
+                let at = Date(timeIntervalSince1970: (t / 600).rounded() * 600)
+                return at > now ? "~" + Format.time(at) : "soon"
+            }
+        }
+
+        /// The open section's line. Ready wins over working, so a batch that fills while he works still says so.
+        func line(now: Date = .now) -> String {
+            let came = "\(new) new since \(Format.time(Date(timeIntervalSince1970: since)))"
+            if ready { return "Batch ready: \(came)" }
+            if working(now: now) { return "In a batch now" }
+            return came + (about(now: now).map { ", next batch \($0)" } ?? ", none coming")
+        }
+
+        /// The closed header's part, nil while he works.
+        func short(now: Date = .now) -> String? {
+            ready ? "batch ready" : working(now: now) ? nil : about(now: now).map { "batch \($0)" }
+        }
+    }
+
+    /// An hour on him turns the item's waiting dot amber.
+    static let lateAfter: TimeInterval = 3600
+
+    func late(now: Date = .now) -> Bool { oldest.map { now.timeIntervalSince1970 - $0 >= Self.lateAfter } ?? false }
+
+    /// A missed read or two says nothing.
+    static let ordinary: TimeInterval = 600
+
+    func fresh(now: Date = .now) -> Bool { until.map { now.timeIntervalSince1970 < $0 } ?? false }
+
+    /// "Atlas read 3h ago" for each Mac held longer than an ordinary missed read, or "Atlas 3h old" for a header.
+    func heldLines(now: Date = .now, short: Bool = false) -> [String] {
+        (held ?? [:]).sorted { $0.key < $1.key }.compactMap { name, at in
+            let age = MacsView.ago(now.timeIntervalSince1970 - at)
+            return now.timeIntervalSince1970 - at < Self.ordinary ? nil : short ? "\(name) \(age) old" : "\(name) read \(age) ago"
+        }
+    }
+
+    /// What one read came to: the count, or the Macs (or "ParaDev") that left it unknown.
+    enum Read: Equatable {
+        case now(WaitingNow), unknown([String])
+
+        var known: WaitingNow? { if case .now(let w) = self { w } else { nil } }
+
+        /// The Macs its warnings name: a Mac held under an ordinary missed read gets none.
+        func macs(now: Date = .now) -> [String] {
+            switch self {
+            case .now(let w): (w.held ?? [:]).filter { now.timeIntervalSince1970 - $0.value >= WaitingNow.ordinary }.keys.sorted()
+            case .unknown(let macs): macs
+            }
+        }
+
+        /// Whether blockers.py judged a Mac uncountable, past its own hold, rather than the read itself failing.
+        var judged: Bool {
+            if case .unknown(let macs) = self { !macs.isEmpty && !macs.contains("blockers.py") && !macs.contains("ParaDev") } else { false }
+        }
+
+        /// What the popover warns of: the Macs whose last reading stands, or the ones that left the count unknown.
+        func warnings(now: Date = .now, short: Bool = false) -> [String] {
+            switch self {
+            case .now(let w): w.heldLines(now: now, short: short)
+            case .unknown(let macs): macs.isEmpty ? [] : ["\(macs.joined(separator: ", ")) not listed"]
+            }
+        }
+    }
+
+    static func parse(_ data: Data?) -> Read {
+        struct Printed: Decodable { var count: Int?, oldest: Double?, until: Double?, held: [String: Double]?, batch: Batch?, missing: [String]? }
+        guard let data, let p = try? JSONDecoder().decode(Printed.self, from: data) else { return .unknown(["blockers.py"]) }
+        guard let count = p.count else { return .unknown(p.missing ?? []) }
+        return .now(WaitingNow(count: count, oldest: p.oldest, until: p.until, held: p.held, batch: p.batch))
+    }
+
+    /// The same read's workspace lists, each Mac ParaDev listed now or held, also when another Mac left the count
+    /// unknown; nil when it printed none (a failed read, or a blockers.py older than the lists).
+    static func lists(_ data: Data?) -> [MacWorkspaces]? {
+        struct Printed: Decodable { var macs: [MacWorkspaces]? }
+        return data.flatMap { try? JSONDecoder().decode(Printed.self, from: $0) }?.macs
+    }
+
+    /// blockers.py --waiting's output, nil without the script.
+    static func run() async -> Data? {
+        guard let script = BlockersReading.script else { return nil }
+        return await Readers.run("/usr/bin/python3", [script, "--waiting"], timeout: 60)
+    }
+}
+
+/// The open Blockers section: who holds the sessions now, the picked range's slots, hours or days stacked by what
+/// held them as shares of each bar, and the reply rates against the week before. A bar is 100% since 2026-12-15: an
+/// hours axis left the plot's top half empty, and the daily total barely moves (user:
+/// "less wasted space and easier to see comparisons over time"). The legend keeps the hours.
+struct BlockersPanel: View {
+    var reading: BlockersReading
+    var range: TimeRange
+    /// The menu bar item's count, or that it's unknown, so the two agree; nil on the phone, which shows the reading's own.
+    var waiting: WaitingNow.Read? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                now
+                if let b = waiting?.known?.batch {
+                    Text(b.line()).font(.caption.weight(b.ready ? .semibold : .regular)).monospacedDigit()
+                        .foregroundStyle(b.ready ? Theme.green : .secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Last \(range.label), share of session-hours while you were active").font(.caption2).foregroundStyle(.secondary)
+                if (reading.bars(range) ?? []).isEmpty {
+                    Text("No \(range.label) rows in this reading yet").font(.caption2).foregroundStyle(.secondary).frame(height: 100)
+                } else {
+                    chart
+                }
+            }
+            legend
+            rates
+            if let r = reading.rhythm { RhythmRows(rhythm: r) }
+        }
+    }
+
+    @ViewBuilder private var now: some View {
+        let owner = waiting.map { $0.known?.count } ?? reading.now?.owner
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 12) {
+                if let owner { count(owner, "waiting on you", BlockersReading.color("You")) }
+                if let n = reading.now {
+                    count(n.working, "working", BlockersReading.color("Working"))
+                    count(n.systems, "stopped on systems", BlockersReading.color("Systems"))
+                }
+            }
+            ForEach(unknown(owner) + (waiting?.warnings() ?? []), id: \.self) {
+                Text($0).font(.caption).foregroundStyle(Theme.amber)
+            }
+        }
+    }
+
+    /// Which counts are unknown. A Mac whose stage log didn't read may hold sessions in any state, so blockers.py sends
+    /// no counts then.
+    private func unknown(_ owner: Int?) -> [String] {
+        let why = reading.missing.filter { $0 != "ParaDev" }
+        let because = why.isEmpty ? "ParaDev didn't list its workspaces" : "\(why.joined(separator: ", ")) unread"
+        guard waiting != nil else { return reading.now == nil ? ["Sessions now: unknown, \(because)"] : [] }
+        return (owner == nil ? ["Waiting on you: unknown"] : []) + (reading.now == nil ? ["Working and stopped: unknown, \(because)"] : [])
+    }
+
+    private func count(_ n: Int, _ label: String, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text("\(n)").font(.caption.weight(.semibold)).monospacedDigit()
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    private struct Segment: Identifiable {
+        var start: Date
+        var part: String
+        /// Percent of its bar's session-hours.
+        var share: Double
+        var id: String { "\(start.timeIntervalSince1970)-\(part)" }
+    }
+
+    private var segments: [Segment] {
+        (reading.bars(range) ?? []).flatMap { b -> [Segment] in
+            guard let d = b.parts else { return [] }
+            let all = BlockersReading.parts.reduce(0) { $0 + d[keyPath: $1.1] }
+            // A bar with no session-hours (an hour he wasn't answering) stays empty, not 0 of 0.
+            guard all > 0 else { return [] }
+            return BlockersReading.parts.map { Segment(start: b.start, part: $0.0, share: d[keyPath: $0.1] / all * 100) }
+        }
+    }
+
+    private var chart: some View {
+        let bars = reading.bars(range) ?? [], every = RangeGrain.labelEvery(range)
+        let keys = Dictionary(uniqueKeysWithValues: bars.map { ($0.start, RangeGrain.label($0.start, range) + "|\($0.start.timeIntervalSince1970)") })
+        let shown = bars.indices.filter { ($0 - (bars.count - 1)) % every == 0 }.compactMap { keys[bars[$0].start] }
+        return Chart(segments) { s in
+            BarMark(x: .value("When", keys[s.start] ?? ""), y: .value("Share", s.share), width: .ratio(0.8))
+                .foregroundStyle(by: .value("Part", s.part))
+        }
+        // Every bar keeps its place, an unknown one (before the stage log began) as a gap.
+        .chartXScale(domain: bars.compactMap { keys[$0.start] })
+        .chartForegroundStyleScale(domain: BlockersReading.parts.map(\.0), range: BlockersReading.parts.map(\.2))
+        .chartLegend(.hidden)
+        .chartYScale(domain: 0.0...100.0)
+        .chartYAxis {
+            AxisMarks(position: .leading, values: [0.0, 50.0, 100.0]) { v in
+                AxisGridLine().foregroundStyle(Theme.track)
+                AxisValueLabel { Text("\(Int(v.as(Double.self) ?? 0))%").font(.caption2) }
+            }
+        }
+        .chartXAxis {
+            // A category axis labels every bar whatever values it's given, so the label itself skips the others.
+            AxisMarks(values: shown) { v in
+                AxisValueLabel {
+                    if let key = v.as(String.self), shown.contains(key) { Text(key.split(separator: "|").first.map(String.init) ?? "").font(.caption2) }
+                }
+            }
+        }
+        .frame(height: 100)
+        // The 100% label sits on the plot's top edge, so it needs room under the caption above.
+        .padding(.top, 5)
+    }
+
+    /// Each part's share and total over the picked range: "Working 34% · 715 h".
+    private var legend: some View {
+        let hours = { (part: KeyPath<BlockersReading.Day, Double>) in
+            guard let h = reading.total(part, over: range) else { return "–" }
+            return "\(BlockersReading.percent(reading.share(part, over: range))) · \(BlockersReading.hours(h))"
+        }
+        let item = { (name: String, part: KeyPath<BlockersReading.Day, Double>, color: Color) in
+            HStack(spacing: 3) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text("\(name) \(hours(part))").foregroundStyle(.secondary).lineLimit(1)
+            }
+            .fixedSize()
+        }
+        let parts = BlockersReading.parts
+        // One row when the five fit, else working and compute on a row above the three waits, never a shrunk name.
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) { ForEach(parts, id: \.0) { item($0.0, $0.1, $0.2) } }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 9) { ForEach(parts.prefix(2), id: \.0) { item($0.0, $0.1, $0.2) } }
+                HStack(spacing: 9) { ForEach(parts.dropFirst(2), id: \.0) { item($0.0, $0.1, $0.2) } }
+            }
+        }
+        .font(.caption2).monospacedDigit()
+    }
+
+    /// The four reply rates: the last 7 days over the 7 before.
+    @ViewBuilder private var rates: some View {
+        if let r = reading.replies {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+                GridRow {
+                    Text("Your replies").gridColumnAlignment(.leading)
+                    Text("just yes")
+                    Text("Review fixed")
+                    Text("Done fixed")
+                    Text("nursing msgs")
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                GridRow {
+                    Text("last 7 days").font(.caption).foregroundStyle(.secondary)
+                    rate(BlockersReading.percent(r.week.rubberStamp))
+                    rate(BlockersReading.percent(r.week.reviewCorrected))
+                    rate(BlockersReading.percent(r.week.doneCorrected))
+                    rate("\(r.week.nursing)")
+                }
+                GridRow {
+                    Text("7 before").font(.caption2).foregroundStyle(.secondary)
+                    Text(BlockersReading.percent(r.prior.rubberStamp))
+                    Text(BlockersReading.percent(r.prior.reviewCorrected))
+                    Text(BlockersReading.percent(r.prior.doneCorrected))
+                    Text("\(r.prior.nursing)")
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+            }
+            .monospacedDigit()
+        }
+    }
+
+    private func rate(_ s: String) -> some View { Text(s).font(.caption.weight(.semibold)) }
+}
+
+/// His batches a day, the median batch and break against the week before, and his messages by clock hour
+///.
+struct RhythmRows: View {
+    var rhythm: BlockersReading.Rhythm
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 2) {
+                GridRow {
+                    Text("Your batches").gridColumnAlignment(.leading)
+                    Text("a day")
+                    Text("each")
+                    Text("break between")
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                row(Self.label("last 7 days", rhythm.week), rhythm.week, .caption, bold: true)
+                if let p = rhythm.prior { row(Self.label("7 before", p), p, .caption2, bold: false) }
+            }
+            .monospacedDigit()
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Your messages by hour" + (Self.peak(rhythm.week.hours).map { ", most at \($0)" } ?? "")).font(.caption2).foregroundStyle(.secondary)
+                hours
+            }
+        }
+    }
+
+    private func row(_ name: String, _ w: BlockersReading.Rhythm.Week, _ font: Font, bold: Bool) -> some View {
+        let cells = [String(format: "%.0f", w.batches), Self.minutes(w.length), Self.minutes(w.rest)]
+        return GridRow {
+            Text(name).foregroundStyle(.secondary)
+            ForEach(Array(cells.enumerated()), id: \.offset) { _, c in
+                Text(c).fontWeight(bold ? .semibold : .regular).foregroundStyle(bold ? .primary : .secondary)
+            }
+        }
+        .font(font)
+    }
+
+    /// "last 7 days", or "5 of last 7 days" with days Leverage didn't keep.
+    static func label(_ name: String, _ w: BlockersReading.Rhythm.Week) -> String { w.days == 7 ? name : "\(w.days) of \(name)" }
+
+    /// "4pm (38 a day)", the busiest clock hour, so the bars have a scale. Nil with no messages.
+    static func peak(_ hours: [Double]) -> String? {
+        guard let i = hours.indices.max(by: { hours[$0] < hours[$1] }), hours[i] > 0 else { return nil }
+        return "\((i + 11) % 12 + 1)\(i < 12 ? "am" : "pm") (\(String(format: "%.0f", hours[i])) a day)"
+    }
+
+    static func minutes(_ m: Double?) -> String { m.map { "\(Int($0.rounded()))m" } ?? "–" }
+
+    private var hours: some View {
+        let h = rhythm.week.hours, peak = max(h.max() ?? 0, 0.1)
+        return HStack(alignment: .bottom, spacing: 2) {
+            ForEach(Array(h.enumerated()), id: \.offset) { i, v in
+                VStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 1).fill(v > 0 ? BlockersReading.color("You") : Theme.track)
+                        .frame(height: max(1, 28 * v / peak))
+                    // A label every 6 hours, wider than its bar.
+                    Text(i % 6 == 0 ? ["12a", "6a", "12p", "6p"][i / 6 % 4] : " ").font(.system(size: 9)).foregroundStyle(.secondary)
+                        .fixedSize().frame(width: 8)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(height: 42, alignment: .bottom)
+    }
+}

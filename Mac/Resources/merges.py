@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Merges per local hour over the last DAYS days, for the Pipeline popover's longer ranges.
+
+Each project projects.json gives "lands": "prs" (fleet.py's pipeline_projects) counts merged
+PRs, one `gh` query per local day. A day that ended over an
+hour ago can't change, so its hours are kept in ~/.local/state/fleet/merge-days.json and never
+asked for again. Other counts lands on the checked-out branch of each "main" project and every
+other ParaDev project on this Mac, from its reflog, and every PR the gh account merged outside the
+"prs" projects, one search per local day kept under PRS in the same file, as fleet.py does for its 24 hours.
+
+Prints {"start": <epoch of the first local midnight>, "days": DAYS, "repos": {name: [hours]},
+"projects": {each other project's ParaDev name: [hours]}, "missing": [names whose gh query failed
+for some day, and "Other" when ParaDev didn't list its projects]}. repos["Other"] is the projects added up. A Mac without
+gh or ParaDev leaves out what they'd read, as fleet.py does, and names nothing missing for them. Usage: merges.py [days]
+"""
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+os.environ["PATH"] = f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")
+HOME = Path.home()
+# fleet.py is bundled beside this file.
+import fleet  # noqa: E402
+from fleet import DEFAULT_PROJECTS, checkouts, github_lands, pr_projects, project_lands, slug, source  # noqa: E402
+
+# Without gh no PR day is asked for or kept, so one is asked for once gh is there. A deployed fleet.py from before it
+# checked for gh has it.
+GH = getattr(fleet, "GH", True)
+
+# Its own name, so a public build beside the private one never drops the other's kept days.
+CACHE = HOME / ".local/state/fleet/public-merge-days.json"
+PARADEV = HOME / ".superset/bin/paradev"
+DAYS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 90
+# The cache's key for each day's PRs in other repos, [[owner/name, merged epoch, merge commit], ...]; the repos those
+# searches left out; and what each "prs" project's kept days counted (fleet.source). A project can't take these names:
+# "Other PRs" is RESERVED, and a name can't start with "_".
+PRS = "Other PRs"
+SKIP = "_other_skip"
+SOURCES = "_sources"
+
+
+def sh(*cmd, cwd=None, timeout=60):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def midnights(now):
+    """Each local day from DAYS - 1 days ago through today, as (midnight, next midnight)."""
+    local = lambda d: datetime(d.year, d.month, d.day).astimezone()
+    dates = [now.date() - timedelta(days=i) for i in range(DAYS - 1, -1, -1)]
+    return [(local(d), local(d + timedelta(days=1))) for d in dates]
+
+
+def day_hours(repo, start, end):
+    """Merged PRs in each local hour of one day, or None when gh fails."""
+    z = lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    raw = sh("gh", "pr", "list", "--state", "merged", "--search", f"merged:{z(start)}..{z(end)}",
+             "--json", "mergedAt", "--limit", "1000", cwd=repo)
+    try:
+        prs = json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return None
+    hours = [0] * 24
+    for p in prs:
+        t = datetime.fromisoformat(p["mergedAt"].replace("Z", "+00:00")).astimezone()
+        if start <= t < end:
+            hours[min(t.hour, 23)] += 1
+    return hours
+
+
+def other(first, prs):
+    """(Lands per local hour in each other project with any, by name, from the first midnight on; False when
+    ParaDev didn't list its projects, so the lands aren't known to be none). `prs` is github_lands' PRs, or None. The
+    "main" projects count either way; a Mac without ParaDev lists no others and misses nothing."""
+    listed, ok = [], True
+    if os.access(PARADEV, os.X_OK):
+        try:
+            listed = json.loads(sh(str(PARADEV), "projects", "list", "--json", timeout=20) or "")
+        except json.JSONDecodeError:
+            ok = False
+        if not isinstance(listed, list):
+            listed, ok = [], False
+    out = {}
+    for name, stamps in project_lands(checkouts(listed), first.timestamp(), prs).items():
+        hours = [0] * (DAYS * 24)
+        for t in stamps:
+            d = datetime.fromtimestamp(int(t)).astimezone()
+            i = (d.date() - first.date()).days * 24 + d.hour
+            if 0 <= i < len(hours):
+                hours[i] += 1
+        if any(hours):
+            out[name] = hours
+    return out, ok
+
+
+def main():
+    now = datetime.now().astimezone()
+    days = midnights(now)
+    try:
+        cache = json.loads(CACHE.read_text())
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    projects = pr_projects()
+    repos_prs = [(p["name"], p["path"]) for p in projects]
+    # Kept days stand only while what they counted does: Other's while its searches leave out the same repos (a
+    # project moved into or out of a bar of its own changes them), and each project's while it reads the same repo.
+    # A cache from before these were kept was the defaults', the only projects there were. The cache is written whole
+    # at the end, so a run that stops partway keeps the old days and the old lists together.
+    skip = sorted(slug(path) or path for _, path in repos_prs)
+    sources = {p["name"]: source(p) for p in projects}
+    # Without gh no "prs" project is read, which says nothing about what the kept days counted: they stay.
+    if GH:
+        defaults = pr_projects([dict(p) for p in DEFAULT_PROJECTS]) if SKIP not in cache else []
+        if cache.get(SKIP, sorted(slug(p["path"]) or p["path"] for p in defaults)) != skip:
+            cache.pop(PRS, None)
+        was = cache.get(SOURCES, {p["name"]: source(p) for p in defaults})
+        for name in list(cache):
+            if not name.startswith("_") and name != PRS and was.get(name) != sources.get(name):
+                cache.pop(name)
+        cache[SKIP], cache[SOURCES] = skip, sources
+    jobs = [(name, repo, s, e) for name, repo in repos_prs for s, e in days
+            if s.strftime("%Y-%m-%d") not in cache.get(name, {})]
+    pr_days = [(s, e) for s, e in days if s.strftime("%Y-%m-%d") not in cache.get(PRS, {})] if GH else []
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda j: day_hours(j[1], j[2], j[3]), jobs))
+        got_prs = list(pool.map(lambda d: github_lands(*d), pr_days))
+    out, missing = {}, set()
+    prs = {}
+    for (s, e), day in zip(pr_days, got_prs):
+        if day is None:
+            missing.add("Other")
+            continue
+        prs[s.strftime("%Y-%m-%d")] = day
+        if e < now - timedelta(hours=1):
+            cache.setdefault(PRS, {})[s.strftime("%Y-%m-%d")] = day
+    for (name, _, s, e), hours in zip(jobs, got):
+        if hours is None:
+            missing.add(name)
+            continue
+        # A day that ended over an hour ago is final.
+        if e < now - timedelta(hours=1):
+            cache.setdefault(name, {})[s.strftime("%Y-%m-%d")] = hours
+        out.setdefault(name, {})[s.strftime("%Y-%m-%d")] = hours
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cache, sort_keys=True))
+    tmp.replace(CACHE)
+    repos = {}
+    for name, _ in repos_prs:
+        known = {**cache.get(name, {}), **out.get(name, {})}
+        repos[name] = [h for s, _ in days for h in known.get(s.strftime("%Y-%m-%d"), [0] * 24)]
+    known = {**cache.get(PRS, {}), **prs}
+    # A day gh didn't answer leaves its PRs out, and its checkouts' pulls in, rather than none of either; so does no gh.
+    all_prs = None if "Other" in missing or not GH else [tuple(p) for d, _ in days for p in known.get(d.strftime("%Y-%m-%d"), [])]
+    projects, listed = other(days[0][0], all_prs)
+    if not listed:
+        missing.add("Other")
+    repos["Other"] = [sum(h) for h in zip(*projects.values())] or [0] * (DAYS * 24)
+    print(json.dumps({"start": int(days[0][0].timestamp()), "days": DAYS, "repos": repos, "projects": projects,
+                      "missing": sorted(missing)}))
+
+
+if __name__ == "__main__":
+    main()

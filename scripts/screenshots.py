@@ -5,8 +5,8 @@
 
 With a desktop picture (--wallpaper or FLEET_WALLPAPER) it also writes fleet.jpg, the README's picture.
 
-It makes a throwaway home folder with invented accounts, load and spend, and runs the Debug app there with
---screenshots. Nothing comes on screen and no real account is read. Build the app first (scripts/test.sh does).
+It makes a throwaway home folder with invented accounts, load, spend, projects and workspaces, and runs the Debug app
+there with --screenshots. Nothing comes on screen and no real account is read. Build the app first (scripts/test.sh does).
 """
 import copy
 import datetime
@@ -154,6 +154,134 @@ def macs(home):
         "import os, sys\nsys.stdout.write(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hourly.jsonl')).read())\n")
 
 
+# The Pipeline's made-up projects: name, how it lands, its bar's color, merges in a busy hour.
+PROJECTS = [("my-app", "prs", "blue", 2.4), ("web", "prs", "green", 1.5), ("infra", "main", "orange", 0.9)]
+# The projects Other adds up, with merges in a busy hour.
+OTHERS = [("docs-site", 0.5), ("dotfiles", 0.3), ("scripts", 0.4)]
+MACS = [("Laptop", "laptopcomputer", "green", "daily", 4), ("Studio", "macstudio", "blue", "worker", 6),
+        ("Mini", "macmini", "purple", "worker", 3), ("Air", "laptopcomputer", "orange", "worker", 0)]
+# stage, minutes in it, name: what ParaDev lists on each Mac, as the stage hook files it.
+WORKSPACES = {
+    "Laptop": [("quick", 38, "🔧 Fix login"), ("grill", 21, "🎨 Settings redesign"), ("review", 12, "📦 Release 1.4"),
+               ("running", 6, "🚀 Build wave"), ("done", 50, "📝 Onboarding copy")],
+    "Studio": [("running", 14, "🧪 Flaky test"), ("running", 3, "🔍 Search speed"), ("peek", 9, "📈 Usage chart"),
+               ("quick", 7, "🐛 Crash on resume"), ("done", 80, "🗂️ Cache cleanup"), ("running", 22, "🌐 Offline mode")],
+    "Mini": [("review", 31, "🧭 Nav bar"), ("running", 11, "⚡ Cold start"), ("later", 600, "🧹 Old flags")],
+    "Air": [],
+}
+
+
+def work(t):
+    """busy() on a clock moved so that now is mid-afternoon, so the Pipeline's charts look the same whenever this runs."""
+    here = time.localtime(NOW)
+    return busy(t + (15.5 - here.tm_hour - here.tm_min / 60) * HOUR)
+
+
+def merge_times(rate, hours, rng):
+    """Made-up merge times over the last `hours`, about `rate` in a busy hour."""
+    out = []
+    for h in range(hours):
+        start = NOW - (h + 1) * HOUR
+        n = int(rate * work(start + HOUR / 2) * 1.6 + rng.random())
+        out += [start + rng.random() * HOUR for _ in range(n)]
+    return sorted(t for t in out if t < NOW - 60)
+
+
+def per_hour(stamps, hours=24):
+    counts = [0] * hours
+    for t in stamps:
+        ago = int((NOW - t) // HOUR)
+        if 0 <= ago < hours:
+            counts[hours - 1 - ago] += 1
+    return counts
+
+
+def pipeline(home):
+    """The Pipeline's readings as each of its scripts prints them, in <home>/pipeline, and the projects.json and
+    hosts.json they come from."""
+    rng = random.Random(11)
+    mac_load = home + "/.local/share/fleet/mac-load/"
+    put(mac_load + "projects.json", json.dumps({name: {"origins": ["you/" + name], "main_clone": "~/code/" + name, "lands": lands,
+                                                       "color": color} for name, lands, color, _ in PROJECTS}, indent=1))
+    put(mac_load + "hosts.json", json.dumps({name: {"label": name, "role": role, "ssh": name.lower(), "hostnames": [name],
+                                                    "symbol": symbol, "color": color} for name, symbol, color, role, _ in MACS}))
+    out = home + "/pipeline/"
+    # fleet.py: merges per hour in each project that lands by PR over 24 hours, and Other's by project, which holds the
+    # projects that land on main too, as fleet.py reads them from each clone's reflog.
+    merges = {}
+    for name, lands, _, rate in PROJECTS:
+        if lands == "prs":
+            stamps = merge_times(rate, 24, rng)
+            merges[name] = {"hours": per_hour(stamps), "last_hour": [], "merged_at": [round(t) for t in stamps], "stale": False}
+    by_repo = {name: [round(t) for t in merge_times(rate, 24, rng)] for name, lands, _, rate in PROJECTS if lands == "main"}
+    by_repo.update({name: [round(t) for t in merge_times(rate, 24, rng)] for name, rate in OTHERS})
+    every = sorted(t for v in by_repo.values() for t in v)
+    merges["Other"] = {"hours": per_hour(every), "last_hour": [], "merged_at": every, "stale": False,
+                       "repos": {k: len(v) for k, v in by_repo.items()}, "by_repo": by_repo}
+    agents = lambda n: {"working": [{"name": "agent", "project": PROJECTS[i % 3][0]} for i in range(n)], "waiting": [], "idle": 1}
+    put(out + "fleet.json", json.dumps({"at": iso(NOW - 40), "merges": merges, "queue": {"stopped": False, "batch": None, "waiting": []},
+                                        "agents": {"This Mac": agents(4), "Other Mac": agents(6)}, "load": {}, "cloud": [], "absent": []}))
+    # merges.py: 90 days by local hour, from the first midnight.
+    start = time.mktime(time.localtime(NOW - 89 * DAY)[:3] + (0, 0, 0, 0, 0, -1))
+    hours = int((NOW - start) // HOUR) + 1
+
+    def history(rate):
+        return [int(rate * work(start + h * HOUR) * 1.6 * (0.6 + 0.4 * h / hours) + rng.random()) for h in range(hours)]
+    others = {name: history(rate) for name, rate in OTHERS}
+    put(out + "merges.json", json.dumps({"start": start, "days": 90, "missing": [], "projects": others,
+                                         "repos": dict({name: history(rate) for name, _, _, rate in PROJECTS},
+                                                       Other=[sum(v[h] for v in others.values()) for h in range(hours)])}))
+    # flow.py: each change's landed time and its stages in minutes (waiting, building, landing, total, lead, reviewing).
+    flow = {}
+    for k, name in enumerate([p[0] for p in PROJECTS] + ["Other"]):
+        rows, t = [], NOW - 90 * DAY
+        while t < NOW:
+            t += HOUR * (1.5 + k + 3 * (1 - work(t)))
+            b, l, r = rng.uniform(15, 90), rng.lognormvariate(1.6, 0.6), rng.uniform(4, 30) if k < 2 else None
+            w = rng.uniform(20, 600) if rng.random() < 0.4 else None
+            lead = b + l + (r or 0)
+            rows.append([round(t), w and round(w), round(b), round(l, 1), w and round(w + lead), round(lead), r and round(r)])
+        flow[name] = [row for row in rows if row[0] < NOW]
+    put(out + "flow.json", json.dumps({"repos": flow, "missing": []}))
+    # blockers.py --fleet: session-hours by what held them up, by day, hour and 10 minutes.
+    def parts(at, width):
+        b, h = work(at), width / HOUR
+        return {"working": round(11 * b * h, 2), "owner": round((2 + 3 * (1 - b)) * h * b, 2), "systems": round(0.6 * h * b, 2),
+                "tokens": round(0.3 * h * b, 2), "compute": round(0.9 * h * b, 2)}
+    today = datetime.date.fromtimestamp(NOW)  # By calendar day, so a daylight-saving change never repeats a date.
+    days = [dict(parts(NOW - d * DAY, 16 * HOUR), day=(today - datetime.timedelta(days=d)).isoformat()) for d in range(89, -1, -1)]
+    bins = lambda width, n: [dict(parts(NOW - (i + 1) * width, width), start=round(NOW - (i + 1) * width)) for i in range(n - 1, -1, -1)]
+    put(out + "blockers.json", json.dumps({"days": days, "hours": bins(HOUR, 24), "slots": bins(600, 12), "first": NOW - 90 * DAY,
+                                           "now": {"working": 9, "owner": 5, "systems": 1}, "replies": None, "missing": []}))
+    # blockers.py --waiting: what waits on you now, and every workspace on each Mac.
+    lists = [{"name": mac, "at": NOW - 30, "workspaces": [{"stage": s, "since": NOW - m * 60, "name": n} for s, m, n in WORKSPACES[mac]]}
+             for mac, *_ in MACS]
+    on_you = [w for m in lists for w in m["workspaces"] if w["stage"] in ("quick", "grill", "review")]
+    put(out + "waiting.json", json.dumps({"count": len(on_you), "oldest": min(w["since"] for w in on_you), "until": NOW + 3600,
+                                          "held": {}, "batch": {"since": NOW - 25 * 60, "new": 3, "ready": False, "ready_at": NOW + 20 * 60},
+                                          "macs": lists, "missing": []}))
+    # live.py on each Mac: sessions and spawned agents each minute for 2 hours, and spend.
+    n = 120
+    for k, (mac, _, _, _, now_working) in enumerate(MACS):
+        top = [max(0, round(now_working * (0.5 + 0.5 * work(NOW - (n - 1 - i) * 60)) + math.sin(i / 9 + k))) for i in range(n)]
+        top[-1] = now_working
+        sub = [round(x * 1.5) for x in top]
+        usd = [round(x * 0.04, 3) for x in top]
+        put(out + "live-%s.json" % mac.lower(), json.dumps({
+            "host": mac, "now": NOW, "start": NOW - (n - 1) * 60, "top": top, "headless": [x // 2 for x in top], "sub": sub,
+            "codex": [0] * n, "usd": usd, "usd_min": {"30": sum(usd[-30:]), "120": sum(usd)}, "covered_min": 10140}))
+    # starts.py on each Mac: sessions started by hour over 30 days, by kind (0 yours, 1 headless, 2 subagent).
+    for k, (mac, _, _, _, size) in enumerate(MACS):
+        at, kind, ids = [], [], []
+        for h in range(30 * 24, 0, -1):
+            t = NOW - h * HOUR
+            for i in range(int((1 + size) * work(t) * 1.4 + rng.random())):
+                at.append(int(t // HOUR))
+                kind.append(0 if i % 3 == 0 else 2 if i % 3 == 1 else 1)
+                ids.append("%s%08d" % (mac[0].lower(), len(ids)))
+        put(out + "starts-%s.json" % mac.lower(), json.dumps({"host": mac, "at": at, "kind": kind, "id": ids, "kb": [40] * len(at)}))
+
+
 def main():
     argv = sys.argv[1:]
     wallpaper = os.environ.get("FLEET_WALLPAPER")
@@ -169,13 +297,14 @@ def main():
         accounts(home)
         usage_history(home)
         macs(home)
+        pipeline(home)
         renders = os.path.join(home, "renders")
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, FLEET_CODEXBAR=home + "/codexbar")
         subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--screenshots", renders], env=env, check=True, timeout=180)
-        for name in ("macs.png", "quotas.png", "battery.png", "menubar.png"):
+        for name in ("macs.png", "quotas.png", "battery.png", "pipeline.png", "menubar.png"):
             shutil.copy(os.path.join(renders, name), os.path.join(out, name))
         if wallpaper:
-            # All three popovers open on glass over the desktop picture (scripts/compose.swift), as fleet.jpg.
+            # All four popovers open on glass over the desktop picture (scripts/compose.swift), as fleet.jpg.
             subprocess.run(["/usr/bin/swift", os.path.join(ROOT, "scripts/compose.swift"), renders, wallpaper, out],
                            check=True, timeout=300, stdout=subprocess.DEVNULL)
     print("\n".join(sorted(os.path.join(out, f) for f in os.listdir(out))))

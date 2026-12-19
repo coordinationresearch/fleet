@@ -1,16 +1,17 @@
 # Fleet
 
-A macOS menu bar app for people who run AI coding agents across one or more Macs. It adds three items:
+A macOS menu bar app for people who run AI coding agents across one or more Macs. It adds four items:
 
 - **Macs**: one small graph per Mac for CPU, GPU and memory, with load per core and free memory beside it. The popover opens any Mac for its cores, memory, GPU, sensors, disk, network and the process groups using the most of each.
 - **Quotas**: how much of each Claude, Codex and Devin subscription is left, how fast you're spending it, and how many Claude accounts your last 24 hours of use would need.
 - **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
+- **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
 
-<img src="docs/images/fleet.jpg" alt="Fleet's three menu bar items with their popovers open: Macs (four Macs' load and each section's numbers), Quotas (pace, runway and spend by day) and Battery (power, charge, power mode and energy use)">
+<img src="docs/images/fleet.jpg" alt="Fleet's four menu bar items with their popovers open: Pipeline (merges per hour, sessions working and the workspaces waiting on you), Macs (four Macs' load and each section's numbers), Quotas (pace, runway and spend by day) and Battery (power, charge, power mode and energy use)">
 
 The numbers in this picture are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws it again.
 
-Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery.
+Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery, ⌃⌘I for Pipeline.
 
 How I run my own agents around it – the turn-ending rules, the hooks that enforce them, how I measure what my agents wait on, and the code: [Chappy's Dev Fleet](https://chappyasel.notion.site/fleet).
 
@@ -21,6 +22,7 @@ How I run my own agents around it – the turn-ending rules, the hooks that enfo
 - For temperatures, fan speeds and GPU detail: [macmon](https://github.com/vladkens/macmon) (`brew install macmon`) on each Mac.
 - For the Macs item, on each Mac: Xcode's command line tools (`xcode-select --install`), whose Python runs the collector.
 - For Macs beyond this one: SSH from this Mac to each other Mac by an alias in `~/.ssh/config`, with key login.
+- For Pipeline's Lands and Land time: the [GitHub CLI](https://cli.github.com) (`gh`), signed in. For its waiting sessions, Workspaces and Blockers: ParaDev and the stage hook below.
 
 ## Install
 
@@ -85,6 +87,29 @@ It needs ParaDev and Claude Code. The workspaces file into stage folders for the
 
 [Chappy's Dev Fleet](https://chappyasel.notion.site/fleet) has the reasoning behind each rule, and a single-file version of the hook that works without ParaDev. `hooks/agent-brief.py`, `hooks/answer-removal-check.py` and `hooks/account-moves.py` are smaller hooks the installer leaves unwired; each one's docstring says what it does and which event it goes on.
 
+## Pipeline: what lands and what waits on you
+
+The Pipeline item shows merges in the last hour over a bar of the projects that landed them, and the sessions working beside the ones waiting on you. Its popover has a section per reading, and each needs something different:
+
+| Section | What it shows | Needs |
+|---|---|---|
+| Lands | Merges per hour over 24 hours, and per day over 90, one bar per project | `gh` signed in, and projects with `lands` in `projects.json` |
+| Land time | How long changes took to build, review and land | `gh`; the review stage only in a repo whose land adds a `land-ready` label |
+| Working | Sessions and subagents working on each Mac | Nothing beyond the Macs item |
+| Workspaces | Each ParaDev workspace by the stage it waits in | ParaDev and the stage hook |
+| Blockers | What held your sessions up each day: you, systems, tokens or compute | ParaDev's stage log, which the stage hook writes, and `hosts.json` for the other Macs |
+| Sessions | Claude Code and Codex sessions started per hour on each Mac | Nothing beyond the Macs item |
+
+Blockers reads only ParaDev's stage log, so without ParaDev it stays hidden. Without `gh`, the bars count what git's reflogs show: each `main` project's main branch, and for every other ParaDev project on this Mac the branch its checkout has out, so a commit there counts in Other. Land time then reads only the `main` projects; the popover says once which tools it is missing.
+
+Projects come from the same `macload/projects.json` that `heavy` reads, with two optional keys:
+
+```json
+"my-app": {"origins": ["you/my-app"], "main_clone": "~/code/my-app", "lands": "prs", "color": "green"}
+```
+
+`lands` is `prs` (pull requests merged on GitHub) or `main` (fast-forwards and merges on main, from the main clone's reflog). `color` is one of `hosts.json`'s color names or `#rrggbb`. The first three projects with `lands` get their own bars; everything else, including every other PR your `gh` account merged, adds into Other. Run `macload/install.sh` again after editing it.
+
 ## Fan and power controls (optional)
 
 Fleet shows fan speeds and power mode without these. To change them from the app, each Mac needs a helper that runs as root. Nothing installs one until you run its installer, and the Macs popover's "Copy install command" gives you the line for each Mac. Read the scripts first.
@@ -127,9 +152,10 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 
 - `~/.local/share/fleet/mac-load/logs/load/`: one JSON line per minute per Mac, kept until you delete it.
 - `~/.local/state/session-stage/`: the stage hook's state and log.
+- `~/.local/state/fleet/`: Pipeline's last reading and its caches of merges, land times and session starts.
 - `~/Library/Application Support/Fleet/`: Quotas' spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
-Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar and `cswap` locally, and reads other Macs over your own SSH.
+Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
 
 ## Tests
 

@@ -1,0 +1,67 @@
+import XCTest
+@testable import Quotas
+
+final class FlowTests: XCTestCase {
+    func testDurationsPickTheirUnit() {
+        XCTAssertEqual(FlowReading.duration(0.5), "30s")
+        XCTAssertEqual(FlowReading.duration(20.8), "21m")
+        XCTAssertEqual(FlowReading.duration(228), "3.8h")
+        XCTAssertEqual(FlowReading.duration(60 * 30), "30h")
+        XCTAssertEqual(FlowReading.duration(60 * 24 * 4.3), "4.3d")
+        XCTAssertEqual(FlowReading.duration(60), "1h")
+        XCTAssertEqual(FlowReading.duration(2880), "2d")
+    }
+
+    func testStatsFollowTheRange() throws {
+        let json = """
+        {"days": 90, "columns": ["landed", "waiting", "building", "landing", "total", "lead"], "missing": [],
+         "repos": {"Lantern": [[100, null, 1, 1, null, 2], [200, null, 2, 2, null, 4], [300, null, 3, 6, null, 9]],
+                   "Orchard": [[250, null, null, 3, null, null]], "Other": [[260, null, null, 3, null, null]]}}
+        """
+        var f = try JSONDecoder().decode(FlowReading.self, from: Data(json.utf8))
+        XCTAssertEqual(f.shown(order: ["Juniper", "Orchard", "Lantern", "Other"]), ["Orchard", "Lantern", "Other"])
+        f.repos["Other"] = nil
+        XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 0), .init(median: 4, p90: 9, n: 3))
+        XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 150)?.n, 2)
+        // Every repo together, and a stage a change lacks leaves it out.
+        XCTAssertEqual(f.stats("landing", from: 150), .init(median: 3, p90: 6, n: 3))
+        XCTAssertEqual(f.stats("lead", from: 150)?.n, 2)
+        XCTAssertEqual(f.binned("lead", repo: "Lantern", from: 0, to: 400, count: 4), [0, 2, 4, 9])
+        XCTAssertEqual(f.binned("lead", repo: "Lantern", from: 0, to: 400, count: 1, least: 3), [4])
+        XCTAssertEqual(f.binned("lead", repo: "Lantern", from: 0, to: 400, count: 2, least: 2), [0, 9])
+    }
+
+    func testTrendLooksBackOneWindowFromEachPoint() throws {
+        let json = """
+        {"missing": [], "repos": {"Lantern": [[100, null, null, 1, null, null], [200, null, null, 2, null, null],
+                                            [300, null, null, 6, null, null]],
+                                  "Orchard": [[250, null, null, 3, null, null]]}}
+        """
+        let f = try JSONDecoder().decode(FlowReading.self, from: Data(json.utf8))
+        let t = f.trend("landing", from: 100, to: 300, window: 100, count: 3, least: 1)
+        XCTAssertEqual(t.map(\.at), [100, 200, 300])
+        // Each point counts every repo's changes from `window` before it through it, and the last point is `to`.
+        XCTAssertEqual(t.map { $0.stats?.n }, [1, 2, 3])
+        XCTAssertEqual(t.last?.stats, .init(median: 3, p90: 6, n: 3))
+        // Too few changes in a window leaves a gap.
+        XCTAssertNil(f.trend("landing", from: 100, to: 300, window: 100, count: 3, least: 2)[0].stats)
+    }
+
+    func testRowsReadWithAndWithoutTheReviewingColumn() throws {
+        // Six-column rows come from flow.py before Reviewing; a seven-column row may still have no label (null).
+        let json = """
+        {"days": 90, "columns": ["landed", "waiting", "building", "landing", "total", "lead", "reviewing"], "missing": [],
+         "repos": {"Lantern": [[100, null, 1, 5, null, 6]],
+                   "Juniper": [[200, null, 2, 10, null, 40, 28], [300, null, 4, 20, null, 30, null]]}}
+        """
+        let f = try JSONDecoder().decode(FlowReading.self, from: Data(json.utf8))
+        XCTAssertEqual(FlowReading.values(f.changes(from: 0), "reviewing"), [28])
+        XCTAssertEqual(f.stats("reviewing", repo: "Lantern", from: 0), nil)
+        XCTAssertEqual(f.stats("reviewing", repo: "Juniper", from: 0), .init(median: 28, p90: 28, n: 1))
+        // Every older stage reads where it was, in old and new rows alike.
+        XCTAssertEqual(f.stats("landing", from: 0)?.n, 3)
+        XCTAssertEqual(f.stats("lead", repo: "Juniper", from: 0), .init(median: 40, p90: 40, n: 2))
+        XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 0)?.median, 6)
+        XCTAssertEqual(FlowReading.stages.map(\.0), ["waiting", "building", "reviewing", "landing", "total"])
+    }
+}
