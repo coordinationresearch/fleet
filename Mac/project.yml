@@ -8,7 +8,7 @@ settings:
   base:
     ARCHS: arm64
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.3.0"
+    MARKETING_VERSION: "0.4.0"
     CURRENT_PROJECT_VERSION: "3"
     # Ad-hoc signing builds anywhere. Set DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY to sign with your own team.
     CODE_SIGN_STYLE: Manual
