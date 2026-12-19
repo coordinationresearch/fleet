@@ -276,6 +276,33 @@ final class MacsTests: XCTestCase {
     }
 
 
+    /// A row's icons say what its old words did, and its hover says them in words.
+    func testRowIconsAndHover() throws {
+        typealias B = MacsReading.Builds
+        XCTAssertEqual(B(waiting: 0, room: 2, full: []).icons, [StatusIcon(symbol: "plus.circle", count: "2", tone: .green)])
+        XCTAssertEqual(B(waiting: 0, room: 0, full: ["load", "memory", "heat"]).icons.map(\.symbol),
+                       ["gauge.with.dots.needle.67percent", "memorychip", "thermometer.high"])
+        XCTAssertEqual(B(waiting: nil, room: nil, full: nil).icons.map(\.symbol), ["questionmark.circle"])
+        XCTAssertEqual(B(waiting: 0, room: 0, full: ["new-reason"]).icons.map(\.symbol), ["nosign"], "a reason Fleet doesn't know still shows full")
+        var m = try JSONDecoder().decode(MacsReading.Mac.self,
+                                         from: Data(#"{"key": "M", "name": "Atlas", "status": "calm", "level": 0, "per_core": 4}"#.utf8))
+        m.builds = B(waiting: 16, room: 0, full: ["load", "memory", "heat"])
+        let icons = MacsView.icons(m, stops: ["Disk stops builds"])
+        XCTAssertEqual(icons.suffix(2), [StatusIcon(symbol: "hourglass", count: "16", tone: .amber),
+                                         StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)])
+        XCTAssertEqual(MacsView.rowTip(m, use: (88, 84), quiet: nil, stops: ["Disk stops builds"]),
+                       "Atlas: 4.0 per core, 88% CPU, 84% memory\nFull on load and memory, hot\n16 builds waiting\nDisk stops builds")
+        XCTAssertEqual(MacsView.rowTip(m, use: (nil, 84), quiet: nil, stops: []).components(separatedBy: "\n").first,
+                       "Atlas: 4.0 per core, CPU unknown, 84% memory")
+        XCTAssertFalse(MacsView.rowTip(m, use: (1e20, .infinity), quiet: nil, stops: []).isEmpty, "a reading far out of range reads, not traps")
+        // Too many to fit: the grey reasons fold into one with a count, and the amber and red ones stay.
+        XCTAssertEqual(StatusIcons.folded(icons), [StatusIcon(symbol: "gauge.with.dots.needle.67percent", count: "+2"),
+                                                   StatusIcon(symbol: "hourglass", count: "16", tone: .amber),
+                                                   StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)])
+        m.status = "unreachable"
+        XCTAssertEqual(MacsView.rowTip(m, use: (nil, nil), quiet: nil, stops: []), "Atlas hasn't answered yet")
+    }
+
     func testBuildsWordsAndTileTint() throws {
         typealias B = MacsReading.Builds
         XCTAssertEqual(B(waiting: 0, room: 2, full: []).words, "room for 2")
@@ -290,13 +317,9 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(MacsItemController.tint(m, now: 0), 0)
         m.builds = B(waiting: 2, room: 0, full: ["load"])
         XCTAssertEqual(MacsItemController.tint(m, now: 0), 1)
-        XCTAssertEqual(MacsReading(macs: [m, m]).waiting?.count, 4)
-        XCTAssertEqual(MacsReading(macs: [m, m]).waiting?.partial, false)
         var quiet = m
         quiet.status = "unreachable"
         XCTAssertNil(quiet.waiting, "a Mac that doesn't answer has no count")
-        XCTAssertNil(MacsReading(macs: [quiet]).waiting)
-        XCTAssertEqual(MacsReading(macs: [m, quiet]).waiting?.partial, true, "a Mac that didn't say makes the count a floor")
         // CPU and memory from the Mac's own reading, else the history's newest point.
         m.readings = .init(cpu: .init(usage: 40), memory: .init(total: 100, app: 50, wired: 10, compressed: 25))
         XCTAssertEqual(MacsReading(macs: [m]).usage(m).cpu, 40)

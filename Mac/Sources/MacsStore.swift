@@ -272,6 +272,22 @@ struct MacsReading: Codable, Equatable {
 
         private static let others = ["heat": "hot", "adapter": "over adapter", "battery": "on battery", "saver": "battery saver",
                                      "held": "held for UI", "health": "health check"]
+
+        /// The row's icons for it: one grey icon per reason it's full, else a green plus with its room; the row's hover
+        /// has the words.
+        var icons: [StatusIcon] {
+            let full = full ?? []
+            if full.isEmpty {
+                return [room.map { StatusIcon(symbol: "plus.circle", count: "\($0)", tone: $0 > 0 ? .green : .grey) }
+                    ?? StatusIcon(symbol: "questionmark.circle")]
+            }
+            let known = full.compactMap { Self.symbols[$0].map { StatusIcon(symbol: $0) } }
+            return known.isEmpty ? [StatusIcon(symbol: "nosign")] : known
+        }
+
+        static let symbols = ["load": "gauge.with.dots.needle.67percent", "memory": "memorychip", "jobs": "square.stack.3d.up",
+                              "heat": "thermometer.high", "adapter": "powerplug", "battery": "battery.25percent", "saver": "leaf",
+                              "held": "hand.raised", "health": "stethoscope"]
     }
 
     /// What's known about a Mac that doesn't answer (menu.py's quiet).
@@ -333,13 +349,6 @@ struct MacsReading: Codable, Equatable {
         }
         func at(_ i: Int) -> Double? { point.flatMap { $0.indices.contains(i) ? $0[i] : nil } }
         return (m.readings?.cpu?.usage ?? at(1), m.memUsed ?? at(3))
-    }
-
-    /// Every Mac's builds waiting, and whether some Mac didn't say (it doesn't answer, or its mac-load copy is older),
-    /// so the count is only a floor. Nil when no Mac says.
-    var waiting: (count: Int, partial: Bool)? {
-        let known = macs.compactMap(\.waiting)
-        return known.isEmpty ? nil : (known.reduce(0, +), known.count < macs.count)
     }
 
     func series(_ key: String, _ i: Int) -> [Double] {
@@ -648,8 +657,6 @@ final class MacsStore {
     func actionHost(_ mac: MacsReading.Mac) -> String? {
         mac.here == true ? "local" : mac.ssh ?? hosts.first { $0.key == mac.key }?.ssh
     }
-
-    func peekURL(_ mac: MacsReading.Mac) -> URL? { nil }
 
     /// Screen Sharing's address for another Mac, by its ssh name; nil for this Mac. On the phone, the screen app's
     /// link to that Mac.

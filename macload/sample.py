@@ -522,6 +522,10 @@ def main(argv):
     except Exception as e:  # never lose the load record over the fans
         print("fan step failed: %s" % e, flush=True)
     record(rec)
+    try:  # the daily Mac's packet loss to each worker, which heavy ranks Macs by
+        hostload.link_tick()
+    except Exception as e:  # never lose the load record over it
+        print("link tick failed: %s" % e, flush=True)
     return 0
 
 

@@ -447,6 +447,37 @@ class Caches(Base):
         dg.clear_caches()
         dg.remove_old.assert_not_called()
 
+    def test_the_cache_pass_stops_in_time(self):
+        cache = self.dir("cache")
+        for n in "abc":
+            self.file("cache", n, "pkg")
+        self.patch(CACHE_PATHS=[cache], CACHE_SECONDS=-1, runtimes_ready=lambda: False)
+        with mock.patch.object(dg, "scan_safe", wraps=dg.scan_safe) as scan:
+            dg.clear_caches()
+        self.assertNotIn(cache, [c.args[0] for c in scan.call_args_list])  # past the deadline, no root is even listed
+        self.assertEqual(sorted(os.listdir(cache)), ["a", "b", "c"])
+
+    def test_a_slow_open_files_check_past_the_deadline_removes_nothing(self):
+        cache = self.dir("cache")
+        self.file("cache", "a", "pkg")
+        self.patch(CACHE_PATHS=[cache], CACHE_SECONDS=0, runtimes_ready=lambda: False)
+        clock = iter([0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+        with mock.patch.object(dg.time, "monotonic", lambda: next(clock, 5.0)), \
+                mock.patch.object(dg, "busy", return_value=False):
+            dg.clear_caches()
+        self.assertEqual(os.listdir(cache), ["a"])
+
+    def test_each_half_hour_starts_the_cache_pass_at_the_next_root(self):
+        roots = [self.dir(n) for n in ("r0", "r1", "r2")]
+        self.patch(CACHE_PATHS=roots, runtimes_ready=lambda: False)
+        for slot, first in ((0, "r0"), (1, "r1"), (2, "r2"), (3, "r0")):
+            with mock.patch.object(dg, "scan_safe", return_value=[]) as scan, \
+                    mock.patch.object(dg.time, "time", return_value=slot * 1800 + 5):
+                dg.clear_caches()
+            listed = [os.path.basename(c.args[0]) for c in scan.call_args_list if os.path.basename(c.args[0]).startswith("r")]
+            self.assertEqual(listed[0], first)
+            self.assertEqual(sorted(listed), ["r0", "r1", "r2"])
+
     def test_derived_data_behind_a_link_is_left(self):
         self.dir("elsewhere", "DerivedData", "P")
         self.dir("Library", "Developer")

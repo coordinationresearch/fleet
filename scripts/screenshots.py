@@ -103,6 +103,9 @@ def macs(home):
         doc["macs"].append(copy.deepcopy(doc["macs"][-1]))
     for m, (name, symbol, color, role, per_core, cpu, gpu, mem) in zip(doc["macs"], looks):
         cores = m["cores"]
+        # heavy's room on each Mac, as hostload's builds_state gives it: the Mini is past its load mark, with builds waiting.
+        m["builds"] = {"Laptop": {"waiting": 0, "room": 2, "full": []}, "Studio": {"waiting": 0, "room": 5, "full": []},
+                       "Mini": {"waiting": 2, "room": 0, "full": ["load"]}, "Air": {"waiting": 0, "room": 3, "full": []}}[name]
         m.update(key=name, name=name, host=name, symbol=symbol, color=color, role=role, ssh=None if m["here"] else name.lower(), per_core=per_core,
                  load=[per_core * cores, per_core * cores * 0.9, per_core * cores * 0.8], status="calm", level=0, load_level=0,
                  free_level=0, badge=None, heavy=[], untracked=[], low_disk=None, locks=[], sims=[], placements=None, watchdog=None,

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -894,6 +895,80 @@ class SpreadOffload(unittest.TestCase):
             self.assertEqual(hostload.choose_among(mac(3.0, room=2), theirs), ("there", "Own"), "off the rented Mac's list")
 
 
+class LossyLink(unittest.TestCase):
+    """The daily Mac sends runs to a worker on a clean link before one whose link loses packets (user, 2026-12-19, with
+    the home line losing 18 to 28% and the rented Mac's none)."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(hostload.MACS, {
+            "Own": {"name": "the Studio", "role": "worker", "ssh": "own"},
+            "Rented": {"name": "the rented Mac", "role": "worker", "rented": True, "ssh": "rented"},
+            "Day": {"name": "the daily Mac", "role": "daily", "ssh": "day"}}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "link-loss.json")
+
+    def test_a_lossy_mac_ranks_after_a_clean_one(self):
+        mine = mac(4.5, room=0)
+        theirs = {"Own": mac(0.5, room=4, free_gb=40.0, link_loss=0.18), "Rented": mac(0.5, room=4, free_gb=20.0, link_loss=0.0)}
+        with mock.patch.object(hostload, "ALLOWED", {"Rented"}):
+            self.assertEqual(hostload.choose_among(mine, theirs, daily=True), ("there", "Rented"))
+            self.assertEqual(hostload.refusals(mine, theirs, "there", "Rented", daily=True)["Own"],
+                             "its link is losing 18% of packets")
+            theirs["Own"]["link_loss"] = 0.02
+            self.assertEqual(hostload.choose_among(mine, theirs, daily=True), ("there", "Own"), "back once the link recovers")
+
+    def test_a_lossy_mac_still_takes_what_fits_nowhere_else(self):
+        theirs = {"Own": mac(0.5, room=4, link_loss=0.3), "Rented": mac(0.5, room=4, link_loss=0.0)}
+        with mock.patch.object(hostload, "ALLOWED", set()):
+            self.assertEqual(hostload.choose_among(mac(0.5, room=2), theirs, daily=True), ("there", "Own"),
+                             "off the rented Mac's list, and before the daily Mac itself")
+
+    def test_ping_counts(self):
+        self.assertEqual(hostload.ping_counts("20 packets transmitted, 16 packets received, 20.0% packet loss"), (20, 16))
+        self.assertIsNone(hostload.ping_counts("20 packets transmitted, 0 packets received, 100.0% packet loss"))
+        self.assertIsNone(hostload.ping_counts(""))
+
+    def test_a_mac_with_a_proxy_command_is_still_read(self):
+        # Atlas, Forge and Ember each have one, so skipping those would leave only the rented Mac with a reading.
+        def run(cmd, **_):
+            asked.append((cmd[0], cmd[-1]))
+            return mock.Mock(stdout=config if cmd[0] == "ssh" else "20 packets transmitted, 16 packets received, 20.0% packet loss")
+        asked, config = [], "hostname atlas\nproxyusefdpass no\nproxycommand /bin/sh -c 'exec nc -G 15 atlas 22'\n"
+        self.assertEqual(hostload.ping_link("atlas", run), (20, 16))
+        self.assertEqual(asked, [("ssh", "atlas"), ("/sbin/ping", "atlas")])
+        asked, config = [], ""
+        self.assertIsNone(hostload.ping_link("atlas", run))
+
+    def test_overlapping_ticks_keep_both_readings(self):
+        with mock.patch.object(hostload, "this_mac", return_value="Day"):
+            ticks = [threading.Thread(target=hostload.link_tick, args=(self.path, 1000.0 + i, {"own": (20, 16)}.get)) for i in range(8)]
+            for t in ticks:
+                t.start()
+            for t in ticks:
+                t.join()
+        self.assertEqual(len(hostload.read_links(self.path)["Own"]), 8)
+
+    def test_the_tick_keeps_the_last_minutes_and_only_on_the_daily_mac(self):
+        ping = {"own": (20, 16), "rented": (20, 20)}.get
+        with mock.patch.object(hostload, "this_mac", return_value="Own"):
+            hostload.link_tick(self.path, 1000.0, ping)
+        self.assertFalse(os.path.exists(self.path))
+        with mock.patch.object(hostload, "this_mac", return_value="Day"):
+            for i in range(2):
+                hostload.link_tick(self.path, 1000.0 + 60 * i, ping)
+            self.assertEqual(hostload.link_losses(self.path, 1070.0), {}, "40 pings are no reading")
+            for i in range(2, 10):
+                hostload.link_tick(self.path, 1000.0 + 60 * i, ping)
+        losses = hostload.link_losses(self.path, 1545.0)
+        self.assertAlmostEqual(losses["Own"], 0.2)
+        self.assertEqual(losses["Rented"], 0.0)
+        self.assertEqual(len(hostload.read_links(self.path)["Own"]), 6)
+        self.assertEqual(hostload.link_losses(self.path, 3000.0), {}, "an old reading is no reading")
+
+
 class RentedOffload(unittest.TestCase):
     """A worker with room sends a run to a rented Mac at most CLEAR_RATIO of its load per core, from RENTED_FLOOR
     per core (user, 2026-12-18), and never to the spare one; the daily, held and saver paths stay as they were."""
@@ -979,6 +1054,36 @@ class RentedOffload(unittest.TestCase):
         self.assertEqual(hostload.choose_among(mac(0.2, room=4), {"Atlas": mac(2.0, room=0)}), ("here", None))
         refused = hostload.refusals(mine, {"Atlas": mac(2.0, room=1), "Server": mac(0.5, room=1)}, "there", "Atlas")
         self.assertFalse(refused["Server"].startswith("not needed"), refused)
+
+    def test_a_forced_offload_takes_a_free_slot_before_a_low_load(self):
+        # 2026-12-19: 71 of Atlas's 91 --there runs in two days went to the daily Mac, the lowest load but few slots,
+        # and one waited 18 minutes there while VForge had three free.
+        def target(**macs):
+            snap = {"here": "Atlas", "other": "Laptop", "theirs": macs.get("Laptop"), "choice": "here",
+                    "mine": mac(3.0, room=1), "macs": macs}
+            found = hostload.forced_target(snap)
+            self.assertEqual(found["theirs"], macs[found["other"]])
+            return found["other"]
+        daily = next(m for m in hostload.MACS if hostload.is_daily(m))
+        self.assertEqual(daily, "Laptop")
+        self.assertEqual(target(Laptop=mac(0.5, room=0), Server=mac(2.0, room=1)), "Server", "a free slot first")
+        self.assertEqual(target(Laptop=mac(0.5, room=1), Server=mac(2.0, room=1)), "Server", "the daily Mac last")
+        self.assertEqual(target(Laptop=mac(0.5, room=1), Server=mac(2.0, room=0)), "Laptop", "it has the only slot")
+        self.assertEqual(target(Laptop=mac(0.5, room=0), Server=mac(2.0, room=0)), "Server", "wait at a worker")
+        self.assertEqual(target(Laptop=mac(0.5, room=0), Server=None), "Laptop", "the only one that answered")
+        self.assertEqual(target(Laptop=mac(0.5, room=0), Server=mac(2.0, room=1, free_gb=10.0),
+                                Rented=mac(0.2, room=4, free_gb=60.0)), "Rented", "then by rank")
+        # The land review: a Mac that can't start the run even once it has a slot is no place to wait.
+        self.assertEqual(target(Laptop=mac(0.5, room=0), Server=mac(1.0, room=0, on_battery=True),
+                                Rented=mac(3.0, room=0)), "Rented", "not on battery")
+
+    def test_a_forced_offload_keeps_a_choice_already_made(self):
+        for snap in ({"here": "Atlas", "other": "Server", "choice": "there", "mine": mac(5.0, room=0),
+                      "macs": {"Server": mac(2.0, room=1), "Rented": mac(0.1, room=4)}},
+                     {"here": "Atlas", "other": "Laptop", "choice": "busy", "mine": mac(5.0, room=0), "macs": {}},
+                     {"here": "Atlas", "other": "Laptop", "choice": "busy", "mine": mac(5.0, room=0),
+                      "macs": {"Server": None}}):
+            self.assertEqual(hostload.forced_target(snap), snap)
 
     def test_other_mac_never_names_one_off_its_list(self):
         # The slice 3 deep review: --there sends to other_mac(), and Forge's first other Mac is the rented one.

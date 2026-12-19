@@ -131,7 +131,7 @@ class AccountMovesProfiles(unittest.TestCase):
         self.assertEqual(set(self.read(self.default)["approvedAccountMoves"]), pairs)
         self.assertEqual(self.read(self.default)["theme"], "dark")
         self.assertEqual(os.stat(self.profile).st_mode & 0o777, 0o600)
-        self.assertEqual(sorted(os.listdir(os.path.dirname(self.profile))), [".claude.json"], "no temp file or lock left")
+        self.assertEqual(sorted(set(os.listdir(os.path.dirname(self.profile))) - {"plugins"}), [".claude.json"], "no temp file or lock left")
         self.assertFalse(os.path.exists(os.path.join(self.home, ".claude-swap-backup", "sessions", "2-c_example.com",
                                                      ".claude.json")), "a profile with no config is skipped")
 
@@ -141,6 +141,7 @@ class AccountMovesProfiles(unittest.TestCase):
         self.assertEqual(self.moves(), "0 account moves missing\n")
         self.assertEqual((os.stat(self.profile).st_mtime_ns, os.stat(self.default).st_mtime_ns), before)
         self.assertIn("1-b_example.com: 0 account moves missing", self.moves("--check"))
+
 
 
     def test_a_profiles_own_known_accounts_join_the_pairs(self):
@@ -179,7 +180,7 @@ class AccountMovesProfiles(unittest.TestCase):
         os.utime(lock, (os.stat(lock).st_mtime - 60,) * 2)
         self.assertEqual(self.moves(), "approved 11 account moves (default 5, 1-b_example.com 6)\n")
         self.assertEqual(len(self.read(self.profile)["approvedAccountMoves"]), 6)
-        self.assertEqual(sorted(os.listdir(os.path.dirname(self.profile))), [".claude.json"], "no lock left")
+        self.assertEqual(sorted(set(os.listdir(os.path.dirname(self.profile))) - {"plugins"}), [".claude.json"], "no lock left")
 
     def test_a_lock_lost_while_held_writes_nothing(self):
         """A run stopped while it held the lock: a writer took it over (or could have) and saved since."""
@@ -233,7 +234,7 @@ class AccountMovesProfiles(unittest.TestCase):
                                "1-b_example.com ([Errno 28] No space left on device)\n")
         self.assertNotIn("approvedAccountMoves", self.read(self.profile))
         self.assertEqual(len(self.read(other)["approvedAccountMoves"]), 6)
-        self.assertEqual(sorted(os.listdir(os.path.dirname(self.profile))), [".claude.json"], "no temp file or lock")
+        self.assertEqual(sorted(set(os.listdir(os.path.dirname(self.profile))) - {"plugins"}), [".claude.json"], "no temp file or lock")
 
     def test_a_profile_whose_approvals_arent_a_mapping_is_left_alone(self):
         bad = os.path.join(self.home, ".claude-swap-backup", "sessions", "2-c_example.com", ".claude.json")

@@ -318,6 +318,7 @@ def open_paths():
 
 OPEN_REUSE_SECONDS = 5  # how old an lsof listing may be for a temp entry: a busy Mac's temp folder can hold 95,000
 TEMP_SECONDS = 600      # and the temp pass stops after this long; the next run goes on with the rest
+CACHE_SECONDS = 600     # the package cache pass stops after this long too
 _listing = [0.0, None, None]
 
 
@@ -809,9 +810,20 @@ def runtimes_ready():
 
 
 def clear_caches():
-    for p in CACHE_PATHS:
+    # The cache pass stops after CACHE_SECONDS, as the temp pass does, so the mirror and snapshot steps after it still run.
+    # Each entry waits on a fresh lsof listing: on 2026-12-19 Atlas spent two hours on 2,364 of bun's, and the watchdog
+    # ended the run before it thinned the local snapshot that held what earlier steps had freed.
+    # Each half hour starts at the next root, so one that refills between runs can't take every run's budget.
+    stop = time.monotonic() + CACHE_SECONDS
+    k = int(time.time() // 1800) % len(CACHE_PATHS) if CACHE_PATHS else 0
+    for p in CACHE_PATHS[k:] + CACHE_PATHS[:k]:
+        if time.monotonic() > stop:
+            break
         for e in scan_safe(os.path.expanduser(p)):
-            if not busy(e.path, OPEN_REUSE_SECONDS):  # a package manager can be mid-install
+            if time.monotonic() > stop:
+                break
+            # busy() can wait on a fresh lsof listing, so the clock is read again before a removal starts.
+            if not busy(e.path, OPEN_REUSE_SECONDS) and time.monotonic() <= stop:  # a package manager can be mid-install
                 remove(e.path, link_ok=True)
     # Temp entries with nothing newer than TEMP_KEEP_DAYS inside (test runs leave thousands of fixtures)
     tmp = user_temp()

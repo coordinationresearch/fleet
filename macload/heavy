@@ -816,6 +816,8 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
 def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express=None):
     """place() without its cleanup."""
     snap = snapshot(True)
+    if mode == "there":
+        snap = hostload.forced_target(snap)
     GATE_OPEN[0] = bool(snap.get("all_over", True))
     if announce:
         out(first_line(mode, snap))

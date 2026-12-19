@@ -1846,15 +1846,98 @@ def all_over(mine, theirs):
     return bool(gated(mine)) and all(gated(r) for mac, r in theirs.items() if r and takes_builds(mac))
 
 
+# The daily Mac travels, so its link to your Macs at home can drop packets while a rented Mac's is clean. On
+# 2026-12-19 the home line lost 18 to 28% past its router and VForge's lost none; over 6 hours, runs sent home took a
+# median of 21 s to start against 4 s there. sample.py pings each worker once a minute (link_tick), and rank puts a
+# worker whose link is losing packets after every other worker with room, until it recovers.
+LINKS = os.environ.get("MAC_LOAD_LINKS") or os.path.join(STATE, "link-loss.json")  # {mac: [[time, sent, answered]]}
+LINK_PINGS, LINK_EVERY = 20, 0.2   # one minute's pings to a Mac, 4 s in all
+LINK_SECS = 360.0                  # how far back a Mac's loss counts: its last 5 or 6 minutes, about 100 pings
+LINK_MIN_SENT = 60                 # fewer pings than this is no reading
+LINK_LOSSY = 0.05                  # the share lost from which a link is lossy; 100 pings at 1% lose 5 about once in 300
+
+
+def ping_counts(text):
+    """(sent, answered) from ping's summary line, or None. A Mac that answered none is None too: asleep, or a network
+    that drops pings, which says nothing about a link ssh may still cross."""
+    m = re.search(r"(\d+) packets transmitted, (\d+) packets received", text or "")
+    return (int(m[1]), int(m[2])) if m and int(m[2]) else None
+
+
+def ping_link(alias, run=subprocess.run):
+    """ping_counts for alias's hostname, or None. Your Macs at home have a ProxyCommand that tries a cable and the
+    home network first and then that same hostname over Tailscale, which takes the home network too when both are on it."""
+    try:
+        config = run(["ssh", "-G", alias], capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+        facts = dict(line.split(" ", 1) for line in config.splitlines() if " " in line)
+        host = facts.get("hostname")
+        if not host or host.startswith("-"):
+            return None
+        return ping_counts(run(["/sbin/ping", "-q", "-c", str(LINK_PINGS), "-i", str(LINK_EVERY), host], capture_output=True,
+                               text=True, timeout=LINK_PINGS * LINK_EVERY + 6, stdin=subprocess.DEVNULL).stdout)
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def link_tick(path=None, now=None, ping=ping_link):
+    """On the daily Mac, adds one ping reading of each other Mac to LINKS and drops the old ones. sample.py runs it each
+    minute. Does nothing on a worker, which shares the home network."""
+    here = this_mac()
+    if here is None or not is_daily(here):
+        return
+    path, now = path or LINKS, time.time() if now is None else now
+    found = {}
+    threads = [threading.Thread(target=lambda mac=mac: found.update({mac: ping(MACS[mac]["ssh"])}), daemon=True)
+               for mac in others(here)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(LINK_PINGS * LINK_EVERY + 12)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as lock:  # a sample run by hand can overlap launchd's
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        kept = {mac: [row for row in rows if now - LINK_SECS < row[0]] for mac, rows in read_links(path).items()}
+        for mac, counts in list(found.items()):
+            if counts:
+                kept.setdefault(mac, []).append([now, *counts])
+        with open(path + ".tmp", "w") as f:
+            json.dump(kept, f)
+        os.replace(path + ".tmp", path)
+
+
+def read_links(path=None):
+    try:
+        with open(path or LINKS) as f:
+            return {mac: [(float(t), int(sent), int(got)) for t, sent, got in rows] for mac, rows in json.load(f).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def link_losses(path=None, now=None):
+    """{mac: share of pings lost over LINK_SECS}, only for Macs with LINK_MIN_SENT pings that recent."""
+    now, out = time.time() if now is None else now, {}
+    for mac, rows in read_links(path).items():
+        recent = [row for row in rows if now - LINK_SECS < row[0] <= now + 60]
+        sent = sum(row[1] for row in recent)
+        if sent >= LINK_MIN_SENT:
+            out[mac] = 1 - sum(row[2] for row in recent) / sent
+    return out
+
+
+def lossy(r):
+    """Whether a reading's "link_loss" (snapshot()) is bad enough to send its Mac's runs elsewhere first."""
+    return ((r or {}).get("link_loss") or 0.0) >= LINK_LOSSY
+
+
 def rank(mac, r):
-    """The sort key for Macs with room, best first under max(): the daily Mac after every worker (is_daily), then the
-    most free memory in whole JOB_GB jobs, then the
+    """The sort key for Macs with room, best first under max(): the daily Mac after every worker (is_daily), then a
+    worker whose link is losing packets after the others (lossy), then the most free memory in whole JOB_GB jobs, then the
     fastest (speed_rank), then the most room, then the lowest load per core. Whole jobs, so the speed decides between
     Macs a few GB apart. Added 2026-12-10: picking the fastest first sent every run to Atlas while it swapped 37 GB and
     Laptop's 128 GB sat idle."""
     free = (r or {}).get("free_gb")
     jobs = int(free // JOB_GB) if free is not None else 0
-    return (not is_daily(mac), jobs, -speed_rank(mac), room(r), -(r or {}).get("per_core", 0.0))
+    return (not is_daily(mac), not lossy(r), jobs, -speed_rank(mac), room(r), -(r or {}).get("per_core", 0.0))
 
 
 def is_daily(mac):
@@ -1919,6 +2002,29 @@ def worth_waiting(mac, r):
         and not health_stops(r, "builds")
 
 
+def takes_now(mac, r, fallback=False):
+    """Whether mac, at reading r, takes another Mac's run now: it answered, takes builds, isn't held, saving, short of
+    power, failing health or overloaded, and has room (choose_among's fits)."""
+    return bool(r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES
+                and not power_busy(r) and not health_stops(r, "builds") and not overloaded(r) and room(r, fallback) >= 1)
+
+
+def forced_target(snap):
+    """snap with "other" and "theirs" naming the Mac a --there run goes to. A choice of "there" keeps its Mac. Otherwise
+    (this Mac has room, or nowhere did) snapshot() names the least loaded Mac, slots or not, which was mostly the daily
+    one: here the run goes to the best Mac that takes it now (rank), else waits at the least loaded worker worth
+    waiting for (worth_waiting), and at the daily Mac only when there is none. Added 2026-12-19, after 71 of Atlas's
+    91 --there runs in two days went to the daily Mac and waited 148 minutes there."""
+    macs = {mac: r for mac, r in (snap.get("macs") or {}).items() if r and takes_builds(mac)}
+    if snap.get("choice") == "there" or not macs:
+        return snap
+    free = [mac for mac, r in macs.items() if takes_now(mac, r, snap.get("all_over", False))]
+    waits = [mac for mac, r in macs.items() if worth_waiting(mac, r)] or list(macs)
+    target = max(free, key=lambda mac: rank(mac, macs[mac])) if free else \
+        min(waits, key=lambda mac: (is_daily(mac), macs[mac]["per_core"]))
+    return dict(snap, other=target, theirs=macs[target])
+
+
 def choose_among(mine, theirs, daily=False):
     """(choice, target Mac) for this Mac's reading and {mac: reading or None} for the others.
 
@@ -1947,9 +2053,7 @@ def choose_among(mine, theirs, daily=False):
     and sends its own to any Mac that would take one before the rules below.
     Overloaded means a high load with the cores really busy (overloaded()), not a high load average alone."""
     fallback = all_over(mine, theirs)
-    fits = [(mac, r) for mac, r in theirs.items()
-            if r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES and not power_busy(r)
-            and not health_stops(r, "builds") and not overloaded(r) and room(r, fallback) >= 1]
+    fits = [(mac, r) for mac, r in theirs.items() if takes_now(mac, r, fallback)]
 
     def best(found):
         return max(found, key=lambda mr: rank(mr[0], mr[1]))[0] if found else None
@@ -2073,8 +2177,9 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
             elif early and r["per_core"] > here * CLEAR_RATIO:
                 why = f"at {r['per_core']:.1f} per core, over {CLEAR_RATIO:g} of this Mac's {here:.1f}"
             elif target:
-                target_jobs, their_jobs = rank(target, theirs.get(target))[1], rank(mac, r)[1]
-                why = (f"{mac_name(target)} has more free memory" if target_jobs > their_jobs
+                target_jobs, their_jobs = rank(target, theirs.get(target))[2], rank(mac, r)[2]
+                why = (f"its link is losing {r['link_loss'] * 100:.0f}% of packets" if lossy(r) and not lossy(theirs.get(target))
+                       else f"{mac_name(target)} has more free memory" if target_jobs > their_jobs
                        else f"{mac_name(target)} is faster" if speed_rank(target) < speed_rank(mac)
                        else f"{mac_name(target)} had more room")
             else:
@@ -2112,7 +2217,9 @@ def snapshot(use_cache=True):
         mine = dict(mine, off_list=True)
     for t in threads:
         t.join(SSH_TIMEOUT + 1 + (CONNECT_WAIT[0] + SSH_TIMEOUT + 2 if CONNECT_WAIT[0] else 0))
-    theirs = {mac: found.get(mac) for mac in others(here)}
+    losses = link_losses() if here is not None and is_daily(here) else {}
+    theirs = {mac: dict(found[mac], link_loss=losses[mac]) if found.get(mac) and mac in losses else found.get(mac)
+              for mac in others(here)}
     daily = MACS.get(here, {}).get("role") == "daily"
     choice, target = choose_among(mine, theirs, daily)
     refused = refusals(mine, theirs, choice, target, daily=daily)
@@ -2164,6 +2271,8 @@ def mac_line(mac, r):
         line += f", {hot}"
     if r.get("saver") in SAVER_MODES:
         line += f", in battery saver ({r['saver']} mode), so it takes no heavy work"
+    if lossy(r):
+        line += f", its link losing {r['link_loss'] * 100:.0f}% of packets"
     old = [s for s in r.get("sims") or () if s["hours"] > SIM_HOURS]
     if old:
         names = ", ".join(f"{s['name']} {s['hours']:.0f} h" for s in old[:3])

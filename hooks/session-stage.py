@@ -1355,12 +1355,15 @@ def visual_question(text):
     return None
 
 
-def mock_shown(transcript, since, artifacts=True):
-    """Whether the session or a subagent published a page or an artifact at or after `since` (epoch seconds) and got
-    back a tool result that isn't an error: a publish still pending or one that failed shows him nothing. It reads whole files: a long turn's output can push the publish out of any tail."""
+def shown_pages(transcript, since, artifacts=True):
+    """Each page or artifact the session or a subagent published at or after `since` (epoch seconds), as (time, its
+    folder or file, None for an artifact, its title or ""), oldest first. Only one whose tool result isn't an error counts:
+    a publish still pending or one that failed shows him nothing. It reads whole files: a long turn's output can push
+    the publish out of any tail."""
+    out = []
     paths = [transcript] + glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
     for path in paths:
-        published, done = set(), set()
+        published, done = {}, set()
         try:
             if os.path.getmtime(path) < since:
                 continue
@@ -1384,12 +1387,20 @@ def mock_shown(transcript, since, artifacts=True):
                         # A Plan page shows progress, not the options a visual question asks about.
                         if (part.get("name") == "Bash" and PAGE.search(command) and not PLAN_PAGE.search(command)) or \
                                 (artifacts and part.get("name") == "Artifact" and args.get("action", "publish") == "publish"):
-                            published.add(part.get("id"))
+                            title = re.search(r"--title[ =]+(['\"])(.*?)\1", command)
+                            published[part.get("id")] = (
+                                stamp_of(entry.get("timestamp")) or 0,
+                                publish_target(command, entry.get("cwd") or "") if command else None,
+                                title.group(2) if title else "")
         except OSError:
             continue
-        if published & done:
-            return True
-    return False
+        out += [page for i, page in published.items() if i in done]
+    return sorted(out, key=lambda page: page[0])
+
+
+def mock_shown(transcript, since, artifacts=True):
+    """Whether a page or an artifact went up at or after `since`."""
+    return bool(shown_pages(transcript, since, artifacts))
 
 
 def mock_due(text, transcript):
@@ -1402,6 +1413,8 @@ def mock_due(text, transcript):
         return None
     since = last_owner_prompt(transcript) or 0
     return None if mock_shown(transcript, since) else (since, question)
+
+
 
 
 
@@ -2511,6 +2524,8 @@ def main():
     os._exit(0)
 
 
+
+
 def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False):
     """The forked child's work: files the event (apply), and opens a page just published."""
     if nested(parent):
@@ -2527,7 +2542,7 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
             if not opened_page:
                 open_page(ws_id, event.get("tool_response"))
                 opened_page = True
-            apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look)
+            folder = apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look)
             break
         except Exception as e:  # A hook must never break the session.
             log(f"{ws_id[:8]} {kind} error: {e}")

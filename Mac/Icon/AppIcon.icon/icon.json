@@ -1,58 +1,14 @@
 {
-  "fill-specializations" : [
-    {
-      "value" : {
-        "linear-gradient" : [
-          "srgb:0.16,0.17,0.2,1",
-          "srgb:0.03,0.03,0.04,1"
-        ]
-      }
-    },
-    {
-      "appearance" : "dark",
-      "value" : {
-        "linear-gradient" : [
-          "srgb:0.11,0.11,0.13,1",
-          "srgb:0.0,0.0,0.0,1"
-        ]
-      }
-    }
-  ],
+  "fill" : {
+    "solid" : "srgb:0.012,0.016,0.043,1"
+  },
   "groups" : [
     {
       "layers" : [
         {
           "glass" : true,
-          "image-name" : "tick.png",
-          "name" : "Pace ticks",
-          "opacity" : 1,
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              0
-            ]
-          }
-        }
-      ],
-      "lighting" : "combined",
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.5
-      },
-      "specular" : true,
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.10000000000000001
-      }
-    },
-    {
-      "blur-material" : 0.5,
-      "layers" : [
-        {
-          "glass" : true,
-          "image-name" : "green.png",
-          "name" : "Left",
+          "image-name" : "big-orange.png",
+          "name" : "Orange ring",
           "opacity" : 1,
           "position" : {
             "scale" : 1,
@@ -64,8 +20,8 @@
         },
         {
           "glass" : true,
-          "image-name" : "red.png",
-          "name" : "Spent",
+          "image-name" : "big-white.png",
+          "name" : "White ring",
           "opacity" : 1,
           "position" : {
             "scale" : 1,
@@ -79,21 +35,61 @@
       "lighting" : "individual",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.55000000000000004
+        "opacity" : 0.5
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.20000000000000001
+        "value" : 0.14999999999999999
+      }
+    },
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "small-orange.png",
+          "name" : "Small orange rings",
+          "opacity" : 0.55000000000000004,
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        },
+        {
+          "glass" : true,
+          "image-name" : "small-white.png",
+          "name" : "Small white rings",
+          "opacity" : 0.55000000000000004,
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "lighting" : "individual",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.34999999999999998
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.29999999999999999
       }
     },
     {
       "layers" : [
         {
           "glass" : false,
-          "image-name" : "glow.png",
-          "name" : "Glow",
-          "opacity" : 0.45000000000000001,
+          "image-name" : "galaxy.png",
+          "name" : "Galaxy",
+          "opacity" : 1,
           "position" : {
             "scale" : 1,
             "translation-in-points" : [

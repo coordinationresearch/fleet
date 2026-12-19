@@ -140,8 +140,6 @@ extension EnvironmentValues {
     @Entry var controlsOn = true
     /// A demo screenshot on the phone opens the tip whose text starts with this, as a long press would.
     @Entry var demoTip: String?
-    /// A demo screenshot on the phone opens this Mac's screen peek (by hosts.json key), as a long press would.
-    @Entry var demoPeek: String?
     /// A demo screenshot on the phone opens this hover panel, as a long press would: "sub" (the first account's curve),
     /// "merge" (the newest Merged bar), "flow" (Flow's table), "cloud" (the first cloud session) or "sessions" (the
     /// newest Sessions slot).

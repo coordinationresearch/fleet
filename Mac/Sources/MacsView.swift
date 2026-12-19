@@ -15,9 +15,6 @@ struct MacsView: View {
     /// Sections clicked away from their default, by name; the README picture starts some flipped.
     @State var toggled: Set<String> = []
     @State private var tab = "CPU"
-    /// The Mac whose screen peek is open (ScreenPeek), and the wait before it opens.
-    @State private var peeking: String?
-    @State private var peekWait: Task<Void, Never>?
     /// The popover's one range in minutes (TimeRange): the Mac's charts and the land servers' history both draw it
     ///.
     @AppStorage("macsGraphMinutes") private var graphMinutes = TimeRange.h2.minutes
@@ -25,7 +22,6 @@ struct MacsView: View {
     @FocusState private var focused: Bool
     @Environment(\.popoverWiden) private var widen
     @Environment(\.controlsOn) private var controlsOn
-    @Environment(\.demoPeek) private var demoPeek
 
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
 
@@ -137,6 +133,7 @@ struct MacsView: View {
     /// Every machine in one list: your Macs, the rented Macs, then the land servers as one row.
     private func machines(_ m: MacsReading) -> some View {
         VStack(spacing: 0) {
+            MachineHeader().padding(.bottom, 1)
             ForEach(m.macs, id: \.key) { macRow($0, m) }
         }
         .padding(.horizontal, -4)
@@ -148,10 +145,6 @@ struct MacsView: View {
                         valueColor: mac.reachable ? tint(mac.loadLevel) : .primary,
                         label: mac.reachable ? "load per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "")
                             : last == nil ? "\(mac.name) hasn't answered yet" : "since \(mac.name) answered") {
-            // Every Mac's builds waiting, the number the tiles' amber points at.
-            if let w = m.waiting, w.count > 0 {
-                Text("\(w.count)\(w.partial ? "+" : "") build\(w.count == 1 && !w.partial ? "" : "s") waiting").font(.caption.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.amber)
-            }
         }
         .tip([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role,
               mac.readings?.cpu?.uptime_s.map { "up " + Self.ago($0) }]
@@ -171,45 +164,52 @@ struct MacsView: View {
         let shown = quiet?.entry ?? mac
         let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
         let stops = stopLines(mac, off: off)
-        return VStack(alignment: .leading, spacing: 1) {
-            MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
-                       perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
-                       dim: off, picked: on) {
-                macStatus(mac, quiet)
+        return MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
+                          perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
+                          dim: off, picked: on) {
+            if off {
+                // A quiet Mac: how long since it answered, which its icons can't say.
+                if let ts = quiet?.ts {
+                    HStack(spacing: 2) { Image(systemName: "clock"); Text(Self.since(ts)) }.foregroundStyle(.secondary)
+                } else {
+                    Text("no reading").foregroundStyle(.secondary)
+                }
+                if !stops.isEmpty { StatusIcons(icons: [StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)]) }
+            } else {
+                StatusIcons(icons: Self.icons(mac, stops: stops))
             }
-            // What stops work there, in red on its own line: the only health failures the list shows.
-            ForEach(stops, id: \.self) { Text($0).font(.caption2).foregroundStyle(Theme.red).lineLimit(1).padding(.leading, 20 * widen) }
         }
         .machineRow(picked: on)
         .onTapGesture { click(.mac(mac.key)) { if let share = store.screenShareURL(mac) { store.openShare(share) } } }
-        .tip(rowTip(quiet))
+        .rowLabel(Self.rowTip(mac, use: use, quiet: quiet, stops: stops))
     }
 
-    /// A Mac's status: why it takes no more builds or how many it has room for, a reading's age, and the builds
-    /// waiting there at the right. The guard's shield, the thermometer and the health count moved to the Mac's own
-    /// sections.
-    @ViewBuilder
-    private func macStatus(_ mac: MacsReading.Mac, _ quiet: MacsReading.Quiet?) -> some View {
+    /// A Mac's status icons: why it takes no more builds or its room, a stale reading's clock, the builds waiting there,
+    /// and a red octagon when something stops work. The row's hover has each in words.
+    static func icons(_ mac: MacsReading.Mac, stops: [String]) -> [StatusIcon] {
+        var out = mac.builds?.icons ?? [StatusIcon(symbol: "questionmark.circle")]
+        if mac.stale_s != nil { out.append(StatusIcon(symbol: "clock")) }
+        if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)", tone: .amber)) }
+        if !stops.isEmpty { out.append(StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)) }
+        return out
+    }
+
+    /// The row's hover: its numbers, then in words what each icon shows, then what stops work there; a quiet Mac's says
+    /// why it's quiet.
+    static func rowTip(_ mac: MacsReading.Mac, use: (cpu: Double?, mem: Double?), quiet: MacsReading.Quiet?, stops: [String]) -> String {
+        var out: [String] = []
         if mac.reachable {
-            let b = mac.builds
-            Text(b?.words ?? "room unknown").foregroundStyle((b?.room ?? 0) > 0 ? .primary : .secondary)
-            if let age = mac.stale_s {
-                Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(.secondary)
-                    .tip("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))")
-            }
-            Spacer(minLength: 4)
-            if let w = mac.waiting, w > 0 {
-                Text("\(w) waiting").fontWeight(.semibold).foregroundStyle(Theme.amber).fixedSize()
-            }
-        } else if let ts = quiet?.ts {
-            HStack(spacing: 3) {
-                Image(systemName: "clock").font(.system(size: 9))
-                Text(Self.since(ts))
-            }
-            .foregroundStyle(.secondary).fixedSize()
+            let pct = { (v: Double?, what: String) in v.map { String(format: "%.0f%% ", $0) + what } ?? "\(what) unknown" }
+            out.append("\(mac.name): \(mac.per_core.map(MacsItem.loadText) ?? "–") per core, \(pct(use.cpu, "CPU")), \(pct(use.mem, "memory"))")
+            let words = mac.builds?.words ?? "room unknown"
+            out.append(words.prefix(1).uppercased() + words.dropFirst())
+            if let w = mac.waiting, w > 0 { out.append("\(w) build\(w == 1 ? "" : "s") waiting") }
+            if let age = mac.stale_s { out.append("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))") }
         } else {
-            Text("no reading yet").foregroundStyle(.secondary)
+            out.append(quiet?.ts.map { "\(mac.name) last answered \(since($0)) ago" } ?? "\(mac.name) hasn't answered yet")
+            if let why = quiet?.why, !why.isEmpty { out.append(why) }
         }
+        return (out + stops).joined(separator: "\n")
     }
 
     /// One line for each thing that stops work on a Mac: a fresh health failure that stops some ("Disk stops builds"),
@@ -222,10 +222,6 @@ struct MacsView: View {
     }
 
 
-
-    /// The row's tooltip: why a quiet Mac is quiet. A Mac that answers has none: its status word ("calm") hung over
-    /// the screen peek and said what the row's numbers already show.
-    private func rowTip(_ quiet: MacsReading.Quiet?) -> String { quiet?.why ?? "" }
 
 
     // MARK: one Mac
