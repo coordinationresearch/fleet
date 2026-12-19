@@ -805,9 +805,61 @@ class PowerRouting(unittest.TestCase):
         self.assertIn("room", r)
 
 
+class SpreadOffload(unittest.TestCase):
+    """From SPREAD_FLOOR per core, a worker with room sends a run to another of your own workers at most
+    CLEAR_RATIO of its load too (user, 2026-12-19: "why aren't they automatically balancing"), never to a spare Mac or
+    the daily one."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(hostload.MACS, {
+            "Own": {"name": "the Studio", "role": "worker"}, "Spare": {"name": "the spare", "role": "worker", "spare": True},
+            "Day": {"name": "the daily Mac", "role": "daily"},
+            "Rented": {"name": "the rented Mac", "role": "worker", "rented": True}})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_loaded_worker_with_room_sends_to_a_clear_one(self):
+        # Atlas in the night of 2026-12-18: 4.5 per core, its CPU at 84%, 2 of 4 slots free, so it wasn't overloaded and
+        # kept runs of 20 to 90 minutes while Forge had room.
+        mine = mac(4.5, room=2, cpu_busy=0.84, cpu_saturated=False)
+        self.assertEqual(hostload.choose_among(mine, {"Own": mac(2.2, room=3)}), ("there", "Own"))
+        self.assertEqual(hostload.choose_among(mine, {"Own": mac(2.3, room=3)}), ("here", None), "over half its load")
+        self.assertEqual(hostload.refusals(mine, {"Own": mac(2.3, room=3)}, "here", None)["Own"],
+                         "not needed: this Mac has room for 2 more, and it is over 0.5 of this Mac's 4.5 per core")
+
+    def test_only_from_the_floor(self):
+        clear = {"Own": mac(0.1, room=4)}
+        self.assertEqual(hostload.choose_among(mac(1.9, room=2), clear), ("here", None))
+        self.assertEqual(hostload.refusals(mac(1.9, room=2), clear, "here", None)["Own"],
+                         "not needed: this Mac has room for 2 more, under 2 per core")
+        self.assertEqual(hostload.choose_among(mac(2.0, room=2), {"Own": mac(1.0, room=4)}), ("there", "Own"))
+
+    def test_never_to_the_spare_or_the_daily_mac(self):
+        for name in ("Spare", "Day"):
+            self.assertEqual(hostload.choose_among(mac(4.5, room=2), {name: mac(0.2, room=4)}), ("here", None), name)
+            self.assertEqual(hostload.refusals(mac(4.5, room=2), {name: mac(0.2, room=4)}, "here", None)[name],
+                             "not needed: this Mac has room for 2 more")
+
+    def test_never_to_a_loaded_or_full_one(self):
+        # Forge the same night, with an iPhone simulator starting: 20 per core.
+        mine = mac(4.5, room=2)
+        for why, r in {"overloaded": mac(20.0, room=0, cpu_saturated=True), "full": mac(0.5, room=0), "silent": None}.items():
+            self.assertEqual(hostload.choose_among(mine, {"Own": r}), ("here", None), why)
+
+    def test_ranks_with_the_rented_mac(self):
+        theirs = {"Own": mac(0.5, room=4, free_gb=40.0), "Rented": mac(0.5, room=4, free_gb=20.0)}
+        with mock.patch.object(hostload, "ALLOWED", {"Rented"}):
+            self.assertEqual(hostload.choose_among(mac(3.0, room=2), theirs), ("there", "Own"), "more free memory")
+            self.assertEqual(hostload.refusals(mac(3.0, room=2), theirs, "there", "Own")["Rented"],
+                             "the Studio has more free memory")
+            self.assertEqual(hostload.choose_among(mac(1.5, room=2), theirs), ("there", "Rented"), "under the own Macs' floor")
+        with mock.patch.object(hostload, "ALLOWED", set()):
+            self.assertEqual(hostload.choose_among(mac(3.0, room=2), theirs), ("there", "Own"), "off the rented Mac's list")
+
+
 class RentedOffload(unittest.TestCase):
     """A worker with room sends a run to a rented Mac at most CLEAR_RATIO of its load per core, from RENTED_FLOOR
-    per core (user, 2026-12-18), and to no other Mac; the daily, held and saver paths stay as they were."""
+    per core (user, 2026-12-18), and never to the spare one; the daily, held and saver paths stay as they were."""
 
     def setUp(self):
         patcher = mock.patch.dict(hostload.MACS, {"Rented": {"name": "the rented Mac", "role": "worker", "rented": True}})
@@ -836,7 +888,7 @@ class RentedOffload(unittest.TestCase):
                          "not needed: this Mac has room for 2 more, under 1 per core")
         self.assertEqual(hostload.choose_among(mac(1.0, room=2), {"Rented": mac(0.5, room=4)}), ("there", "Rented"))
 
-    def test_never_to_the_owners_own_macs(self):
+    def test_never_to_the_spare_mac(self):
         mine = mac(3.0, room=2)
         self.assertEqual(hostload.choose_among(mine, {"Server": mac(0.2, room=4)}), ("here", None))
         theirs = {"Server": mac(0.2, room=4, free_gb=60.0), "Rented": mac(1.0, room=4, free_gb=20.0)}

@@ -97,6 +97,7 @@ UNSATURATED = 0.8   # share under which saturated cores stop counting as saturat
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
 RENTED_FLOOR = 1.0  # load per core from which a worker with room still sends a run to a clear rented Mac (rented())
+SPREAD_FLOOR = 2.0  # and from which it sends one to a clear worker of your own, as fresh sessions do (early_floor)
 DAILY_WAIT = 10 * 60.0  # seconds the daily Mac's heavy waits for a worker slot before it runs here
 DAILY_UNDER = 1.5   # load per core under which the daily Mac takes builds, a last resort
 DAILY_JOBS = 2      # most jobs the daily Mac runs at once, heavy's and untracked ones together
@@ -1850,6 +1851,18 @@ def rented(mac):
     return (MACS.get(mac) or {}).get("rented") is True
 
 
+def early_floor(mac):
+    """The load per core from which a worker with room of its own still sends a run to mac, once mac is at most
+    CLEAR_RATIO of that load: RENTED_FLOOR for a rented Mac, SPREAD_FLOOR for a worker of your own, None for a
+    spare Mac or the daily one, which take only what fits nowhere else. Own workers since 2026-12-19 (user: "why aren't
+    they automatically balancing"): Atlas sat at 4 to 5 per core for hours with its CPU under SATURATED, so it never
+    counted as overloaded, always had a slot free, and kept 310 minutes of runs in 6 hours while Forge had room."""
+    facts = MACS.get(mac) or {}
+    if facts.get("rented") is True:
+        return RENTED_FLOOR
+    return None if is_daily(mac) or facts.get("spare") or not facts else SPREAD_FLOOR
+
+
 def takes_builds(mac):
     """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. No Mac sets
     it now. Ember had it on 2026-11-30 for ten minutes, when two offloaded builds took its 10 cores and 32 GB to
@@ -1885,7 +1898,8 @@ def choose_among(mine, theirs, daily=False):
            fastest (rank). When this Mac is overloaded, that Mac must also have cores that aren't
            saturated (saturated()) or be at most CLEAR_RATIO of this one's load per core, so a run doesn't
            move between two loaded Macs. A worker with room of its own at RENTED_FLOOR per core or more sends
-           the run to a rented Mac (rented()) at most CLEAR_RATIO of its load per core (user, 2026-12-18).
+           the run to a rented Mac at most CLEAR_RATIO of its load per core (user, 2026-12-18), and from
+           SPREAD_FLOOR to a worker of your own that clear, other than the spare (early_floor).
     wait   the daily Mac only: no Mac has room, but a worker is worth waiting for (worth_waiting). heavy waits up to
            DAILY_WAIT for a worker slot, then runs here at nice 10.
     busy   nowhere has room: heavy queues here and moves if another Mac clears first.
@@ -1933,10 +1947,11 @@ def choose_among(mine, theirs, daily=False):
     if not overloaded(mine):
         if room(mine, fallback) < 1:
             target = best(fits)
-        elif not daily and mine.get("per_core", 0.0) >= RENTED_FLOOR:
-            # A worker with room still sends a run to a rented Mac at half its load or less (rented()).
-            target = best([(mac, r) for mac, r in fits
-                           if rented(mac) and r["per_core"] <= mine["per_core"] * CLEAR_RATIO])
+        elif not daily:
+            # A loaded worker with room still sends a run to a Mac at half its load or less (early_floor).
+            here = mine.get("per_core", 0.0)
+            target = best([(mac, r) for mac, r in fits if early_floor(mac) is not None
+                           and here >= early_floor(mac) and r["per_core"] <= here * CLEAR_RATIO])
         else:
             target = None
         if target:
@@ -2017,13 +2032,13 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
         if why is None:
             spare = not reading_held(mine) and not mine.get("saver") and not mine.get("off_list") \
                 and not power_busy(mine) and room(mine, fallback) >= 1
-            # A worker with room that sent the run to a rented Mac only because that one was clear (choose_among).
-            early = spare and not daily and not overloaded(mine) and choice == "there" and rented(target)
-            here = mine.get("per_core", 0.0)
-            if spare and choice == "here" or early and not rented(mac):
+            # A worker with room that sent the run to another Mac only because that one was clear (choose_among).
+            early = spare and not daily and not overloaded(mine) and choice == "there"
+            here, floor = mine.get("per_core", 0.0), early_floor(mac)
+            if spare and choice == "here" or early and (floor is None or here < floor):
                 why = f"not needed: this Mac has room for {room(mine, fallback)} more"
-                if rented(mac) and not daily:
-                    why += (f", under {RENTED_FLOOR:g} per core" if here < RENTED_FLOOR
+                if floor is not None and not daily:
+                    why += (f", under {floor:g} per core" if here < floor
                             else f", and it is over {CLEAR_RATIO:g} of this Mac's {here:.1f} per core")
             elif early and r["per_core"] > here * CLEAR_RATIO:
                 why = f"at {r['per_core']:.1f} per core, over {CLEAR_RATIO:g} of this Mac's {here:.1f}"
