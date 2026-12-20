@@ -1101,7 +1101,7 @@ def main():
         cap_log(path)
     start = gib_free()
     watchdog(start)
-    if start < FLOOR_GIB:
+    if gib_free() < FLOOR_GIB:   # after any thin, so space it freed keeps young worktrees (land review 1)
         stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"
     tsx_entries = cap_tsx_cache()

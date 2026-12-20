@@ -633,7 +633,7 @@ def take_hold(pid, what="", folder=None, exclusive_hold=False):
     """Records a UI hold for pid, which lasts while that process lives, until release_hold, or for HOLD_MAX_AGE
     seconds. Taking it again renews it. exclusive_hold keeps every heavy job off this Mac (EXCLUSIVE_HOLDS)."""
     start = process_start(pid)
-    if start is None:
+    if start is None and not pid_alive(pid):
         raise ValueError(f"no process {pid}")
     folder = folder or HOLD_DIR
     os.makedirs(folder, exist_ok=True)
@@ -643,6 +643,7 @@ def take_hold(pid, what="", folder=None, exclusive_hold=False):
     try:
         with open(path) as f:
             old = json.load(f)
+        start = start or old.get("start")  # A renewal while ps times out keeps the stored start (pid reuse check).
         if old.get("start") == start and now - (old.get("renewed") or old.get("since") or 0) <= HOLD_MAX_AGE:
             since = old.get("since") or now  # a renewal keeps the hold's age
             what = what or old.get("what") or ""
@@ -651,7 +652,7 @@ def take_hold(pid, what="", folder=None, exclusive_hold=False):
         pass
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
-        json.dump({"pid": pid, "what": what, "since": since, "renewed": now, "start": start,
+        json.dump({"pid": pid, "what": what, "since": since, "renewed": now, **({"start": start} if start else {}),
                    **({"exclusive": True} if exclusive_hold else {})}, f)
     os.replace(tmp, path)
     return path
@@ -688,7 +689,8 @@ def holds(folder=None, skip=()):
         pid = int(name)
         start = process_start(pid)
         expired = time.time() - (record.get("renewed") or record.get("since") or 0) > HOLD_MAX_AGE
-        if expired or start is None or (record.get("start") and record["start"] != start):
+        gone = not pid_alive(pid) if start is None else bool(record.get("start") and record["start"] != start)
+        if expired or gone:
             try:
                 os.unlink(path)
             except OSError:
@@ -1066,7 +1068,11 @@ RUN_WAIT = re.compile(r"run-(\d{20})-(\d+)\.wait")
 
 
 def pid_alive(pid):
-    """Whether a process with this pid exists (one owned by another user counts)."""
+    """Whether a process with this pid exists (one owned by another user counts). 0 and below name process groups,
+    not one process, so they never count. UI holds ask it when ps is too slow to say (Atlas at load ~180,
+    2026-12-19)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

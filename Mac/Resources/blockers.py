@@ -727,18 +727,26 @@ def fleet_reading(days=90, now=None):
     when the stage log begins; the sessions in each state now; and the reply rates for the last 7 days and the 7
     before, how often he acts on each kind of alert (responses.py), his batches and breaks (rhythm.py), what to get more of (more_of). `missing`
     names what couldn't be read, so the popover shows it as unknown rather than as zero."""
+    from concurrent.futures import ThreadPoolExecutor
+
     import replies
     import rhythm
     began = time.monotonic()
-    alerts = None
+    # The reads that wait on other Macs, ParaDev and the transcripts run at once: one after another they took 80 of
+    # the 430 seconds on 2026-12-19, beside the transcripts' 340.
+    pool = ThreadPoolExecutor(max_workers=5)
+    alerts = pace = None
+    got_lines, got_live, got_rows = pool.submit(stage_lines), pool.submit(live_workspaces), pool.submit(replies.collect, 14)
+    pool.shutdown(wait=False)
+    alerts = alerts and alerts.result()
     end = now or dt.datetime.now().timestamp()
     today = dt.date.fromtimestamp(end)
     start = dt.datetime.combine(today - dt.timedelta(days=days - 1), dt.time()).timestamp()
-    lines, missing = stage_lines()
+    lines, missing = got_lines.result()
     if lines is None:
         missing.append("stage log")
     events, seen = stage_events(lines or [])
-    live = live_workspaces()
+    live = got_live.result()
     if live is None:
         missing.append("ParaDev")
     limits, down = limit_ticks(read_jsonl([BLOCKED]))
@@ -761,7 +769,7 @@ def fleet_reading(days=90, now=None):
     ahead = None
     logs = [m for m in missing if m.endswith("stage log")]
     more = None if lines is None else more_of(recent, ahead, logs)
-    rows = replies.collect(14)
+    rows = got_rows.result()
     spent = None
     week = end - 7 * 86400
     return {"days": out_days, **bins, "first": min((es[0][0] for es in events.values() if es), default=None),

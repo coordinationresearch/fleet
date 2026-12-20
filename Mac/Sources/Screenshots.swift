@@ -36,7 +36,8 @@ enum Screenshots {
             FileHandle.standardError.write(Data("No macs.json in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
             exit(1)
         }
-        // Each popover twice: on the window color, and on a clear background for scripts/compose.swift to set on glass.
+        // Each popover twice: on the window color, and on a clear background for scripts/compose.swift, or a web page
+        // (scripts/screenshots.py --clear), to set on glass.
         let parts = dir.appendingPathComponent("parts")
         try? FileManager.default.createDirectory(at: parts, withIntermediateDirectories: true)
         func popover(_ view: some View, _ name: String) {
@@ -71,6 +72,7 @@ enum Screenshots {
             Image(nsImage: BatteryItemController.image(battery.reading, minutes: battery.minutesLeft?.minutes, limit: battery.limitState))
         }
         write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: dir.appendingPathComponent("menubar.png"))
+        write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: parts.appendingPathComponent("menubar.png"), clear: true)
         // Each item alone, on a clear background, for scripts/compose.swift to set in a menu bar over a wallpaper.
         let items: [(String, NSImage)] = [
             ("pipeline", pipelineItem),

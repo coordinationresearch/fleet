@@ -2,8 +2,13 @@
 """Draws the README's pictures into docs/images from made-up data.
 
     scripts/screenshots.py ["path/to/Fleet Dev.app"] [--wallpaper <picture>]
+    scripts/screenshots.py ["path/to/Fleet Dev.app"] --clear <dir>
 
 With a desktop picture (--wallpaper or FLEET_WALLPAPER) it also writes fleet.jpg, the README's picture.
+
+--clear writes the same five pictures into <dir> instead, with no window color behind them, only the popovers' own
+text, charts and rows on a transparent background, for a web page that sets them on its own glass. docs/images is
+left alone.
 
 It makes a throwaway home folder with invented accounts, load, spend, projects and workspaces, and runs the Debug app
 there with --screenshots. Nothing comes on screen and no real account is read. Build the app first (scripts/test.sh does).
@@ -300,8 +305,15 @@ def main():
         i = argv.index("--wallpaper")
         wallpaper = argv[i + 1]
         del argv[i:i + 2]
+    clear = None
+    if "--clear" in argv:
+        i = argv.index("--clear")
+        if i + 1 >= len(argv):
+            sys.exit("usage: scripts/screenshots.py [app] --clear <dir>")
+        clear = os.path.abspath(argv[i + 1])
+        del argv[i:i + 2]
     app = argv[0] if argv else APP
-    out = os.path.join(ROOT, "docs/images")
+    out = clear or os.path.join(ROOT, "docs/images")
     os.makedirs(out, exist_ok=True)
     random.seed(3)
     with tempfile.TemporaryDirectory(prefix="fleet-demo-") as home:
@@ -312,9 +324,17 @@ def main():
         renders = os.path.join(home, "renders")
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, FLEET_CODEXBAR=home + "/codexbar")
         subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--screenshots", renders], env=env, check=True, timeout=180)
-        for name in ("macs.png", "quotas.png", "battery.png", "pipeline.png", "menubar.png"):
-            shutil.copy(os.path.join(renders, name), os.path.join(out, name))
-        if wallpaper:
+        # The app draws each on a clear background too, in parts/: pop-<name> for a popover, menubar.png for the strip.
+        names = ("macs.png", "quotas.png", "battery.png", "pipeline.png", "menubar.png")
+        sources = {n: os.path.join(renders, "parts", n if n == "menubar.png" else "pop-" + n) if clear else os.path.join(renders, n)
+                   for n in names}
+        # All five or none, so a build from before the clear strip leaves the folder as it was.
+        missing = [p for p in sources.values() if not os.path.exists(p)]
+        if missing:
+            sys.exit("The app didn't draw %s: rebuild it (scripts/test.sh)" % ", ".join(os.path.relpath(p, renders) for p in missing))
+        for name, src in sources.items():
+            shutil.copy(src, os.path.join(out, name))
+        if wallpaper and not clear:
             # All four popovers open on glass over the desktop picture (scripts/compose.swift), as fleet.jpg.
             subprocess.run(["/usr/bin/swift", os.path.join(ROOT, "scripts/compose.swift"), renders, wallpaper, out],
                            check=True, timeout=300, stdout=subprocess.DEVNULL)

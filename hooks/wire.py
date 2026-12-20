@@ -38,9 +38,18 @@ def wired(hooks, wiring):
 
 
 def same(a, b):
-    """Whether two "hooks" maps hold the same groups per event, in any order. Claude Code runs every matching hook
-    in parallel, so order changes nothing."""
-    canon = lambda hooks: {e: sorted(json.dumps(g, sort_keys=True) for g in gs) for e, gs in hooks.items()}
+    """Whether two "hooks" maps run the same hooks per event, each with its group's matcher, however they're grouped
+    or ordered. Claude Code runs every matching hook in parallel, so neither changes anything."""
+    def canon(hooks):
+        out = {}
+        for e, gs in hooks.items():
+            pairs = []
+            for g in gs:
+                rest = {k: v for k, v in g.items() if k != "hooks"} if isinstance(g, dict) else g
+                inner = g.get("hooks") if isinstance(g, dict) and isinstance(g.get("hooks"), list) else [None]
+                pairs += [json.dumps([rest, h], sort_keys=True) for h in inner]
+            out[e] = sorted(pairs)
+        return out
     return canon(a) == canon(b)
 
 

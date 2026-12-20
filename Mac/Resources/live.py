@@ -47,6 +47,11 @@ PRICES = [
 ]
 DEFAULT = (4.0, 20.0, 0.20)
 FABLE = ("claude-fable", "claude-mythos")
+# Codex's API-equivalent prices, $ per million tokens: (input, cached input, output). The one table the spend
+# ledger and build-arms both read (docs/plans/one-builder-pool.md, decision 6). Astra's are OpenAI's Standard rates
+# (developers.openai.com, 2026-12-17); a turn over 272k input tokens costs more, so a long turn's figure reads low.
+# An unpriced model's cost is unknown (codex_cost gives None), never zero.
+CODEX_PRICES = {"gpt-6.2-sol": (2.00, 0.10, 10.00), "gpt-6.3-astra": (8.00, 0.40, 40.00)}
 
 TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d)')
 ENTRY = re.compile(rb'"(?:entrypoint|originator)":"([^"]+)"')
@@ -60,6 +65,16 @@ def price(model):
         if model.startswith(name):
             return i, o, r
     return DEFAULT
+
+
+def codex_cost(model, input_tokens, cached_tokens, output_tokens):
+    """API-equivalent dollars of Codex tokens as its usage counts them (input includes the cached part, output the
+    reasoning), or None for a model CODEX_PRICES lacks."""
+    p = CODEX_PRICES.get(model or "")
+    if not p:
+        return None
+    fresh = max((input_tokens or 0) - (cached_tokens or 0), 0)
+    return (fresh * p[0] + (cached_tokens or 0) * p[1] + (output_tokens or 0) * p[2]) / 1e6
 
 
 def cost(msg):

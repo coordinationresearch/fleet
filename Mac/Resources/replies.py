@@ -21,11 +21,16 @@ at a time. leverage.py runs it on every Mac.
 import collections
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import re
+import time
 
 TRANSCRIPTS = os.path.expanduser("~/.claude/projects/*/*.jsonl")
+# Each transcript's replies, how far it was read and the scan's state there (collect).
+CACHE = os.path.expanduser("~/.local/state/fleet/replies-scan.json")
+CACHE_VERSION = 1  # raise it when replies() or AUTOMATED change what a line gives
 OPENING = re.compile(r"^(Grill|Quick|Review|Running|Done|Later)\b")
 # Prompts that scripts, cloud lanes, hooks, away and other sessions type into a session.
 AUTOMATED = re.compile(
@@ -68,9 +73,11 @@ def _typed(content):
     return None
 
 
-def replies(lines, since=0):
-    """[{t, wait, first, opening, ask, reply}] for each message the user typed in one transcript's lines."""
-    out, last, last_t, first = [], None, None, True
+def replies(lines, since=0, state=None):
+    """[{t, wait, first, opening, ask, reply}] for each message the user typed in one transcript's lines. `state` (a
+    dict) carries the scan from one call to the next, so the lines added to a transcript later continue it."""
+    state = {} if state is None else state
+    out, last, last_t, first = [], state.get("last"), state.get("last_t"), state.get("first", True)
     for line in lines:
         if '"user"' not in line and '"assistant"' not in line:  # skips most lines without parsing them
             continue
@@ -101,6 +108,7 @@ def replies(lines, since=0):
             out.append({"t": t, "wait": t - last_t if last_t else None, "first": first or last is None,
                         "opening": m[1] if m else "none", "ask": ask[:300], "reply": text[:600]})
         first = False
+    state.update(last=last, last_t=last_t, first=first)
     return out
 
 
@@ -200,17 +208,96 @@ def rates(rows):
             "nursing": sum(r["kind"] == "nursing" for r in rows)}
 
 
-def collect(days, pattern=TRANSCRIPTS):
+SAVE_EVERY = 20  # seconds
+TAIL = 64  # the bytes before where a transcript was last read, which must still be there to read on from it
+
+
+def _tail(f, at):
+    f.seek(max(0, at - TAIL))
+    return hashlib.md5(f.read(min(at, TAIL))).hexdigest()
+
+
+ROW = {"t": (int, float), "wait": (int, float, type(None)), "first": bool, "opening": str, "ask": str, "reply": str}
+
+
+def _usable(kept):
+    return isinstance(kept, dict) and isinstance(kept.get("state"), dict) and isinstance(kept.get("rows"), list) \
+        and all(isinstance(r, dict) and all(isinstance(r.get(k), types) for k, types in ROW.items())
+                for r in kept["rows"])
+
+
+def scan(path, kept=None):
+    """(path's cache entry, whether it changed): every reply in the transcript, read on from `kept` when the file still
+    holds what that entry read. Claude Code only appends to a transcript, so the 64 bytes before that point stand for
+    all of it. A last line that isn't yet whole JSON waits for the next scan."""
+    kept = kept if _usable(kept) else None
+    st = os.stat(path)
+    if kept and kept.get("ino") == st.st_ino and kept.get("size") == st.st_size and kept.get("mtime") == st.st_mtime_ns:
+        return kept, False
+    with open(path, "rb") as f:
+        at = kept.get("at", 0) if kept and kept.get("ino") == st.st_ino else 0
+        if at and (st.st_size < at or _tail(f, at) != kept.get("tail")):
+            at = 0
+        state, rows = (dict(kept["state"]), list(kept["rows"])) if at else ({}, [])
+        f.seek(at)
+        more = f.read()
+        whole = more[:more.rfind(b"\n") + 1]
+        if more[len(whole):].strip():
+            try:
+                json.loads(more[len(whole):])
+                whole = more  # a finished transcript whose last line has no newline
+            except ValueError:
+                pass
+        at += len(whole)
+        tail = _tail(f, at)
+    rows += replies(whole.decode(errors="ignore").split("\n"), 0, state)  # not splitlines: U+2028 stays raw in JSON
+    return {"ino": st.st_ino, "size": st.st_size, "mtime": st.st_mtime_ns, "at": at, "tail": tail,
+            "state": state, "rows": rows}, True
+
+
+def _load(cache):
+    try:
+        with open(cache) as f:
+            c = json.load(f)
+        return c["files"] if c.get("v") == CACHE_VERSION and isinstance(c["files"], dict) else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _save(cache, files):
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        tmp = f"{cache}.{os.getpid()}.tmp"
+        # It holds his replies and the agents' closing lines, so only he may read it, as with the transcripts.
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump({"v": CACHE_VERSION, "files": files}, f)
+        os.replace(tmp, cache)
+    except OSError:
+        pass  # the next read scans those transcripts again
+
+
+def collect(days, pattern=TRANSCRIPTS, cache=None):
+    """Every reply of the last `days` days in the transcripts `pattern` names. `cache` defaults to CACHE for the real
+    transcripts and to none for any other pattern."""
+    cache = (CACHE if pattern == TRANSCRIPTS else None) if cache is None else cache
     since = (dt.datetime.combine(dt.date.today(), dt.time()) - dt.timedelta(days=days - 1)).timestamp()
-    rows = []
+    kept = _load(cache) if cache else {}
+    files, changed, saved = {}, False, time.monotonic()
     for path in glob.glob(pattern):
-        if os.path.getmtime(path) < since:
-            continue
         try:
-            with open(path, errors="ignore") as f:
-                rows += replies(f, since)
+            if os.path.getmtime(path) < since:
+                continue
+            files[path], new = scan(path, kept.get(path))
+            changed |= new
         except OSError:
             pass
+        # A first scan can outlast Fleet's 300-second limit, so it keeps what it has as it goes.
+        if cache and changed and time.monotonic() - saved > SAVE_EVERY:
+            _save(cache, {**kept, **files})
+            saved = time.monotonic()
+    if cache and (changed or kept.keys() != files.keys()):
+        _save(cache, files)
+    rows = [dict(r) for entry in files.values() for r in entry["rows"] if r["t"] >= since]
     for r in rows:
         r["kind"] = kind(r)
     return rows

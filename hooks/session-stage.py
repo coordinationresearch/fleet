@@ -598,9 +598,9 @@ def track_run(st, kind, line, mine, now):
 
 
 def due_at(line, now):
-    """The epoch time a Running line's clock names: its next occurrence, or the one just past
-    when the next is more than ETA_AHEAD off and the line doesn't say tomorrow (a woken agent's
-    held line after its time)."""
+    """The epoch time a Running line's clock names: when "tomorrow" qualifies the clock, its first
+    reading on tomorrow's date; otherwise its next occurrence, or the one just past when the next is
+    more than ETA_AHEAD off and the line doesn't say tomorrow (a woken agent's held line after its time)."""
     clock = CLOCK.search(line or "")
     if not clock:
         return None
@@ -608,6 +608,18 @@ def due_at(line, now):
     t = time.localtime(now)
     options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
     aheads = [(o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options]
+    before, after = line[:clock.start()].lower(), line[clock.end():].lower()
+    said = re.match(r"\s*(?:([ap])\.?m\.?)?\s*(?:(?:[a-z]{1,3}t|utc|gmt)\b)?\s*,?\s*tomorrow\b", after)
+    if said or re.search(r"\btomorrow(?:\s+at)?\s*$", before):
+        # The clock itself says tomorrow: its earliest reading on tomorrow's date, so "11:40 tomorrow" at 11:38 is a
+        # day off, not two minutes, and a daylight-saving change that night doesn't move it (hook-tomorrow 01). An AM
+        # or PM picks its half; a reading the spring-forward night skips doesn't count.
+        half = said and said.group(1)
+        if half and hour <= 12:
+            options = [hour % 12 + (12 if half == "p" else 0)]
+        readings = [time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, o, minute, 0, 0, 0, -1)) for o in options]
+        real = [r for r, o in zip(readings, options) if time.localtime(r)[3:5] == (o, minute)]
+        return min(real or readings)
     ahead = min(aheads)
     if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
         ahead = max(aheads) - 1440  # The most recent of its readings, already past.
@@ -1248,9 +1260,10 @@ def open_page(ws_id, response):
     m = SLUG.search(text.replace('\\"', '"'))
     slug = m and (m.group(1) or m.group(2))
     if not slug:  # Output we can't read: take the workspace's newest page.
-        res = cli("pages", "list", "--workspace", ws_id, "--limit", "5") or {}
+        res = cli("pages", "list", "--workspace", ws_id, "--limit", "200") or {}
         items = res.get("items", res) if isinstance(res, dict) else res
-        items = sorted(items or [], key=lambda p: p.get("updatedAt") or "", reverse=True)
+        # Published last: ParaDev moves updatedAt on pages nobody published.
+        items = sorted((p for p in items or [] if p.get("publishedAt", "") is not None), key=lambda p: p.get("publishedAt") or p.get("createdAt") or "", reverse=True)
         slug = items[0].get("slug") if items else None
     if not slug:
         return
@@ -1317,7 +1330,8 @@ def verify_scan(transcript):
 # A question about how something looks or moves comes with a mock in the same turn, however scrappy.
 # The pages guide said so since 2026-11-24, but a session reads it only
 # once it's building a page. A question that names a look and a thing on screen, and a third of either, asks about
-# appearance (two size words alone can be about a database); a Grill or Quick that asks one and published no page since his last prompt goes back once.
+# appearance (two size words alone can be about a database); a Grill or Quick that asks one and published no page since his last prompt,
+# or since the session's last other ask about a look (a changed recommendation; reflect 2026-12-19), goes back once.
 # Measured on 30 days of this Mac's endings: it flags 6.7% of Grill and Quick endings that had no page,
 # and nearly half of those after which he asked for a mock or to be shown.
 LOOK = re.compile(
@@ -1339,20 +1353,62 @@ SCREEN_THING = re.compile(
 NO_MOCK = re.compile(r"(?m)^\W*No mock:[ \t]*\w")
 
 
-def visual_question(text):
-    """The first question in a Grill or Quick reply that asks how something looks, else None. The questions are the
-    reply's ❓ blocks up to their ➡️ recommendation, else its last line. Code and paths don't count."""
-    plain = re.sub(r"```.*?```|`[^`\n]*`", " ", text or "", flags=re.S)
-    lines = [l for l in plain.splitlines() if l.strip()]
+def visual_ask(text):
+    """(the first line of the first question in a Grill or Quick reply that asks how something looks, every such
+    question with its recommendation, whitespace folded and code kept, as one key), else None. The questions are the
+    reply's ❓ blocks up to their ➡️ recommendation, else its last line. Code and paths don't count as a look."""
+    raw = re.sub(r"```.*?```", " ", text or "", flags=re.S)
+    lines = [l for l in raw.splitlines() if l.strip()]
     if not lines:
         return None
-    blocks = [b.split("➡️")[0] for b in re.split(r"(?=❓)", plain) if b.startswith("❓")]
-    for q in blocks or [lines[-1]]:
-        looks = {m.group(0).lower() for m in LOOK.finditer(q)}
-        things = {m.group(0).lower() for m in SCREEN_THING.finditer(q)}
+    blocks = [b for b in re.split(r"(?=❓)", raw) if b.startswith("❓")] or [lines[-1]]
+    first, keys = None, []
+    for block in blocks:
+        q, _, rec = block.partition("➡️")
+        plain = re.sub(r"```.*?```|`[^`\n]*`", " ", q, flags=re.S)
+        looks = {m.group(0).lower() for m in LOOK.finditer(plain)}
+        things = {m.group(0).lower() for m in SCREEN_THING.finditer(plain)}
         if looks and things and len(looks) + len(things) >= 3:
-            return q.strip().splitlines()[0][:120]
-    return None
+            first = first or plain.strip().splitlines()[0][:120]
+            # The recommendation is its first paragraph: the footer and a stage line after it aren't the ask.
+            rec = "\n".join(l for l in rec.strip().split("\n\n")[0].splitlines()
+                            if not any(p.search(l.strip().lower()) for p, _ in OPENINGS))
+            keys.append(" ".join((q + "➡️" + rec if rec else q).split()))
+    return (first, "\n".join(keys)) if first else None
+
+
+def visual_question(text):
+    """The first line of the first question in a Grill or Quick reply that asks how something looks, else None."""
+    ask = visual_ask(text)
+    return ask and ask[0]
+
+
+def last_visual_ask(transcript, since, block):
+    """When the session last ended a turn on a Grill or Quick that asked how something looks, other than `block`
+    itself restated, at or after `since`, else None (mock check 01): a recommendation that
+    changes after the only mock needs a new one."""
+    last = None
+    with open(transcript, "rb") as f:
+        for raw in f:
+            if b'"assistant"' not in raw or b'"text"' not in raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except ValueError:
+                continue
+            when = stamp_of(entry.get("timestamp")) or 0
+            if when < since:
+                continue
+            for part in (entry.get("message") or {}).get("content") or []:
+                if not isinstance(part, dict) or part.get("type") != "text":
+                    continue
+                lines = [l for l in (part.get("text") or "").splitlines() if l.strip()]
+                if not lines or stage_of(lines[-1].strip()) not in (GRILL, QUICK):
+                    continue
+                ask = visual_ask(part["text"])
+                if ask and ask[1] != block:
+                    last = max(last or 0, when)
+    return last
 
 
 def shown_pages(transcript, since, artifacts=True):
@@ -1404,15 +1460,18 @@ def mock_shown(transcript, since, artifacts=True):
 
 
 def mock_due(text, transcript):
-    """(his last prompt's time, the visual question) when this Grill or Quick asks how something looks and no page
-    went up since his last prompt, else None."""
+    """(the time a mock must follow, the visual question) when this Grill or Quick asks how something looks and no page
+    went up since his last prompt or since the session's last other ask on how something looks, else None."""
     if NO_MOCK.search(re.sub(r"```.*?```", " ", text or "", flags=re.S)):
         return None
-    question = visual_question(text)
-    if not question:
+    ask = visual_ask(text)
+    if not ask:
         return None
     since = last_owner_prompt(transcript) or 0
-    return None if mock_shown(transcript, since) else (since, question)
+    since = max(since, last_visual_ask(transcript, since, ask[1]) or 0)
+    return None if mock_shown(transcript, since) else (since, ask[0])
+
+
 
 
 
