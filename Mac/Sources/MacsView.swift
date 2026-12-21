@@ -328,10 +328,11 @@ struct MacsView: View {
     }
 
     /// One range's tile: `CPU 84%`, `20% · 2d` when the records reach back only 2 days (with `CPU` it cut off at 440 pt),
-    /// `…` before the first read.
+    /// `…` before the first read, `–` when it failed.
     private func cpuTile(_ mac: MacsReading.Mac, _ r: TimeRange, old: Bool) -> RangeTile {
         guard let avg = store.cpuBusy(mac.key, r) else {
-            return RangeTile(range: r, value: "…", fill: 0, color: .secondary)
+            let failed = store.longProblems[mac.key]
+            return RangeTile(range: r, value: failed == nil ? "…" : "–", fill: 0, color: .secondary, tip: failed ?? "")
         }
         let held = store.coveredDays[mac.key].flatMap { d in r.minutes > d * 1440 ? d : nil }
         let color = old ? Color.secondary : Self.cpuTileColor(avg)
@@ -364,7 +365,8 @@ struct MacsView: View {
         // A quiet Mac's records can't be read now, so a chart Fleet hadn't read before it went quiet stays out.
         if buckets != nil || !showsLast {
             // History the phone's feed stopped refreshing fades and drops its colors, as a stale screen does.
-            let chart = TrendChart(buckets: buckets, range: range, lines: lines, unit: unit, marks: marks, limit: limit, height: height)
+            var chart = TrendChart(buckets: buckets, range: range, lines: lines, unit: unit, marks: marks, limit: limit, height: height)
+            let _ = key.flatMap { store.longProblems[$0] }.map { chart.loadingText = $0 }
             if key.flatMap({ store.historyAge($0, range: range) }) != nil {
                 chart.saturation(0).opacity(0.5)
             } else {
@@ -731,9 +733,12 @@ struct MacsView: View {
         let batt = MacsReading.batteryNote(p)
         // Warnings lead and stay however narrow the header, hot temperatures first: with every warning at once the
         // line can still overflow, and then the cut takes the battery or the adapter, not a temperature. The GPU's
-        // temperature shows only when it's hot.
+        // temperature shows only when it's hot. Otherwise the fastest fan leads; the Battery popover has the power draw.
+        let fan = s?.fans?.max { $0.rpm < $1.rpm }
         let cpuTemp = s?.cpu_temp.map { Header.num(String(format: "%.0f°", $0), "CPU", Header.ink(cpuHot)) }
-        let battText = batt.map { Text($0.text).foregroundStyle($0.level > 0 ? Header.ink($0.level) : .secondary) }
+        let battText = batt.map { b in
+            b.level > 0 ? Header.num("\(Int(p?.battery_pct ?? 0))%", "battery", Header.ink(b.level)) : Text(b.text).foregroundStyle(.secondary)
+        }
         let warnings = ([cpuHot > 0 ? cpuTemp : nil,
                          gpuHot > 0 ? s?.gpu_temp.map { Header.num(String(format: "%.0f°", $0), "GPU", Header.ink(gpuHot)) } : nil,
                          tLevel > 0 ? Text("throttling").foregroundStyle(Header.ink(tLevel)) : nil,
@@ -741,12 +746,26 @@ struct MacsView: View {
                          (batt?.level ?? 0) > 0 ? battText : nil] as [Text?]).compactMap { $0 }
         // A rented Mac that reads no temperature says so, never an empty header (AGENTS.md, Item design).
         let noTemp = mac.isRented && s?.cpu_temp == nil && s?.gpu_temp == nil
-        let routine = ([(batt?.level ?? 0) > 0 ? nil : battText, cpuHot > 0 ? nil : cpuTemp,
+        let routine = ([fan.map { Header.num("\($0.rpm)", "rpm") }, cpuHot > 0 ? nil : cpuTemp,
                         noTemp ? Text("temp unknown").foregroundStyle(.secondary) : nil,
-                        p?.sys_w.map { Header.num(String(format: "%.0f W", $0), "draw") }] as [Text?]).compactMap { $0 }
-        section("Sensors", lines: Header.lines(warnings + routine, keep: max(1, warnings.count)),
+                        (batt?.level ?? 0) > 0 ? nil : battText] as [Text?]).compactMap { $0 }
+        // The sparkline draws the fans as the number does, or the CPU's temperature on a Mac with no fans.
+        // Its top is the highest any fan goes, so the scale holds when the fans swap the lead.
+        let fanTop = s?.fans?.compactMap(\.max_rpm).max().map(Double.init)
+        let graph = fan.map { _ in longSpark([.fanRpm], Theme.session, top: fanTop) }
+            ?? longSpark([.cpuTemp], TrendChart.cpuBlue, floor: 40, top: 105, heat: TrendChart.tempHeat(TrendChart.cpuBlue))
+        // With a fan graph, the warnings sit before it, as Network's signal does, so the graph stays beside its own number. Three
+        // or more need the room, so the graph goes and they lead the line, which drops the routine parts first. A temperature graph keeps
+        // them after it, the CPU's first.
+        let crowded = warnings.count > 2
+        let lead = fan != nil && graph != nil && !warnings.isEmpty && !crowded && !routine.isEmpty
+        let accessory = crowded ? nil : !lead ? graph : AnyView(HStack(spacing: 6) {
+            Header.joined(warnings).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            graph
+        })
+        section("Sensors", lines: lead ? Header.lines(routine) : Header.lines(warnings + routine, keep: max(1, warnings.count)),
                 level: max(cpuHot, gpuHot, tLevel, over ? 1 : 0, batt?.level ?? 0),
-                accessory: longSpark([.cpuTemp], TrendChart.cpuBlue, floor: 40, top: 105, heat: TrendChart.tempHeat(TrendChart.cpuBlue))) {
+                accessory: accessory) {
             // Each temperature in its own color until it nears Sensors' marks, then amber and red as the header's.
             trend([.init(metric: .cpuTemp, name: "CPU", color: TrendChart.cpuBlue, heat: TrendChart.tempHeat(TrendChart.cpuBlue)),
                    .init(metric: .gpuTemp, name: "GPU", color: TrendChart.gpuGreen, heat: TrendChart.tempHeat(TrendChart.gpuGreen))], .celsius)

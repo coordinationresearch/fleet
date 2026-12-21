@@ -27,13 +27,16 @@ struct Host: Equatable, Sendable {
     var color: String?
     /// Its ParaDev host id, as the launcher's status file names it.
     var hostID: String?
+    /// False for a Mac no Claude session runs on (hosts.json's `"sessions": false`, the rented VForge since
+    /// 2026-12-19), so the Claude accounts card doesn't ask for logins there.
+    var sessions = true
 
     private struct Entry: Decodable {
         var name: String?; var label: String?; var ssh: String?; var role: String?; var hostnames: [String]?; var ui: Bool?
-        var tailscale: String?; var color: String?; var hostID: String?
+        var tailscale: String?; var color: String?; var hostID: String?; var sessions: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case name, label, ssh, role, hostnames, ui, tailscale, color
+            case name, label, ssh, role, hostnames, ui, tailscale, color, sessions
             case hostID = "host_id"
         }
     }
@@ -43,7 +46,7 @@ struct Host: Equatable, Sendable {
         return all.compactMap { key, e in
             e.ssh.map { Host(key: key, name: e.label ?? e.name ?? key, ssh: $0, role: e.role ?? "worker",
                              hostnames: e.hostnames ?? [], ui: e.ui ?? false, tailscale: e.tailscale, color: e.color,
-                             hostID: e.hostID) }
+                             hostID: e.hostID, sessions: e.sessions ?? true) }
         }.sorted { $0.key < $1.key }
     }
 
@@ -132,6 +135,10 @@ enum RemoteLogins {
         for row in cache.accounts.values { if let e = row.email { out[e] = (row.authDeadStrikes ?? 0) >= 1 } }
         return out
     }
+
+    /// The Macs whose logins count: the others that run sessions. A Mac with none needs no login, and asking for one
+    /// there put "Not on VForge" on every account.
+    static func hosts(_ all: [Host], hostname: String? = nil) -> [Host] { Host.others(all, hostname: hostname).filter(\.sessions) }
 
     static func read(_ hosts: [Host]) async -> [Reading] {
         await withTaskGroup(of: Reading?.self) { group in

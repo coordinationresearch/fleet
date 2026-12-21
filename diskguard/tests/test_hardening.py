@@ -592,6 +592,21 @@ class Worktrees(Base):
         return dict(l.split(" ") for l in
                     self.g("for-each-ref", "--format=%(refname) %(objectname)", "refs/disk-guard").splitlines())
 
+    def test_urgently_low_a_removal_that_frees_nothing_thins(self):
+        thins = []
+        self.patch(gib_free=lambda: dg.URGENT_BELOW_GIB - 5, thin_snapshots=lambda: thins.append(1))
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(thins, [1])
+
+    def test_a_removal_that_frees_space_or_above_the_line_never_thins(self):
+        thins, free = [], iter([10.0, 12.0])
+        self.patch(gib_free=lambda: next(free), thin_snapshots=lambda: thins.append(1))
+        self.assertEqual(self.prune(), 1)
+        self.wt = self.add("agent-y")
+        self.patch(gib_free=lambda: dg.URGENT_BELOW_GIB + 5)
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(thins, [])
+
     def test_plain_worktree_goes_and_its_work_is_kept(self):
         self.put("a.txt", "changed\n")
         self.put("new.txt", "new\n")
@@ -1030,20 +1045,20 @@ class Worktrees(Base):
         self.patch(keep_ref=mock.Mock(side_effect=dg.Keep("no ref")))
         self.kept("no ref")
 
-    def test_every_git_failure_keeps_the_worktree(self):
-        real = dg.git
-        for verb in ("rev-parse", "ls-files", "ls-tree", "read-tree", "add", "write-tree", "status", "for-each-ref",
-                     "update-ref", "commit-tree"):
-            with self.subTest(verb):
-                self.put("new.txt", verb)  # its own content: an equal snapshot would reuse the last one's ref
+    GIT_VERBS = ("rev-parse", "ls-files", "ls-tree", "read-tree", "add", "write-tree", "status", "for-each-ref",
+                 "update-ref", "commit-tree")
 
-                def fail(cwd, *a, **k):
-                    if a[0] == verb:
-                        return SimpleNamespace(returncode=1, stdout="", stderr="")
-                    return real(cwd, *a, **k)
-                with mock.patch.object(dg, "git", fail):
-                    self.assertEqual(self.prune(), 0)
-                self.assertTrue(os.path.exists(os.path.join(self.wt, "new.txt")))
+    def git_failure_keeps_the_worktree(self, verb):
+        real = dg.git
+        self.put("new.txt")
+
+        def fail(cwd, *a, **k):
+            if a[0] == verb:
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return real(cwd, *a, **k)
+        with mock.patch.object(dg, "git", fail):
+            self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.exists(os.path.join(self.wt, "new.txt")))
 
     def test_git_that_hangs_keeps_the_worktree(self):
         self.patch(git=mock.Mock(side_effect=subprocess.TimeoutExpired("git", 1)))
@@ -1098,6 +1113,11 @@ class Worktrees(Base):
         self.patch(REPO_GLOBS=[os.path.join(self.d, "link")])
         self.assertEqual(self.prune(), 0)  # reached through a link: refused
         self.assertTrue(os.path.isdir(self.wt))
+
+
+for verb in Worktrees.GIT_VERBS:  # a test each, so the gate's runner can run them side by side
+    setattr(Worktrees, "test_a_failed_git_%s_keeps_the_worktree" % verb.replace("-", "_"),
+            lambda self, verb=verb: self.git_failure_keeps_the_worktree(verb))
 
 
 class BuildOutput(Base):

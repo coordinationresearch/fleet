@@ -6,22 +6,17 @@
     {
       "layers" : [
         {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "srgb:1,1,1,1"
+              }
+            }
+          ],
           "glass" : true,
-          "image-name" : "big-orange.png",
-          "name" : "Orange ring",
-          "opacity" : 1,
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "glass" : true,
-          "image-name" : "big-white.png",
-          "name" : "White ring",
+          "image-name" : "leader.png",
+          "name" : "Leader",
           "opacity" : 1,
           "position" : {
             "scale" : 1,
@@ -40,29 +35,24 @@
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.14999999999999999
+        "value" : 0.12
       }
     },
     {
       "layers" : [
         {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "srgb:0.45,0.45,0.45,1"
+              }
+            }
+          ],
           "glass" : true,
-          "image-name" : "small-orange.png",
-          "name" : "Small orange rings",
-          "opacity" : 0.55000000000000004,
-          "position" : {
-            "scale" : 1,
-            "translation-in-points" : [
-              0,
-              0
-            ]
-          }
-        },
-        {
-          "glass" : true,
-          "image-name" : "small-white.png",
-          "name" : "Small white rings",
-          "opacity" : 0.55000000000000004,
+          "image-name" : "wing.png",
+          "name" : "Wingmen",
+          "opacity" : 0.84999999999999998,
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
@@ -75,12 +65,12 @@
       "lighting" : "individual",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.34999999999999998
+        "opacity" : 0.40000000000000002
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.29999999999999999
+        "value" : 0.25
       }
     },
     {

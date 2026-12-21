@@ -181,6 +181,8 @@ struct MacsReading: Codable, Equatable {
         var color: String?
         var symbol: String?
         var here: Bool?
+        /// The worker marked "ui" in hosts.json, where away and Check-in move sessions. Nil from an older menu.py.
+        var ui: Bool?
         var host: String?
         /// calm, busy, overloaded, or unreachable.
         var status: String
@@ -442,10 +444,13 @@ final class MacsStore {
     private(set) var hourlyAt: [String: Date] = [:]
     /// Each Mac's hourly rows over 90 days, read with the full week every 30 minutes.
     @ObservationIgnored private var hourly: [String: [LoadHistory.Record]] = [:]
-    /// Each Mac's last 7 days of records, oldest first: read whole every 30 minutes, topped up every minute.
+    /// Each Mac's last 7 days of records, oldest first: read whole once, topped up every minute.
     @ObservationIgnored private var records: [String: [LoadHistory.Record]] = [:]
     @ObservationIgnored private var fullReadAt: [String: Date] = [:]
     @ObservationIgnored private var longReadAt: [String: Date] = [:]
+    /// Macs whose records are being read now, and when one whose read failed is tried again.
+    @ObservationIgnored private var longReading: Set<String> = []
+    @ObservationIgnored private var longRetryAt: [String: Date] = [:]
     /// Macs whose screen helper check failed, with the reason, by key (ScreenCheck).
     private(set) var screenFailures: [String: String] = [:]
     private var running = false
@@ -603,22 +608,33 @@ final class MacsStore {
         return TimeRange.timeMean(vs, end: now.timeIntervalSince1970)
     }
 
-    /// Reads a Mac's mac-load records, at most once a minute: the whole week every 30 minutes, and the last
-    /// 15 minutes in between, appended. This Mac's come from its day files, another Mac's through ssh. Every
-    /// range's graph and average come from the one week. The hourly rows come with each whole-week read; when they
-    /// don't, the last ones stay with their own time, the Mac's problem says so, and the next read is a whole one.
-    func readLong(_ mac: MacsReading.Mac, now: Date = .now,
+    /// Reads a Mac's mac-load records, at most once a minute and one read of a Mac at a time: the whole week first, then
+    /// what came since the last record, appended. This Mac's come from its day files, another Mac's through ssh, after
+    /// the UI worker's ready-made buckets (`copyHistories`), which draw while the week is on its way and stay when it
+    /// doesn't come. Every range's graph and average come from the one week. The hourly rows are read every 30 minutes;
+    /// when they don't come, the last ones stay with their own time, the Mac's problem says so, and the next read asks
+    /// again.
+    ///
+    /// `copy` is off in a test that has no worker to ask.
+    func readLong(_ mac: MacsReading.Mac, now: Date = .now, copy: Bool = true,
+                  minuteRows: @Sendable (_ ssh: String, _ hours: Double) async -> [LoadHistory.Record]? = LoadHistory.remote,
                   hourlyRows: @Sendable (_ ssh: String?, _ hours: Double) async -> [LoadHistory.Record]? = LoadHistory.hourly) async {
         let key = mac.key
-        guard !remote, (longReadAt[key].map { now.timeIntervalSince($0) >= 55 } ?? true) else { return }
+        guard !remote, !longReading.contains(key), longRetryAt[key].map({ now >= $0 }) ?? true,
+              longReadAt[key].map({ now.timeIntervalSince($0) >= 55 }) ?? true else { return }
+        longReading.insert(key)
+        defer { longReading.remove(key) }
         longReadAt[key] = now
         let full = records[key] == nil || (fullReadAt[key].map { now.timeIntervalSince($0) >= 1800 } ?? true)
-        let hours = full ? TimeRange.d7.hours : 0.25
+        let kept = records[key] ?? []
+        // Reaches back past the last record, 2 hours every half hour, for one written late.
+        let hours = kept.last.map { min(TimeRange.d7.hours, max(0, now.timeIntervalSince1970 - $0.ts) / 3600 + (full ? 2 : 0.25)) }
+            ?? TimeRange.d7.hours
         let fresh: [LoadHistory.Record]?
         if mac.here == true {
             fresh = await Task.detached(priority: .utility) { LoadHistory.local(hours: hours, now: now) }.value
         } else if let host = actionHost(mac) {
-            fresh = await LoadHistory.remote(ssh: host, hours: hours)
+            fresh = await minuteRows(host, hours)
         } else {
             fresh = nil
         }
@@ -627,30 +643,48 @@ final class MacsStore {
             longProblems[key] = "Couldn't read \(mac.name)'s load records"
             return
         }
-        var hourlyRead = false
+        longRetryAt[key] = nil
+        var newHourly: [LoadHistory.Record]?
         if full {
             let ssh = mac.here == true ? nil : actionHost(mac)
-            if mac.here == true || ssh != nil, let rows = await hourlyRows(ssh, TimeRange.d90.hours) {
-                hourly[key] = rows
-                hourlyRead = true
-            }
-            fullReadAt[key] = hourlyRead ? now : nil
+            if mac.here == true || ssh != nil { newHourly = await hourlyRows(ssh, TimeRange.d90.hours) }
+            // With a copy's ranges drawn, the rows are asked for again after 10 minutes, not every minute.
+            let copied = hourly[key] == nil && hourlyAt[key].map { now.timeIntervalSince($0) < Self.hourlyLimit } ?? false
+            fullReadAt[key] = newHourly != nil ? now : copied ? now.addingTimeInterval(600 - 1800) : nil
         }
-        let last = full ? 0 : records[key]?.last?.ts ?? 0
         let since = now.timeIntervalSince1970 - TimeRange.d7.seconds
-        let all = ((full ? [] : records[key] ?? []) + fresh.filter { $0.ts > last }).filter { $0.ts >= since }
+        let all = Dictionary((kept + fresh).map { ($0.ts, $0) }, uniquingKeysWith: { _, new in new }).values
+            .filter { $0.ts >= since }.sorted { $0.ts < $1.ts }
         records[key] = all
-        let rollup = hourly[key] ?? []
-        let summary = await Task.detached(priority: .utility) { LoadHistory.summary(all, hourly: rollup, now: now) }.value
+        let rollup = newHourly ?? hourly[key]
+        let summary = await Task.detached(priority: .utility) { LoadHistory.summary(all, hourly: rollup ?? [], now: now) }.value
         rolling {
-            coveredDays[key] = rollup.first.map { Int(now.timeIntervalSince1970 - $0.ts) / 86400 }
-            long[key] = summary.buckets
-            cpuAverage[key] = summary.cpu
+            // A copy can have come during the waits above, so what's newest is asked here. `hourly`, the ranges past 7
+            // days, coveredDays and hourlyAt change together: rows held mean those ranges were built from them, and
+            // without any the ranges stay as they were, a copy's or none.
+            let newest = now >= hourlyAt[key] ?? .distantPast
+            if let newHourly, newest {
+                hourly[key] = newHourly
+                hourlyAt[key] = now
+            }
+            let built = newHourly != nil ? newest : hourly[key] != nil
+            let minutes = now >= longAt[key] ?? .distantPast
+            long[key] = Self.ranges(minutes ? summary.buckets : long[key] ?? [:], past: built ? summary.buckets : long[key])
+            cpuAverage[key] = Self.ranges(minutes ? summary.cpu : cpuAverage[key] ?? [:], past: built ? summary.cpu : cpuAverage[key])
+            if built { coveredDays[key] = rollup?.first.map { Int(now.timeIntervalSince1970 - $0.ts) / 86400 } }
+            guard minutes else { return }
             longAt[key] = now
-            if hourlyRead { hourlyAt[key] = now }
-            longProblems[key] = full && !hourlyRead ? "Couldn't read \(mac.name)'s hourly load records" : nil
+            let why = "Couldn't read \(mac.name)'s hourly load records"
+            longProblems[key] = (full ? newHourly == nil : longProblems[key] == why) ? why : nil
         }
     }
+
+    /// The ranges up to 7 days, which the minute records fill, from one read, and those past it, the hourly rows', from
+    /// another.
+    private static func ranges<V>(_ minutes: [Int: V], past: [Int: V]?) -> [Int: V] {
+        minutes.filter { $0.key <= TimeRange.d7.minutes }.merging((past ?? [:]).filter { $0.key > TimeRange.d7.minutes }) { a, _ in a }
+    }
+
 
     /// The host argument `menu.py act` takes: "local" for this Mac, else its ssh alias, from the entry or,
     /// from a menu.py older than the entry's `ssh`, the hosts.json beside it.
@@ -682,10 +716,10 @@ final class MacsStore {
 
     /// How old a Mac's history for a range is once past its limit, and why its last read failed. The 30- and 90-day
     /// ranges draw the hourly rows, so their age is `hourlyAt`'s; the shorter ones are `longAt`'s. Nil while fresh,
-    /// before any read, on the Mac, whose popover reads the history as it opens, and for 10 minutes, which each copy
+    /// before any read, on the Mac while its reads work, since its popover reads the history as it opens, and for 10 minutes, which each copy
     /// draws from the readings it's shown: when those stop, the line does.
     func historyAge(_ key: String, range: TimeRange, now: Date = .now) -> (age: TimeInterval, why: String?)? {
-        guard remote, range > .m10 else { return nil }
+        guard remote || longProblems[key] != nil, range > .m10 else { return nil }
         let hourly = range > .d7
         guard let at = hourly ? hourlyAt[key] : longAt[key] else { return nil }
         let age = max(0, now.timeIntervalSince(at))
@@ -695,7 +729,11 @@ final class MacsStore {
     /// Where `away` moves sessions to: the first other Mac whose hosts.json role is worker.
     var awayTarget: String { awayTargetMac?.name ?? "the worker" }
 
-    private var awayTargetMac: MacsReading.Mac? { reading?.macs.first { $0.here != true && $0.role == "worker" } }
+    /// The worker away moves sessions to: the one marked "ui", else (an older menu.py) the first worker.
+    private var awayTargetMac: MacsReading.Mac? {
+        let workers = reading?.macs.filter { $0.here != true && $0.role == "worker" } ?? []
+        return workers.first { $0.ui == true } ?? workers.first
+    }
 
     /// The target doesn't answer, so nothing can move there: the Away and Check in buttons step aside.
     var awayTargetDown: Bool { awayTargetMac.map { !$0.reachable } ?? false }
@@ -839,7 +877,7 @@ extension MacsStore {
     /// store with its own state.
     static let localOnly: Set<String> = {
         var names: Set<String> = [
-            "acting", "lastAction", "powerPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "screenCheckedAt",
+            "acting", "lastAction", "powerPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
             "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink", "openShare",
             "controlRunner",
         ]

@@ -2630,6 +2630,45 @@ def claude_in(ws, cwds):
     return bool(root) and any(c == root or c.startswith(root + "/") for c in cwds)
 
 
+# A scheduled run whose dispatch timed out on its host still gets a workspace, tagged "automation", with no agent in it,
+# and ParaDev's run row doesn't name it. No hook event ever reaches it, so it sat in its own Automation folder.
+ORPHAN_AFTER = 30 * 60
+
+
+def orphaned(ws, cwds, now):
+    """True for an automation's workspace whose agent never started: only the automation tag, no hook event has ever
+    written its state, no Claude runs in it, and ParaDev made it over ORPHAN_AFTER ago."""
+    if (ws.get("tags") or "").lower() != AUTOMATION or claude_in(ws, cwds):
+        return False
+    if glob.glob(os.path.join(STATE, glob.escape(ws["id"]) + ".*")):
+        return False
+    try:
+        made = datetime.datetime.fromisoformat(ws["createdAt"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, AttributeError, ValueError):
+        return False
+    return now - made > ORPHAN_AFTER
+
+
+def archive_orphans(spaces, cwds, now):
+    """Archives each orphaned workspace that also has no live terminal in ParaDev, where an automation starts its agent.
+    An empty `cwds` is a real reading here, an idle Mac. Each is looked at again just before: an agent that started
+    since the first look keeps its workspace."""
+    for ws_id, ws in spaces.items():
+        if not orphaned(ws, cwds, now):
+            continue
+        try:
+            if not orphaned(ws, claude_cwds(), time.time()):
+                continue
+            terms = cli("terminals", "list", "--local", "--workspace", ws_id)
+            if not isinstance(terms, dict) or not isinstance(terms.get("sessions"), list) or any(
+                    not t.get("exited") for t in terms["sessions"]):
+                continue  # A reading that isn't a list of sessions proves nothing.
+            cli("ws", "archive", ws_id, "--local")
+            log(f"{ws_id[:8]} archived: an automation's workspace whose agent never started | {ws.get('name')}")
+        except Exception as e:
+            log(f"{ws_id[:8]} orphan archive error: {e}")
+
+
 def dead(st, ws, cwds, now):
     """True when the workspace shows Running but no Claude runs in it and its transcript has
     gone quiet: the process died mid-turn (2026-11-27: one sat in Running 3 days)."""
@@ -2815,15 +2854,17 @@ def sweep():
             except Exception as e:
                 log(f"{ws_id[:8]} never filed error: {e}")
     try:
-        cwds = claude_cwds()
+        cwds = seen = claude_cwds()
     except Exception as e:
-        cwds = None
+        cwds = seen = None
         log(f"sweep: can't list Claude processes: {e}")
     if cwds == []:
         # This sweep itself runs inside session-watch, beside live sessions, so no Claude
         # process at all means the read failed, not that every session died.
         cwds = None
         log("sweep: found no Claude processes; skipping the dead-session check")
+    if seen is not None:
+        archive_orphans(spaces, seen, started)
     over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
     for path in glob.glob(os.path.join(STATE, "*.name.json")):
         ws_id = os.path.basename(path)[:-len(".name.json")]

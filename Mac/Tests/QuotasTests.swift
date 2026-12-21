@@ -476,6 +476,14 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(out[0].loginExpiredOn, ["Ember"])
         XCTAssertEqual(out[1].missingOn, ["Ember"])
         XCTAssertEqual(out[1].extras, ["Not on Ember"])
+        // A Mac that runs no sessions needs no logins (VForge flagged every account, 2026-12-20).
+        let rented = Host.parse(Data("""
+        {"Laptop": {"label": "Nova", "ssh": "daily-mac", "role": "daily", "hostnames": ["Nova"]},
+         "Server": {"label": "Ember", "ssh": "ember"},
+         "VForge": {"label": "VForge", "ssh": "vforge", "sessions": false}}
+        """.utf8))
+        XCTAssertEqual(rented.map(\.sessions), [true, true, false])
+        XCTAssertEqual(RemoteLogins.hosts(rented, hostname: "Nova").map(\.name), ["Ember"])
         XCTAssertEqual(open.label, "OpenAI")
         XCTAssertEqual(cr.label, "AB")
         XCTAssertEqual(["test-ac", "acme-openai", "personal", "xyz"].map { Sub(name: $0, kind: .claude, weekUsed: 0).label },

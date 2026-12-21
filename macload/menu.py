@@ -551,7 +551,7 @@ SWAP_GROWTH_AMBER = 0.5 * GIB         # ... and amber when swap grew this much i
 
 
 def mac_list(hosts=None, here=None):
-    """[{"key", "name", "role", "color", "symbol", "ssh", "here"}] for hosts.json's Macs: the daily ones first,
+    """[{"key", "name", "role", "color", "symbol", "ssh", "here", "ui"}] for hosts.json's Macs: the daily ones first,
     then the rest, each in file order. name is the label (Atlas) when set, else the name, else the key. role
     defaults to worker for a Mac marked "ui" and daily otherwise; color and symbol fall back by position."""
     hosts = hostload.MACS if hosts is None else hosts
@@ -561,7 +561,7 @@ def mac_list(hosts=None, here=None):
         out.append({"key": key, "name": f.get("label") or f.get("name") or key, "role": role,
                     "color": f.get("color") or PALETTE[i % len(PALETTE)],
                     "symbol": f.get("symbol") or ("laptopcomputer" if role == "daily" else "desktopcomputer"),
-                    "ssh": f.get("ssh"), "here": key == here})
+                    "ssh": f.get("ssh"), "here": key == here, "ui": f.get("ui") is True})
     out = [m for m in out if m["role"] == "daily"] + [m for m in out if m["role"] != "daily"]
     return out
 
@@ -873,6 +873,7 @@ def mac_entry(mac, data, err, live=True):
     can't read marks only this Mac's entry, with status "error". live is False for a reading from before the Mac
     went quiet, which power_high doesn't count."""
     out = {k: mac[k] for k in ("key", "name", "role", "color", "symbol", "here")}
+    out["ui"] = mac.get("ui") is True  # the worker away and Check-in move sessions to
     out.update(install_commands(mac))
     if data is None:
         out.update({"status": "unreachable", "level": 1, "per_core": None, "load_level": None, "free_gb": None,

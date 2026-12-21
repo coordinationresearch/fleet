@@ -294,7 +294,8 @@ final class BatteryStore {
     private func take(_ s: SaverState?) {
         saverRead = s
         if let p = saverPress {
-            if p.setsAside(s?.mode, now: .now) { return }
+            // An End check-in that saver took while a move runs reads as Check-in, ending: show that, not the press.
+            if s?.ending != true, p.setsAside(s?.mode, now: .now) { return }
             saverPress = nil
         }
         if s != saver { saver = s }

@@ -741,9 +741,15 @@ def prune_agent_worktrees(stale_hours):
                 if not DRY:
                     # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.
                     git(repo, "worktree", "remove", path)
+                after = gib_free()
                 log("removed_worktree", path=path, age_h=round((now - touched) / 3600, 1), ref=ref,
-                    sha=sha, freed_gib=round(gib_free() - before, 2))
+                    sha=sha, freed_gib=round(after - before, 2))
                 removed += 1
+                # A snapshot Time Machine took during the pass keeps every file it deletes, so urgently low, a removal
+                # that freed nothing thins before the next (Atlas, 2026-12-20: a run started before that night's deploy
+                # logged -1.06, -2.49 and -1.11 GiB after a local snapshot while free space fell to 4 GiB).
+                if not DRY and after < URGENT_BELOW_GIB and after <= before:
+                    thin_snapshots()
     return removed
 
 

@@ -1121,6 +1121,15 @@ class RentedOffload(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HEAVY_SIGNS": "1"}):
             self.assertEqual(hostload.choose_among(mac(3.0, room=2), {"Rented": mac(0.2, room=4)}), ("here", None))
 
+    def test_a_signed_build_never_falls_back_to_a_mac_that_cant_sign(self):
+        # No Mac takes the build (the signing one didn't answer): the fallback still skips "signs": false.
+        macs = {"Rented": dict(hostload.MACS["Rented"], signs=False, builds=False)}
+        with mock.patch.dict(hostload.MACS, macs), mock.patch.dict(os.environ, {"HEAVY_SIGNS": "1"}):
+            self.assertTrue(hostload.cant_sign("Rented"))
+            self.assertNotEqual(hostload.other_mac(), "Rented")
+        with mock.patch.dict(hostload.MACS, macs):
+            self.assertFalse(hostload.cant_sign("Rented"))
+
     def test_refusals_name_the_load_cutoff(self):
         mine = mac(3.0, room=2)
         with mock.patch.dict(hostload.MACS, {"Rented2": {"name": "another rented Mac", "role": "worker", "rented": True}}):

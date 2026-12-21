@@ -23,6 +23,9 @@ struct SaverState: Codable, Equatable, Sendable {
     var auto_end_in: Double? = nil
     /// When auto_end_tick last ended Out ("2026-12-05T07:20:00", local time), or nil.
     var auto_ended: String? = nil
+    /// End check-in was pressed while the move ran: no more sessions start, and Check-in ends once the session moving
+    /// now finishes. Nil from an older saver.py.
+    var ending: Bool? = nil
 
     static let script = Readers.macLoad.appendingPathComponent("saver.py")
 

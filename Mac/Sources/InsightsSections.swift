@@ -161,6 +161,7 @@ struct InsightsSections: View, Equatable {
         }
     }
 
+
     /// Hours of history before now: enough to see the recent trend, so the week ahead gets most of the width.
     static let pastHours = 3 * 24
 

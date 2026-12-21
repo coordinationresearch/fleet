@@ -22,6 +22,15 @@ enum QuotasItem {
         guard let rate = store.pickedRate, let band = store.band, band.floor > 0.05 else { return nil }
         return (min(band.ratio(rate.perHour), 9.9), band.zone(rate.perHour))
     }
+
+    /// The pool's number for the item (one-builder-pool.md, decision 1): its percent left, nil while unknown, and each
+    /// family's part of the pool's full size, drawn as a split bar beside the number as the header draws one under it.
+    struct PoolMark: Equatable {
+        var percent: Int?
+        var claude: Double
+        var codex: Double
+    }
+
 }
 
 #if os(macOS)
@@ -31,6 +40,8 @@ enum QuotasItem {
 final class StatusItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let store: QuotasStore
+    /// Redraws the item when the pool's reading turns unknown, so it says so on time with no new data.
+    private var expiry: Timer?
 
     init(store: QuotasStore, target: AnyObject, action: Selector) {
         self.store = store
@@ -56,8 +67,9 @@ final class StatusItemController {
     private func show() {
         guard let button = item.button else { return }
         let fleet = store.fleet
+        let pool: QuotasItem.PoolMark? = nil
         button.attributedTitle = NSAttributedString()
-        button.image = Self.image(claude: store.claude, others: store.others, expected: store.expected, burn: Self.pace(store))
+        button.image = Self.image(claude: store.claude, others: store.others, expected: store.expected, burn: Self.pace(store), pool: pool)
         button.imagePosition = .imageOnly
         guard !fleet.subs.isEmpty else {
             let other = store.expected.claude == 0 ? store.others.first : nil
@@ -67,7 +79,8 @@ final class StatusItemController {
         }
         let need = Int(fleet.subsNeeded.rounded(.up))
         let over = fleet.overPace.map { $0 == 0 ? "The week is on pace. " : "The week is \(abs($0)) percent \($0 > 0 ? "over" : "under") pace. " } ?? ""
-        button.toolTip = over + "The last 24 hours would need \(need) subs; you have \(fleet.subs.count). \(fleet.open.count) have room."
+        let poolWords = pool.map { p in p.percent.map { "The pool has \($0) percent left. " } ?? "The pool is unknown. " } ?? ""
+        button.toolTip = poolWords + over + "The last 24 hours would need \(need) subs; you have \(fleet.subs.count). \(fleet.open.count) have room."
             + (Self.pace(store).map { " The last \(TimeRange(rawValue: store.pickedRate?.minutes ?? 0)?.label ?? "") burned \(Format.vsTarget($0.ratio)) against the fastest pace that lasts the week." } ?? "")
         button.setAccessibilityLabel(button.toolTip)
         // The text reads to VoiceOver only: a hover tooltip on the menu bar got in the way.
@@ -91,7 +104,7 @@ final class StatusItemController {
     /// against the ceiling ("+67%"), then Codex and Devin. Both numbers read against a target of 0.
     /// With no Claude here, Codex or Devin leads. Until the first read it draws `expected` empty bars, at least one, and "–%".
     static func image(claude read: [Sub], others readOthers: [Sub], expected: (claude: Int, others: Int) = (0, 0),
-                      burn: (ratio: Double, color: NSColor)? = nil) -> NSImage {
+                      burn: (ratio: Double, color: NSColor)? = nil, pool: QuotasItem.PoolMark? = nil) -> NSImage {
         let (real, realOthers) = QuotasItem.bars(claude: read, others: readOthers, expectedClaude: expected.claude)
         let loading = real.isEmpty
         let blank = Sub(name: "", kind: .claude, weekUsed: -1)
@@ -99,6 +112,8 @@ final class StatusItemController {
         let others = loading && realOthers.isEmpty ? Array(repeating: blank, count: expected.others) : realOthers
         // Codex or Devin leading on a Mac with no Claude keeps its percent left: the pace number is the Claude fleet's.
         let over = loading || real.first?.kind != .claude ? nil : Fleet(subs: real).overPace
+        // The pool's percent leads in place of the pace number when there's a pool (one-builder-pool.md, decision 1).
+        let pool = loading || real.first?.kind != .claude ? nil : pool
         let barW: CGFloat = 3, gap: CGFloat = 1, barH: CGFloat = 16, h: CGFloat = 22, pad: CGFloat = 3
         // Faded inside a dynamic color: withAlphaComponent on labelColor fixes it to the app's
         // appearance, which drew the % white on a light menu bar.
@@ -126,8 +141,11 @@ final class StatusItemController {
         func signed(_ p: Int) -> String { p > 0 ? "+\(p)" : p < 0 ? "\u{2212}\(-p)" : "0" }
         // With no pace read yet, the percent left, amber under 15%, as before 2026-12-13.
         let leftPct = Fleet(subs: real).percentLeft
-        let big = over.map { number(signed($0), color(Fleet.zone(overPace: $0))) }
+        let big = pool.map { p in number(p.percent.map { "\($0)" } ?? "?", p.percent.map { $0 < 15 ? .barAmber : .labelColor } ?? .secondaryLabelColor) }
+            ?? over.map { number(signed($0), color(Fleet.zone(overPace: $0))) }
             ?? number(loading ? "–" : "\(leftPct)", !loading && leftPct < 15 ? .barAmber : .labelColor)
+        // The pool's split bar: Claude's part of the pool, Codex's above it, what's used on top.
+        let splitW: CGFloat = pool == nil ? 0 : barW + pad - gap
         // The picked window's burn against the ceiling, colored by the band.
         let burnText: NSAttributedString? = burn.map { b in number(signed(Format.percentOver(b.ratio)), b.color) }
         let textW = ceil(big.size().height)
@@ -137,7 +155,7 @@ final class StatusItemController {
         // the width of 6.
         let stacked = claude.count > 6
         let columns = stacked ? (claude.count + 1) / 2 : claude.count
-        let total = width(columns) + pad + textW + (burnText == nil ? 0 : 1 + burnW) + (others.isEmpty ? 0 : pad + width(others.count))
+        let total = width(columns) + pad + splitW + textW + (burnText == nil ? 0 : 1 + burnW) + (others.isEmpty ? 0 : pad + width(others.count))
         let mainSorted = claude.sorted { $0.left > $1.left }
         return NSImage.bar(NSSize(width: total, height: h)) { _ in
             let y0 = (h - barH) / 2
@@ -175,6 +193,21 @@ final class StatusItemController {
                 for sub in mainSorted { bar(sub, at: x); x += barW + gap }
             }
             x += pad - gap
+            if let pool {
+                let r: CGFloat = 1
+                NSColor.alertRed.setFill()
+                NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
+                let c = barH * min(1, max(0, pool.claude)), k = barH * min(1, max(0, pool.codex))
+                if c + k > 0.5 {
+                    NSColor.systemTeal.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c + k)), xRadius: r, yRadius: r).fill()
+                }
+                if c > 0.5 {
+                    NSColor.systemGreen.setFill()
+                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c)), xRadius: r, yRadius: r).fill()
+                }
+                x += splitW
+            }
             func vertical(_ t: NSAttributedString, width w: CGFloat) {
                 guard let ctx = NSGraphicsContext.current?.cgContext else { return }
                 ctx.saveGState()

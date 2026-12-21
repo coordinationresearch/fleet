@@ -78,10 +78,18 @@ final class QuotasStore {
 
     /// The runway's hourly use for the next week: the `minutes` window's rate, spread over the hours the way
     /// last week used it. Before cswap's log loads, Fleet's own last 24 hours, flat.
+    /// Claude's part of it: with the pool read, Codex carries up to the movable share of each hour while it has build
+    /// points, so the runway, "dry", "Buy N now" and their alerts are all after Codex's draw (one-builder-pool.md, decision 1).
     func runwayRates(minutes: Int, now: Date) -> [Double] {
+        return burnRates(minutes: minutes, now: now)
+    }
+
+    /// The whole fleet's hourly use, before any of it moves to Codex.
+    func burnRates(minutes: Int, now: Date) -> [Double] {
         guard let burn, let level = burn.perHour[burn.rateWindow(minutes)] else { return [fleet.lastDay / 24] }
         return Runway.rates(steps: burnSteps, level: level, now: now)
     }
+
     var today: Day? { days.last }
 
     /// The last spend reading, kept on disk so a restart shows it before CodexBar answers.
@@ -198,8 +206,13 @@ final class QuotasStore {
             // Other Macs' logins, read at most every 5 minutes; a Mac that doesn't answer keeps its last reading.
             if now.timeIntervalSince(remoteReadAt) > 300 {
                 remoteReadAt = now
-                let fresh = await RemoteLogins.read(Host.others(Host.all()))
-                remote = fresh + remote.filter { old in !fresh.contains { $0.host == old.host } }
+                let all = Host.all()
+                let wanted = RemoteLogins.hosts(all)
+                let fresh = await RemoteLogins.read(wanted)
+                // A Mac that stopped taking sessions loses its kept reading; an unreadable hosts.json keeps them all.
+                remote = fresh + remote.filter { old in
+                    !fresh.contains { $0.host == old.host } && (all.isEmpty || wanted.contains { $0.key == old.host.key })
+                }
                 answered = Set(fresh.map(\.host.name))
             }
             claude = Sub.ordered(RemoteLogins.annotate(claudeSubs, with: remote))

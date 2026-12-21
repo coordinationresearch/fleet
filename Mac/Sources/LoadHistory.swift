@@ -148,11 +148,28 @@ enum LoadHistory {
         ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=~/.ssh/cm-swiftbar-%r@%h", host, command]
     }
 
+    /// The end of a command run on another Mac: its output as raw deflate, about an eighth of the size. A command that
+    /// failed still fails.
+    static let deflate = " | /usr/bin/python3 -c \"import sys,zlib;c=zlib.compressobj(9,zlib.DEFLATED,-15);"
+        + "sys.stdout.buffer.write(c.compress(sys.stdin.buffer.read())+c.flush())\""
+
+    /// `deflate`'s output back as it was; nil when it's cut short.
+    static func inflate(_ data: Data) -> Data? {
+        try? (data as NSData).decompressed(using: .zlib) as Data
+    }
+
+    /// What `command` prints on another Mac, packed on the way; nil when it doesn't answer, fails or prints nothing.
+    static func packed(_ host: String, _ command: String, timeout: TimeInterval) async -> Data? {
+        guard let data = await Readers.run("/usr/bin/ssh", ssh(host, "set -o pipefail; " + command + deflate), timeout: timeout),
+              let plain = inflate(data), !plain.isEmpty else { return nil }
+        return plain
+    }
+
     /// A Mac's hourly rows for the last `hours` from `sample.py --hourly`: this Mac's own copy, or another's over ssh.
     static func hourly(ssh: String?, hours: Double) async -> [Record]? {
         let script = "~/\(Readers.macLoadPath)/sample.py --hourly \(Int(hours))"
         let out = if let ssh {
-            await Readers.run("/usr/bin/ssh", Self.ssh(ssh, "/usr/bin/python3 " + script), timeout: 120)
+            await packed(ssh, "/usr/bin/python3 " + script, timeout: 120)
         } else {
             await Readers.run("/bin/sh", ["-c", "/usr/bin/python3 " + script], timeout: 120)
         }
@@ -163,8 +180,7 @@ enum LoadHistory {
     /// Another Mac's records from the last `hours`, through its own `sample.py --dump` over ssh; nil when it doesn't answer.
     static func remote(ssh: String, hours: Double) async -> [Record]? {
         let cmd = "/usr/bin/python3 ~/\(Readers.macLoadPath)/sample.py --dump \(String(format: "%.2f", hours))"
-        guard let data = await Readers.run("/usr/bin/ssh", Self.ssh(ssh, cmd), timeout: 60)
-        else { return nil }
+        guard let data = await packed(ssh, cmd, timeout: hours > 1 ? 180 : 60) else { return nil }
         return parse(String(decoding: data, as: UTF8.self))
     }
 }

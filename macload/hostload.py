@@ -331,8 +331,15 @@ def others(here=None):
 def other_mac(here=None):
     """The first other Mac, for callers that name one, never a rented Mac this command may not run on (off_list):
     heavy --there sends its run to it."""
-    found = [mac for mac in others(here) if not off_list(mac)]
+    found = [mac for mac in others(here) if not off_list(mac) and not cant_sign(mac)]
     return found[0] if found else None
+
+
+def cant_sign(mac):
+    """A HEAVY_SIGNS run (Fleet's Release, Fleet Guard) on a Mac whose hosts.json says "signs": false. Every fallback
+    honors it too: on 2026-12-20 Fleet's install went to Forge when Atlas didn't answer in time, built ad hoc, and
+    failed to sign on the daily Mac over SSH (errSecInternalComponent)."""
+    return bool(os.environ.get("HEAVY_SIGNS")) and (MACS.get(mac) or {}).get("signs") is False
 
 
 def ui_macs():
@@ -1993,7 +2000,7 @@ def takes_builds(mac):
     signing identity until your Xcode sign-in there, and failed in 9 seconds.
     A rented Mac takes only the commands its hosts.json "projects" lists (ALLOWED, off_list)."""
     facts = MACS.get(mac) or {}
-    if os.environ.get("HEAVY_SIGNS") and facts.get("signs") is False:
+    if cant_sign(mac):
         return False
     if off_list(mac):
         return False
@@ -2231,7 +2238,7 @@ def snapshot(use_cache=True):
     refused = refusals(mine, theirs, choice, target, daily=daily)
     if target is None:
         answered = [mac for mac, r in theirs.items() if r and takes_builds(mac)] or \
-            [mac for mac, r in theirs.items() if r and not off_list(mac)]
+            [mac for mac, r in theirs.items() if r and not off_list(mac) and not cant_sign(mac)]
         target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
     return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
             "macs": theirs, "refused": refused, "all_over": all_over(mine, theirs)}

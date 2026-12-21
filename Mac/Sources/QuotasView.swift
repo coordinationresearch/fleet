@@ -14,6 +14,8 @@ struct QuotasView: View {
     var spendALand: AnyView? = nil
     /// False for snapshots, which draw the whole sheet at full height.
     var scrolls = true
+    /// Only the header, for a snapshot of it.
+    var headerOnly = false
     @State private var selected: String?
     /// Sections clicked away from how they start, by title's first word. Claude's accounts start closed, since its
     /// header's bars and summary already say what's in it; the rest start open.
@@ -37,8 +39,10 @@ struct QuotasView: View {
     @State private var day: String?
     @State private var contentHeight: CGFloat = 600
 
-    init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil) {
+    init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil,
+         headerOnly: Bool = false) {
         self.store = store
+        self.headerOnly = headerOnly
         self.live = live
         self.spendALand = spendALand
         self.scrolls = scrolls
@@ -63,6 +67,14 @@ struct QuotasView: View {
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             header.padding(14)
+            if !headerOnly { sheet }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Everything under the header.
+    @ViewBuilder
+    private var sheet: some View {
             let today = live?.series?.today()
             // A 30d or 90d pick draws spend by day in the Spend card, which was its own section at the bottom until
             // 2026-12-18 (user: the same 30 bars twice).
@@ -84,8 +96,6 @@ struct QuotasView: View {
             if !store.others.isEmpty { section(store.claude.isEmpty ? "Accounts" : "Other accounts", store.others) }
             Text(fetched).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                 .padding(.horizontal, 14).padding(.bottom, 8)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func insights(_ part: InsightsSections.Part, _ today: (soFar: Double, projected: Double)?) -> some View {
@@ -143,7 +153,12 @@ struct QuotasView: View {
 
     // MARK: header
 
+    /// The header redraws when the pool's reading turns unknown, so it says so on time with no new data.
     private var header: some View {
+        headerBody
+    }
+
+    private var headerBody: some View {
         let fleet = store.fleet
         // Same rate as the runway chart. "Buy N now" and the notification stay on 24 hours.
         let runway = Runway.project(subs: fleet.subs, rates: store.runwayRates(minutes: runwayMinutes, now: .now), extraSubs: 0, now: .now)
@@ -164,7 +179,7 @@ struct QuotasView: View {
                     Text("Install CodexBar to see what's left on Claude, Codex and Devin.").foregroundStyle(.secondary)
                     Link("Get CodexBar", destination: URL(string: "https://github.com/steipete/CodexBar")!)
                 }
-            } else if fleet.subs.count == 1 {
+            } else if fleet.subs.count == 1 && !poolLeads {
                 // One account has no "how many subs" to answer, so the headline is what's left on it.
                 LeftLine(sub: fleet.subs[0])
                 if let burn = store.burn {
@@ -173,20 +188,35 @@ struct QuotasView: View {
             } else {
                 // This week first; the sub count sits on the quiet line under it. Each sub's room is in the rows.
                 // How far past even pace, then what's left: "+22% over pace · 24% left".
-                if let over = fleet.overPace {
-                    HeroLine(value: Format.signed(over), valueColor: Self.color(Fleet.zone(overPace: over)),
-                             label: "\(over > 0 ? "over pace" : over < 0 ? "under pace" : "on pace") · \(fleet.percentLeft)% left") { dryChip(runway) }
-                } else {
-                    HeroLine(value: "\(fleet.percentLeft)%", label: "left this week") { dryChip(runway) }
-                }
-                AdviceLine(weeks: store.weeks, advice: store.advice, have: fleet.subs.count,
-                           buy: Runway.buyNow(subs: fleet.subs, rates: store.runwayRates(minutes: TimeRange.d1.minutes, now: .now), now: .now),
-                           lastDay: store.burn == nil ? fleet.lastDay : nil)
+                paceHero(fleet, runway)
+                adviceLine(fleet)
                 if let burn = store.burn {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
             }
         }
+    }
+
+    /// Whether the pool's header shows: whenever the pool reads, with one Claude account too, as the menu bar does.
+    private var poolLeads: Bool {
+        false
+    }
+
+    /// The header before the pool: how far past even pace, then what's left.
+    @ViewBuilder
+    private func paceHero(_ fleet: Fleet, _ runway: Runway) -> some View {
+        if let over = fleet.overPace {
+            HeroLine(value: Format.signed(over), valueColor: Self.color(Fleet.zone(overPace: over)),
+                     label: "\(over > 0 ? "over pace" : over < 0 ? "under pace" : "on pace") · \(fleet.percentLeft)% left") { dryChip(runway) }
+        } else {
+            HeroLine(value: "\(fleet.percentLeft)%", label: "left this week") { dryChip(runway) }
+        }
+    }
+
+    private func adviceLine(_ fleet: Fleet) -> some View {
+        AdviceLine(weeks: store.weeks, advice: store.advice, have: fleet.subs.count,
+                   buy: Runway.buyNow(subs: fleet.subs, rates: store.runwayRates(minutes: TimeRange.d1.minutes, now: .now), now: .now),
+                   lastDay: store.burn == nil ? fleet.lastDay : nil)
     }
 
     private func dryChip(_ runway: Runway) -> some View {
@@ -559,7 +589,9 @@ struct PaceSection: View {
     }
 }
 
-/// The quiet line under the headline: the subs, what each of the last 4 weeks needed, and the call to add or drop.
+/// The quiet line under the headline, or beside the runway's summary once the pool leads the header: the subs, what each
+/// of the last 4 weeks needed, and the call to add or drop. Each line stays one line: a narrow one drops its last parts
+/// whole (AGENTS.md, Item design), keeping the call and "Buy N now".
 struct AdviceLine: View {
     var weeks: [WeekNeed]
     var advice: Advice
@@ -570,15 +602,19 @@ struct AdviceLine: View {
     var lastDay: Double? = nil
     var body: some View {
         if buy > 0 {
-            (Text("Buy \(buy > 5 ? "5+" : "\(buy)") now").fontWeight(.semibold).foregroundStyle(Theme.red) +
-             Text(" · today's pace runs dry; a new sub gives ≤\(Int(Runway.capPerHour))/h for ~\(Runway.capDays) days"))
-                .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+            let lead = Text("Buy \(buy > 5 ? "5+" : "\(buy)") now").fontWeight(.semibold).foregroundStyle(Theme.red)
+            ViewThatFits(in: .horizontal) {
+                (lead + Text(" · today's pace runs dry; a new sub gives ≤\(Int(Runway.capPerHour))/h for ~\(Runway.capDays) days")).fixedSize()
+                (lead + Text(" · today's pace runs dry")).fixedSize()
+                lead.fixedSize()
+            }
+            .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
         }
-        HStack(alignment: .firstTextBaseline) {
-            (Text("\(have) subs") + (lastDay.map { Text(" · \(Int($0.rounded())) pts last 24h") } ?? Text("")) +
-             (weeks.isEmpty ? Text("") : Text(" · past \(weeks.count) weeks needed ") +
-              Text(weeks.map { String(format: "%.1f", $0.subs) }.joined(separator: "  ")).fontWeight(.semibold).foregroundStyle(.primary)))
-                .lineLimit(1).minimumScaleFactor(0.8)
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                ForEach(Array(Header.lines(parts, keep: 1).enumerated()), id: \.offset) { _, line in line.fixedSize() }
+            }
+            .lineLimit(1)
             Spacer(minLength: 8)
             if !weeks.isEmpty {
                 let (word, tint): (String, Color) = switch advice {
@@ -586,10 +622,21 @@ struct AdviceLine: View {
                 case .drop(let n): ("Drop \(n)", Theme.green)
                 case .keep: ("Keep \(have)", Color.primary)
                 }
-                Text(word).fontWeight(.semibold).foregroundStyle(tint)
+                Text(word).fontWeight(.semibold).foregroundStyle(tint).fixedSize()
             }
         }
         .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+    }
+
+    /// The subs line's parts in the order a narrow line keeps them.
+    private var parts: [Text] {
+        var out = [Text("\(have) subs")]
+        if let lastDay { out.append(Text("\(Int(lastDay.rounded())) pts last 24h")) }
+        if !weeks.isEmpty {
+            out.append(Text("past \(weeks.count) weeks needed ") +
+                       Text(weeks.map { String(format: "%.1f", $0.subs) }.joined(separator: "  ")).fontWeight(.semibold).foregroundStyle(.primary))
+        }
+        return out
     }
 }
 
