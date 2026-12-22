@@ -11,6 +11,8 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     /// Weekly points used in the last hour, from cswap's log; nil when none. Sessions keep the account they
     /// started on after cswap switches, and cloud lanes and `cswap run` pick their own, so several burn at once.
     var lastHour: Double?
+    /// Whether an offer's free weekly reset is still unused here, nil when none is on (Offer).
+    var freeReset: Bool?
     /// Percent of the weekly limit used, 0...100.
     var weekUsed: Double
     var weekReset: Date?

@@ -1069,7 +1069,7 @@ def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None):
 
 
 # heavy's live wait markers in SLOT_DIR (heavy's WaitMarker): run-<20-digit ns>-<pid>.wait, one per heavy run that is
-# waiting to start, under its heavy's flock, holding {"v": 1, "pid", "since", "mac", "where", "cmd", "land"}.
+# waiting to start, under its heavy's flock, holding {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned"}.
 # Land jobs' land-<ns>-<pid>.wait queue markers are a separate thing (heavy's land_waiting): a waiting land job has both.
 RUN_WAIT = re.compile(r"run-(\d{20})-(\d+)\.wait")
 
@@ -1092,7 +1092,7 @@ def pid_alive(pid):
 
 
 def waiting_runs(folder=SLOT_DIR, now=None, over=0.0):
-    """[{"pid", "since", "secs", "mac", "where", "cmd", "land"}] for each heavy run waiting to start on this Mac for
+    """[{"pid", "since", "secs", "mac", "where", "cmd", "land", "pinned"}] for each heavy run waiting to start on this Mac for
     at least over seconds, oldest first. A marker counts only while its pid is alive and its flock is held, so one a
     killed heavy left, or one whose pid was reused, doesn't count. pid and since come from the file name, so a marker
     caught mid-rewrite still counts, with only its name's fields. It writes and deletes nothing. An absent folder is no
@@ -1133,7 +1133,7 @@ def waiting_runs(folder=SLOT_DIR, now=None, over=0.0):
         body = body if isinstance(body, dict) else {}
         found.append({"pid": pid, "since": round(since, 3), "secs": round(now - since),
                       "mac": body.get("mac"), "where": body.get("where"), "cmd": body.get("cmd"),
-                      "land": bool(body.get("land"))})
+                      "land": bool(body.get("land")), "pinned": bool(body.get("pinned"))})
     return found
 
 

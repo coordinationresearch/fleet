@@ -27,11 +27,16 @@ struct Runway: Equatable, Sendable {
     /// Hour by hour over the next week, last week's use from cswap's steps, scaled so it averages
     /// `level` an hour: the picked window sets how much, last week sets when. Hour 0 repeats the
     /// hour a week before now. A flat `level` when the steps don't reach back 6 days or last week used nothing.
+    /// `level` is at today's cost of a point: each hour ahead costs what an offer makes it (Offer).
     static func rates(steps: [Burn.Step], level: Double, now: Date) -> [Double] {
-        guard let first = steps.first?.at, first < now.addingTimeInterval(-6 * 86_400) else { return [level] }
-        let week = hourlyUse(steps: steps, now: now)
+        guard let first = steps.first?.at, first < now.addingTimeInterval(-6 * 86_400) else { return Offer.spread(level, now: now) }
+        let week = hourlyUse(steps: steps.map { Burn.Step(at: $0.at, points: $0.points / Offer.cost($0.at)) }, now: now)
         let mean = week.reduce(0, +) / Double(hours)
-        return mean > 0 ? week.map { $0 * level / mean } : [level]
+        guard mean > 0 else { return Offer.spread(level, now: now) }
+        let work = level / Offer.cost(now) / mean
+        // A projection also reads hour 168, the first hour of the pattern again, at its own cost.
+        let ahead = Offer.cost(hour: hours, from: now) == Offer.cost(hour: 0, from: now) ? week : week + [week[0]]
+        return ahead.enumerated().map { $1 * work * Offer.cost(hour: $0, from: now) }
     }
 
     /// Points used in each hour of the last week, oldest first: index 0 is the hour starting a week ago.

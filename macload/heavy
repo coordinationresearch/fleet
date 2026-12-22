@@ -378,7 +378,8 @@ def land_waiting(folder, mine=None):
 class WaitMarker:
     """A live record of this run while it waits to start, so a watcher of long waits can count them before they end:
     run-<ns>-<pid>.wait in the slot folder, under this process's flock, holding
-    {"v": 1, "pid", "since", "mac", "where", "cmd", "land"}. hostload.waiting_runs reads them.
+    {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned"}. hostload.waiting_runs reads them. pinned is
+    whether the caller ran `heavy --here`, so the conductor's W row leaves the wait out, as it does an ended pin.
 
     begin(where) makes it the first time a run waits, and later calls rewrite where in place. end() removes it once
     the command starts (here, in express, or on another Mac's started line), and run_main removes it when heavy
@@ -393,13 +394,14 @@ class WaitMarker:
     def __init__(self, folder=None):
         self.folder = folder
         self.command = None
+        self.pinned = False
         self.ended = False
         self.lock, self.since, self.where = None, None, None
         self.previous = {}
         self.guard = threading.RLock()
 
-    def arm(self, command):
-        self.command, self.ended = as_text(command)[:120], False
+    def arm(self, command, pinned=False):
+        self.command, self.pinned, self.ended = as_text(command)[:120], bool(pinned), False
 
     def begin(self, where):
         if self.command is None or self.ended:
@@ -440,10 +442,13 @@ class WaitMarker:
         except Exception:  # noqa: BLE001
             pass
         body = json.dumps({"v": 1, "pid": os.getpid(), "since": round(self.since, 3), "mac": here,
-                           "where": self.where, "cmd": self.command, "land": bool(hostload.LAND[0])})
-        fd = self.lock.fd
-        os.ftruncate(fd, 0)
-        os.pwrite(fd, body.encode(), 0)
+                           "where": self.where, "cmd": self.command, "land": bool(hostload.LAND[0]),
+                           "pinned": self.pinned})
+        # One write over the old body, padded with spaces to its length and never truncated first, so a reader sees
+        # the old body or the new one, never an empty file that reads as unpinned.
+        data = body.encode()
+        data += b" " * max(0, os.fstat(self.lock.fd).st_size - len(data))
+        os.pwrite(self.lock.fd, data, 0)
 
     def catch(self):
         """Puts on_signal in front of TERM, HUP and INT. Only the main thread may set a handler. A signal heavy was
@@ -1677,6 +1682,26 @@ def ssh_command(alias, script, shared=True):
     return [*SSH, *(SSH_SHARED if shared else SSH_OWN), alias, "zsh -lc " + shlex.quote(script)]
 
 
+# Runs from one worktree push to the same refs in the other Mac's cache, so runs started together race for their
+# locks, and git turns down all but the first. On Forge on 2026-12-21 three of four tests sent in one second lost
+# that race, ran here instead and waited 9 minutes behind long UI checks for a slot.
+PUSH_RACE = re.compile(r"cannot lock ref|incorrect old value|reference already exists")
+PUSH_TRIES = 6
+
+
+def push_snapshot(argv, env):
+    """git push, tried again after a short random pause when it lost a ref lock to another run's push. A retry
+    leaves the forced refs/remotes/origin/main out: the run that won has just set it, and forcing ours again could
+    put an older main back over a newer one. The snapshot's own ref still goes."""
+    for attempt in range(PUSH_TRIES):
+        push = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=600, stdin=subprocess.DEVNULL)
+        if push.returncode == 0 or attempt == PUSH_TRIES - 1 or not PUSH_RACE.search(push.stderr or ""):
+            return push
+        argv = [a for a in argv if not a.startswith("+refs/remotes/origin/main:")]
+        time.sleep(0.5 + random.random() * 1.5)
+    return push
+
+
 def offload(info, there_mac, command):
     """Runs command on the other Mac. Returns its exit code. Raises OffloadError when the command
     never started there, so the caller can run it here instead."""
@@ -1721,9 +1746,7 @@ def offload(info, there_mac, command):
     refs = [f"{commit}:refs/offload/{slug}"]
     if git(info["top"], "rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}", check=False):
         refs.append("+refs/remotes/origin/main:refs/remotes/origin/main")
-    push = subprocess.run(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}", *refs],
-                          capture_output=True, text=True, env=env,
-                          timeout=600, stdin=subprocess.DEVNULL)
+    push = push_snapshot(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}", *refs], env)
     if push.returncode != 0:
         last = (push.stderr.strip().splitlines() or [f"exit {push.returncode}"])[-1]
         raise OffloadError(f"pushing to {name} failed: {last}")
@@ -2245,7 +2268,7 @@ def main(argv):
         return 2
     if serve is None:
         # The other Mac's side of an offload keeps no marker: the sender's covers its wait (WaitMarker).
-        WAIT.arm(command)
+        WAIT.arm(command, pinned=mode == "here")
     if serve is None and not os.environ.get("MAC_LOAD_OFFLOADED") and mode != "here" \
             and any(hostload.rented(mac) for mac in hostload.MACS):
         # The rented Macs this command may go to (hostload.ALLOWED), this one too when it is rented.

@@ -53,6 +53,7 @@ class AgentBrief(unittest.TestCase):
         self.assertIn("never SendMessage it your report", out["additionalContext"])
 
 
+
 class RemovalCheck(unittest.TestCase):
     def setUp(self):
         self.removal = load("answer_removal_check", "answer-removal-check.py")

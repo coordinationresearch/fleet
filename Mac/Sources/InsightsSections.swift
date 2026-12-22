@@ -240,7 +240,7 @@ struct InsightsSections: View, Equatable {
         // Unused points as API-price dollars, at each provider's own rate over the last 14 days.
         func wasted(_ key: String) -> Double {
             let u = store.unused[key] ?? UnusedDay()
-            return u.claude * (rate.claude ?? 0) + u.codex * (rate.codex ?? 0)
+            return u.claude * (rate.claude ?? 0) / Offer.cost(Archive.noon(key)) + u.codex * (rate.codex ?? 0)
         }
         let unusedPoints = days.reduce(0) { $0 + (store.unused[$1.date]?.total ?? 0) }
         // Unused counts only the days the weekly history reaches, and says how many, so a 90-day pick over 40 days of
@@ -248,7 +248,7 @@ struct InsightsSections: View, Equatable {
         let since: String? = store.weeksSince.map { Archive.dayName($0) }
         let covered: [Day] = since.map { s in days.filter { $0.date >= s } } ?? []
         // What today's Claude subs sustain in a day (n × 100 / 7 points), in dollars at the last 14 days' rate.
-        let target = rate.claude.map { Double(store.fleet.subs.count) * 100 / 7 * $0 }
+        let target = rate.claude.map { Double(store.fleet.subs.count) * 100 / 7 * $0 / Offer.cost(.now) }
         let peak = max(target ?? 0, days.map { $0.claude + $0.codex + wasted($0.date) }.max() ?? 0,
                        projected.map { $0 + (days.last?.codex ?? 0) + wasted(todayKey) } ?? 0)
         func claudeColor(_ v: Double) -> Color { target.map { LiveSpend.barColor(v / max($0, 0.01)) } ?? Theme.claude }

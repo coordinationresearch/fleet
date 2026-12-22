@@ -351,12 +351,16 @@ final class HistoryStore {
     /// plus the end of the previous window when `cut` falls inside it.
     func consumed(_ sub: Sub, since cut: Date, now: Date) -> Double {
         guard let start = sub.windowStart else { return 0 }
+        // What a free reset gave back after the cut was used too.
+        func back(_ curve: [UsagePoint]) -> Double {
+            zip(curve, curve.dropFirst()).reduce(0) { $0 + ($1.1.at > cut ? max(0, $1.0.used - $1.1.used) : 0) }
+        }
         let current = curve(for: sub, now: now)
-        var total = sub.weekUsed - Self.value(current, at: max(cut, start))
+        var total = sub.weekUsed - Self.value(current, at: max(cut, start)) + back(current)
         if cut < start {
             let previous = samples(for: sub, windowReset: start, now: now)
             if previous.count > 1, let last = previous.last {
-                total += last.used - Self.value(previous, at: cut)
+                total += last.used - Self.value(previous, at: cut) + back(previous)
             }
         }
         return max(0, total)
@@ -380,10 +384,15 @@ final class HistoryStore {
         }
         if reset == sub.weekReset { points.append(UsagePoint(at: now, used: sub.weekUsed)) }
         points.sort { $0.at < $1.at }
-        // A window starts at zero; usage never goes down inside one.
-        var out = [UsagePoint(at: start, used: 0)]
+        // A window starts at zero; usage never goes down inside one, but for an offer's one free reset.
+        var out = [UsagePoint(at: start, used: 0)], restarted = false
         for p in points where p.at > start {
-            out.append(UsagePoint(at: p.at, used: max(out.last!.used, p.used)))
+            if sub.kind == .claude, !restarted, Offer.resets(from: out.last!.used, to: p.used, at: p.at) {
+                restarted = true
+                out.append(p)
+            } else {
+                out.append(UsagePoint(at: p.at, used: max(out.last!.used, p.used)))
+            }
         }
         return out
     }
@@ -462,6 +471,12 @@ enum Archive {
     static func dayName(_ t: Date) -> String {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
         return f.string(from: t)
+    }
+
+    /// Noon on a `dayName` day; the distant past for text that isn't one.
+    static func noon(_ day: String) -> Date {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH"; f.locale = Locale(identifier: "en_US_POSIX")
+        return f.date(from: day + " 12") ?? .distantPast
     }
 
     /// One reading a tool printed as a JSON object, as a line in today's file: `at` first, then the

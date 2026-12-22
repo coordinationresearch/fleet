@@ -49,10 +49,17 @@ import shlex
 import subprocess
 import sys
 import time
+import zoneinfo
 
 PARADEV = os.path.expanduser("~/.superset/bin/paradev")
 STATE = os.path.expanduser("~/.local/state/session-stage")
 REAL_STATE = STATE
+# Each session's clock: [[its TZ, "" for none, when it last wrote on it], ...] in <session id>.json, oldest first, for
+# readers outside the session (the sweep here, session-watch's resume.py), since a session that resumes may start on
+# another TZ than it wrote its last reply on (a worker's sessions run on your zone).
+ZONES = os.path.expanduser("~/.local/state/session-zone")
+ZONE_RUNS = 20  # the most runs a session's file keeps
+ZONE_KEEP = 7 * 86400  # a file nobody wrote to for this long goes at the sweep
 # What a user sets in ~/.config/fleet/stage.json; every key is optional and falls back to CONFIG_DEFAULT.
 #   folders: the ParaDev projects whose workspaces file into a folder per stage, or "all" for every project. Every
 #       other project shows the stage as an icon before the name.
@@ -214,6 +221,7 @@ ON_TRACK, DUE_SOON_DOT, OVERDUE, WAITING = "🟢", "🟠", "🔴", "⏳"
 # A turn a usage limit cut off files as Quick, since nothing continues it here, and its tag says why.
 LIMIT_TAG = "⚠️ limit"
 USAGE_LIMIT = "usage_limit_reached"
+USAGE_ROW_WAIT = 3.0  # seconds usage_failure waits for a limit row written after the hook ran
 DUE_SOON = 5 * 60
 _SPAN = r"(?:\d+(?:\.\d)?[mhd](?:\d+m)?(?: late)?|due now)"
 # Strips every tag the hook has written: today's, and the clock forms of earlier on 2026-12-08.
@@ -229,8 +237,35 @@ def us_clock(m):
     return f"{int(m.group(1)) % 12 or 12}:{m.group(2)}"
 
 
+_MAC_ZONE = []
+
+
+def mac_zone():
+    """This Mac's own zone, whatever TZ the session runs on, or None when it won't read."""
+    if not _MAC_ZONE:
+        try:
+            _MAC_ZONE.append(zoneinfo.ZoneInfo(os.readlink("/etc/localtime").split("/zoneinfo/", 1)[1]))
+        except (OSError, IndexError, ValueError, zoneinfo.ZoneInfoNotFoundError):
+            _MAC_ZONE.append(None)
+    return _MAC_ZONE[0]
+
+
+def session_tz():
+    """The clock this session runs on by name: its TZ, else this Mac's zone, so a reply keeps its clock when the Mac's
+    zone changes later; "" when neither reads."""
+    zone = mac_zone()
+    return os.environ.get("TZ") or (zone.key if zone else "")
+
+
+def mac_clock():
+    """Now on this Mac's own clock, whatever TZ the session runs on: the log's readers (blockers.py) read its stamps as
+    the Mac's zone, and a worker's sessions run on your."""
+    zone = mac_zone()
+    return datetime.datetime.now(zone).strftime("%Y-%m-%d %H:%M:%S") if zone else time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def log(msg):
-    line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n"
+    line = mac_clock() + " " + msg + "\n"
     with open(os.path.join(STATE, "log"), "a") as f:
         f.write(line)
     if STATE != REAL_STATE or not ARCHIVE:  # a test's folder: its lines aren't history
@@ -299,11 +334,24 @@ def reply_text(event):
     return text or ""
 
 
+def plain(line):
+    """A reply's line as last_line reads it: no Markdown marks, no leading symbols."""
+    return re.sub(r"^[^\w]+", "", re.sub(r"[*_`#>]", "", line)).strip()
+
+
+def raw_line(line, text):
+    """The reply's own line that last_line made `line` from, backticks and all, else `line`."""
+    for l in reversed((text or "").splitlines()):
+        if plain(l) == line:
+            return l
+    return line
+
+
 def last_line(event, text=None):
     text = reply_text(event) if text is None else text
     # The opening starts the last line, or the paragraph whose questions end the reply.
     # Leading marks go too, emoji included: an agent may copy the sidebar's "🏃 Running until 8:23".
-    lines = [re.sub(r"^[^\w]+", "", re.sub(r"[*_`#>]", "", l)).strip() for l in (text or "").splitlines()]
+    lines = [plain(l) for l in (text or "").splitlines()]
     lines = [l for l in lines if l][-15:]
     for line in reversed(lines):
         if any(p.search(line.lower()) for p, _ in OPENINGS):
@@ -563,6 +611,59 @@ def repaired(first, last):
         "🚨 or ⭐, the product name, or umbrella words like update, fixes, issues, UI or stuff. Reply "
         "with only the name.")
     return retry_name(prompt, haiku(prompt))
+
+
+SESSION_NAME = re.compile(r"[A-Za-z0-9_-]{1,80}")
+
+
+def zone_runs(sid):
+    """A session's clocks as ZONES keeps them, [[TZ, first seen, last seen], ...]; [] when it has none or it won't
+    read."""
+    if not isinstance(sid, str) or not SESSION_NAME.fullmatch(sid):
+        return []
+    try:
+        with open(os.path.join(ZONES, sid + ".json")) as f:
+            runs = json.load(f)
+        return [[r[0], float(r[1]), float(r[2])] for r in runs
+                if len(r) == 3 and isinstance(r[0], str) and all(isinstance(x, (int, float)) for x in r[1:])]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def note_zone(sid, at):
+    """Keeps the clock this session runs on (session_tz()) as the one it wrote on at `at`. Under the folder's one lock,
+    which nothing removes, so a hook of the process a resume replaced can't drop the new process's run, or the other
+    way round."""
+    if not isinstance(sid, str) or not SESSION_NAME.fullmatch(sid):
+        return
+    os.makedirs(ZONES, exist_ok=True)
+    with open(os.path.join(ZONES, ".lock"), "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        tz, runs = session_tz(), zone_runs(sid)
+        if runs and runs[-1][0] == tz:
+            runs[-1][2] = max(runs[-1][2], at)
+        else:
+            runs.append([tz, at, at])
+        tmp = os.path.join(ZONES, f"{sid}.json.{os.getpid()}")
+        with open(tmp, "w") as f:
+            json.dump(runs[-ZONE_RUNS:], f)
+        os.replace(tmp, os.path.join(ZONES, sid + ".json"))
+
+
+def zone_at(sid, at):
+    """The TZ a session wrote on at `at` ("" for the Mac's own), or None when nothing kept says: the last run begun by
+    then. A process's first hook (its SessionStart) runs before its first reply, so a reply before a run began is the
+    run before's; before the first run began nothing was kept (a reply from before this record)."""
+    return next((tz for tz, first, _ in reversed(zone_runs(sid)) if first <= at), None)
+
+
+def set_clock(tz):
+    """Puts this process on a TZ's clock; "" or None is the Mac's own."""
+    if tz:
+        os.environ["TZ"] = tz
+    else:
+        os.environ.pop("TZ", None)
+    time.tzset()
 
 
 def hm(ts):
@@ -888,12 +989,38 @@ def unnegated(pattern, text):
     return any(not NEGATED.search(text[:m.start()]) for m in pattern.finditer(text))
 
 
+# A question inside a Running or Peek line files as a countdown, so it never reaches him as a question.
+# A `?` counts where it ends a question, outside code, a URL or a quotation; the other shapes are asks wherever they
+# sit. "I'll fold in anything you flag" asks nothing.
+HIDDEN_ASK = re.compile(r"\banswers? (?:to )?q\d+\b|\bsay yes\b|\b(?:say|reply) [\"'“‘]", re.I)
+# A range of questions is an ask unless the line says they're settled ("Q1–Q6 are approved and the build runs").
+Q_RANGE = re.compile(r"\bq\d+\s*(?:to|-|–|through)\s*q?\d+\b", re.I)
+SETTLED = re.compile(r"\b(?:approved|answered|settled|decided|agreed|accepted|you (?:said|picked|chose))\b", re.I)
+QUESTION_MARK = re.compile(r"\?(?=[\"'”’)\]*]*(?:\s|$))")
+# A URL stops before the punctuation that ends its sentence, so "open https://example.com/verify?" still asks.
+NOT_ASKED = re.compile(r"`[^`]*`|\b\w+://\S*?(?=[?.,;:!)\]\"'”’]*(?:\s|$))|\"[^\"]*\"|“[^”]*”")
+
+
+def hidden_ask(line, text):
+    """The ask a Running or Peek line hides, else None."""
+    raw = raw_line(line, text)
+    words = re.sub(r"`[^`]*`", " ", raw)  # Code asks nothing: "checking the `say yes` fixture".
+    m = HIDDEN_ASK.search(words) or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
+        or (not SETTLED.search(words) and Q_RANGE.search(words))
+    return m and m.group(0)
+
+
 def ending_problem(line, text):
     """Why a closing line misfiles the turn, else None: the section definitions above."""
     low = line.lower()
     tail = "\n".join([l for l in (text or "").splitlines() if l.strip()][-4:]).lower()
     stage = stage_of(line)
     asked = {int(a or b) for a, b in QUESTION.findall(text or "")}
+    if stage in RUNS and hidden_ask(line, text):
+        return ("hidden question", f"your {stage.split()[-1]} line asks the user something, but it files as a "
+                "countdown, so he never sees it as a question. Put the question in a `Quick:` or `Grill:` ending "
+                "instead (work you started in the background still wakes you), or decide it yourself and drop the "
+                "question. Then end the turn again.")
     if stage in (GRILL, QUICK, REVIEW, PEEK):
         # A long closing line carries its question itself ("Grill: answer Q1, how the window uses its width: A, B...").
         missing = asked_numbers(line) - asked if stage == GRILL and len(line) <= 140 else set()
@@ -932,6 +1059,64 @@ def ending_problem(line, text):
                     "end on `Quick:` with your recommendation. If the offer is optional work you'd recommend, do "
                     "it now. Otherwise drop the offer. Then end the turn again.")
     return None
+
+
+# A Done that names a defect it left open, with nothing filed or handed off, loses it when he closes the workspace.
+# Everything the agent said since his last prompt counts, so a defect named two replies before the Done does too.
+LEFT_OPEN = re.compile(r"\bstill open\s*[:—–]\s*(?:[-•]\s*)?(?!(?:nothing|none|no|n/?a)\b)\w|"
+                       r"\bhaven'?t (?:yet )?fixed\b|\bi (?:have not|didn'?t|did not) (?:yet )?fix(?:ed)?\b|"
+                       r"\bnot fixed yet\b|\bleft (?:it|both|them) alone\b(?! (?:as|like) (?:you )?(?:asked|requested|said)| on purpose)",
+                       re.I)
+# Where it went, named after the defect: a PR's number ("Merged PR #412. Still open: …") files nothing.
+FILED = re.compile(r"\.scratch/\S|\bissues/\S|\b(?:ran|used|via|with|through)\s+`?gh issue create\b|/issues/\d+|(?<![\w&#])(?<!pr )(?<!pull request )#\d+\b|"
+                   r"\bissue #?\d+\b|"
+                   r"(?<!not )(?<!n't )(?<!never )(?<!nothing )\bfiled\b(?! nothing)|\bws create\b|"
+                   r"\bhanded (?:it |this |that |them |both )?off\b|\bhand-?off (?:to|in)\b|"
+                   # Or it closed after all: fixed later in the turn.
+                   r"\bnow fixed\b|\b(?:i|i've|i have) (?:now |since |also |then )?fixed\b|"
+                   r"\bstill open\s*[:—–]\s*(?:nothing|none)\b|\bnothing (?:is )?(?:still |left )open\b", re.I)
+
+
+def said_since_prompt(path):
+    """The agent's own words since his last prompt, oldest first. It reads as far back as ship_running does, since a
+    long build's output can sit between a `Still open:` and the Done."""
+    out = []
+    for l in tail_rows(path, RUNNING_TAIL):
+        if l is None:
+            return []
+        if '"tool_result"' in l or ('"assistant"' not in l and '"user"' not in l):
+            continue
+        try:
+            o = json.loads(l)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("isSidechain"):
+            continue
+        c = (o.get("message") or {}).get("content") if isinstance(o.get("message"), dict) else None
+        if isinstance(c, list):
+            c = "\n".join(p["text"] for p in c
+                          if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
+        if not isinstance(c, str):
+            continue
+        if o.get("type") == "assistant" and c.strip():
+            out.append(c)
+        elif o.get("type") == "user" and not o.get("isMeta") and not o.get("isCompactSummary") and owners(c):
+            out = []
+    return out
+
+
+def unfiled_problem(ws_id, text, transcript=None):
+    """Why a Done can't stand on a defect it left open, as ending_problem's (problem, why), else None."""
+    said = said_since_prompt(transcript) if transcript and os.path.exists(transcript) else []
+    words = re.sub(r"```.*?```", " ", "\n".join(said + [text or ""]), flags=re.S).replace("*", "")
+    found = list(LEFT_OPEN.finditer(words))
+    if not found or FILED.search(words, found[-1].start()):
+        return None
+    m = found[-1]
+    return ("unfiled", f"you named a defect you left open (\"{m.group(0).strip()}…\") and no filed issue or handoff, "
+            "so it's lost once he closes this workspace. Before you end on Done, file the issue or hand it off: an "
+            "issue in the repo's tracker (its `.scratch/` issues or `gh issue create`) or a session that owns it, "
+            "and name it in the reply. Then end the turn again.")
 
 
 # A Quick that offers "X or Y" with no pick drew "your rec" back in three sessions on 2026-11-25.
@@ -1675,7 +1860,17 @@ def others_at_work(ws_id, now):
                     line = f.read()
         except (OSError, ValueError, TypeError, AttributeError):
             continue
-        if (prompt > stop or stage_of(line) in RUNS and (due_at(line, stop) or 0) > now) \
+        due = 0
+        if prompt <= stop and stage_of(line) in RUNS:
+            # On the clock that session wrote it on, which may not be this one's (ZONES).
+            # A line from before the records was said on the Mac's own clock ("").
+            tz, own = zone_at(got.get("session"), stop), os.environ.get("TZ")
+            set_clock(tz or "")
+            try:
+                due = due_at(line, stop) or 0
+            finally:
+                set_clock(own)
+        if (prompt > stop or stage_of(line) in RUNS and due > now) \
                 and agent_in(base[len(os.path.join(STATE, ws_id)) + 1:], max(prompt, stop)):
             return base[len(os.path.join(STATE, ws_id)) + 1:]
     return None
@@ -2107,6 +2302,7 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
         st["failed"] = True  # A replay files it as failed again, not as the submit before it.
         if not replay:
             st["said_at"] = stamp
+            st["tz"] = session_tz()  # The clock the line was said on, which the sweep reads it on.
     if kind in ("stop", "submit"):
         st["last_kind"] = kind
         st["line"] = line
@@ -2115,6 +2311,7 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             st.pop("dead", None)  # A new turn: the session runs again.
             st.pop("failed", None)
             st["said_at"] = stamp
+            st["tz"] = session_tz()
     if sticky:
         st["checkin_review"] = since
     else:
@@ -2280,28 +2477,56 @@ def supersede(ws_id, name):
 
 
 def usage_failure(event, now):
-    """A generic 429 alone does not establish that the subscription ran out."""
+    """A generic 429 alone does not establish that the subscription ran out. Claude Code can run this hook before it
+    writes the limit row (2026-12-20: the row came after the hook read, and a weekly limit filed as
+    a Quick), so a tail that hasn't settled is read again for up to USAGE_ROW_WAIT seconds. The forked child runs
+    this, so the wait holds no session."""
     if event.get("error") == "usage_limit_reached":
         return True
     if event.get("error") not in (None, "", "rate_limit", "rate_limit_error", "rate_limit_exceeded"):
         return False
+    started = time.monotonic()
+    while True:
+        verdict = usage_row(event, now)
+        if verdict is not None or time.monotonic() - started >= USAGE_ROW_WAIT:
+            return bool(verdict)
+        time.sleep(0.25)
+
+
+def usage_row(event, now):
+    """True when the transcript's last turn row is a usage-limit error from this stop, False when the row can't be
+    read or a prompt sent after the stop started a new turn, None otherwise (the turn's own rows, another API
+    error a retry may follow, a row still being written, nothing), which a late limit row may follow. `now` is when
+    the hook started: a limit row stamped up to 5 s after it counts, since the hook can run before the row is
+    stamped."""
     try:
         with open(event["transcript_path"], "rb") as f:
             f.seek(max(0, f.seek(0, 2) - 65536))
             rows = f.read().splitlines(keepends=True)
-        for raw in reversed(rows):
-            if not raw.endswith(b"\n"):
-                continue
+    except (KeyError, OSError, TypeError):
+        return False
+    turn = []
+    for raw in reversed(rows):
+        if not raw.endswith(b"\n"):
+            continue
+        try:
             row = json.loads(raw)
-            if row.get("isSidechain") or row.get("type") not in ("assistant", "user"):
-                continue
+        except ValueError:
+            if not turn:
+                return None  # a row still being written: read again
+            break  # the tail began mid-row
+        if isinstance(row, dict) and not row.get("isSidechain") and row.get("type") in ("assistant", "user"):
             when = stamp_of(row.get("timestamp"))
-            return (row["type"] == "assistant" and row.get("isApiErrorMessage") is True
-                    and row.get("apiError") == "usage_limit_reached" and when is not None
-                    and 0 <= now - when < 60 and row.get("sessionId") == event.get("session_id"))
-    except (KeyError, OSError, AttributeError, ValueError, TypeError):
-        pass
-    return False
+            if row.get("type") == "user" and when is not None and when > now:
+                return False
+            turn.append((row, when))
+    if not turn:
+        return None
+    row, when = turn[0]
+    if row.get("type") != "assistant" or row.get("isApiErrorMessage") is not True \
+            or row.get("apiError") != "usage_limit_reached":
+        return None
+    return when is not None and -5 <= now - when < 60 and row.get("sessionId") == event.get("session_id")
 
 
 
@@ -2323,6 +2548,10 @@ def main():
     retry = bool(event.get("stop_hook_active"))
     os.makedirs(STATE, exist_ok=True)
     stamp, parent = time.time(), os.getppid()
+    try:
+        note_zone(event.get("session_id"), stamp)
+    except Exception as e:  # A hook must never break the session.
+        log(f"{ws_id[:8]} zone record error: {e}")
     if kind in ("blocked", "resume") and nested(parent):
         return  # A `claude -p` a Bash tool started asks no one; its refusals never resume.
     marker = os.path.join(STATE, ws_id + ".blocked")
@@ -2399,6 +2628,11 @@ def main():
         form = "format" in RULES
         shape = shape_problem(line, text) if form and line == stands else None
         misfiled = ending_problem(line, text) if form and line == stands and opened(line) else None
+        if not misfiled and form and line == stands and stage_of(stands) == DONE:
+            try:
+                misfiled = unfiled_problem(ws_id, text, event.get("transcript_path"))
+            except Exception as e:  # A hook must never break the session.
+                log(f"{ws_id[:8]} unfiled check error: {e}")
         problem = None
         if stands and not opened(stands):
             if form:
@@ -2413,7 +2647,8 @@ def main():
                       "redo any work. (session-stage hook)")
         elif misfiled:
             problem, why = misfiled
-            reason = f"Your last line files this turn in the wrong section: {why} It is {now} now. (session-stage hook)"
+            lead = "Your Done can't stand yet" if problem == "unfiled" else "Your last line files this turn in the wrong section"
+            reason = f"{lead}: {why} It is {now} now. (session-stage hook)"
         elif "waker" in RULES:
             says = "Peek" if stage_of(stands) == PEEK else "Running"
             problem = eta_problem(stands) if stage_of(stands) in RUNS else None
@@ -2866,11 +3101,13 @@ def sweep():
     if seen is not None:
         archive_orphans(spaces, seen, started)
     over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
+    own = os.environ.get("TZ")  # Each workspace's times read on the clock its session said them on (st["tz"]).
     for path in glob.glob(os.path.join(STATE, "*.name.json")):
         ws_id = os.path.basename(path)[:-len(".name.json")]
         if ws_id not in live:
             continue
         st = load_names(ws_id)
+        set_clock(st["tz"] if isinstance(st.get("tz"), str) else own)
         # Before the two-day skip: a session that died stays in Running however long ago.
         if cwds is not None and dead(st, spaces[ws_id], cwds, time.time()):
             try:
@@ -3024,6 +3261,13 @@ def sweep():
                 log(f"{ws_id[:8]} swept")
             except Exception as e:
                 log(f"{ws_id[:8]} sweep error: {e}")
+    set_clock(own)
+    for path in glob.glob(os.path.join(ZONES, "*.json")):
+        try:
+            if time.time() - os.path.getmtime(path) > ZONE_KEEP:
+                os.remove(path)
+        except OSError:
+            pass
     for ws_id, stuck in over.items():
         if load_names(ws_id).get("auto"):  # Not when the replay above took it off.
             repair(ws_id, stuck=stuck)

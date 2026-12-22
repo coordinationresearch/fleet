@@ -691,10 +691,49 @@ def worktree_folders(repo):
     return out
 
 
+UNSAFE_RETRY_HOURS = 12  # a worktree refused as unsafe and untouched since is tried again after this long
+BUSY_EARLY_REUSE = 60    # how old an lsof listing may be for the early busy check; the fresh one still decides
+# Refusals that come from what the worktree holds, which only a change to it can end. "in use", "touched since", "its
+# ref moved", "is changing", a failed git call or a removal cut short can end on their own, so they're never remembered.
+LASTING_REFUSAL = re.compile(r"a repo sits in |the snapshot doesn't hold |.* isn't a plain file$|\.git isn't a file$"
+                             r"|not a linked git worktree$|no git folder of its own$|locked$|operation in progress"
+                             r"|it has a submodule|files marked skip-worktree|refs only this worktree has"
+                             r"|a staged version|\d+ MB of untracked files$")
+
+
+def unsafe_file():
+    """The worktrees the last run refused as unsafe, read at call time so a test's HOME applies."""
+    return os.path.join(HOME, ".local", "state", "disk-guard", "unsafe.json")
+
+
+def load_unsafe():
+    try:
+        with open(unsafe_file()) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_unsafe(data):
+    path = unsafe_file()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(data, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
 def prune_agent_worktrees(stale_hours):
     now = time.time()
     seen = set()
     removed = 0
+    # Atlas on 2026-12-20: 275 refusals of the same 21 worktrees, each after a snapshot, about 27 s apiece, 512 minutes
+    # in all, so a daytime run took one to two hours while free space fell to 3 GiB. A worktree refused before whose
+    # quick read hasn't moved is refused again without the snapshot, until UNSAFE_RETRY_HOURS pass.
+    unsafe, still_unsafe = load_unsafe(), {}
     for pat in REPO_GLOBS:
         for repo in glob.glob(os.path.expanduser(pat)):
             entries = []
@@ -717,6 +756,17 @@ def prune_agent_worktrees(stale_hours):
                 quick = last_touched(path, deep=False)
                 if quick is None or (now - quick) / 3600 < stale_hours:
                     continue
+                last = unsafe.get(path)
+                at = last.get("at") if isinstance(last, dict) else None
+                if isinstance(at, (int, float)) and last.get("quick") == quick \
+                        and 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
+                    still_unsafe[path] = last
+                    continue
+                # Open now, by a listing up to a minute old: skip the git checks and the deep walk (the same day, 484
+                # busy skips took 209 minutes). Only a skip comes of it; the fresh check below still decides a removal.
+                if busy(path, reuse=BUSY_EARLY_REUSE):
+                    log("skip_busy", path=path)
+                    continue
                 # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
                 # then its ignored files go with it,
                 # or on a pushed branch, keeping any ignored file the snapshot can't hold.
@@ -737,6 +787,9 @@ def prune_agent_worktrees(stale_hours):
                     why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main)
                 if why:
                     log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
+                    # Only a state the checks saw: a quick read that moved since may have ended the refusal.
+                    if LASTING_REFUSAL.match(why) and last_touched(path, deep=False) == quick:
+                        still_unsafe[path] = {"quick": quick, "at": now, "reason": why}
                     continue
                 if not DRY:
                     # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.
@@ -750,6 +803,8 @@ def prune_agent_worktrees(stale_hours):
                 # logged -1.06, -2.49 and -1.11 GiB after a local snapshot while free space fell to 4 GiB).
                 if not DRY and after < URGENT_BELOW_GIB and after <= before:
                     thin_snapshots()
+    if not DRY:
+        save_unsafe(still_unsafe)
     return removed
 
 

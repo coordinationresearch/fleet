@@ -1,6 +1,6 @@
 {
   "fill" : {
-    "solid" : "srgb:0.012,0.016,0.043,1"
+    "solid" : "srgb:0,0,0,1"
   },
   "groups" : [
     {
@@ -10,13 +10,13 @@
             {
               "appearance" : "tinted",
               "value" : {
-                "solid" : "srgb:1,1,1,1"
+                "solid" : "srgb:1.0,1.0,1.0,1"
               }
             }
           ],
           "glass" : true,
-          "image-name" : "leader.png",
-          "name" : "Leader",
+          "image-name" : "lead.png",
+          "name" : "Lead",
           "opacity" : 1,
           "position" : {
             "scale" : 1,
@@ -35,7 +35,7 @@
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.12
+        "value" : 0.14999999999999999
       }
     },
     {
@@ -45,14 +45,14 @@
             {
               "appearance" : "tinted",
               "value" : {
-                "solid" : "srgb:0.45,0.45,0.45,1"
+                "solid" : "srgb:0.6,0.6,0.6,1"
               }
             }
           ],
           "glass" : true,
-          "image-name" : "wing.png",
-          "name" : "Wingmen",
-          "opacity" : 0.84999999999999998,
+          "image-name" : "middle.png",
+          "name" : "Middle",
+          "opacity" : 0.90000000000000002,
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
@@ -70,15 +70,50 @@
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.25
+        "value" : 0.29999999999999999
+      }
+    },
+    {
+      "layers" : [
+        {
+          "fill-specializations" : [
+            {
+              "appearance" : "tinted",
+              "value" : {
+                "solid" : "srgb:0.4,0.4,0.4,1"
+              }
+            }
+          ],
+          "glass" : true,
+          "image-name" : "back.png",
+          "name" : "Back",
+          "opacity" : 0.80000000000000004,
+          "position" : {
+            "scale" : 1,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "lighting" : "individual",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.29999999999999999
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.34999999999999998
       }
     },
     {
       "layers" : [
         {
           "glass" : false,
-          "image-name" : "galaxy.png",
-          "name" : "Galaxy",
+          "image-name" : "ground.png",
+          "name" : "Ground",
           "opacity" : 1,
           "position" : {
             "scale" : 1,

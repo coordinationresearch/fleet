@@ -86,8 +86,9 @@ final class QuotasStore {
 
     /// The whole fleet's hourly use, before any of it moves to Codex.
     func burnRates(minutes: Int, now: Date) -> [Double] {
-        guard let burn, let level = burn.perHour[burn.rateWindow(minutes)] else { return [fleet.lastDay / 24] }
-        return Runway.rates(steps: burnSteps, level: level, now: now)
+        guard let burn, let level = burn.perHour[burn.rateWindow(minutes)] else { return Offer.spread(Offer.rate(lastDay: fleet.lastDay, now: now), now: now) }
+        // The level is at the reading's cost of a point, which an offer may have changed since.
+        return Runway.rates(steps: burnSteps, level: level * Offer.cost(now) / Offer.cost(burn.now), now: now)
     }
 
     var today: Day? { days.last }
@@ -261,12 +262,15 @@ final class QuotasStore {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
         let steps = burnLog.read(now: now)
         let lastHour = burnLog.lastHour(now: now)
-        claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; return s }
+        // From a day before it began, so the first reading after a reset has one to compare with.
+        let freeResets = now < Offer.freeReset.start || now >= Offer.freeReset.end ? [:]
+            : Offer.freeResets(history.readings(since: Offer.freeReset.start.addingTimeInterval(-86_400)), ids: claude.map(\.id), now: now)
+        claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; s.freeReset = freeResets[s.id]; return s }
         burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
         burnSteps = steps
         // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.
         let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
-        band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? [burn?.perHour[TimeRange.d1.minutes] ?? 0] : forecast, now: now)
+        band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? Offer.spread(burn?.perHour[TimeRange.d1.minutes] ?? 0, now: now) : forecast, now: now)
         // Today's reading closes the line at now, where the forecast starts.
         pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-Sub.week - 3600)), ids: claude.map(\.id), now: now)
             .filter { $0.hour < 0 } + [Runway.Point(hour: 0, left: claude.reduce(0) { $0 + 100 - $1.weekUsed })]
@@ -282,11 +286,15 @@ final class QuotasStore {
         weeksSince = claudeSamples.map(\.point.at).min()
         let codexWindows = Need.windows(history.weeklySamples(.codex))
         weeks = Need.weeks(claudeWindows, now: now)
-        let c = Unused.byDay(claudeWindows, now: now), x = Unused.byDay(codexWindows, now: now)
+        // A free reset starts the week's use again, so what's unused and used counts each part; the weeks above don't, or
+        // a gift would read as subs needed.
+        let claudeParts = Need.windows(claudeSamples, freeResets: true)
+        let c = Unused.byDay(claudeParts, now: now), x = Unused.byDay(codexWindows, now: now)
         unused = Dictionary(uniqueKeysWithValues: Set(c.keys).union(x.keys).map { ($0, UnusedDay(claude: c[$0] ?? 0, codex: x[$0] ?? 0)) })
         // The same 14 local days as the spend's last 14, today's part included.
         let since = Calendar.current.date(byAdding: .day, value: -13, to: Calendar.current.startOfDay(for: now))!
-        pointsUsed14d = (Unused.used(claudeWindows, from: since, to: now), Unused.used(codexWindows, from: since, to: now))
+        // Claude's at a point's usual cost, so a day inside an offer weighs the work it did.
+        pointsUsed14d = (Offer.pieces(from: since, to: now).reduce(0) { $0 + Unused.used(claudeParts, from: $1.start, to: $1.end) / $1.cost }, Unused.used(codexWindows, from: since, to: now))
         // Last, after everything the charts read: they redraw only when this moves. Bumped before `fleet` it let
         // SwiftUI draw the runway once for no subs and keep that until the next refresh, 5 minutes on.
         version += 1

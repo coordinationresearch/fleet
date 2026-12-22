@@ -941,6 +941,29 @@ class WaitMarkers(unittest.TestCase):
         self.assertEqual(self.runs(), [])
         self.assertFalse(self.marker.live)
 
+    def test_a_here_pin_is_on_the_marker(self):
+        """`heavy --here` arms the marker pinned, so the conductor's W row leaves the live wait out (2026-12-21)."""
+        self.marker.begin("a slot on this Mac")
+        self.assertEqual([w["pinned"] for w in heavy.hostload.waiting_runs(self.folder)], [False])
+        self.marker.end()
+        pinned = heavy.WaitMarker(self.folder)
+        pinned.arm("npm run ui:check", pinned=True)
+        self.addCleanup(pinned.end)
+        pinned.begin("a slot on this Mac")
+        self.assertEqual([w["pinned"] for w in heavy.hostload.waiting_runs(self.folder)], [True])
+
+    def test_a_rewrite_never_leaves_the_marker_short(self):
+        """A rewrite writes over the old body in place, padded, never truncating first: a reader between the two
+        never finds an empty marker that would read as unpinned."""
+        pinned = heavy.WaitMarker(self.folder)
+        pinned.arm("npm run ui:check", pinned=True)
+        self.addCleanup(pinned.end)
+        pinned.begin("a slot on this Mac: all 4 slots are held by a long list of other sessions' runs")
+        with mock.patch.object(heavy.os, "ftruncate", side_effect=AssertionError("truncated")):
+            pinned.begin("a slot on this Mac")
+        found = heavy.hostload.waiting_runs(self.folder)
+        self.assertEqual([(w["where"], w["pinned"]) for w in found], [("a slot on this Mac", True)])
+
     def test_a_later_wait_rewrites_the_same_marker(self):
         self.marker.begin("a slot on this Mac")
         first = self.runs()
@@ -3702,3 +3725,59 @@ class ExpressRun(unittest.TestCase):
         self.assertGreaterEqual(heavy.PLACED["ran"], 0.6)
 
 
+
+
+class PushSnapshotTests(unittest.TestCase):
+    """Runs sent from one worktree at once push to the same refs in the other Mac's cache (2026-12-21)."""
+
+    def test_pushes_sent_together_all_land(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache, src = os.path.join(tmp, "cache.git"), os.path.join(tmp, "src")
+            subprocess.run(["git", "init", "-q", "--bare", cache], check=True)
+            subprocess.run(["git", "init", "-q", src], check=True)
+            git = ["git", "-C", src, "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "a"], check=True)
+            commits = [subprocess.run([*git, "commit-tree", "-m", f"s{i}", "HEAD^{tree}"], check=True,
+                                      capture_output=True, text=True).stdout.strip() for i in range(4)]
+            results = [None] * len(commits)
+
+            def push(i):
+                results[i] = heavy.push_snapshot(["git", "-C", src, "push", "--force", "--quiet", cache,
+                                                  f"{commits[i]}:refs/offload/slug",
+                                                  "+HEAD:refs/remotes/origin/main"], dict(os.environ))
+            threads = [threading.Thread(target=push, args=(i,)) for i in range(len(commits))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual([r.returncode for r in results], [0] * len(commits), [r.stderr for r in results])
+
+    def test_a_retry_never_forces_origin_main_again(self):
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(list(argv))
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "remote: error: cannot lock ref 'refs/remotes/origin/main'")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        argv = ["git", "push", "--force", "c", "abc:refs/offload/s", "+refs/remotes/origin/main:refs/remotes/origin/main"]
+        with mock.patch.object(heavy.subprocess, "run", run), mock.patch.object(heavy.time, "sleep"):
+            self.assertEqual(heavy.push_snapshot(argv, {}).returncode, 0)
+        self.assertEqual(calls, [argv, argv[:-1]])
+
+    def test_only_a_lost_lock_is_tried_again(self):
+        calls = []
+
+        def run(argv, **_kw):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: Could not read from remote repository.")
+        with mock.patch.object(heavy.subprocess, "run", run), mock.patch.object(heavy.time, "sleep") as sleep:
+            self.assertEqual(heavy.push_snapshot(["git", "push"], {}).returncode, 128)
+        self.assertEqual((len(calls), sleep.call_count), (1, 0))
+
+    def test_a_lock_still_lost_after_every_try_fails(self):
+        def run(argv, **_kw):
+            return subprocess.CompletedProcess(argv, 1, "", "remote: error: cannot lock ref 'refs/offload/x'")
+        with mock.patch.object(heavy.subprocess, "run", run), mock.patch.object(heavy.time, "sleep") as sleep:
+            self.assertEqual(heavy.push_snapshot(["git", "push"], {}).returncode, 1)
+        self.assertEqual(sleep.call_count, heavy.PUSH_TRIES - 1)

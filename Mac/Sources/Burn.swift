@@ -8,7 +8,8 @@ struct Burn: Equatable, Sendable, Codable {
     /// The windows the burn row shows, in minutes.
     static let windows = TimeRange.picks.map(\.minutes)
 
-    /// Points an hour over each window, keyed by its minutes.
+    /// Points an hour over each window, keyed by its minutes, at what a point costs now: hours before an offer began count
+    /// as the points the same work takes today (Offer), so they compare with today's band and capacity.
     var perHour: [Int: Double]
     /// Points an hour the subs sustain.
     var capacity: Double
@@ -61,7 +62,7 @@ struct Burn: Equatable, Sendable, Codable {
             let since = now.addingTimeInterval(-Double(m) * 60)
             // Over the hours the log holds, so a 90-day window on 40 days of log isn't cut by half.
             let span = min(Double(m), first.map { max(60, now.timeIntervalSince($0) / 60) } ?? Double(m))
-            perHour[m] = steps.reduce(0) { $0 + ($1.at > since ? $1.points : 0) } * 60 / max(1, span - darkMinutes)
+            perHour[m] = steps.reduce(0) { $0 + ($1.at > since ? $1.points / Offer.cost($1.at) : 0) } * Offer.cost(now) * 60 / max(1, span - darkMinutes)
         }
         return Burn(perHour: perHour, capacity: Double(subs) * 100 / 168, since: first, now: now,
                     until: steps.map(\.at).max(), dark: dark)

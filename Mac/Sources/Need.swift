@@ -7,7 +7,11 @@ struct UsageWindow: Equatable, Sendable {
     var reset: Date
     /// Usage from 0 at the window's start, never going down.
     var curve: [UsagePoint]
-    var start: Date { reset.addingTimeInterval(-Sub.week) }
+    /// When a free reset started this part of the week, else nil.
+    var restarted: Date? = nil
+    /// True for the part a free reset ended early: nothing expired with it, since the part after it runs to the reset.
+    var replaced = false
+    var start: Date { restarted ?? reset.addingTimeInterval(-Sub.week) }
 }
 
 /// A week of Claude use counted in subs: the points used over the hours some
@@ -31,8 +35,9 @@ enum Need {
     /// as little as an hour apart: matching within 3 hours drew one account's line on another's card.
     static func sameWindow(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) < 300 }
 
-    /// Groups samples into windows by reset time.
-    static func windows(_ samples: [Sample]) -> [UsageWindow] {
+    /// Groups samples into windows by reset time. With `freeResets`, a week an offer's free reset restarted is two windows
+    /// with one reset time, the second from the first reading after it (Offer).
+    static func windows(_ samples: [Sample], freeResets: Bool = false) -> [UsageWindow] {
         var groups: [(reset: Date, points: [UsagePoint])] = []
         for s in samples.sorted(by: { $0.reset < $1.reset }) {
             guard s.point.at < s.reset, s.point.at >= s.reset.addingTimeInterval(-Sub.week) else { continue }
@@ -42,13 +47,19 @@ enum Need {
                 groups.append((s.reset, [s.point]))
             }
         }
-        return groups.map { g in
+        return groups.flatMap { g -> [UsageWindow] in
             let start = g.reset.addingTimeInterval(-Sub.week)
-            var curve = [UsagePoint(at: start, used: 0)]
+            var curve = [UsagePoint(at: start, used: 0)], first: UsageWindow?
             for p in g.points.sorted(by: { $0.at < $1.at }) where p.at > curve.last!.at {
-                curve.append(UsagePoint(at: p.at, used: max(curve.last!.used, p.used)))
+                if freeResets, first == nil, Offer.resets(from: curve.last!.used, to: p.used, at: p.at) {
+                    first = UsageWindow(reset: g.reset, curve: curve, replaced: true)
+                    curve = [UsagePoint(at: p.at.addingTimeInterval(-1), used: 0), p]
+                } else {
+                    curve.append(UsagePoint(at: p.at, used: max(curve.last!.used, p.used)))
+                }
             }
-            return UsageWindow(reset: g.reset, curve: curve)
+            let last = UsageWindow(reset: g.reset, curve: curve, restarted: first == nil ? nil : curve[0].at)
+            return (first.map { [$0] } ?? []) + [last]
         }
     }
 

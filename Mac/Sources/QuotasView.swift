@@ -182,6 +182,7 @@ struct QuotasView: View {
             } else if fleet.subs.count == 1 && !poolLeads {
                 // One account has no "how many subs" to answer, so the headline is what's left on it.
                 LeftLine(sub: fleet.subs[0])
+                OfferLine(subs: fleet.subs)
                 if let burn = store.burn {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
@@ -190,6 +191,7 @@ struct QuotasView: View {
                 // How far past even pace, then what's left: "+22% over pace · 24% left".
                 paceHero(fleet, runway)
                 adviceLine(fleet)
+                OfferLine(subs: fleet.subs)
                 if let burn = store.burn {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }

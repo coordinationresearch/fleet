@@ -1,5 +1,5 @@
 """What disk guard must keep: one test or more per guard, each failing without it. Temp folders and fakes only."""
-import contextlib, glob, importlib.util, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+import contextlib, glob, importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -564,8 +564,14 @@ class Worktrees(Base):
         self.g("add", "-A")
         self.g("commit", "-qm", "base")
         self.n = 0
-        self.patch(REPO_GLOBS=[self.repo], last_touched=lambda p, deep=True: 0)
+        # Each test starts with no refusals remembered, and prunes again with the same quick read, so the cache of
+        # refusals stays off unless a test turns it on (remember_refusals).
+        self.real_load_unsafe = dg.load_unsafe
+        self.patch(REPO_GLOBS=[self.repo], last_touched=lambda p, deep=True: 0, load_unsafe=lambda: {})
         self.wt = self.add("agent-x")
+
+    def remember_refusals(self):
+        self.patch(load_unsafe=self.real_load_unsafe)
 
     def g(self, *a, cwd=None):
         return subprocess.run(["git", "-C", cwd or self.repo, *a], check=True, capture_output=True, text=True).stdout
@@ -606,6 +612,65 @@ class Worktrees(Base):
         self.patch(gib_free=lambda: dg.URGENT_BELOW_GIB + 5)
         self.assertEqual(self.prune(), 1)
         self.assertEqual(thins, [])
+
+    def test_a_refused_worktree_untouched_since_is_kept_without_a_snapshot(self):
+        calls = []
+        self.remember_refusals()
+        self.patch(snapshot=lambda path, name: calls.append(path) or (None, None, "548 MB of untracked files"))
+        self.kept("548 MB")
+        self.kept()
+        self.assertEqual(calls, [self.wt])
+        self.assertEqual([e for e, _ in self.events].count("skip_unsafe"), 1)
+
+    def test_a_refused_worktree_is_tried_again_once_it_changes_or_the_retry_passes(self):
+        calls, quick = [], [0]
+        self.remember_refusals()
+        self.patch(snapshot=lambda path, name: calls.append(path) or (None, None, "a repo sits in x/.build"),
+                   last_touched=lambda p, deep=True: quick[0])
+        self.kept()
+        quick[0] = 5
+        self.kept()
+        self.assertEqual(len(calls), 2)
+        data = json.loads(slurp(dg.unsafe_file()))
+        data[self.wt]["at"] -= dg.UNSAFE_RETRY_HOURS * 3600 + 1
+        spew(dg.unsafe_file(), "w", json.dumps(data))
+        self.kept()
+        self.assertEqual(len(calls), 3)
+
+    def test_a_refusal_that_can_end_on_its_own_is_never_remembered(self):
+        calls = []
+        self.remember_refusals()
+        self.patch(remove_worktree=lambda *a: calls.append(1) or "in use")
+        self.kept("in use")
+        self.kept("in use")
+        self.assertEqual(len(calls), 2)
+        for why in ("in use", "touched since", "its ref moved", "a.txt is changing", "git status failed",
+                    "not everything could be removed", "couldn't be checked (OSError)"):
+            self.assertIsNone(dg.LASTING_REFUSAL.match(why), why)
+        for why in ("a repo sits in x/.build", "the snapshot doesn't hold a/b", "548 MB of untracked files",
+                    "operation in progress or not its own (MERGE_HEAD)", "locked"):
+            self.assertTrue(dg.LASTING_REFUSAL.match(why), why)
+
+    def test_a_refusal_is_not_remembered_when_the_worktree_moved_during_the_check(self):
+        calls = []  # the quick read moves once the snapshot has refused
+        self.remember_refusals()
+        self.patch(last_touched=lambda p, deep=True: 7 if calls and not deep else 0,
+                   snapshot=lambda path, name: calls.append(path) or (None, None, "a repo sits in x/.build"))
+        self.kept()
+        self.assertEqual(calls, [self.wt])
+        self.assertNotIn(self.wt, json.loads(slurp(dg.unsafe_file())))
+
+    def test_a_bad_remembered_time_is_ignored(self):
+        self.remember_refusals()
+        os.makedirs(os.path.dirname(dg.unsafe_file()), exist_ok=True)
+        spew(dg.unsafe_file(), "w", json.dumps({self.wt: {"quick": 0, "at": "soon"}}))
+        self.assertEqual(self.prune(), 1)
+
+    def test_an_open_worktree_skips_the_git_checks(self):
+        self.open = [os.path.join(self.wt, "a.txt")]
+        self.patch(landed=lambda p: self.fail("landed was asked about an open worktree"))
+        self.kept()
+        self.assertIn("skip_busy", [e for e, _ in self.events])
 
     def test_plain_worktree_goes_and_its_work_is_kept(self):
         self.put("a.txt", "changed\n")
@@ -881,8 +946,8 @@ class Worktrees(Base):
         self.patch(last_touched=lambda p, deep=True: next(answers) if deep else 0)
         self.kept("touched since")
         self.patch(last_touched=lambda p, deep=True: 0)
-        busy = iter([False, True])
-        self.patch(busy=lambda p: next(busy))
+        busy = iter([False, False, True])  # the early check, the fresh one before the snapshot, the one at removal
+        self.patch(busy=lambda p, reuse=0: next(busy))
         self.kept("in use")
 
     def test_written_after_the_snapshot(self):

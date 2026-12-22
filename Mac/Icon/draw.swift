@@ -4,112 +4,107 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-// Draws Fleet's icon for both the Mac and the iPhone: seven bars flying as a V, the Quotas item's capsules as a fleet
-// in formation (the user took this, option B of four renders, on 2026-12-20, "ok" to the recommendation). The leader
-// at the top is the Coordination Research orange; three white wingmen fall back on each side, shrinking as the CR
-// mark's small rings do. All of it is Liquid Glass over a still of the landing page's blue galaxy (galaxy.png beside
-// this file). Before it: the CR mark's rings on the galaxy, and the twelve quota bars in a 6 by 2 grid. Writes the Icon Composer bundle both apps build from, and with an asset catalog, the same bars flat for
-// the iPhone app's own screens (its Glyph view: the Inbox and Fleet headers, the Welcome screen).
+// Draws Fleet's icon for both the Mac and the iPhone: three sails running right, a regatta, the nearest biggest. The
+// lead sail is the Coordination Research orange, the two behind it white and grey, all Liquid Glass on black.
+// Writes the Icon Composer bundle both apps build from, and with an asset catalog, the same sails flat for the iPhone
+// app's own screens (its Glyph view: the Inbox and Fleet headers, the Welcome screen).
 //
-//   swift Mac/Icon/draw.swift Mac/Icon/AppIcon.icon Mac/Icon/galaxy.png Mac/FleetPhone/Assets.xcassets
+//   swift Mac/Icon/draw.swift Mac/Icon/AppIcon.icon Mac/FleetPhone/Assets.xcassets
 //
 // Render a preview with Icon Composer's ictool (Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables):
 //   ictool <AppIcon.icon> --export-image --output-file out.png --platform macOS --rendition Default --width 1024 --height 1024 --scale 1
 let size = 1024
 let args = CommandLine.arguments
-let bundle = args[1], galaxy = args[2]
+let bundle = args[1]
 
-// A capsule standing upright, in the icon's own coordinates: y runs down from the top.
-struct Bar { let x: Double; let y: Double; let length: Double; let width: Double }
-
-let orange = (r: 255.0, g: 158.0, b: 71.0), white = (r: 255.0, g: 255.0, b: 255.0)  // #ff9e47 and white
-let mid = Double(size) / 2
-// Each wingman sits `spread` to the side and `fallBack` below the one ahead of it; the leader is centred with the
-// whole formation a little below the middle.
-let spread = 122.0, fallBack = 100.0
-let sizes: [(length: Double, width: Double)] = [(260, 100), (200, 80), (150, 64), (110, 50)]
-let leader = Bar(x: mid, y: mid - 1.5 * fallBack + 40, length: sizes[0].length, width: sizes[0].width)
-let wing: [Bar] = (1...3).flatMap { k in
-    [-1.0, 1.0].map { side in
-        Bar(x: leader.x + side * spread * Double(k), y: leader.y + fallBack * Double(k),
-            length: sizes[k].length, width: sizes[k].width)
-    }
-}
-let wingOpacity = 0.85
-let veil = 0.15  // black over the galaxy, so the white wingmen stand off its brightest clouds
+// A sail: a straight mast on the left from `top` to `foot`, a straight foot running `reach` to the right, and a
+// leading edge curving out between them. In the icon's own coordinates, y running down.
+struct Sail { let mast: Double; let top: Double; let foot: Double; let reach: Double; let colors: [String] }
+let back = Sail(mast: 232, top: 360, foot: 672, reach: 150, colors: ["#a0a0a8", "#80808a"])
+let middle = Sail(mast: 330, top: 290, foot: 724, reach: 220, colors: ["#ffffff", "#eeeeee"])
+let lead = Sail(mast: 452, top: 210, foot: 790, reach: 330, colors: ["#ffb874", "#ff9e47"])  // #ff9e47 is CR orange
+let all = [back, middle, lead]
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+func color(_ hex: String, _ alpha: Double = 1) -> CGColor {
+    let v = Int(hex.dropFirst(), radix: 16)!
+    return CGColor(colorSpace: srgb, components: [Double((v >> 16) & 255) / 255, Double((v >> 8) & 255) / 255, Double(v & 255) / 255, alpha])!
+}
 func canvas() -> CGContext {
-    CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
-              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0, space: srgb,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.translateBy(x: 0, y: Double(size))
+    ctx.scaleBy(x: 1, y: -1)  // y down, as the sails are given
+    return ctx
 }
-
-// CoreGraphics' y runs up, so each bar's y flips.
-func paint(_ ctx: CGContext, _ bars: [Bar], _ c: (r: Double, g: Double, b: Double), alpha: Double = 1) {
-    ctx.setFillColor(CGColor(colorSpace: srgb, components: [c.r / 255, c.g / 255, c.b / 255, alpha])!)
-    for bar in bars {
-        let rect = CGRect(x: bar.x - bar.width / 2, y: Double(size) - bar.y - bar.length / 2, width: bar.width, height: bar.length)
-        ctx.addPath(CGPath(roundedRect: rect, cornerWidth: bar.width / 2, cornerHeight: bar.width / 2, transform: nil))
-    }
-    ctx.fillPath()
+func path(_ s: Sail) -> CGPath {
+    let p = CGMutablePath()
+    p.move(to: CGPoint(x: s.mast, y: s.top))
+    p.addQuadCurve(to: CGPoint(x: s.mast + s.reach, y: s.foot), control: CGPoint(x: s.mast + s.reach * 0.9, y: s.top + (s.foot - s.top) * 0.38))
+    p.addLine(to: CGPoint(x: s.mast, y: s.foot))
+    p.closeSubpath()
+    return p
 }
-
-func layer(_ bars: [Bar], _ c: (r: Double, g: Double, b: Double)) -> CGImage {
+// Each sail shades from its first color at the masthead to its second at the clew.
+func paint(_ ctx: CGContext, _ s: Sail, alpha: Double = 1) {
+    ctx.saveGState()
+    ctx.addPath(path(s))
+    ctx.clip()
+    let g = CGGradient(colorsSpace: srgb, colors: s.colors.map { color($0, alpha) } as CFArray, locations: nil)!
+    ctx.drawLinearGradient(g, start: CGPoint(x: s.mast, y: s.top), end: CGPoint(x: s.mast + s.reach, y: s.foot), options: [])
+    ctx.restoreGState()
+}
+func layer(_ s: Sail) -> CGImage {
     let ctx = canvas()
-    paint(ctx, bars, c)
+    paint(ctx, s)
     return ctx.makeImage()!
 }
-
 func save(_ image: CGImage, _ path: String) {
     let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, image, nil)
     precondition(CGImageDestinationFinalize(dest), "couldn't write \(path)")
 }
-
-// The photo is decoded first and written again as PNG under its veil, whatever format it came in.
-guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: galaxy) as CFURL, nil),
-      let photo = CGImageSourceCreateImageAtIndex(source, 0, nil) else { fatalError("\(galaxy) isn't an image") }
+// Black at the top, lifting to a charcoal at the foot.
 let backdrop: CGImage = {
     let ctx = canvas()
-    let whole = CGRect(x: 0, y: 0, width: size, height: size)
-    ctx.draw(photo, in: whole)
-    ctx.setFillColor(CGColor(gray: 0, alpha: veil))
-    ctx.fill(whole)
+    let g = CGGradient(colorsSpace: srgb, colors: [color("#000000"), color("#08080c"), color("#16161e")] as CFArray, locations: nil)!
+    ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: size), options: [])
     return ctx.makeImage()!
 }()
-// The whole bundle is written to a folder beside it and swapped in at the end, so a bad photo or a failed write leaves
-// the old bundle whole, and no layer from an older icon stays behind.
+
+// The whole bundle is written to a folder beside it and swapped in at the end, so a failed write leaves the old bundle
+// whole, and no layer from an older icon stays behind.
 let fm = FileManager.default
 let bundleURL = URL(fileURLWithPath: bundle).standardizedFileURL
 let staging = bundleURL.deletingLastPathComponent().appendingPathComponent(".\(bundleURL.lastPathComponent).new")
 try? fm.removeItem(at: staging)
 let assets = staging.appendingPathComponent("Assets").path
 try fm.createDirectory(atPath: assets, withIntermediateDirectories: true)
-save(layer([leader], orange), "\(assets)/leader.png")
-// The wingmen are drawn solid: their layer carries the opacity, so the glass stays even across each bar.
-save(layer(wing, white), "\(assets)/wing.png")
-save(backdrop, "\(assets)/galaxy.png")
+save(layer(lead), "\(assets)/lead.png")
+save(layer(middle), "\(assets)/middle.png")
+save(layer(back), "\(assets)/back.png")
+save(backdrop, "\(assets)/ground.png")
 
-func glassLayer(_ image: String, _ name: String, glass: Bool = true, opacity: Double = 1) -> [String: Any] {
-    ["image-name": image, "name": name, "glass": glass, "opacity": opacity,
-     "position": ["scale": 1, "translation-in-points": [0, 0]]]
+func glassLayer(_ image: String, _ name: String, glass: Bool = true, opacity: Double = 1, tinted: Double? = nil) -> [String: Any] {
+    var l: [String: Any] = ["image-name": image, "name": name, "glass": glass, "opacity": opacity,
+                            "position": ["scale": 1, "translation-in-points": [0, 0]]]
+    // In the tinted and clear looks iOS draws each layer by its brightness, which would leave the orange lead sail
+    // darker than the white one behind it; there each sail is a grey that fades toward the back.
+    if let t = tinted { l["fill-specializations"] = [["appearance": "tinted", "value": ["solid": "srgb:\(t),\(t),\(t),1"]]] }
+    return l
+}
+func group(_ layer: [String: Any], shadow: Double, translucency: Double) -> [String: Any] {
+    ["layers": [layer], "lighting": "individual", "shadow": ["kind": "neutral", "opacity": shadow], "specular": true,
+     "translucency": ["enabled": true, "value": translucency]]
 }
 let icon: [String: Any] = [
-    // Night blue under the galaxy, for any edge the photo doesn't cover.
-    "fill": ["solid": "srgb:0.012,0.016,0.043,1"],
-    // Icon Composer lists the front group first: the leader, then the wingmen, then the galaxy under the glass.
+    "fill": ["solid": "srgb:0,0,0,1"],
+    // Icon Composer lists the front group first: the lead sail, the two behind it, then the ground under the glass.
     "groups": [
-        // In the tinted and clear looks iOS draws each layer by its brightness, which left the orange leader the
-        // darkest bar; there it's white and the wingmen grey, so the leader stays the brightest.
-        ["layers": [glassLayer("leader.png", "Leader")
-                        .merging(["fill-specializations": [["appearance": "tinted", "value": ["solid": "srgb:1,1,1,1"]]]]) { $1 }],
-         "lighting": "individual", "shadow": ["kind": "neutral", "opacity": 0.5], "specular": true,
-         "translucency": ["enabled": true, "value": 0.12]],
-        ["layers": [glassLayer("wing.png", "Wingmen", opacity: wingOpacity)
-                        .merging(["fill-specializations": [["appearance": "tinted", "value": ["solid": "srgb:0.45,0.45,0.45,1"]]]]) { $1 }],
-         "lighting": "individual", "shadow": ["kind": "neutral", "opacity": 0.4], "specular": true,
-         "translucency": ["enabled": true, "value": 0.25]],
-        ["layers": [glassLayer("galaxy.png", "Galaxy", glass: false)],
+        group(glassLayer("lead.png", "Lead", tinted: 1), shadow: 0.5, translucency: 0.15),
+        group(glassLayer("middle.png", "Middle", opacity: 0.9, tinted: 0.6), shadow: 0.4, translucency: 0.3),
+        group(glassLayer("back.png", "Back", opacity: 0.8, tinted: 0.4), shadow: 0.3, translucency: 0.35),
+        ["layers": [glassLayer("ground.png", "Ground", glass: false)],
          "lighting": "individual", "shadow": ["kind": "none", "opacity": 0], "specular": false],
     ],
     "supported-platforms": ["squares": "shared"],
@@ -122,19 +117,19 @@ if fm.fileExists(atPath: bundleURL.path) {
     try fm.moveItem(at: staging, to: bundleURL)
 }
 
-// The flat bars the iPhone app draws in its headers, on a clear ground: Glyph.imageset is the formation cropped to its
-// bars, GlyphGlow.imageset a soft glow of the same bars, padded by `glowPad` on every side (Design.swift's Glyph
+// The flat sails the iPhone app draws in its headers, on a clear ground: Glyph.imageset is the regatta cropped to its
+// sails, GlyphGlow.imageset a soft glow of the same sails, padded by `glowPad` on every side (Design.swift's Glyph
 // sizes it from that).
-if args.count > 3 {
-    let catalog = args[3]
+// Found by its extension, so the older form with the galaxy photo before the catalog still works.
+if let catalog = args.dropFirst(2).first(where: { URL(fileURLWithPath: $0).pathExtension == "xcassets" }) {
     let ctx = canvas()
-    paint(ctx, wing, white, alpha: wingOpacity)
-    paint(ctx, [leader], orange)
+    paint(ctx, back, alpha: 0.8)
+    paint(ctx, middle, alpha: 0.9)
+    paint(ctx, lead)
     let flat = ctx.makeImage()!
 
-    let all = [leader] + wing
-    let left = all.map { $0.x - $0.width / 2 }.min()!.rounded(.down), right = all.map { $0.x + $0.width / 2 }.max()!.rounded(.up)
-    let top = all.map { $0.y - $0.length / 2 }.min()!.rounded(.down), bottom = all.map { $0.y + $0.length / 2 }.max()!.rounded(.up)
+    let left = all.map(\.mast).min()!.rounded(.down), right = all.map { $0.mast + $0.reach }.max()!.rounded(.up)
+    let top = all.map(\.top).min()!.rounded(.down), bottom = all.map(\.foot).max()!.rounded(.up)
     // CGImage crops run from the top, as the icon's y does.
     let tight = CGRect(x: left, y: top, width: right - left, height: bottom - top)
     let glowPad = 96.0

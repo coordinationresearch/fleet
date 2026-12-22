@@ -85,7 +85,8 @@ struct Band: Equatable, Sendable, Codable {
     }
 
     /// The next week hour by hour: the same clock hours over the last two weeks, averaged over the weeks
-    /// cswap's log covers. So 2am is judged by past 2ams, not by this afternoon's rate.
+    /// cswap's log covers. So 2am is judged by past 2ams, not by this afternoon's rate. The same work each hour, at what
+    /// a point costs then (Offer).
     static func forecast(steps: [Burn.Step], since first: Date?, now: Date) -> [Double] {
         let weeks = (1...2).filter { k in first.map { $0 <= now.addingTimeInterval(-Double(k) * Sub.week) } ?? true }
         guard !weeks.isEmpty else { return [] }
@@ -93,9 +94,9 @@ struct Band: Equatable, Sendable, Codable {
         for k in weeks {
             let start = now.addingTimeInterval(-Double(k) * Sub.week)
             for s in steps where s.at >= start && s.at < start.addingTimeInterval(Sub.week) {
-                out[min(Runway.hours - 1, Int(s.at.timeIntervalSince(start) / 3600))] += s.points
+                out[min(Runway.hours - 1, Int(s.at.timeIntervalSince(start) / 3600))] += s.points / Offer.cost(s.at)
             }
         }
-        return out.map { $0 / Double(weeks.count) }
+        return out.enumerated().map { $1 / Double(weeks.count) * Offer.cost(hour: $0, from: now) }
     }
 }

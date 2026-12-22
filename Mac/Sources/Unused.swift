@@ -11,7 +11,7 @@ enum Unused {
     static func byDay(_ windows: [UsageWindow], now: Date, calendar: Calendar = .current) -> [String: Double] {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.calendar = calendar; f.timeZone = calendar.timeZone
         var out: [String: Double] = [:]
-        for w in windows where w.reset <= now {
+        for w in windows where w.reset <= now && !w.replaced {
             // The curve starts with the window's own 0 at its start; a window needs a real reading after it.
             guard w.curve.count > 1, let last = w.curve.last, w.reset.timeIntervalSince(last.at) <= maxGap else { continue }
             out[f.string(from: w.reset), default: 0] += max(0, 100 - last.used)
