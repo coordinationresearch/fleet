@@ -383,7 +383,11 @@ class Proc(object):
         return self._cwd
 
 
-PS_TIMEOUT_S = 5
+# 30, not 5: at a load of 300 to 400 on Forge a whole ps took over 5 s, so nice.py's tick, and memguard
+# inside it, died on TimeoutExpired 33 times while swap filled to 12.5 of 13.3 GB: blind exactly when it was needed.
+# A tick runs every 15 s and launchd never overlaps one, and the load cap's dead-man counts in minutes, so 30 s costs
+# nothing there.
+PS_TIMEOUT_S = 30
 
 
 def process_table():
@@ -473,12 +477,14 @@ def in_worktree(text):
     return any(d in text for d in WORKTREE_DIRS) or any(rx.search(text) for _, _, rx in TEMP_TREES)
 
 
-def exempt_pids(table, kids=None):
+def exempt_pids(table, kids=None, keep=None):
     """Pids the watchdog and the Stop action never touch: priority commands,
-    their ancestors, and their descendants down to a background boundary."""
+    their ancestors, and their descendants down to a background boundary.
+    keep((project, label)) -> bool narrows which priority commands count (memguard's runaways)."""
     if kids is None:
         kids = children_map(table)
-    roots = [p.pid for p in table.values() if p.uid == ME and p.args and priority_match(p.args)]
+    roots = [p.pid for p in table.values() if p.uid == ME and p.args and (m := priority_match(p.args))
+             and (keep is None or keep(m))]
     exempt = set(roots)
     for r in roots:
         exempt.update(ancestors(table, r))

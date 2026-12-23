@@ -23,10 +23,17 @@ extension Animation {
 /// opacity animates. Each popover follows its content's size, so animating a fold's height resized the popover
 /// every frame and everything above and below the fold slid around.
 private struct FadeIn: ViewModifier {
+    @Environment(\.foldsFade) private var fades
     @State private var shown = Platform.reduceMotion
     func body(content: Content) -> some View {
-        content.opacity(shown ? 1 : 0).onAppear { withAnimation(.snappy(duration: 0.2)) { shown = true } }
+        content.opacity(shown || !fades ? 1 : 0).onAppear { withAnimation(.snappy(duration: 0.2)) { shown = true } }
     }
+}
+
+extension EnvironmentValues {
+    /// False draws a fold's rows at full strength from the first frame, for a popover that shows whole at once (a phone
+    /// screen's picture, and the popover that takes its place).
+    @Entry var foldsFade = true
 }
 
 extension View {

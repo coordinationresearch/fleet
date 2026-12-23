@@ -1,4 +1,5 @@
 """Tests for heavy. Run: /usr/bin/python3 -m unittest discover -s ~/.local/share/fleet/mac-load/tests -p 'test_heavy*.py'"""
+import gzip
 import importlib.machinery
 import importlib.util
 import json
@@ -1337,8 +1338,7 @@ def gone(pattern, within=5.0):
 
 
 class BusyByCpu(unittest.TestCase):
-    """#5761: a Mac counts as overloaded when its cores are really busy, not when its load average is high.
-    Every reading here is invented."""
+    """CPU saturation on the daily Mac and load limits on workers."""
 
     def worker(self, **kw):
         r = {"cores": 10, "free_cores": 2.4, "free_gb": 20.0, "slots_used": 1, "slot_weights": [0.5],
@@ -1347,10 +1347,26 @@ class BusyByCpu(unittest.TestCase):
         return heavy.hostload.slot_math(r, "Server")
 
     @mock.patch.dict(heavy.hostload.MACS, {"Server": dict(heavy.hostload.MACS["Server"], min_slots=2, max_slots=5, extra_job_gb=None)})  # its slots before 2026-11-30
-    def test_high_load_with_idle_cpu_has_room(self):
+    def test_worker_cap_protects_sessions_even_with_idle_cpu(self):
         r = self.worker()
-        self.assertFalse(r["overloaded"])
-        self.assertGreaterEqual(r["room"], 1)
+        self.assertEqual((r["overloaded"], r["room"], r["room_any"]), (True, 0, 0))
+        self.assertIn("worker load cap", heavy.hostload.mac_line("Server", r))
+        self.assertGreaterEqual(self.worker(per_core=3.99)["room"], 1)
+        self.assertEqual(self.worker(per_core=4.0)["room"], 0)
+
+    def test_worker_cap_closes_remote_and_reserved_slots(self):
+        h = heavy.hostload
+        with mock.patch.dict(h.MACS, {"W": {"role": "worker", "min_slots": 4, "max_slots": 4}}), \
+                mock.patch.object(h, "LAND", [True]):
+            for used, land_free in ((2, True), (1, False), (0, True)):
+                r = math("W", per_core=5.1, cpu_busy=0.72, used=used, land_free=land_free)
+                self.assertFalse(h.takes_now("W", r))
+                self.assertIn("worker load cap", h.refusal({}, r))
+                with mock.patch.object(h, "resources", return_value=r):
+                    counter = heavy.slot_count("W", {})
+                    self.assertEqual(counter(), max(1, used) - int(not land_free))
+                    self.assertTrue(counter.gate)
+            self.assertTrue(h.takes_now("W", math("W", per_core=3.9, cpu_busy=0.72)))
 
     def test_saturated_cores_at_busy_load_have_none(self):
         r = self.worker(cpu_busy=0.97, free_cores=0.3)
@@ -1365,7 +1381,7 @@ class BusyByCpu(unittest.TestCase):
         self.assertTrue(self.worker(per_core=12.0, cpu_busy=0.7)["overloaded"])
 
     def test_short_memory_leaves_no_room_without_counting_as_overloaded(self):
-        r = self.worker(free_gb=6.0)
+        r = self.worker(free_gb=6.0, per_core=3.0)
         self.assertEqual((r["overloaded"], r["room"]), (False, 0))
 
     def test_a_reading_without_cpu_busy_reads_load_as_before(self):
@@ -1375,13 +1391,13 @@ class BusyByCpu(unittest.TestCase):
 
     @mock.patch.object(heavy.hostload, "takes_builds", lambda mac: True)  # "Server" stands in for any worker here
     @mock.patch.dict(heavy.hostload.MACS, {"Server": dict(heavy.hostload.MACS["Server"], min_slots=2, max_slots=5, extra_job_gb=None)})  # its slots before 2026-11-30
-    def test_routing_sends_work_to_a_mac_whose_cores_are_free(self):
+    def test_routing_skips_a_capped_worker_even_when_cores_are_free(self):
         mine = heavy.hostload.slot_math({"cores": 18, "free_cores": 0.0, "free_gb": 30.0, "slots_used": 4,
                                          "slot_weights": [1.0] * 4, "per_core": 5.2, "cpu_busy": 1.0}, "Laptop")
         mine["held"] = []
         worker = dict(self.worker(), held=[])
-        self.assertEqual(heavy.hostload.choose_among(mine, {"Server": worker}), ("there", "Server"),
-                         "the worker at 6.4 per core with a quarter of its CPU idle takes the run")
+        self.assertEqual(heavy.hostload.choose_among(mine, {"Server": worker}), ("busy", None),
+                         "the worker at 6.4 per core has a quarter of its CPU idle but no room")
         worker_old = {"per_core": 6.4, "held": [], "room": 1}
         self.assertEqual(heavy.hostload.choose_among(mine, {"Server": worker_old}), ("busy", None),
                          "a reading from an older copy, with no cpu_busy, still reads its load")
@@ -1410,9 +1426,10 @@ class BusyByCpu(unittest.TestCase):
         self.assertTrue(still(0.92, False))
         self.assertTrue(still(0.85, True))
         self.assertFalse(still(0.79, True))
-        r = self.worker(cpu_busy=0.85, cpu_saturated=True)
-        self.assertTrue(r["overloaded"], "85% after 90% still counts as saturated")
-        self.assertFalse(self.worker(cpu_busy=0.85, cpu_saturated=False)["overloaded"])
+        # The daily Mac keeps the CPU test at 4 per core. Workers cap even with idle cores.
+        for saturated in (True, False):
+            r = math("Laptop", per_core=5.1, cpu_busy=0.85, cpu_saturated=saturated)
+            self.assertEqual(r["overloaded"], saturated)
 
     def test_cpu_sample_keeps_saturation_with_the_tick_sample(self):
         folder = tempfile.mkdtemp()
@@ -1540,13 +1557,14 @@ class Snapshot(unittest.TestCase):
         self.write("c.txt", "uncommitted\n")
         commit, changed = heavy.snapshot_commit(self.repo)
         self.assertTrue(changed)
-        self.assertEqual(heavy.sender_base(self.repo, commit), first)
+        self.assertEqual(heavy.sender_base(self.repo, commit, "x"), first)
 
     def test_a_repository_with_no_main_has_no_base(self):
         git(self.repo, "branch", "-m", "main", "trunk")
         commit, _ = heavy.snapshot_commit(self.repo)
-        self.assertEqual(heavy.sender_base(self.repo, commit), "")
-        self.assertEqual(heavy.sender_base(os.path.join(self.repo, "missing"), commit), "")
+        self.assertEqual(heavy.sender_base(self.repo, commit, "x"), "")
+        self.assertEqual(heavy.sender_base(os.path.join(self.repo, "missing"), commit, "x"), "")
+
 
     def test_a_sent_command_gets_the_senders_base_and_nothing_else_by_that_name(self):
         base = "ab" * 20
@@ -1693,6 +1711,21 @@ class Prepare(unittest.TestCase):
     def test_a_checkout_without_the_script_gets_npm_ci(self):
         heavy.prepare({"npm_ci": ["."], "node_setup": "scripts/setup.mjs"}, self.mirror, FakeWatch())
         self.assertEqual([argv[3:5] for argv, _ in self.ran], [["npm", "ci"]])
+
+    def test_npm_ci_runs_inside_the_folder_without_prefix(self):
+        heavy.prepare({"npm_ci": ["."]}, self.mirror, FakeWatch())
+        argv, cwd = self.ran[0]
+        self.assertNotIn("--prefix", argv)
+        self.assertEqual(cwd, os.path.normpath(self.mirror))
+
+    def test_a_nested_folders_npm_ci_keeps_its_prefix(self):
+        os.makedirs(os.path.join(self.mirror, "app", "node_modules"))
+        with open(os.path.join(self.mirror, "app", "package-lock.json"), "w") as f:
+            f.write("{}")
+        heavy.prepare({"npm_ci": ["app"]}, self.mirror, FakeWatch())
+        argv, cwd = self.ran[0]
+        self.assertEqual(argv[-2:], ["--prefix", os.path.join(self.mirror, "app")])
+        self.assertIsNone(cwd)
 
     def test_a_sender_that_names_no_script_gets_npm_ci(self):
         self.script()
@@ -3781,3 +3814,281 @@ class PushSnapshotTests(unittest.TestCase):
         with mock.patch.object(heavy.subprocess, "run", run), mock.patch.object(heavy.time, "sleep") as sleep:
             self.assertEqual(heavy.push_snapshot(["git", "push"], {}).returncode, 1)
         self.assertEqual(sleep.call_count, heavy.PUSH_TRIES - 1)
+
+
+class GiveBack(unittest.TestCase):
+    """A sent run that waits GIVE_BACK_AFTER on its worker for a slot goes back to the sender while another Mac takes
+    it now, and the sender places it again without that worker, at most GIVE_BACKS times (2026-12-22)."""
+
+    MACS = {"Laptop": {"name": "Laptop", "role": "daily"}, "Server": {"name": "Server"},
+            "Spare": {"name": "Spare"}, "Third": {"name": "Third"}}
+    FREE = {"per_core": 1.1, "room": 4, "held": []}
+    FULL = {"per_core": 7.4, "room": 0, "held": []}
+
+    def setUp(self):
+        saved = dict(heavy.hostload.MACS)
+        self.addCleanup(lambda: (heavy.hostload.MACS.clear(), heavy.hostload.MACS.update(saved)))
+        heavy.hostload.MACS.clear()
+        heavy.hostload.MACS.update({mac: dict(facts) for mac, facts in self.MACS.items()})
+        saved_allowed = set(heavy.hostload.ALLOWED)
+        self.addCleanup(lambda: (heavy.hostload.ALLOWED.clear(), heavy.hostload.ALLOWED.update(saved_allowed)))
+        saved_land = heavy.hostload.LAND[0]
+        self.addCleanup(lambda: heavy.hostload.LAND.__setitem__(0, saved_land))
+        heavy.hostload.LAND[0] = False
+        self.ran = []
+
+    # ---- the worker's side
+
+    def test_no_offer_or_a_land_job_never_gives_back(self):
+        self.assertIsNone(heavy.give_back_check({}, ["npm", "test"], "Server"))
+        self.assertIsNone(heavy.give_back_check({"give_back": {"sender": "Laptop"}, "land": True},
+                                                ["npm", "test"], "Server"))
+
+    def test_it_gives_back_only_after_the_wait_and_only_when_another_mac_takes_it(self):
+        clock, reads = Clock(), []
+        loads = {"Spare": self.FULL, "Third": self.FULL}
+
+        def read(mac):
+            reads.append(mac)
+            return loads.get(mac)
+        check = heavy.give_back_check({"give_back": {"sender": "Laptop"}, "cache": "c/fleet.git"},
+                                      ["npm", "test"], "Server", clock=clock, read=read)
+        clock.now = heavy.GIVE_BACK_AFTER - 1
+        self.assertIsNone(check("a slot", clock.now))
+        self.assertEqual(reads, [], "nothing read before GIVE_BACK_AFTER")
+        clock.now = heavy.GIVE_BACK_AFTER
+        self.assertIsNone(check("a slot", clock.now), "a fleet-wide busy period keeps it where it is")
+        self.assertEqual(sorted(reads), ["Spare", "Third"], "never this Mac or the sender")
+        loads["Third"] = self.FREE
+        clock.now += heavy.GIVE_BACK_EVERY - 1
+        self.assertIsNone(check("a slot", clock.now), "the other Macs are read at most every GIVE_BACK_EVERY")
+        self.assertEqual(len(reads), 2)
+        clock.now += 1
+        why = check("a slot", clock.now)
+        self.assertIn("on Server for a slot, and Third takes it now", why)
+
+    def test_only_time_spent_waiting_counts_never_the_setup_before_it(self):
+        # Codex: the clock started at serve_run's start, so a 5-minute checkout gave a
+        # run back on its first slot poll.
+        clock = Clock()
+        check = heavy.give_back_check({"give_back": {"sender": "Laptop"}, "cache": "c/fleet.git"},
+                                      ["npm", "test"], "Server", clock=clock, read=lambda mac: self.FREE)
+        clock.now = 10 * heavy.GIVE_BACK_AFTER  # checkout, local files and npm ci took this long
+        self.assertIsNone(check("a slot", heavy.POLL), "the first poll of the slot wait")
+        check.ended(heavy.GIVE_BACK_AFTER / 2)  # the mirror's wait before
+        self.assertIsNone(check("a slot", heavy.GIVE_BACK_AFTER / 2 - 1))
+        self.assertIn("waited 5m00s on Server for a slot", check("a slot", heavy.GIVE_BACK_AFTER / 2))
+
+    def test_a_slot_freed_during_the_reads_is_taken_not_given_back(self):
+        # Codex: the reads take seconds, and a slot freed meanwhile still went back.
+        tries, asked = iter([False, True]), []
+
+        class Back:
+            def __call__(self, what, waited):
+                asked.append(what)
+                return "Third takes it now"
+
+            def ended(self, waited):
+                pass
+        with mock.patch.object(heavy, "POLL", 0), mock.patch.object(heavy, "JITTER", (0, 0)):
+            heavy.wait_for(lambda: next(tries), "a slot", FakeWatch(), give_back=Back())
+            self.assertEqual(asked, ["a slot"])
+            with self.assertRaises(heavy.GivingBack):
+                heavy.wait_for(lambda: False, "a slot", FakeWatch(), give_back=Back())
+
+    def test_the_sender_macs_that_gave_it_back_and_off_list_macs_never_count(self):
+        free = lambda mac: self.FREE  # noqa: E731
+        back = {"sender": "Laptop", "skip": ["Spare"]}
+        self.assertEqual(heavy.taker_now("Server", back, "fleet", ["npm", "test"], read=free), "Third")
+        back["skip"].append("Third")
+        self.assertIsNone(heavy.taker_now("Server", back, "fleet", ["npm", "test"], read=free))
+        heavy.hostload.MACS["Third"]["signs"] = False
+        self.assertIsNone(heavy.taker_now("Server", {"sender": "Laptop", "skip": ["Spare"], "signs": True},
+                                          "fleet", ["npm", "test"], read=free), "a run that signs skips it")
+        heavy.hostload.MACS["Third"].pop("signs")
+        heavy.hostload.MACS["Third"].update(rented=True, projects={"fleet": [r"scripts/mac\.sh test"]})
+        heavy.hostload.ALLOWED.clear()
+        self.assertIsNone(heavy.taker_now("Server", {"sender": "Laptop", "skip": ["Spare"]}, "fleet",
+                                          ["npm", "run", "mac:build"], read=free), "off its list")
+        self.assertEqual(heavy.taker_now("Server", {"sender": "Laptop", "skip": ["Spare"]}, "fleet",
+                                         ["scripts/mac.sh", "test"], read=free), "Third", "on its list")
+
+    def serve(self, took, taker, offer=True):
+        """serve_run with took() standing for each try for a slot and taker for taker_now: (exit, commands run,
+        stderr)."""
+        import contextlib
+        import io
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        serve = {"proto": heavy.PROTOCOL, "mirror": os.path.join(folder, "m"), "cache": os.path.join(folder, "x.git"),
+                 "cwd": ".", "from": "Laptop"}
+        if offer:
+            serve["give_back"] = {"sender": "Laptop", "skip": []}
+        ran, held = [], []
+
+        class Slots:
+            count, number, why, offscreen, ui, saving = 1, 1, None, None, False, None
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def take(self):
+                if took():
+                    held.append(1)
+                    return 1
+                return None
+
+            def release(self):
+                held.clear()
+        with mock.patch.object(heavy.hostload, "this_mac", return_value="Server"), \
+                mock.patch.object(heavy.hostload, "local_load", return_value={"per_core": 7.4}), \
+                mock.patch.object(heavy, "read_line", return_value='{"files": {}}'), \
+                mock.patch.object(heavy, "Watch", FakeWatch), \
+                mock.patch.object(heavy, "slot_count", return_value=1), \
+                mock.patch.object(heavy, "Slots", Slots), \
+                mock.patch.object(heavy, "taker_now", taker), \
+                mock.patch.object(heavy, "prune_mirrors", return_value=[]), \
+                mock.patch.object(heavy, "space_problem", return_value=None), \
+                mock.patch.object(heavy, "check_out"), mock.patch.object(heavy, "place_local_files"), \
+                mock.patch.object(heavy, "work_folder", return_value=folder), \
+                mock.patch.object(heavy, "prepare"), \
+                mock.patch.object(heavy, "GIVE_BACK_AFTER", 0), mock.patch.object(heavy, "GIVE_BACK_EVERY", 0), \
+                mock.patch.object(heavy, "POLL", 0), mock.patch.object(heavy, "JITTER", (0, 0)), \
+                mock.patch.object(heavy, "run_child", side_effect=lambda argv, **kw: ran.append(argv) or 0), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = heavy.serve_run(serve, ["npm", "test"])
+        self.assertEqual(held, [], "no slot held once it ends")
+        return code, ran, err.getvalue()
+
+    def test_a_waiting_run_goes_back_before_it_starts(self):
+        code, ran, said = self.serve(lambda: False, lambda *a, **k: "Third")
+        self.assertEqual((code, ran), (heavy.GIVE_BACK, []))
+        self.assertIn("and Third takes it now, so it goes back to Laptop to be placed again.", said)
+        self.assertNotIn("heavy: started on", said)
+
+    def test_no_other_mac_taking_it_keeps_it_waiting(self):
+        tries = iter([False, False, False, True])
+        code, ran, said = self.serve(lambda: next(tries), lambda *a, **k: None)
+        self.assertEqual((code, len(ran)), (0, 1))
+        self.assertIn("heavy: started on Server", said)
+
+    def test_a_run_with_a_free_slot_or_no_offer_never_asks(self):
+        never = lambda *a, **k: self.fail("taker_now")  # noqa: E731
+        self.assertEqual(self.serve(lambda: True, never)[:2], (0, [["nice", "-n", "10", "npm", "test"]]))
+        tries = iter([False, False, True])
+        self.assertEqual(self.serve(lambda: next(tries), never, offer=False)[0], 0)
+
+    # ---- the link
+
+    def test_a_give_back_before_the_started_line_is_its_own_error(self):
+        with mock.patch.object(heavy, "say"):
+            with self.assertRaises(heavy.GaveBack):
+                heavy.stream(["sh", "-c", f"exit {heavy.GIVE_BACK}"], b"{}\n", "Server", "m")
+            with self.assertRaises(heavy.OffloadError) as other:
+                heavy.stream(["sh", "-c", "exit 4"], b"{}\n", "Server", "m")
+            self.assertNotIsInstance(other.exception, heavy.GaveBack)
+
+    def test_a_started_run_never_moves(self):
+        self.addCleanup(heavy.PLACED.clear)
+        script = f"printf 'heavy: started on Server in ~/m, in its mirror from before.\\n' >&2; exit {heavy.GIVE_BACK}"
+        with mock.patch.object(heavy, "say"):
+            self.assertEqual(heavy.stream(["sh", "-c", script], b"{}\n", "Server", "m"), heavy.GIVE_BACK,
+                             "the command's own exit 6")
+
+    # ---- the sender's side
+
+    def sender(self, argv, give_back_from=("Server", "Spare", "Third"), env=None, repo_info=None):
+        """main() on Laptop with offload faked: each Mac in give_back_from gives the run back when offered.
+        (exit, [(target, offer)], [skip of each snapshot], stderr)."""
+        import contextlib
+        import io
+        sent, skips = [], []
+        order = ["Server", "Spare", "Third"]
+
+        def snapshot(use_cache=True, skip=()):
+            skips.append(tuple(skip))
+            other = next((m for m in order if m not in skip), None)
+            return {"here": "Laptop", "other": other, "choice": "there" if other else "busy",
+                    "mine": {"per_core": 3.0}, "theirs": self.FREE if other else None,
+                    "macs": {m: self.FREE for m in order if m not in skip}, "refused": {}}
+
+        def place(mode, snap, slots, **kw):
+            if mode == "here":
+                return "here", 1
+            found = snap(True)
+            if mode == "there":
+                found = heavy.hostload.forced_target(found)
+            return ("there", found) if found.get("other") else ("here", 1)
+
+        def offload(info, there, command):
+            sent.append((there, info.get("give_back")))
+            if info.get("give_back") and there in give_back_from:
+                raise heavy.GaveBack(f"{there} gave it back before it started")
+            return 0
+        with mock.patch.object(heavy.hostload, "this_mac", return_value="Laptop"), \
+                mock.patch.object(heavy.hostload, "snapshot", snapshot), \
+                mock.patch.object(heavy, "place", place), mock.patch.object(heavy, "offload", offload), \
+                mock.patch.object(heavy, "repo_info", repo_info or (lambda cwd: {"cwd": "."})), \
+                mock.patch.object(heavy, "run_here", lambda command, slot, slots, mac: self.ran.append(command) or 0), \
+                mock.patch.dict(os.environ, env or {}), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            code = heavy.main(argv)
+        return code, sent, skips, err.getvalue()
+
+    def test_the_sender_places_it_again_without_the_worker(self):
+        self.addCleanup(heavy.PLACED.clear)
+        code, sent, skips, said = self.sender(["--", "npm", "run", "mac:build"], give_back_from=("Server",))
+        self.assertEqual(code, 0)
+        self.assertEqual([t for t, _ in sent], ["Server", "Spare"])
+        self.assertEqual(sent[0][1], {"sender": "Laptop", "skip": [], "signs": False})
+        self.assertEqual(sent[1][1]["skip"], ["Server"])
+        self.assertEqual(skips, [(), ("Server",)])
+        self.assertIn("Server gave it back before it started", said)
+        self.assertIn("placed again without Server (move 1 of 2)", said)
+        self.assertEqual(heavy.PLACED.get("gave_back"), [heavy.hostload.mac_label("Server")])
+
+    def test_there_runs_are_placed_again_without_the_worker_too(self):
+        code, sent, skips, _ = self.sender(["--there", "--", "npm", "run", "mac:build"], give_back_from=("Server",))
+        self.assertEqual((code, [t for t, _ in sent]), (0, ["Server", "Spare"]))
+        self.assertEqual(skips[-1], ("Server",))
+
+    def test_a_run_moves_at_most_twice(self):
+        code, sent, _, said = self.sender(["--", "npm", "run", "mac:build"])
+        self.assertEqual(code, 0)
+        self.assertEqual([t for t, _ in sent], ["Server", "Spare", "Third"])
+        self.assertIsNotNone(sent[1][1])
+        self.assertIsNone(sent[2][1], "after GIVE_BACKS moves the worker isn't offered a give-back")
+        self.assertIn("(move 2 of 2)", said)
+
+
+    def test_the_snapshot_leaves_out_the_macs_that_gave_it_back(self):
+        with mock.patch.object(heavy.hostload, "this_mac", return_value="Laptop"), \
+                mock.patch.object(heavy.hostload, "remote_load", lambda mac, use_cache=True: dict(self.FREE)), \
+                mock.patch.object(heavy.hostload, "local_load", lambda *a, **k: dict(self.FULL)), \
+                mock.patch.object(heavy.hostload, "link_losses", lambda *a, **k: {}):
+            snap = REAL_SNAPSHOT(skip=("Server", "Spare"))
+            self.assertEqual(sorted(snap["macs"]), ["Third"])
+            self.assertEqual(snap["other"], "Third")
+            snap = REAL_SNAPSHOT(skip=("Server", "Spare", "Third"))
+            self.assertEqual((snap["macs"], snap["other"]), ({}, None))
+
+    def test_a_worktree_that_went_away_takes_the_old_fallback(self):
+        # Codex: repo_info outside the try aborted heavy instead of running it here, or
+        # trying the next Mac under --there.
+        def gone(cwd):
+            raise FileNotFoundError(2, "No such file or directory")
+        code, sent, _, said = self.sender(["--", "npm", "run", "mac:build"], repo_info=gone)
+        self.assertEqual((code, sent, self.ran), (0, [], [["npm", "run", "mac:build"]]))
+        self.assertIn("couldn't run it on Server", said)
+        self.assertIn("so it runs here instead", said)
+        calls = []
+
+        def first_gone(cwd):
+            calls.append(cwd)
+            if len(calls) == 1:
+                raise FileNotFoundError(2, "No such file or directory")
+            return {"cwd": "."}
+        self.ran.clear()
+        code, sent, _, said = self.sender(["--there", "--", "npm", "run", "mac:build"], give_back_from=(),
+                                          repo_info=first_gone)
+        self.assertEqual((code, [t for t, _ in sent], self.ran), (0, ["Spare"], []))

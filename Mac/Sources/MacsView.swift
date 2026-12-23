@@ -651,8 +651,8 @@ struct MacsView: View {
             kills > 0 ? Header.num("\(kills)", kills == 1 ? "kill" : "kills", Theme.amber) : nil,
             swapGB >= 0.1 ? Header.num(String(format: "%.1f GB", swapGB), "swap") : nil] as [Text?]).compactMap { $0 }, keep: 1 + memWarnings),
                 level: max(mac.freeLevel, pLevel),
-                accessory: spark(m.series(mac.key, 3), TrendChart.memTan, heat: memHeat)) {
-            trend([.init(metric: .mem, name: "Used", color: TrendChart.memTan, fill: true, heat: memHeat)], .percent)
+                accessory: spark(m.series(mac.key, 3), TrendChart.memTeal, heat: memHeat)) {
+            trend([.init(metric: .mem, name: "Used", color: TrendChart.memTeal, fill: true, heat: memHeat)], .percent)
             // Swap stays one color: macOS grows the swap file as it needs, so there's no fixed size to near.
             trend([.init(metric: .swap, name: "Swap", color: Theme.red)], .gb, height: 40)
             if let mem, let total = mem.total {
@@ -1060,7 +1060,8 @@ struct MacsView: View {
                     HStack(spacing: 6) {
                         Image(systemName: h.alive ? "lock.fill" : "lock.trianglebadge.exclamationmark").font(.caption)
                             .foregroundStyle(h.alive ? Theme.claude : Theme.amber).frame(width: 12 * widen)
-                        Text("\(lk.project) \(lk.label)").font(.caption)
+                        ProjectIcon(project: lk.project)
+                        Text("\(ProjectName.title(lk.project)) \(lk.label)").font(.caption)
                         Text(h.alive ? h.phase : "stale, pid \(h.pid) gone").font(.caption2).foregroundStyle(h.alive ? Color.secondary : Theme.amber)
                         Spacer(minLength: 4)
                         Text(age).font(.caption).monospacedDigit().foregroundStyle(.secondary)
@@ -1125,7 +1126,7 @@ struct MacsView: View {
                             num(r.peak_mb.map { String(format: "%.1f G", Double($0) / 1024) } ?? "–", width: 40)
                             Text(r.cmd).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 4)
-                            if let proj = r.project { unit(proj) }
+                            if let proj = r.project { ProjectIcon(project: proj, size: 12); unit(ProjectName.title(proj)) }
                             Text(Self.ago(Date().timeIntervalSince1970 - r.t)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
                     }
@@ -1148,7 +1149,7 @@ struct MacsView: View {
 
     // MARK: using
 
-    struct UseRow: Identifiable { var label: String; var value: Double; var text: String; var detail: String; var stop: [MacsReading.Stop]; var id: String { label } }
+    struct UseRow: Identifiable { var id: String; var label: String; var value: Double; var text: String; var detail: String; var stop: [MacsReading.Stop] }
 
     /// One tab's rows: CPU from the groups, Memory from the footprint groups, Energy from the energy groups,
     /// each with the Stop entries of the group it names.
@@ -1160,18 +1161,18 @@ struct MacsView: View {
         switch tab {
         case "Memory":
             return (mac.mem_groups ?? []).map { g in
-                UseRow(label: g.label, value: Double(g.mb), text: String(format: "%.1f G", Double(g.mb) / 1024),
+                UseRow(id: g.label, label: ProjectName.row(g.label), value: Double(g.mb), text: String(format: "%.1f G", Double(g.mb) / 1024),
                        detail: "\(g.procs) process\(g.procs == 1 ? "" : "es")", stop: stops(g.label))
             }
         case "Energy":
             let rows = mac.energy_groups ?? groups.compactMap { g in g.energy.map { MacsReading.EnergyGroup(label: g.label, watts: $0, procs: g.procs) } }
             return rows.sorted { $0.watts > $1.watts }.map { g in
-                UseRow(label: g.label, value: g.watts, text: String(format: "%.1f W", g.watts),
+                UseRow(id: g.label, label: ProjectName.row(g.label), value: g.watts, text: String(format: "%.1f W", g.watts),
                        detail: "\(g.procs) process\(g.procs == 1 ? "" : "es")", stop: stops(g.label))
             }
         default:
             return groups.map { g in
-                UseRow(label: g.label, value: g.cpu, text: "\(Int(g.cpu.rounded()))%",
+                UseRow(id: g.label, label: ProjectName.row(g.label), value: g.cpu, text: "\(Int(g.cpu.rounded()))%",
                        detail: "\(g.procs) busy process\(g.procs == 1 ? "" : "es"), \(g.rss_mb) MB", stop: g.stop ?? [])
             }
         }
@@ -1210,7 +1211,7 @@ struct MacsView: View {
                     if host != nil, !g.stop.isEmpty {
                         Menu {
                             ForEach(g.stop, id: \.pid) { s in
-                                Button(String(format: "Stop %@ (pid %d, %d processes, %.0f%%)", s.desc, s.pid, s.procs, s.cpu)) {
+                                Button(String(format: "Stop %@ (pid %d, %d processes, %.0f%%)", ProjectName.row(s.desc), s.pid, s.procs, s.cpu)) {
                                     Task { await store.stop(mac, s) }
                                 }
                             }
@@ -1664,8 +1665,8 @@ struct TrendChart: View {
     }
 
     /// CPU busy's colors on 0 to 100: blue to half, amber at 75, red at 90, deep red at 100.
-    static let busyHeat: [Heat] = [.init(v: 0, color: cpuBlue), .init(v: 50, color: cpuBlue), .init(v: 75, color: Theme.amber),
-                                               .init(v: 90, color: Theme.red), .init(v: 100, color: deepRed)]
+    static let busyHeat: [Heat] = [.init(v: 0, color: cpuBlue), .init(v: 50, color: cpuBlue), .init(v: MacsItem.cpuAmber, color: Theme.amber),
+                                               .init(v: MacsItem.cpuRed, color: Theme.red), .init(v: 100, color: deepRed)]
 
     /// GPU active's colors on 0 to 100, as CPU busy's: green to half, amber at 75, red at 90.
     static let gpuHeat: [Heat] = [.init(v: 0, color: gpuGreen), .init(v: 50, color: gpuGreen), .init(v: 75, color: Theme.amber),
@@ -1682,7 +1683,7 @@ struct TrendChart: View {
     static func memHeat(totalGB: Double) -> [Heat]? {
         guard totalGB > 24 else { return nil }
         let amber = (1 - 16 / totalGB) * 100, red = (1 - 8 / totalGB) * 100
-        return [.init(v: 0, color: memTan), .init(v: amber - 5, color: memTan), .init(v: amber, color: Theme.amber),
+        return [.init(v: 0, color: memTeal), .init(v: amber - 5, color: memTeal), .init(v: amber, color: Theme.amber),
                 .init(v: red, color: Theme.red), .init(v: 100, color: deepRed)]
     }
 
@@ -1702,7 +1703,7 @@ struct TrendChart: View {
 
     static let cpuBlue = Color(nsColor: MacsItem.cpuColor)
     static let gpuGreen = Color(nsColor: MacsItem.gpuColor)
-    static let memTan = Color(nsColor: MacsItem.memColor)
+    static let memTeal = Color(nsColor: MacsItem.memColor)
     static let deepRed = Color(red: 0.6, green: 0.03, blue: 0.1)
 
     /// The share of the recorded time at or over `limit`, each point weighed by the time it covers (`TimeRange.timeMean`),

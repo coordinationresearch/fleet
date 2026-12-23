@@ -30,12 +30,12 @@
       "lighting" : "individual",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.5
+        "opacity" : 0.40000000000000002
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.14999999999999999
+        "value" : 0.25
       }
     },
     {
@@ -52,7 +52,7 @@
           "glass" : true,
           "image-name" : "middle.png",
           "name" : "Middle",
-          "opacity" : 0.90000000000000002,
+          "opacity" : 1,
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
@@ -70,7 +70,7 @@
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.29999999999999999
+        "value" : 0.25
       }
     },
     {
@@ -87,7 +87,7 @@
           "glass" : true,
           "image-name" : "back.png",
           "name" : "Back",
-          "opacity" : 0.80000000000000004,
+          "opacity" : 1,
           "position" : {
             "scale" : 1,
             "translation-in-points" : [
@@ -100,12 +100,12 @@
       "lighting" : "individual",
       "shadow" : {
         "kind" : "neutral",
-        "opacity" : 0.29999999999999999
+        "opacity" : 0.40000000000000002
       },
       "specular" : true,
       "translucency" : {
         "enabled" : true,
-        "value" : 0.34999999999999998
+        "value" : 0.25
       }
     },
     {

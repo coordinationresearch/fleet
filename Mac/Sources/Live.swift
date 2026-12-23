@@ -109,6 +109,15 @@ struct LiveSeries: Equatable, Sendable, Codable {
         return (s, l, l + (cloud.last ?? 0))
     }
 
+    /// The most agents at work at once (sessions, spawned runs and cloud together) in any of the last `minutes`,
+    /// the minute in progress included.
+    func peak(minutes: Int = 60) -> Int {
+        let spawned = spawned
+        return sessions.indices.suffix(minutes).map { i in
+            sessions[i] + (spawned[safe: i] ?? 0) + (cloud[safe: i] ?? 0)
+        }.max() ?? 0
+    }
+
     /// Sessions now on this Mac and on the others, for the header. A reading's host is a hostname,
     /// matched to hosts.json as Fleet matches this Mac.
     func split(hosts: [Host], here: Host?) -> (here: Int, workers: Int) {
@@ -297,7 +306,8 @@ final class LiveStore {
         defer { reading = false }
         // Each Fleet keeps its own offsets on every Mac, so the daily Mac's, a worker's and Fleet Dev's never take each other's lines.
         let name = Archive.live ? [] : [Archive.installed ? "peer" : "dev"]
-        let readings = await Readers.onEveryMac(script, args: name)
+        // live.py reads a week back after its prices change: 43 s on a loaded Mac. Cut off, it would start over.
+        let readings = await Readers.onEveryMac(script, args: name, timeout: 180)
             .compactMap { try? JSONDecoder().decode(LiveReading.self, from: $0) }
         guard let s = LiveSeries.merge(readings, cloud: cloud) else { return }
         readAt = .now

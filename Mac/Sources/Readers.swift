@@ -196,6 +196,7 @@ enum Readers {
 @MainActor
 final class HistoryStore {
     /// `resets` holds each sub's weekly reset, so a sample can be matched to its window later.
+    typealias Reading = (at: Date, used: [String: Double], resets: [String: Date])
     private struct Line: Codable { var at: Date; var used: [String: Double]; var resets: [String: Date]?; var balances: [String: Double]? }
     private let url: URL
     private let codexbar: (Sub.Kind) -> [[Need.Sample]]
@@ -213,10 +214,19 @@ final class HistoryStore {
     init(url: URL, codexbar: @escaping (Sub.Kind) -> [[Need.Sample]]) {
         self.url = url
         self.codexbar = codexbar
-        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        lines = (try? String(contentsOf: url, encoding: .utf8))?
-            .split(separator: "\n").compactMap { try? dec.decode(Line.self, from: Data($0.utf8)) } ?? []
+        lines = (try? String(contentsOf: url, encoding: .utf8)).map(Self.parse) ?? []
     }
+
+    private nonisolated static func parse(_ text: String) -> [Line] {
+        let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
+        return text.split(separator: "\n").compactMap { try? dec.decode(Line.self, from: Data($0.utf8)) }
+    }
+
+    /// Another Mac's history file, as `readings` gives this one's.
+    nonisolated static func readings(in text: String, since: Date) -> [Reading] {
+        parse(text).filter { $0.at >= since }.map { ($0.at, $0.used, $0.resets ?? [:]) }
+    }
+
 
     /// What a sub's balance fell by since `since`, top-ups left out, and when its
     /// readings start, so a window the history doesn't cover yet can say so.
@@ -324,7 +334,7 @@ final class HistoryStore {
     }
 
     /// Every sample taken since `since`: each sub's weekly percent used and, when saved, its reset.
-    func readings(since: Date) -> [(at: Date, used: [String: Double], resets: [String: Date])] {
+    func readings(since: Date) -> [Reading] {
         lines.filter { $0.at >= since }.map { ($0.at, $0.used, $0.resets ?? [:]) }
     }
 

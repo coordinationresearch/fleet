@@ -411,6 +411,21 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class AwayMark(unittest.TestCase):
+    def test_away_marks_the_workers_that_take_sessions(self):
+        hosts = {"A": {"role": "daily", "ssh": "a"}, "B": {"role": "worker", "ssh": "b"},
+                 "C": {"role": "worker", "ssh": "c", "ui": True}, "D": {"role": "worker", "ssh": "d", "spare": True},
+                 "E": {"role": "worker", "ssh": "e", "sessions": False}, "F": {"ssh": "f", "ui": True}}
+        macs = {m["key"]: m for m in menu.mac_list(hosts, here="A", spread_off=False)}
+        self.assertEqual({key: m["away"] for key, m in macs.items()},
+                         {"A": False, "B": True, "C": True, "D": False, "E": False, "F": True})
+        # With away's spread off, only the ui workers take sessions.
+        off = {m["key"]: m["away"] for m in menu.mac_list(hosts, here="A", spread_off=True)}
+        self.assertEqual(off, {"A": False, "B": False, "C": True, "D": False, "E": False, "F": True})
+        self.assertIs(menu.mac_entry(macs["B"], None, "no reading")["away"], True)
+        self.assertIs(menu.mac_entry(macs["D"], None, "no reading")["away"], False)
+
+
 class FreeLevel(unittest.TestCase):
     def test_levels(self):
         G = 1024 ** 3

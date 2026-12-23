@@ -54,26 +54,63 @@ enum Offer {
 
     /// Whether each of `ids` still has its free reset, from Fleet's samples: used once the week's use fell while its reset
     /// time stayed. Left out, as unknown, when Fleet could have missed that: no reading from before the offer, none in the
-    /// last 3 hours, or a gap long enough to climb back over the drop or to run past the week's own reset.
-    static func freeResets(_ samples: [(at: Date, used: [String: Double], resets: [String: Date])], ids: [String], now: Date) -> [String: Bool] {
-        let sorted = samples.sorted { $0.at < $1.at }
+    /// last 3 hours, or a gap long enough to climb back over the drop or to run past the week's own reset. This Mac sleeps
+    /// through such a gap every night, so `others`, one history a Mac, can answer for it. Each answers from its own readings
+    /// alone: two Macs' readings can be minutes out of order, and one compared with the other's could look like a drop.
+    static func freeResets(_ samples: [HistoryStore.Reading], others: [[HistoryStore.Reading]] = [], ids: [String], now: Date) -> [String: Bool] {
         var out: [String: Bool] = [:]
         for id in ids {
-            let seen = sorted.compactMap { s in s.used[id].flatMap { u in s.resets[id].map { (at: s.at, used: u, reset: $0) } } }
-            guard let first = seen.first, let last = seen.last else { continue }
+            let own = steps(samples, id), far = others.map { steps($0, id) }
+            guard let first = own.first, let last = own.last else { continue }
             var known = first.at <= freeReset.start && now.timeIntervalSince(last.at) <= 3 * 3600, used = false
-            for (a, b) in zip(seen, seen.dropFirst()) where b.at >= freeReset.start {
-                if Need.sameWindow(a.reset, b.reset) {
-                    if resets(from: a.used, to: b.used, at: b.at) { used = true }
-                    let gap = b.at.timeIntervalSince(max(a.at, freeReset.start)) / 3600
-                    if gap > 1, a.used >= 10, b.used <= gap * Runway.capPerHour { known = false }
-                } else if a.reset.timeIntervalSince(max(a.at, freeReset.start)) > 3600 {
-                    known = false
+            for (a, b) in zip(own, own.dropFirst()) where b.at >= freeReset.start {
+                switch pressed(a, b) {
+                case .some(let press): used = used || press
+                case .none:
+                    let said = far.compactMap { pressed($0, between: a, and: b) }
+                    if said.contains(true) { used = true } else if said.isEmpty { known = false }
                 }
             }
             if used { out[id] = false } else if known { out[id] = true }
         }
         return out
+    }
+
+    private typealias Step = (at: Date, used: Double, reset: Date)
+
+    private static func steps(_ samples: [HistoryStore.Reading], _ id: String) -> [Step] {
+        samples.compactMap { s in s.used[id].flatMap { u in s.resets[id].map { (at: s.at, used: u, reset: $0) } } }.sorted { $0.at < $1.at }
+    }
+
+    /// Whether a free reset was used between two readings, or nil when one could have been without showing.
+    private static func pressed(_ a: Step, _ b: Step) -> Bool? {
+        let from = max(a.at, freeReset.start)
+        guard Need.sameWindow(a.reset, b.reset) else { return a.reset.timeIntervalSince(from) > 3600 ? nil : false }
+        if resets(from: a.used, to: b.used, at: b.at) { return true }
+        let gap = b.at.timeIntervalSince(from) / 3600
+        return gap > 1 && a.used >= 10 && b.used <= gap * Runway.capPerHour ? nil : false
+    }
+
+    /// The same for the gap between this Mac's readings `a` and `b`, from another Mac's. A drop it saw in there counts
+    /// however little else it saw; no drop counts only when its readings reach past both ends. Its account must share this
+    /// one's weekly reset, since the same name can be another account there.
+    private static func pressed(_ steps: [Step], between a: Step, and b: Step) -> Bool? {
+        let from = max(a.at, freeReset.start)
+        let pairs = zip(steps, steps.dropFirst()).filter { $1.at > from && $0.at < b.at }
+        guard !pairs.isEmpty, pairs.allSatisfy({ p in
+            [p.0, p.1].allSatisfy { Need.sameWindow($0.reset, a.reset) || Need.sameWindow($0.reset, b.reset) }
+        }) else { return nil }
+        let said = pairs.map { pressed($0, $1) }
+        if said.contains(true) { return true }
+        guard let first = steps.first, let last = steps.last, first.at <= from, last.at >= b.at else { return nil }
+        return said.contains(nil) ? nil : false
+    }
+
+    /// The row's line for an account that still has its free reset, in the header's words; Codex's row has the same for its
+    /// banked one. Nothing for a used one or one Fleet can't tell.
+    static func rowLine(_ sub: Sub, now: Date = .now) -> String? {
+        guard sub.freeReset == true, now >= freeReset.start, now < freeReset.end else { return nil }
+        return "1 free reset · \(Format.until(freeReset.end, now: now)) left"
     }
 }
 

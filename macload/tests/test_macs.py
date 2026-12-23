@@ -238,7 +238,7 @@ class CollectMatchesHostload(unittest.TestCase):
     def test_live_memory_matches_vm_stat(self):
         """hostload reads Memory Used through host_statistics64; vm_stat's split must agree within a GB."""
         vm = collect.vm_stat()
-        used = hostload.vm_used()
+        used = hostload.vm_used()[0]
         self.assertIsNotNone(used)
         self.assertLess(abs(used - (vm["app"] + vm["wired"] + vm["compressed"])), GIB)
 
@@ -440,6 +440,15 @@ class MacEntry(unittest.TestCase):
         self.assertEqual((e["free_gb"], e["free_level"], e["trend"], e["error"], e["badge"]), (12.0, 1, "steady", None, None))
         self.assertNotIn("macmon", e)
         self.assertIn("memory", e["readings"], "the structured readings, not the worker's old flat summary")
+
+    def test_the_number_is_the_load_now_and_the_word_is_heavys(self):
+        # Ember on 2026-12-22: the burst had ended, but the 5-minute load was still 111 on 10 cores.
+        e = menu.mac_entry(MAC, dict(reading_data(), load=[19.7, 110.95, 118.09]), None)
+        self.assertEqual((e["per_core"], e["load_level"]), (1.97, 0))
+        self.assertEqual((e["status"], e["level"]), ("overloaded", 2), "heavy still starts nothing there")
+        # A burst starting shows at once.
+        e = menu.mac_entry(MAC, dict(reading_data(), load=[60, 20, 10]), None)
+        self.assertEqual((e["per_core"], e["load_level"]), (6.0, 2))
 
     def test_unreachable(self):
         e = menu.mac_entry(MAC, None, "timed out after 4.5 s")

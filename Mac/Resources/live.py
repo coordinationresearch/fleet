@@ -40,8 +40,8 @@ BUCKETS = {30: (2, 15), 120: (5, 24), 720: (30, 24), 1440: (60, 24), 10080: (420
 PRICES = [
     ("claude-fable-5-2", 8.0, 40.0, 0.20), ("claude-mythos-5-2", 8.0, 40.0, 0.20),
     ("claude-fable", 10.0, 50.0, 1.00), ("claude-mythos", 10.0, 50.0, 1.00),
-    ("claude-opus-5-5", 4.0, 20.0, 0.20), ("claude-opus", 5.0, 25.0, 0.50),
-    ("claude-sonnet-5-5", 2.0, 10.0, 0.10), ("claude-sonnet-5", 2.0, 10.0, 0.20),
+    ("claude-opus-5-6", 4.0, 20.0, 0.20), ("claude-opus-5-5", 4.0, 20.0, 0.20), ("claude-opus", 5.0, 25.0, 0.50),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.10), ("claude-sonnet-5-5", 2.0, 10.0, 0.10), ("claude-sonnet-5", 2.0, 10.0, 0.20),
     ("claude-sonnet", 3.0, 15.0, 0.30),
     ("claude-haiku-5", 0.10, 0.50, 0.01), ("claude-haiku", 1.0, 5.0, 0.10),
 ]
@@ -49,9 +49,11 @@ DEFAULT = (4.0, 20.0, 0.20)
 FABLE = ("claude-fable", "claude-mythos")
 # Codex's API-equivalent prices, $ per million tokens: (input, cached input, output). The one table the spend
 # ledger and build-arms both read (docs/plans/one-builder-pool.md, decision 6). Astra's are OpenAI's Standard rates
-# (developers.openai.com, 2026-12-17); a turn over 272k input tokens costs more, so a long turn's figure reads low.
-# An unpriced model's cost is unknown (codex_cost gives None), never zero.
-CODEX_PRICES = {"gpt-6.2-sol": (2.00, 0.10, 10.00), "gpt-6.3-astra": (8.00, 0.40, 40.00)}
+# (developers.openai.com, 2026-12-17; gpt-6.2-astra's and gpt-6-astra's read there 2026-12-22, which shows no earlier
+# rate, so the baseline's turns of them count at today's: the user, 2026-12-22, "y"); a turn over 272k input tokens
+# costs more, so a long turn's figure reads low. An unpriced model's cost is unknown (codex_cost gives None), never zero.
+CODEX_PRICES = {"gpt-6.2-sol": (2.00, 0.10, 10.00), "gpt-6.3-astra": (8.00, 0.40, 40.00),
+                "gpt-6.2-astra": (8.00, 0.40, 40.00), "gpt-6-astra": (10.00, 1.00, 50.00)}
 
 TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d)')
 ENTRY = re.compile(rb'"(?:entrypoint|originator)":"([^"]+)"')
@@ -205,6 +207,9 @@ def main():
             state = json.load(f)
     except Exception:
         state = {}
+    # The state keeps dollars, not tokens: a new price table starts it afresh, so the days it holds are priced again.
+    if state.get("prices") != repr(PRICES):
+        state = {}
     files = state.get("files", {})
     act = {int(k): v for k, v in state.get("act", {}).items()}
     usd = {int(k): v for k, v in state.get("usd", {}).items()}
@@ -305,7 +310,7 @@ def main():
     # Fable's ledger starts when this script first ran with it, later than the dollars'.
     fable_covered = state.get("fable_since", floor)
     state = {"files": files, "act": act, "usd": usd, "fable": fable, "seen": seen, "last_run": now_min,
-             "next_id": next_id, "since": max(covered, now_min - KEEP_SPEND),
+             "next_id": next_id, "prices": repr(PRICES), "since": max(covered, now_min - KEEP_SPEND),
              "fable_since": max(fable_covered, now_min - KEEP_SPEND)}
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"

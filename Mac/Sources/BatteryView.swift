@@ -529,7 +529,7 @@ struct BatteryView: View {
         let waiting = store.remote ? "none recorded" : "reading top…"
         let top = max(users.map(\.power).max() ?? 1, 1)
         // Energy impact has no unit, so the first names what the number is.
-        let named = users.prefix(3).enumerated().map { i, u in Text(u.command + " ") + Header.num("\(Int(u.power.rounded()))") + Text(i == 0 ? " energy" : "") }
+        let named = users.prefix(3).enumerated().map { i, u in Text(ProjectName.row(u.command) + " ") + Header.num("\(Int(u.power.rounded()))") + Text(i == 0 ? " energy" : "") }
         return fold("Energy", summary: waiting, lines: Header.lines(named),
                     note: users.isEmpty ? waiting : recorded.map { Format.time($0.at) } ?? "", spacing: 6) {
             ForEach(users.prefix(6)) { u in
@@ -540,7 +540,7 @@ struct BatteryView: View {
                         GeometryReader { g in
                             RoundedRectangle(cornerRadius: 3).fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
                         }
-                        Text(u.command).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
+                        Text(ProjectName.row(u.command)).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
                     }
                     .frame(height: 16)
                     // A recorded minute names groups, not processes, so it has no pid to show.

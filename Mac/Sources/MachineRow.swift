@@ -7,7 +7,7 @@ struct MachineRow<Status: View>: View {
     var symbolSize: CGFloat = 10
     var color: Color = .secondary
     var name: String
-    /// Load per core, nil when it's unknown.
+    /// Load per core, nil when it's unknown. From 2 it's amber and from 4 red, as the popover's headline.
     var perCore: Double?
     /// The bars, left to right, each 0 to 100 or nil when unknown: CPU and memory for a Mac.
     var bars: [UseBar.Fill] = []
@@ -25,7 +25,7 @@ struct MachineRow<Status: View>: View {
             }
             .frame(width: Self.nameW * widen, alignment: .leading)
             Text(perCore.map(MacsItem.loadText) ?? "–").font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
-                .foregroundStyle(dim || perCore == nil ? .secondary : .primary)
+                .foregroundStyle(dim || perCore == nil ? .secondary : Header.ink(Self.loadLevel(perCore)))
                 .frame(width: Self.loadW * widen, alignment: .trailing)
             HStack(spacing: Self.barGap) {
                 ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b, height: 10) }
@@ -36,6 +36,8 @@ struct MachineRow<Status: View>: View {
                 .frame(width: Self.statusW * widen, alignment: .trailing)
         }
     }
+
+    static func loadLevel(_ perCore: Double?) -> Int { perCore.map { MacsReading.level($0, 2, 4) } ?? 0 }
 
     static var nameW: CGFloat { 96 }
     static var loadW: CGFloat { 26 }
@@ -159,9 +161,12 @@ struct UseBar: View {
 }
 
 extension UseBar.Fill {
-    /// CPU in use, blue as in the item.
-    static func cpu(_ v: Double?) -> Self { .init(value: v, color: Color(nsColor: MacsItem.cpuColor)) }
-    /// Memory in use, orange, red past the item's 80%.
+    /// CPU in use, blue, then amber and red at the item's marks.
+    static func cpu(_ v: Double?) -> Self {
+        let level = MacsItem.cpuLevel(v)
+        return .init(value: v, color: level > 0 ? Theme.level(level) : Color(nsColor: MacsItem.cpuColor))
+    }
+    /// Memory in use, teal, red past the item's 80%.
     static func memory(_ v: Double?) -> Self {
         .init(value: v, color: (v ?? 0) > MacsItem.memRed ? Theme.red : Color(nsColor: MacsItem.memColor))
     }

@@ -182,7 +182,16 @@ class Reading(unittest.TestCase):
                     "disk_free_gb", "gpu", "slots", "slots_used", "slots_untracked"):
             self.assertIn(key, r)
         self.assertEqual(len(r["load"]), 3)
+        self.assertGreater(r["wired_gb"], 0)
         json.dumps(r)
+
+    def test_wired_memory_is_the_wired_pages_and_none_when_unread(self):
+        hostload = sample.hostload
+        with mock.patch.object(hostload, "vm_used", return_value=(60 * hostload.GB, 37 * hostload.GB)):
+            self.assertEqual(hostload.memory()["wired_gb"], 37.0)
+        with mock.patch.object(hostload, "vm_used", return_value=None):
+            m = hostload.memory()
+            self.assertEqual((m["wired_gb"], m["used_pct"]), (None, None))
 
 
 

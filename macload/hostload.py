@@ -12,18 +12,9 @@ burst ended, so `heavy` piled the next builds onto the same Mac (16 Swift
 compiles at once that night, load 110). Reading the higher one sends that work
 to another Mac or the cloud lane instead (user, 2026-12-08).
 
-Load per core is what people read, but since 2026-11-23 it isn't what decides.
-The load average counts processes waiting, not only running: on 2026-11-22 the
-worker read 50 to 66 on 10 cores with a quarter of its CPU idle, from many short
-node processes and background work queued on its efficiency cores. A Mac counts
-as overloaded (overloaded()) only when its cores are really busy, meaning under
-a tenth of its CPU time idle (cpu_busy, from the kernel's tick counters) with
-load per core at BUSY or more. A load of RUNAWAY per core counts whatever the
-CPU reads, for a Mac that thrashes. Free memory limits room on its own, in
-slot_math. Once a Mac's cores count as saturated they stay so until under
-UNSATURATED of its CPU is in use (cpu_saturated, kept with the tick sample), so
-the gate doesn't flip with each sample near SATURATED. Routing ranks Macs by load
-per core, as before; CPU decides only whether a Mac is overloaded (saturated()).
+Workers count as overloaded at BUSY even with idle cores. Disk waits can make remote sessions unusable
+while CPU usage stays below SATURATED. The daily Mac still needs saturated cores at BUSY, or RUNAWAY
+at any CPU usage. Saturation persists until usage falls below UNSATURATED.
 
 Memory gates (user, 2026-12-10, after Atlas sat at 24 to 37 GB of swap all day): heavy
 starts or sends no new job to a Mac whose swap is over SWAP_GATE of its RAM or whose free
@@ -568,12 +559,17 @@ def saturated(r):
     return cpu is None or cpu >= SATURATED
 
 
+def worker_cap(mac):
+    """Workers serve remote sessions even when no one touches their keyboard."""
+    return BUSY if (MACS.get(mac) or {}).get("role") == "worker" else None
+
+
 def overloaded(r):
-    """Whether a reading's Mac takes no new heavy work while any runs: its load is at BUSY or more per core with
+    """Whether a reading's Mac takes no new heavy work while any runs: it reached its worker cap, or BUSY with
     its cores saturated, or at RUNAWAY. Free memory needs no rule here: slot_math gives a Mac no more room than
     one job per JOB_GB free, and none at critical pressure."""
     load = r["per_core"]
-    return load >= RUNAWAY or (load >= BUSY and saturated(r))
+    return bool(r.get("worker_capped")) or load >= RUNAWAY or (load >= BUSY and saturated(r))
 
 
 # ---------------------------------------------------------------- UI holds
@@ -804,19 +800,20 @@ def cpu_sample(sample=0.4, path=None, ticks_now=None):
 
 
 def vm_used():
-    """Activity Monitor's Memory Used in bytes: app memory (anonymous pages less purgeable ones), wired and
-    compressed, from HOST_VM_INFO64, or None when unread. collect.parse_vm_stat reads the same from vm_stat."""
+    """(used, wired) in bytes, or None when unread, from HOST_VM_INFO64: Activity Monitor's Memory Used, which is app
+    memory (anonymous pages less purgeable ones), wired and compressed, and the wired part alone. collect.parse_vm_stat
+    reads the same from vm_stat."""
     info = (ctypes.c_uint32 * 38)()  # struct vm_statistics64, HOST_VM_INFO64_COUNT
     count = ctypes.c_uint32(38)
     if _libc.host_statistics64(_libc.mach_host_self(), 4, info, ctypes.byref(count)) != 0:  # HOST_VM_INFO64
         return None
     page = _sysctl_int("hw.pagesize") or 16384
     wired, purgeable, compressor, internal = info[3], info[22], info[32], info[35]
-    return (max(0, internal - purgeable) + wired + compressor) * page
+    return (max(0, internal - purgeable) + wired + compressor) * page, wired * page
 
 
 def memory():
-    """{"ram_gb", "free_gb", "used_pct", "headroom_gb", "swap_gb", "pressure"}. free_gb is the RAM less
+    """{"ram_gb", "free_gb", "used_pct", "wired_gb", "headroom_gb", "swap_gb", "pressure"}. free_gb is the RAM less
     Activity Monitor's Memory Used (free pages plus file cache macOS can drop), less swap beyond half the
     RAM: a Mac swapping that much pages a new job's memory out as fast as it fills it. pressure 4 (critical)
     leaves nothing free. headroom_gb is the kernel's memorystatus_level of the RAM, how far the Mac is from
@@ -826,11 +823,12 @@ def memory():
     pressure = _sysctl_int("kern.memorystatus_vm_pressure_level") or 1
     raw = _sysctl_raw("vm.swapusage", 32)
     swap = int.from_bytes(raw[16:24], "little") if raw and len(raw) >= 24 else 0
-    used = vm_used()
+    used, wired = vm_used() or (None, None)
     free = free_bytes(ram, used, pressure, swap)
     headroom = 0.0 if pressure >= 4 else max(0.0, (level or 0) / 100.0 * ram - max(0, swap - ram / 2))
     return {"ram_gb": round(ram / GB, 1), "free_gb": round(free / GB, 1),
             "used_pct": round(100.0 * used / ram, 1) if ram and used is not None else None,
+            "wired_gb": round(wired / GB, 1) if wired is not None else None,
             "headroom_gb": round(headroom / GB, 1), "swap_gb": round(swap / GB, 1), "pressure": pressure}
 
 
@@ -1501,8 +1499,9 @@ def slot_math(r, mac=None):
     # An overloaded Mac (overloaded()) takes no new job while any runs, and one at most when none does. The
     # CPU-weighted count reads a thrashing Mac as nearly empty, since jobs stalled on memory and disk use little
     # CPU: on 2026-11-21 Laptop sat at 11 per core with 7 heavy jobs on 5 cores and still showed room for 1
-    # more. Load alone no longer counts below RUNAWAY: on 2026-11-22 the worker read 5 to 7 per core with a
-    # quarter of its CPU idle and ran one heavy job at a time.
+    # more. Workers also protect remote sessions from queues of processes waiting on disk at low CPU use.
+    limit = worker_cap(mac)
+    r["worker_capped"] = limit is not None and r.get("per_core") is not None and r["per_core"] >= limit
     over = r.get("per_core") is not None and overloaded(r)
     if over:
         room = 0 if count else min(room, 1)
@@ -1645,6 +1644,83 @@ def health_stops(r, work):
     """The failing checks' names that stop work ("builds", "sessions" or "ui") on a reading's Mac, or []."""
     h = (r or {}).get("health") or {}
     return [name for name, stops in (h.get("stopping") or {}).items() if work in stops]
+
+
+# Load per core one session adds to a Mac in spread()'s plan: 1.8 load on 18 cores. An estimate, not a measurement
+# (docs/plans/away-spread.md decision 4); the first spread Check-in's sample.py --history says whether to change it.
+SESSION_STEP = 0.1
+
+
+# The projects whose sessions a rented Mac takes, as {ParaDev project ID: name}: the ones that land from it through
+# GitHub or its own logins, with no shell into your Macs (docs/plans/rented-sessions.md). The rented Mac's own
+# ParaDev has exactly these set up, and away sends nothing to one that has another. A slice that makes another project
+# land from there adds its line here and sets it up there. IDs, since two projects can share a name ("website").
+RENTED_PROJECTS = {}
+
+
+def takes_project(facts, project_id):
+    """Whether the Mac with this hosts.json entry takes a session of this ParaDev project: a rented Mac only one in
+    RENTED_PROJECTS, and never one whose project isn't known; any other Mac takes them all."""
+    return (facts or {}).get("rented") is not True or project_id in RENTED_PROJECTS
+
+
+def takes_sessions(facts, spare=False, rented=False):
+    """The fixed part of session_targets' rule, from a Mac's hosts.json entry alone: not the daily Mac, not one marked
+    "sessions": false, and, unless spare, not one marked "spare". A rented Mac is one only for a caller that passes
+    rented, and then by "rented_projects": true: away does, since it asks which project each session is in, and nothing
+    else sends a session there. Its "sessions" stays false for the readers that don't call this."""
+    if not isinstance(facts, dict) or facts.get("role") == "daily" or (facts.get("spare") and not spare):
+        return False
+    if facts.get("rented") is True:
+        return rented and facts.get("rented_projects") is True
+    return facts.get("sessions") is not False
+
+
+def session_targets(readings, here=None, macs=None, spare=False, rented=False):
+    """[(mac, load per core)] of the Macs that take sessions moved off here, in hosts.json's order: each passes
+    takes_sessions, answered its load read (readings[mac] isn't None and has a load), and isn't stopped by its health
+    check. away spreads its moves over them, rented Macs included, and session-load.py's session_worker picks a fresh
+    session's Mac from them, spare Macs included."""
+    macs = MACS if macs is None else macs
+    here = here or this_mac()
+    found = []
+    for mac, facts in macs.items():
+        if mac == here or not takes_sessions(facts, spare, rented):
+            continue
+        r = readings.get(mac)
+        if r is None or r.get("per_core") is None or health_stops(r, "sessions"):
+            continue
+        found.append((mac, r["per_core"]))
+    return found
+
+
+def spread(sessions, targets, step=SESSION_STEP):
+    """{session: mac}: one plan for a batch of moves, made before the first. sessions maps each session to the Macs it
+    may go to, in listing order; targets is session_targets' list. A session with one allowed Mac (one pinned to the
+    ui worker, or blocked on every other) is placed first. Each other session, in order, goes to the allowed Mac with
+    the lowest projected load: its load per core at the start plus step for each session this plan already gave it.
+    Ties go to the Mac earlier in targets. A session with no allowed Mac among targets is left out."""
+    start = dict(targets)
+    rank = {mac: number for number, (mac, load) in enumerate(targets)}
+    given = {mac: 0 for mac in start}
+    plan = {}
+
+    def place(session, allowed):
+        options = [mac for mac in allowed if mac in start]
+        if not options:
+            return
+        # Rounded, so 0.4 + 10 steps ties 1.4 rather than losing to float error.
+        mac = min(options, key=lambda m: (round(start[m] + step * given[m], 9), rank[m]))
+        plan[session] = mac
+        given[mac] += 1
+
+    forced = [(s, allowed) for s, allowed in sessions.items() if len([m for m in allowed if m in start]) == 1]
+    for session, allowed in forced:
+        place(session, allowed)
+    for session, allowed in sessions.items():
+        if session not in plan:
+            place(session, allowed)
+    return {session: plan[session] for session in sessions if session in plan}
 
 
 def builds_state(mac=None):
@@ -2064,7 +2140,7 @@ def choose_among(mine, theirs, daily=False):
     deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
     A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
     and sends its own to any Mac that would take one before the rules below.
-    Overloaded means a high load with the cores really busy (overloaded()), not a high load average alone."""
+    Workers at their load cap count as overloaded even when some cores are idle."""
     fallback = all_over(mine, theirs)
     fits = [(mac, r) for mac, r in theirs.items() if takes_now(mac, r, fallback)]
 
@@ -2141,6 +2217,8 @@ def refusal(mine, r, now=None, daily=False, fallback=False):
     sick = health_stops(r, "builds")
     if sick:
         return "failing its health check: " + ", ".join(sick)
+    if r.get("worker_capped"):
+        return f"worker load cap ({r['per_core']:.1f} per core, cap {BUSY:g})"
     if overloaded(r):
         cpu = f", {r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else ""
         return f"overloaded ({r['per_core']:.1f} per core{cpu})"
@@ -2209,20 +2287,22 @@ def refused_text(refused):
     return "; ".join(parts)
 
 
-def snapshot(use_cache=True):
+def snapshot(use_cache=True, skip=()):
     """This Mac's reading, every other Mac's, and the choice. "other" and "theirs" name the Mac a run
     would move to (or, with nowhere to move, the least loaded other Mac that answered), as callers that
     know two Macs read them. "macs" holds every other Mac's reading, None where one didn't answer, and
-    "refused" each other Mac the run didn't go to, with why (refusals())."""
+    "refused" each other Mac the run didn't go to, with why (refusals()). The Macs in skip, which gave this
+    run back (heavy's GIVE_BACK), are left out as if hosts.json didn't list them."""
     here = this_mac()
     found = {}
+    rest = [mac for mac in others(here) if mac not in skip]
 
     def read(mac):
         found[mac] = remote_load(mac, use_cache)
 
     # The other Macs' probes start before this Mac's own reading, whose pmset (saver_state) can take seconds, so
     # the two waits overlap and the build hook answers inside its 5 s timeout.
-    threads = [threading.Thread(target=read, args=(mac,), daemon=True) for mac in others(here)]
+    threads = [threading.Thread(target=read, args=(mac,), daemon=True) for mac in rest]
     for t in threads:
         t.start()
     mine = local_load()
@@ -2232,14 +2312,15 @@ def snapshot(use_cache=True):
         t.join(SSH_TIMEOUT + 1 + (CONNECT_WAIT[0] + SSH_TIMEOUT + 2 if CONNECT_WAIT[0] else 0))
     losses = link_losses() if here is not None and is_daily(here) else {}
     theirs = {mac: dict(found[mac], link_loss=losses[mac]) if found.get(mac) and mac in losses else found.get(mac)
-              for mac in others(here)}
+              for mac in rest}
     daily = MACS.get(here, {}).get("role") == "daily"
     choice, target = choose_among(mine, theirs, daily)
     refused = refusals(mine, theirs, choice, target, daily=daily)
     if target is None:
         answered = [mac for mac, r in theirs.items() if r and takes_builds(mac)] or \
             [mac for mac, r in theirs.items() if r and not off_list(mac) and not cant_sign(mac)]
-        target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here)
+        target = min(answered, key=lambda mac: theirs[mac]["per_core"]) if answered else other_mac(here) \
+            if not skip else next((mac for mac in rest if not off_list(mac) and not cant_sign(mac)), None)
     return {"here": here, "other": target, "mine": mine, "theirs": theirs.get(target), "choice": choice,
             "macs": theirs, "refused": refused, "all_over": all_over(mine, theirs)}
 
@@ -2297,6 +2378,8 @@ def overload_text(r):
     """Why a reading's Mac is overloaded, for its status line."""
     if r.get("cpu_busy") is None or r["per_core"] >= RUNAWAY:
         return f"over {BUSY:g} per core"
+    if r.get("worker_capped") and not saturated(r):
+        return f"at the worker load cap of {BUSY:g} per core"
     return f"over {BUSY:g} per core with its cores busy"
 
 

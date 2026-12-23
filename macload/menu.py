@@ -228,8 +228,15 @@ def trend(load):
 
 
 def per_core(data):
-    """max(1-minute, 5-minute) load per core, as hostload.py reads a Mac."""
+    """max(1-minute, 5-minute) load per core, as hostload.py reads a Mac. It decides the status word."""
     return max(data["load"][0], data["load"][1]) / data["cores"]
+
+
+def load_now(data):
+    """1-minute load per core, the number Fleet draws beside each Mac's CPU bar. The 5-minute load keeps a burst's
+    number up for minutes after it ends: on 2026-12-22 Ember's row read 11 with its CPU 57% busy and a 1-minute
+    load of 2 per core."""
+    return data["load"][0] / data["cores"]
 
 
 def load_row(data):
@@ -524,7 +531,7 @@ def mac_json(data, mm=None):
             err = ("macmon output unreadable: %s: %s" % (type(e).__name__, e))[:120]
     pc = per_core(data)
     out["status"], out["level"] = status(pc, flat["mem"] if flat else None, flat["cpu"] if flat else None)
-    out["per_core"], out["trend"] = round(pc, 2), trend(data["load"])
+    out["per_core"], out["trend"] = round(load_now(data), 2), trend(data["load"])
     if flat:
         out["readings"] = flat
     elif err:
@@ -550,18 +557,28 @@ FREE_AMBER_GB, FREE_RED_GB = 16, 8   # the menu bar's free-memory number turns a
 SWAP_GROWTH_AMBER = 0.5 * GIB         # ... and amber when swap grew this much in 5 minutes
 
 
-def mac_list(hosts=None, here=None):
-    """[{"key", "name", "role", "color", "symbol", "ssh", "here", "ui"}] for hosts.json's Macs: the daily ones first,
-    then the rest, each in file order. name is the label (Atlas) when set, else the name, else the key. role
-    defaults to worker for a Mac marked "ui" and daily otherwise; color and symbol fall back by position."""
+# away's off switch for the spread (away/away's SPREAD_OFF): while it's there, away sends every session to the ui worker.
+SPREAD_OFF = os.path.expanduser("~/.local/state/away-spread-off")
+
+
+def mac_list(hosts=None, here=None, spread_off=None):
+    """[{"key", "name", "role", "color", "symbol", "ssh", "here", "ui", "away"}] for hosts.json's Macs: the daily ones
+    first, then the rest, each in file order. name is the label (Atlas) when set, else the name, else the key. role
+    defaults to worker for a Mac marked "ui" and daily otherwise; color and symbol fall back by position. away is
+    True for a Mac that `away` may move sessions to (hostload.takes_sessions: a worker that isn't spare or marked
+    "sessions": false, or a rented Mac with "rented_projects": true), and only for the "ui" one while away's spread is
+    off; whether it answers decides the rest."""
     hosts = hostload.MACS if hosts is None else hosts
+    spread_off = os.path.exists(SPREAD_OFF) if spread_off is None else spread_off
     out = []
     for i, (key, f) in enumerate(hosts.items()):
         role = f.get("role") or ("worker" if f.get("ui") else "daily")
         out.append({"key": key, "name": f.get("label") or f.get("name") or key, "role": role,
                     "color": f.get("color") or PALETTE[i % len(PALETTE)],
                     "symbol": f.get("symbol") or ("laptopcomputer" if role == "daily" else "desktopcomputer"),
-                    "ssh": f.get("ssh"), "here": key == here, "ui": f.get("ui") is True})
+                    "ssh": f.get("ssh"), "here": key == here, "ui": f.get("ui") is True,
+                    "away": hostload.takes_sessions(dict(f, role=role), rented=True)
+                    and (not spread_off or f.get("ui") is True)})
     out = [m for m in out if m["role"] == "daily"] + [m for m in out if m["role"] != "daily"]
     return out
 
@@ -868,12 +885,13 @@ def power_high(key, watts, path=None):
 
 
 def mac_entry(mac, data, err, live=True):
-    """One entry of "macs": the Mac's identity, its status, load per core and free GB as hostload reads them,
-    the structured readings, and collect.py's groups, jobs, locks, sims, fans and watchdog. A reading this
+    """One entry of "macs": the Mac's identity, its status and free GB as hostload reads them, its load per core
+    now (load_now), the structured readings, and collect.py's groups, jobs, locks, sims, fans and watchdog. A reading this
     can't read marks only this Mac's entry, with status "error". live is False for a reading from before the Mac
     went quiet, which power_high doesn't count."""
     out = {k: mac[k] for k in ("key", "name", "role", "color", "symbol", "here")}
-    out["ui"] = mac.get("ui") is True  # the worker away and Check-in move sessions to
+    out["ui"] = mac.get("ui") is True  # the worker away sends pinned projects' sessions to, and UI work runs on
+    out["away"] = mac.get("away") is True  # a worker away and Check-in may move sessions to
     out.update(install_commands(mac))
     if data is None:
         out.update({"status": "unreachable", "level": 1, "per_core": None, "load_level": None, "free_gb": None,

@@ -5,7 +5,8 @@ import ImageIO
 import UniformTypeIdentifiers
 
 // Draws Fleet's icon for both the Mac and the iPhone: three sails running right, a regatta, the nearest biggest. The
-// lead sail is the Coordination Research orange, the two behind it white and grey, all Liquid Glass on black.
+// lead sail orange, the two behind it white and grey, flat fills on black, in see-through Liquid
+// Glass with its shine.
 // Writes the Icon Composer bundle both apps build from, and with an asset catalog, the same sails flat for the iPhone
 // app's own screens (its Glyph view: the Inbox and Fleet headers, the Welcome screen).
 //
@@ -20,9 +21,10 @@ let bundle = args[1]
 // A sail: a straight mast on the left from `top` to `foot`, a straight foot running `reach` to the right, and a
 // leading edge curving out between them. In the icon's own coordinates, y running down.
 struct Sail { let mast: Double; let top: Double; let foot: Double; let reach: Double; let colors: [String] }
-let back = Sail(mast: 232, top: 360, foot: 672, reach: 150, colors: ["#a0a0a8", "#80808a"])
-let middle = Sail(mast: 330, top: 290, foot: 724, reach: 220, colors: ["#ffffff", "#eeeeee"])
-let lead = Sail(mast: 452, top: 210, foot: 790, reach: 330, colors: ["#ffb874", "#ff9e47"])  // #ff9e47 is CR orange
+// One flat color each, no gradient.
+let back = Sail(mast: 232, top: 360, foot: 672, reach: 150, colors: ["#8a8a92", "#8a8a92"])
+let middle = Sail(mast: 330, top: 290, foot: 724, reach: 220, colors: ["#ffffff", "#ffffff"])
+let lead = Sail(mast: 452, top: 210, foot: 790, reach: 330, colors: ["#ff8a2a", "#ff8a2a"])
 let all = [back, middle, lead]
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -45,7 +47,7 @@ func path(_ s: Sail) -> CGPath {
     p.closeSubpath()
     return p
 }
-// Each sail shades from its first color at the masthead to its second at the clew.
+// Each sail shades from its first color at the masthead to its second at the clew; the same color twice fills it flat.
 func paint(_ ctx: CGContext, _ s: Sail, alpha: Double = 1) {
     ctx.saveGState()
     ctx.addPath(path(s))
@@ -64,10 +66,10 @@ func save(_ image: CGImage, _ path: String) {
     CGImageDestinationAddImage(dest, image, nil)
     precondition(CGImageDestinationFinalize(dest), "couldn't write \(path)")
 }
-// Black at the top, lifting to a charcoal at the foot.
+// Plain black.
 let backdrop: CGImage = {
     let ctx = canvas()
-    let g = CGGradient(colorsSpace: srgb, colors: [color("#000000"), color("#08080c"), color("#16161e")] as CFArray, locations: nil)!
+    let g = CGGradient(colorsSpace: srgb, colors: [color("#000000"), color("#000000")] as CFArray, locations: nil)!
     ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: size), options: [])
     return ctx.makeImage()!
 }()
@@ -93,17 +95,18 @@ func glassLayer(_ image: String, _ name: String, glass: Bool = true, opacity: Do
     if let t = tinted { l["fill-specializations"] = [["appearance": "tinted", "value": ["solid": "srgb:\(t),\(t),\(t),1"]]] }
     return l
 }
-func group(_ layer: [String: Any], shadow: Double, translucency: Double) -> [String: Any] {
+func group(_ layer: [String: Any], shadow: Double) -> [String: Any] {
+    // See-through glass with its shine.
     ["layers": [layer], "lighting": "individual", "shadow": ["kind": "neutral", "opacity": shadow], "specular": true,
-     "translucency": ["enabled": true, "value": translucency]]
+     "translucency": ["enabled": true, "value": 0.25]]
 }
 let icon: [String: Any] = [
     "fill": ["solid": "srgb:0,0,0,1"],
     // Icon Composer lists the front group first: the lead sail, the two behind it, then the ground under the glass.
     "groups": [
-        group(glassLayer("lead.png", "Lead", tinted: 1), shadow: 0.5, translucency: 0.15),
-        group(glassLayer("middle.png", "Middle", opacity: 0.9, tinted: 0.6), shadow: 0.4, translucency: 0.3),
-        group(glassLayer("back.png", "Back", opacity: 0.8, tinted: 0.4), shadow: 0.3, translucency: 0.35),
+        group(glassLayer("lead.png", "Lead", tinted: 1), shadow: 0.4),
+        group(glassLayer("middle.png", "Middle", tinted: 0.6), shadow: 0.4),
+        group(glassLayer("back.png", "Back", tinted: 0.4), shadow: 0.4),
         ["layers": [glassLayer("ground.png", "Ground", glass: false)],
          "lighting": "individual", "shadow": ["kind": "none", "opacity": 0], "specular": false],
     ],

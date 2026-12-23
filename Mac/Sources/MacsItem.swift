@@ -9,10 +9,15 @@ import Foundation
 enum MacsItem {
     static let cpuColor = PlatformColor(srgbRed: 77 / 255, green: 160 / 255, blue: 255 / 255, alpha: 1)
     static let gpuColor = PlatformColor(srgbRed: 48 / 255, green: 192 / 255, blue: 80 / 255, alpha: 1)
-    static let memColor = PlatformColor(srgbRed: 240 / 255, green: 160 / 255, blue: 48 / 255, alpha: 1)
+    /// Teal, so orange and red on a bar always mean a warning.
+    static let memColor = PlatformColor.systemTeal
     static let samples = 18
     /// Memory in use past this share is drawn red: heavy's memory gate closes a Mac with under a fifth of its RAM free.
     static let memRed: Double = 80
+    /// CPU in use from these shares is drawn amber, then red, the marks the popover's Busy graph blends through.
+    static let cpuAmber: Double = 75, cpuRed: Double = 90
+    /// CPU in use's level: 0 plain, 1 amber, 2 red.
+    static func cpuLevel(_ v: Double?) -> Int { v.map { MacsReading.level($0, cpuAmber, cpuRed) } ?? 0 }
 
     /// hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
     static func hostColor(_ name: String?) -> PlatformColor {
@@ -60,10 +65,10 @@ extension Host {
 
 #if os(macOS)
 /// The Macs menu bar item: one 19 pt tile per Mac in hosts.json, rented ones too, this Mac leftmost, then the others in
-/// `macs` order, as the popover's rows. Each tile has the load per core over two bars on 0 to 100%: CPU in use (blue)
-/// and memory in use (orange, red over 80%, where heavy stops sending builds). The tile turns amber while builds wait on
-/// that Mac and red while a health failure stops work there, and goes grey with "–" when the Mac doesn't answer. Every
-/// state recolors the tile, so the item keeps its width.
+/// `macs` order, as the popover's rows. Each tile has the load per core over two bars on 0 to 100%: CPU in use (blue,
+/// amber from 75%, red from 90%) and memory in use (teal, red over 80%, where heavy stops sending builds). The tile
+/// turns amber while builds wait on that Mac and red while a health failure stops work there, and goes grey with "–"
+/// when the Mac doesn't answer. Every state recolors the tile, so the item keeps its width.
 @MainActor
 final class MacsItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -178,7 +183,9 @@ final class MacsItemController {
                 n.draw(at: NSPoint(x: x + (tileW - n.size().width) / 2, y: 8.6))
                 let use = r?.usage(m) ?? (cpu: nil, mem: nil)
                 let mem = use.mem.map { $0 > MacsItem.memRed ? NSColor.systemRed : MacsItem.memColor } ?? MacsItem.memColor
-                for (y, v, color) in [(5.6, use.cpu, MacsItem.cpuColor), (2.4, use.mem, mem)] {
+                let cpuLevel = MacsItem.cpuLevel(use.cpu)
+                let cpu = cpuLevel > 0 ? levelColor(cpuLevel) : MacsItem.cpuColor
+                for (y, v, color) in [(5.6, use.cpu, cpu), (2.4, use.mem, mem)] {
                     let bar = NSRect(x: x + 2, y: y, width: tileW - 4, height: 2.4)
                     fill(bar, NSColor.labelColor.withAlphaComponent(0.14), 1)
                     if let v, v > 0 { fill(NSRect(x: bar.minX, y: y, width: max(1, bar.width * CGFloat(min(100, max(0, v))) / 100), height: 2.4), color, 1) }

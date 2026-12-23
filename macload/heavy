@@ -42,6 +42,7 @@ link to the other Mac dropped mid-run.
 import base64
 import fcntl
 import hashlib
+import io
 import json
 import os
 import random
@@ -53,6 +54,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -109,6 +111,15 @@ MIRROR_FILES = (".lock", ".flock", ".used", ".kept")  # the files beside each mi
 MIN_FREE = 30 << 30         # bytes free the receiving Mac needs to take an offload
 REMOTE_HEAVY = '"$HOME"/.local/share/fleet/mac-load/heavy'
 HEARTBEAT = 15.0
+# A sent run still waiting on its worker for a slot (or the branch's mirror) after GIVE_BACK_AFTER seconds goes back to
+# the sender to be placed again, when a Mac other than the worker and the sender takes it now (give_back_check). Before
+# a slot is taken there, never after the command started. Added 2026-12-22: an offloaded run never moved again, and at
+# 12:05 runs had waited 42, 34 and 15 minutes on an overloaded, exclusively held worker at 7.4 per core while a rented
+# Mac whose hosts.json list took those commands read 1.1 per core with every slot free.
+GIVE_BACK_AFTER = 5 * 60.0
+GIVE_BACK_EVERY = 60.0  # seconds between the worker's reads of the other Macs once GIVE_BACK_AFTER has passed
+GIVE_BACKS = 2  # the most times one run goes back to its sender; after that it waits where it was sent
+GIVE_BACK = 6  # the worker's exit when it gives a run back, before its started line (stream raises GaveBack)
 # One line per run this Mac's heavy placed (log_placement): where it ran, its project, whether it was a cloud lane
 # Linux check, its exit and length, and its peak memory when it ran here. collect.py sums the last hour for Fleet.
 # MAC_LOAD_PLACEMENTS moves both, for tests that run a real heavy.
@@ -152,6 +163,15 @@ class NotARepo(OffloadError):
 
 class StayHere(Exception):
     """The command can't move, for the reason given; it runs here, or --there exits 3."""
+
+
+class GaveBack(OffloadError):
+    """The other Mac gave the run back before it started there (GIVE_BACK): main() places it again without that Mac.
+    Every other caller of offload treats it as any offload that never started."""
+
+
+class GivingBack(Exception):
+    """The other Mac's side: the wait for a slot ends, for the reason given, and serve_run exits GIVE_BACK."""
 
 
 # ---------------------------------------------------------------- arguments
@@ -622,7 +642,8 @@ class Slots:
         gate = getattr(self.counter, "gate", None)
         if gate:
             # A Mac its memory gate closes starts nothing new, the land slot included.
-            self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, and its memory gate ({gate}) keeps its land-queue slot shut"
+            reason = gate if gate == "worker load cap" else f"memory gate ({gate})"
+            self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, and its {reason} keeps its land-queue slot shut"
             self.queue()
             return None
         lock = FileLock(os.path.join(self.folder, hostload.LAND_SLOT))
@@ -714,6 +735,11 @@ def slot_count(mac, env=None):
             computed.gate = r.get("mem_gate")  # Slots reads it: a gated Mac's land slot stays shut too
             # The land slot is outside the count: its job fills the slot math's load, but never a numbered slot.
             used = r.get("slots_used", 0) - (0 if r.get("land_free", True) else 1)
+            if r.get("worker_capped"):
+                # A running land counts against the one fallback too. Never add a reserved slot beside it.
+                computed.gate = computed.gate or "worker load cap"
+                fallback = not r.get("mem_gate") or GATE_OPEN[0]
+                return max(int(fallback and r.get("land_free", True)), used)
             if r.get("mem_gate"):
                 # A gated Mac starts nothing new, but one job at a time when GATE_OPEN says
                 # the run has nowhere else to go.
@@ -1649,7 +1675,7 @@ def node_prefix(major):
 BASE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
-def sender_base(top, commit):
+def sender_base(top, commit, project):
     """The commit where this branch left main, as this Mac sees main, or "" when it can't say. The other Mac's own
     main may be weeks behind, and a command there that asks what the branch changed since main would count every
     commit landed since as the branch's. It reads MAC_LOAD_BASE instead (offloaded_env)."""
@@ -1763,7 +1789,10 @@ def offload(info, there_mac, command):
              "node_setup": info["config"].get("node_setup", ""),
              "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
              "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
-             "base": sender_base(info["top"], commit)}
+             "base": sender_base(info["top"], commit, project)}
+    if info.get("give_back"):
+        # main()'s say that the worker may give this run back (give_back_check); an older worker ignores it.
+        serve["give_back"] = info["give_back"]
     return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
 
@@ -1864,6 +1893,8 @@ def stream(argv, first, name, mirror):
             pass
     reader.join(timeout=5)
     if not scan.started:
+        if code == GIVE_BACK:
+            raise GaveBack(f"{name} gave it back before it started")
         raise OffloadError(f"{name} didn't start the command (exit {code})")
     if code == LOST:
         say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
@@ -1967,18 +1998,27 @@ class Watch:
             raise SystemExit(LOST)
 
 
-def wait_for(lock_take, what, watch, deadline=None):
+def wait_for(lock_take, what, watch, deadline=None, give_back=None):
     """Waits for lock_take() to succeed. deadline, the sender's DEADLINE in a battery saver mode, ends the wait
-    with OffloadError, so the sender stops waiting too."""
+    with OffloadError, so the sender stops waiting too. give_back (GiveBackCheck), given what it waits for and the
+    seconds this wait lasted after each try that failed, may return why the run goes back to its sender: one more
+    try first, since its reads take seconds, then GivingBack with nothing taken."""
     started = last = time.monotonic()
     while not lock_take():
         if deadline and time.time() >= deadline:
             raise OffloadError(f"the sender's battery saver wait for {what} ran out")
         if watch.lost.wait(POLL):
             raise SystemExit(LOST)
+        why = give_back(what, time.monotonic() - started) if give_back else None
+        if why:
+            if lock_take():
+                break
+            raise GivingBack(why)
         if time.monotonic() - last >= SAY_EVERY:
             last = time.monotonic()
             say(f"still waiting for {what} after {int(last - started)} s.")
+    if give_back:
+        give_back.ended(time.monotonic() - started)
     if time.monotonic() - started > POLL:
         time.sleep(random.uniform(*JITTER))
 
@@ -2166,8 +2206,15 @@ def prepare(serve, mirror, watch):
             pass
         say(f"installing npm packages in {folder} (Node {node or 'missing'}).")
         watch.check()
-        code = run_child(["nice", "-n", "10", "npm", "ci", "--no-audit", "--no-fund", "--prefix",
-                          os.path.join(mirror, folder)], stdout=sys.stderr.fileno(),
+        # The copy's root runs in place, not with --prefix: Node 24's npm 11.19 read a --prefix root as a missing
+        # package named after its folder ("Missing: <folder>@ from lock file") and failed a Planner land's
+        # check on Ember, while the same npm ci run inside the folder passed. A nested folder keeps
+        # --prefix: run from inside a root's workspace, npm would take the root's lockfile instead.
+        target = os.path.normpath(os.path.join(mirror, folder))
+        nested = target != os.path.normpath(mirror)
+        code = run_child(["nice", "-n", "10", "npm", "ci", "--no-audit", "--no-fund"]
+                         + (["--prefix", target] if nested else []),
+                         cwd=None if nested else target, stdout=sys.stderr.fileno(),
                          stdin=subprocess.DEVNULL, on_start=watch.adopt)
         watch.child = None
         if watch.lost.is_set():
@@ -2180,6 +2227,57 @@ def prepare(serve, mirror, watch):
 
 def took_slot(slots):
     return slots.take() is not None
+
+
+def taker_now(here, back, project, command, read=None):
+    """The Mac, other than this one, the sender and those that gave this run back already, that takes command now
+    (hostload.takes_now: a rented Mac only for a command its hosts.json list takes, a Mac that can't sign never for a
+    run that signs), or None. back is the sender's serve["give_back"]."""
+    read = read or hostload.remote_load
+    hostload.allow_rented(project, command)
+    skip = {here, back.get("sender"), *[m for m in back.get("skip") or () if isinstance(m, str)]}
+    for mac in hostload.others(here):
+        if mac in skip or (back.get("signs") and (hostload.MACS.get(mac) or {}).get("signs") is False):
+            continue
+        if hostload.takes_now(mac, read(mac)):
+            return mac
+    return None
+
+
+class GiveBackCheck:
+    """serve_run's give_back for wait_for. Called with what the run waits for and the seconds this wait has lasted,
+    once the run has spent GIVE_BACK_AFTER in its waits here (the mirror's and the slot's, never the checkout or local
+    file setup between them), at most every GIVE_BACK_EVERY, it returns why the run goes back to its sender when
+    another Mac takes it now (taker_now), else None. ended(waited) adds a finished wait."""
+
+    def __init__(self, here, back, project, command, clock=time.monotonic, read=None):
+        self.here, self.back, self.project, self.command = here, back, project, command
+        self.clock, self.read = clock, read
+        self.before, self.last = 0.0, None
+
+    def ended(self, waited):
+        self.before += waited
+
+    def __call__(self, what, waited):
+        total, now = self.before + waited, self.clock()
+        if total < GIVE_BACK_AFTER or (self.last is not None and now - self.last < GIVE_BACK_EVERY):
+            return None
+        self.last = now
+        other = taker_now(self.here, self.back, self.project, self.command, self.read)
+        if other is None:
+            return None
+        return f"waited {duration(total)} on {mac_name(self.here)} for {what}, and {mac_name(other)} takes it now"
+
+
+def give_back_check(serve, command, here, clock=time.monotonic, read=None):
+    """serve_run's GiveBackCheck, or None when the sender didn't offer a give-back (serve["give_back"]: not a land
+    job, moves left) or the run is a land job by serve_run's own test too (hostload.LAND, land_job), so a land job
+    never goes back. A busy fleet, where no Mac takes it, never bounces runs: taker_now finds none."""
+    back = serve.get("give_back")
+    if not isinstance(back, dict) or serve.get("land") or hostload.LAND[0] or land_job(command, cwd="/"):
+        return None
+    project = os.path.basename(serve.get("cache", "")).removesuffix(".git")
+    return GiveBackCheck(here, back, project, command, clock, read)
 
 
 def serve_run(serve, command):
@@ -2201,11 +2299,12 @@ def serve_run(serve, command):
     hostload.LAND[0] = bool(serve.get("land") or land_job(command, cwd="/"))
     slots = Slots(slot_count(here))
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
+    give_back = give_back_check(serve, command, here)
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
     try:
         if not mirror_lock.take():
             say(f"another run holds ~/{serve['mirror']}; waiting for it.")
-            wait_for(mirror_lock.take, "the mirror", watch, serve.get("deadline"))
+            wait_for(mirror_lock.take, "the mirror", watch, serve.get("deadline"), give_back)
         with open(mirror + ".used", "w"):
             pass
         if serve.get("kept"):
@@ -2226,7 +2325,7 @@ def serve_run(serve, command):
         folder = work_folder(mirror, serve.get("cwd", "."))
         if slots.take() is None:
             say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
-            wait_for(lambda: took_slot(slots), "a slot", watch, serve.get("deadline"))
+            wait_for(lambda: took_slot(slots), "a slot", watch, serve.get("deadline"), give_back)
         prepare(serve, mirror, watch)
         watch.check()
         # The sender reads this line as "the command started": a failure before it runs the command there.
@@ -2244,6 +2343,10 @@ def serve_run(serve, command):
             watch.stop(signal.SIGKILL)
             return LOST
         return code if code != LOST else 1
+    except GivingBack as why:
+        # Before the started line, with no slot taken: the sender places it again without this Mac (main()).
+        say(f"{why}, so it goes back to {serve.get('from') or 'the sender'} to be placed again.")
+        return GIVE_BACK
     except (OffloadError, OSError, subprocess.SubprocessError) as error:
         say(f"{mac_name(here)} couldn't run it: {error}.")
         return 4
@@ -2342,28 +2445,61 @@ def main(argv):
         return run_express(command, express, slots, here_mac)
     if where == "here":
         return run_here(command, found, slots, here_mac)
-    # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
-    targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"] and not hostload.off_list(m)]
-                                  if mode == "there" else [])
-    PLACED.setdefault("why", "a worker had room")
-    for target in targets:
+    gave_back = []  # the Macs that gave this run back before it started there (GIVE_BACK), in order
+    while True:
+        # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
+        targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]
+                                       and not hostload.off_list(m) and m not in gave_back] if mode == "there" else [])
+        PLACED.setdefault("why", "a worker had room")
+        for target in targets:
+            try:
+                info = repo_info(os.getcwd())
+                if not hostload.LAND[0] and len(gave_back) < GIVE_BACKS:
+                    # The worker may give it back after GIVE_BACK_AFTER without a slot, while another Mac takes it now.
+                    info = dict(info, give_back={"sender": here_mac, "skip": list(gave_back),
+                                                 "signs": bool(os.environ.get("HEAVY_SIGNS"))})
+                return offload(info, target, command)
+            except GaveBack as back:
+                gave_back.append(target)
+                PLACED["gave_back"] = [hostload.mac_label(m) for m in gave_back]
+                say(f"{back}, after waiting there for a slot while another Mac had room, so it's placed again "
+                    f"without {mac_name(target)} (move {len(gave_back)} of {GIVE_BACKS}).")
+                break
+            except StayHere as stay:
+                say(f"{stay}; --there exits 3." if mode == "there" else f"{stay}, so it runs here.")
+                if mode == "there":
+                    return 3
+                PLACED["why"] = "can't move"
+                return run_here_after_wait()
+            except (OffloadError, OSError, subprocess.SubprocessError) as error:
+                if mode == "there":
+                    say(f"couldn't run it on {mac_name(target)}: {error}.")
+                    continue
+                say(f"couldn't run it on {mac_name(target)} ({error}), so it runs here instead.")
+                PLACED["why"] = "offload failed"
+                return run_here_after_wait()
+        else:
+            say("no other Mac could take it; --there exits 3.")
+            return 3
+        # Placed again as at first, every Mac that gave it back left out: --there too, since the caller asked for
+        # another Mac, not that one.
+        skip = tuple(gave_back)
         try:
-            return offload(repo_info(os.getcwd()), target, command)
-        except StayHere as stay:
-            say(f"{stay}; --there exits 3." if mode == "there" else f"{stay}, so it runs here.")
+            where, found = place(mode, lambda use_cache=True: hostload.snapshot(use_cache, skip=skip), slots,
+                                 give_up=saver_on, movable=movable, express=express)
+        except KeyboardInterrupt:
+            return 130
+        if where == "refused":
+            return 2
+        if where == "express":
+            return run_express(command, express, slots, here_mac)
+        if where == "here":
+            return run_here(command, found, slots, here_mac)
+        if found.get("other") is None or found["other"] in gave_back:
+            say("no other Mac could take it" + ("; --there exits 3." if mode == "there" else ", so it runs here."))
             if mode == "there":
                 return 3
-            PLACED["why"] = "can't move"
             return run_here_after_wait()
-        except (OffloadError, OSError, subprocess.SubprocessError) as error:
-            if mode == "there":
-                say(f"couldn't run it on {mac_name(target)}: {error}.")
-                continue
-            say(f"couldn't run it on {mac_name(target)} ({error}), so it runs here instead.")
-            PLACED["why"] = "offload failed"
-            return run_here_after_wait()
-    say("no other Mac could take it; --there exits 3.")
-    return 3
 
 
 
@@ -2395,6 +2531,8 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
                if where == "there" and PLACED.get("started_there") and PLACED.get("at") else {}),
             # Each other Mac's reasons for refusing the run while it waited, in polls (note_refusals).
             **({"refused": PLACED["refusals"]} if PLACED.get("refusals") else {}),
+            # The Macs that gave the run back before it started there, in order (GIVE_BACK, 2026-12-22).
+            **({"gave_back": PLACED["gave_back"]} if PLACED.get("gave_back") else {}),
             # The express slot (run_express): seconds the command ran here, its lane, express_verdict's verdict, and
             # the seconds into the run it took a numbered slot. An offload (offload): its mirror's name, and whether
             # that mirror was new (a cold build) or reused.

@@ -133,6 +133,15 @@ RELEASE = re.compile(r"\brelease\b", re.I)
 AUTOMATION = "automation"
 
 
+# The company's workstreams, one session each. The fork shows this folder first and sorts it by each name's
+# emoji (WORKSTREAM_ORDER in its orderSidebar.ts), so a name here changes only when he asks.
+WORKSTREAMS = "🧭 workstreams"
+
+
+def in_workstreams(ws):
+    return (ws.get("tags") or "").replace("\ufe0f", "").strip().lower() == WORKSTREAMS
+
+
 def in_folders(ws):
     """True when the stage files this workspace into a folder, not an icon before its name:
     it has no folder yet, sits in a stage folder, or sits in the folder an automation gave it.
@@ -382,8 +391,8 @@ def owner_wrote(prompt):
     return True
 
 
-def owner_prompts(path):
-    """The session's first prompt and its last three, from the transcript."""
+def owner_prompts(path, counts=owners):
+    """The session's first prompt and its last three, from the transcript, of those `counts` accepts."""
     def prompts(raw):
         out = []
         for l in raw.splitlines():
@@ -396,7 +405,7 @@ def owner_prompts(path):
             c = o.get("message", {}).get("content")
             if isinstance(c, list):
                 c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-            if isinstance(c, str) and owners(c):
+            if isinstance(c, str) and counts(c):
                 out.append(c.strip())
         return out
     with open(path, "rb") as f:
@@ -501,16 +510,32 @@ def placeholder(name):
         return False
 
 
+def long_own(ws, base):
+    """Whether base is too long for a policy name and sits on a branch ParaDev named itself, which ends in the
+    workspace's id."""
+    return len(base) > 18 and str(ws.get("branch") or "").endswith("-" + ws["id"][:8])
+
+
+def prompt_title(ws, base, first):
+    """Whether base is the prompt's own opening, which ParaDev uses as the title when its naming call fails, with or
+    without the emoji add_emoji once put before it (2026-12-20)."""
+    asked, name = " ".join(first.split()), " ".join(base.split())
+    topic = name.partition(" ")[2] if has_emoji(name) else name
+    return long_own(ws, base) and (asked.startswith(name) or len(topic) > 18 and asked.startswith(topic))
+
+
 def unchosen(ws, base, first):
-    """Whether nobody picked this plain name: ParaDev titled the workspace itself (its branch then ends in the
-    workspace's id, and the title runs past the policy's 18 characters: a short one could be the user's own), or the name is exactly the prompt's first five words or 18 characters, as a tool that starts a
-    session without a title cuts it. A name given to `ws create`, such as an automation's "Nightly triage", is neither,
+    """Whether nobody picked this name: it's the raw prompt (prompt_title), or ParaDev titled the workspace itself (its
+    branch then ends in the workspace's id, and the title runs past the policy's 18 characters: a short one could be
+    the user's own), or it's exactly the prompt's first five words or 18 characters, as a tool that starts a session
+    without a title cuts it. A name given to `ws create`, such as an automation's "Nightly triage", is none of these,
     and nor is one that only begins like the prompt."""
-    if has_emoji(base) or base == ws.get("branch"):
+    if has_emoji(base):
+        return prompt_title(ws, base, first)
+    if base == ws.get("branch"):
         return False
     cuts = (" ".join(first.split()[:5])[:60].rstrip(), " ".join(first[:18].split()))
-    own = len(base) > 18 and str(ws.get("branch") or "").endswith("-" + ws["id"][:8])
-    return own or " ".join(base.split()) in cuts
+    return long_own(ws, base) or " ".join(base.split()) in cuts
 
 
 def valid_name(n):
@@ -992,20 +1017,41 @@ def unnegated(pattern, text):
 # A question inside a Running or Peek line files as a countdown, so it never reaches him as a question.
 # A `?` counts where it ends a question, outside code, a URL or a quotation; the other shapes are asks wherever they
 # sit. "I'll fold in anything you flag" asks nothing.
-HIDDEN_ASK = re.compile(r"\banswers? (?:to )?q\d+\b|\bsay yes\b|\b(?:say|reply) [\"'“‘]", re.I)
-# A range of questions is an ask unless the line says they're settled ("Q1–Q6 are approved and the build runs").
-Q_RANGE = re.compile(r"\bq\d+\s*(?:to|-|–|through)\s*q?\d+\b", re.I)
+# "Reply with" asks where it opens a clause, or follows an instruction in its clause ("look at the marks and reply with
+# a name"): "waiting for the workers to finish and reply with a code" doesn't.
+_START = r"(?:^|[.;:,!?–—(]\s*|\b(?:please|just)\s+)"
+_LOOK = r"(?:review|look|read|open|check|see|try|watch|go|pick|choose|confirm|approve|decide|settle|answer|say|send|reply)"
+HIDDEN_ASK = re.compile(r"\banswers? (?:to )?q\d+\b|\bsay yes\b|\b(?:say|reply) [\"'“‘]"
+                        rf"|{_START}(?:or )?reply with\b|{_START}{_LOOK}\b[^.;:?!]{{0,80}}?\b(?:and|or) reply with\b", re.I)
+HANDS = re.compile(r"\bneeds? your hands\b", re.I)
+# What undoes it, read in its own clause: "no builds failed, but account 7 needs your hands" still asks.
+NO_HANDS = re.compile(r"\b(?:nothing|nobody|no one|none|neither|not|no|never|hardly|rarely)\b|n['’]t\b", re.I)
+CLAUSE = re.compile(r"[.;:,]|\b(?:but|and|while|though|yet)\b", re.I)
+# A range of questions is an ask beside a word that asks for them ("pick from Q1 to Q3", "Q2 to Q4 are still open"),
+# unless the line says they're settled ("Q1–Q6 are approved"). "The page shows Q1 to Q3" asks nothing.
+_QS = r"\bq\d{1,3}\s{0,3}(?:to|-|–|through)\s{0,3}q?\d+\b"
+Q_RANGE = re.compile(rf"(?:{_START}{_LOOK}|\b(?:needs?|your|waits? on|waiting on))\b[^.;:,?!]{{0,25}}?{_QS}"
+                     rf"|{_QS}[^.;:,?!]{{0,20}}?\b(?:open|unanswered|undecided|pending|yours?|waits?|waiting|needs?)\b"
+                     rf"|{_QS},? please\b", re.I)
 SETTLED = re.compile(r"\b(?:approved|answered|settled|decided|agreed|accepted|you (?:said|picked|chose))\b", re.I)
 QUESTION_MARK = re.compile(r"\?(?=[\"'”’)\]*]*(?:\s|$))")
 # A URL stops before the punctuation that ends its sentence, so "open https://example.com/verify?" still asks.
 NOT_ASKED = re.compile(r"`[^`]*`|\b\w+://\S*?(?=[?.,;:!)\]\"'”’]*(?:\s|$))|\"[^\"]*\"|“[^”]*”")
 
 
+def his_hands(words):
+    """The match saying something needs his hands, else None. Only the clause's last 120 characters are read back."""
+    for m in HANDS.finditer(words):
+        if not NO_HANDS.search(CLAUSE.split(words[max(0, m.start() - 120):m.start()])[-1]):
+            return m
+    return None
+
+
 def hidden_ask(line, text):
     """The ask a Running or Peek line hides, else None."""
     raw = raw_line(line, text)
     words = re.sub(r"`[^`]*`", " ", raw)  # Code asks nothing: "checking the `say yes` fixture".
-    m = HIDDEN_ASK.search(words) or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
+    m = HIDDEN_ASK.search(words) or his_hands(words) or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
         or (not SETTLED.search(words) and Q_RANGE.search(words))
     return m and m.group(0)
 
@@ -1312,12 +1358,22 @@ def checkin_reason(ws_id, known, line, transcript, now):
 def checkin_ask(why, now_text):
     return (f"Check-in: {why}, and he's at his desk now. Post a short check-in in four lines: what "
             "shipped, what's left, the new ETA, and anything you need from him. While any work still runs, end this "
-            "turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`) naming the check-in, with your waker "
+            "turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`), with your waker "
             "running, and keep working after it: the check-in only reports and never pauses the work. End on "
             "`Review:` only when nothing is left to do, since he closes a workspace from Review. Until he replies, "
-            "end every turn the same way, naming what to look at (this check-in, or what's new since); after his "
+            "end every turn the same way: say what's new and where things stand now, and never point to an earlier "
+            "message, since it has scrolled out of view. After his "
             "reply, go back to `Running until H:MM:`. "
             f"It is {now_text} now. Don't redo any work. (session-stage hook)")
+
+
+def held_ask(where, now_text):
+    return (f"He hasn't answered your check-in yet, so the sidebar keeps this workspace in {where}, and "
+            "your last line has to tell him what to look at. End the turn again with a last line that starts "
+            "`Review:` and says what's new and where things stand now, or what's ready for him; never point to an "
+            "earlier message. Use `Peek until H:MM:` with your waker while any work runs, and `Review:` once nothing "
+            f"is left. After his reply, go back to `Running until H:MM:`. It is {now_text} now. Don't redo any work. "
+            "(session-stage hook)")
 
 
 def held_for_look(ws_id):
@@ -1433,6 +1489,10 @@ def page_open(ws_id):
     """Whether a page shows in the workspace's right sidebar; this copy can't say, so a published page holds
     Review until the user replies."""
     return None
+
+
+def pages_open(ws_ids):
+    return {}
 
 
 SLUG = re.compile(r'"slug"\s*:\s*"([\w-]+)"|/page/([\w-]+)')
@@ -2280,10 +2340,14 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             st.update(manual=True, replies=0, shift=False, renamed_at=now)
             log(f"{ws_id[:8]} renamed by hand: {st['last_set']} -> {base}")
         if not has_emoji(base) and transcript:
-            base = add_emoji(base, owner_prompts(transcript)[0])
-    # The title policy's failure label, or a plain name nobody chose: try for a real name, at most every 10 minutes.
+            first = owner_prompts(transcript)[0]
+            # An emoji makes a name look chosen, so the raw prompt gets none and the repair below replaces it. Any
+            # other long name may be one he just typed: SETTLE hides a rename by hand, and the emoji keeps it.
+            if cron or st.get("manual") or not prompt_title(ws, base, first):
+                base = add_emoji(base, first)
+    # The title policy's failure label, or a name nobody chose: try for a real name, at most every 10 minutes.
     if transcript and now - st.get("repair_at", 0) > 600 and os.path.exists(transcript) and (
-            placeholder(base) or not (has_emoji(base) or cron or st.get("manual"))):
+            placeholder(base) or not (cron or st.get("manual") or has_emoji(base) and not long_own(ws, base))):
         first, last = owner_prompts(transcript)
         if first and (placeholder(base) or unchosen(ws, base, first)):
             st["repair_at"] = time.time()
@@ -2352,7 +2416,7 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             base, st["manual"], st["renamed_at"] = new, False, now
             st.update(replies=0, shift=False)
     if (kind == "stop" and transcript and st.get("shift") and st.get("replies", 0) >= CHECK_EVERY
-            and now - st.get("renamed_at", 0) > HOLD and has_emoji(base)):
+            and now - st.get("renamed_at", 0) > HOLD and has_emoji(base) and not in_workstreams(ws)):
         first, last = owner_prompts(transcript)
         new = renamed(base, first, last, st.get("manual"), st.get("history", [])[-3:], agent_before(transcript))
         log(f"{ws_id[:8]} rename check: {base} -> {new or 'keep'}")
@@ -2760,13 +2824,7 @@ def main():
             holding = False
         if holding and not nested(parent):
             where = "Review"
-            print(json.dumps({"decision": "block", "reason": (
-                f"He hasn't answered your check-in yet, so the sidebar keeps this workspace in {where}, and "
-                "your last line has to tell him what to look at. End the turn again with a last line that starts "
-                "`Review:` and names it (the check-in, what's new since, or what's ready for him). Use `Peek until H:MM:` with your "
-                "waker while any work runs, and `Review:` once nothing is left. After his reply, go back to "
-                f"`Running until H:MM:`. It is {time.strftime('%-I:%M %p')} now. Don't redo any work. "
-                "(session-stage hook)" + also)}))
+            print(json.dumps({"decision": "block", "reason": held_ask(where, time.strftime('%-I:%M %p')) + also}))
             log(f"{ws_id[:8]} stop sent back: held in {where} | {stands[:80]}")
             return
     # A turn that waits on him with a clock timer still running, and nothing else the session started still
@@ -3101,6 +3159,7 @@ def sweep():
     if seen is not None:
         archive_orphans(spaces, seen, started)
     over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
+    pages, paged = None, sorted(w for w in live & saved if load_names(w).get("page"))
     own = os.environ.get("TZ")  # Each workspace's times read on the clock its session said them on (st["tz"]).
     for path in glob.glob(os.path.join(STATE, "*.name.json")):
         ws_id = os.path.basename(path)[:-len(".name.json")]
@@ -3219,7 +3278,13 @@ def sweep():
         if done:
             changed = True  # The marker changes only once the replay below will run, so a skipped one finds it again.
         if st.get("page"):
-            shown = page_open(ws_id)
+            if pages is None:  # Read at the first row that needs it, for every row.
+                pages = pages_open(paged)
+            shown = pages.get(ws_id)
+            # That read settles only what changes nothing. Before an answer marks the page seen or files the row again,
+            # it's asked anew: he may have opened it since, or a new page may have replaced the one that was open.
+            if ws_id not in pages or shown is not None and shown != bool(st.get("page_seen")):
+                shown = page_open(ws_id)
             if shown and not st.get("page_seen"):
                 with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)

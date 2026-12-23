@@ -7,12 +7,19 @@ Remove it:                                       disk-guard.py --delete
 diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each run:
   0. Moves tsx's transform cache ($TMPDIR/tsx-<uid>) aside once it passes TSX_CAP entries and deletes the moved
      copy, at any free space: past about 65,000 entries every tsx run on the Mac stalls.
+     First, at any free space, removes the copies of an app macOS makes for each launch (<temp>/../X/*.code_sign_clone)
+     that are CODE_SIGN_CLONE_HOURS old and that no process has open: a killed launch leaves its copy behind.
+     Then, at any free space, removes the scratchpads and task output folders in Claude Code's temp folder
+     (/private/tmp/claude-<uid>) of sessions no running process has, once untouched CLAUDE_TMP_DAYS, keeping any
+     that holds a repo or that a process has open.
   1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/*), at any free space. Each is a
      full checkout plus build output (1-3 GB). Before removing one it commits any uncommitted work to
      refs/disk-guard/<name> in that repo (git log refs/disk-guard/<name>). A worktree is stale when nothing has
      touched it for STALE_HOURS (LOW_STALE_HOURS under FLOOR_GIB) and no process has anything in it open.
      One not named agent-* goes only when its HEAD is on main or master, or on a pushed branch; any whose
      HEAD is on main or master loses what git ignores in it too.
+     A linked worktree of one of those repos inside ~/Library/Caches (CACHE_WORKTREE_ROOTS) goes the same way
+     after CACHE_WORKTREE_HOURS untouched, and only once its HEAD is on main or master or a pushed branch.
   2. Under FLOOR_GIB free: empties CACHE_PATHS, removes old temp folders and DerivedData, and deletes simulators whose
      runtime is gone.
   3. Still under FLOOR_GIB: removes old iOS device support, and build output in idle Claude Code worktrees.
@@ -25,7 +32,7 @@ A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the s
 Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
 Log: ~/.local/state/disk-guard/disk-guard.jsonl (moves to disk-guard.jsonl.1 past LOG_CAP)
 """
-import glob, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import glob, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile, time
 import argparse
 
 HOME = os.path.expanduser("~")
@@ -298,11 +305,11 @@ def scan_safe(path):
         return []
 
 
-def git(cwd, *args, check=False, env=None):
+def git(cwd, *args, check=False, env=None, input=None):
     """git with the repo's hooks and fsmonitor off: a hook can do anything."""
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", cwd, *args],
                           capture_output=True, text=True, errors="surrogateescape", check=check, timeout=600,
-                          env=dict(env or os.environ, GIT_OPTIONAL_LOCKS="0"))
+                          env=dict(env or os.environ, GIT_OPTIONAL_LOCKS="0"), input=input)
 
 
 def open_paths():
@@ -341,21 +348,27 @@ def busy(path, reuse=0):
     if not reuse or _listing[1] is None or now - _listing[0] > reuse:
         found = open_paths()
         _listing[:] = [now, found, None if found is None else held_index(found)]
-    if _listing[1] is None:
-        return True
+    return _listing[1] is None or held_in(_listing[2], path)
+
+
+def held_in(index, path):
+    """True when held_index's index has path, by its written or real name, or with the data volume's prefix."""
     names = {path, os.path.realpath(path)}
     names |= {DATA + n for n in names}
-    return any(n in _listing[2] for n in names)
+    return any(n in index for n in names)
 
 
-def newest(path):
-    """The newest change (mtime or ctime) of path or anything in it. None when some of it can't be read."""
+def newest(path, stop=None):
+    """The newest change (mtime or ctime) of path or anything in it. None when some of it can't be read, or when the
+    walk is still going at stop (time.monotonic())."""
     try:
         st = lstat(path)
         latest, dev, todo = max(st.st_mtime, st.st_ctime), st.st_dev, []
         if stat.S_ISDIR(st.st_mode):
             todo.append(path)
         while todo:
+            if stop is not None and time.monotonic() > stop:
+                return None
             with os.scandir(todo.pop()) as entries:
                 for e in entries:
                     st = e.stat(follow_symlinks=False)
@@ -443,12 +456,15 @@ def regenerable(wt, path, tracked):
     return not holds_repo(path)
 
 
-def holds_repo(path):
-    """True when a repo of someone's sits under path, or when that can't be told."""
+def holds_repo(path, stop=None):
+    """True when a repo of someone's sits under path, or when that can't be told, a walk still going at stop
+    (time.monotonic()) included."""
     def fail(e):
         raise e
     try:
         for dirpath, dirs, files in os.walk(path, onerror=fail):
+            if stop is not None and time.monotonic() > stop:
+                return True
             names = set(dirs) | set(files)
             if ".git" in names or {"HEAD", "objects", "refs"} <= names:
                 if not SWIFTPM_CLONES.search(dirpath + "/"):
@@ -691,6 +707,39 @@ def worktree_folders(repo):
     return out
 
 
+# Linked worktrees of these repos that sit in one of these folders go like the named ones in .claude/worktrees: a
+# session or tool makes them there to keep a build off the repo's tree (Atlas on 2026-12-22: 42 GiB untouched 3 days,
+# 40 of it on a main line or pushed), and nothing removed them.
+CACHE_WORKTREE_ROOTS = ["~/Library/Caches"]
+CACHE_WORKTREE_HOURS = 72  # untouched this long, at any free space
+
+
+def cache_worktrees(repos):
+    """[(repo, path)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
+    CACHE_WORKTREE_ROOTS, each once."""
+    roots = [os.path.realpath(os.path.expanduser(r)) for r in CACHE_WORKTREE_ROOTS]
+    out, seen = [], set()
+    for repo in repos:
+        try:
+            r = git(repo, "worktree", "list", "--porcelain", "-z")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            continue
+        if r.returncode != 0:
+            continue
+        for i, rec in enumerate(r.stdout.split("\0\0")):
+            fields = rec.strip("\0").split("\0")
+            # git lists the main checkout first: only the linked worktrees after it count.
+            if i == 0 or not fields[0].startswith("worktree ") or "bare" in fields:
+                continue
+            path = fields[0][len("worktree "):]
+            real = os.path.realpath(path)
+            if real not in seen and any(real.startswith(root + "/") for root in roots):
+                seen.add(real)
+                out.append((repo, path))
+    return out
+
+
+WORKTREE_SECONDS = 3600  # the worktree pass stops after this long, leaving two of the watchdog's 3 hours for the rest
 UNSAFE_RETRY_HOURS = 12  # a worktree refused as unsafe and untouched since is tried again after this long
 BUSY_EARLY_REUSE = 60    # how old an lsof listing may be for the early busy check; the fresh one still decides
 # Refusals that come from what the worktree holds, which only a change to it can end. "in use", "touched since", "its
@@ -734,75 +783,94 @@ def prune_agent_worktrees(stale_hours):
     # in all, so a daytime run took one to two hours while free space fell to 3 GiB. A worktree refused before whose
     # quick read hasn't moved is refused again without the snapshot, until UNSAFE_RETRY_HOURS pass.
     unsafe, still_unsafe = load_unsafe(), {}
+    # The pass stops after WORKTREE_SECONDS, finding the worktrees included (a git call per repo), so the steps after it
+    # still run: Atlas's runs that started at 10:47, 14:13 and 19:17 on 2026-12-22 each ended on the 3-hour watchdog in
+    # this pass, and nothing after it ran (simulators, mirrors, thinning, idle builds, the status). Each half hour starts
+    # at another place in the list, so the same worktrees can't take every run's time. A removal under way finishes: it
+    # has its snapshot, and takes minutes.
+    stop = time.monotonic() + WORKTREE_SECONDS
+    candidates, repos = [], {}
     for pat in REPO_GLOBS:
         for repo in glob.glob(os.path.expanduser(pat)):
-            entries = []
+            if os.path.isdir(os.path.join(repo, ".git")) and not os.path.islink(os.path.join(repo, ".git")):
+                repos.setdefault(os.path.realpath(repo), repo)
             for wt_root, found in worktree_folders(repo):
                 if os.path.realpath(wt_root) not in seen:
                     seen.add(os.path.realpath(wt_root))
-                    entries += found
-            for e in entries:
-                if not e.is_dir(follow_symlinks=False):
-                    continue
-                path = e.path
-                # A folder with no .git of its own is no worktree, and git would answer for the repo around it. Nothing
-                # can snapshot it, so it stays, without a skip line each run (Ember logged 10,800 for four of them).
-                if not os.path.lexists(os.path.join(path, ".git")):
-                    continue
-                # Cheapest first: the quick read, then the git checks, and the deep walk only for a worktree that
-                # may go. Walking every worktree first, about 1,170 of them on the daily Mac, kept every run going
-                # about 40 minutes at most of a core, so a run started as soon as the last ended.
-                # The deep walk can only find a newer change, so a quick read that's fresh settles it.
-                quick = last_touched(path, deep=False)
-                if quick is None or (now - quick) / 3600 < stale_hours:
-                    continue
-                last = unsafe.get(path)
-                at = last.get("at") if isinstance(last, dict) else None
-                if isinstance(at, (int, float)) and last.get("quick") == quick \
-                        and 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
-                    still_unsafe[path] = last
-                    continue
-                # Open now, by a listing up to a minute old: skip the git checks and the deep walk (the same day, 484
-                # busy skips took 209 minutes). Only a skip comes of it; the fresh check below still decides a removal.
-                if busy(path, reuse=BUSY_EARLY_REUSE):
-                    log("skip_busy", path=path)
-                    continue
-                # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
-                # then its ignored files go with it,
-                # or on a pushed branch, keeping any ignored file the snapshot can't hold.
-                on_main = landed(path)
-                if not e.name.startswith("agent-") and not on_main and not pushed(path):
-                    continue
-                touched = last_touched(path)
-                if touched is None or (now - touched) / 3600 < stale_hours:
-                    continue
-                if busy(path):
-                    log("skip_busy", path=path)
-                    continue
-                before = gib_free()
-                sha, ref, why = snapshot(path, e.name)
-                # Taking the snapshot reads the index, so the age is read again, not assumed.
-                if not why and not DRY:
-                    again = last_touched(path)
-                    why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main)
-                if why:
-                    log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
-                    # Only a state the checks saw: a quick read that moved since may have ended the refusal.
-                    if LASTING_REFUSAL.match(why) and last_touched(path, deep=False) == quick:
-                        still_unsafe[path] = {"quick": quick, "at": now, "reason": why}
-                    continue
-                if not DRY:
-                    # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.
-                    git(repo, "worktree", "remove", path)
-                after = gib_free()
-                log("removed_worktree", path=path, age_h=round((now - touched) / 3600, 1), ref=ref,
-                    sha=sha, freed_gib=round(after - before, 2))
-                removed += 1
-                # A snapshot Time Machine took during the pass keeps every file it deletes, so urgently low, a removal
-                # that freed nothing thins before the next (Atlas, 2026-12-20: a run started before that night's deploy
-                # logged -1.06, -2.49 and -1.11 GiB after a local snapshot while free space fell to 4 GiB).
-                if not DRY and after < URGENT_BELOW_GIB and after <= before:
-                    thin_snapshots()
+                    candidates += [(repo, e.path, e.name, stale_hours, False) for e in found]
+    candidates += [(repo, path, os.path.basename(path), CACHE_WORKTREE_HOURS, True)
+                   for repo, path in cache_worktrees(repos.values())]
+    k = int(time.time() // 1800) % len(candidates) if candidates else 0
+    visited = set()
+    for repo, path, name, hours, cached in candidates[k:] + candidates[:k]:
+        if time.monotonic() > stop:
+            log("worktree_pass_out_of_time", left=len(candidates) - len(visited), seconds=WORKTREE_SECONDS)
+            break
+        visited.add(path)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        # A folder with no .git of its own is no worktree, and git would answer for the repo around it. Nothing
+        # can snapshot it, so it stays, without a skip line each run (Ember logged 10,800 for four of them).
+        if not os.path.lexists(os.path.join(path, ".git")):
+            continue
+        # Cheapest first: the quick read, then the git checks, and the deep walk only for a worktree that
+        # may go. Walking every worktree first, about 1,170 of them on the daily Mac, kept every run going
+        # about 40 minutes at most of a core, so a run started as soon as the last ended.
+        # The deep walk can only find a newer change, so a quick read that's fresh settles it.
+        quick = last_touched(path, deep=False)
+        if quick is None or (now - quick) / 3600 < hours:
+            continue
+        last = unsafe.get(path)
+        at = last.get("at") if isinstance(last, dict) else None
+        if isinstance(at, (int, float)) and last.get("quick") == quick \
+                and 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
+            still_unsafe[path] = last
+            continue
+        # Open now, by a listing up to a minute old: skip the git checks and the deep walk (the same day, 484
+        # busy skips took 209 minutes). Only a skip comes of it; the fresh check below still decides a removal.
+        if busy(path, reuse=BUSY_EARLY_REUSE):
+            log("skip_busy", path=path)
+            continue
+        # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
+        # then its ignored files go with it,
+        # or on a pushed branch, keeping any ignored file the snapshot can't hold.
+        # One in a cache folder goes only that way too, whatever its name.
+        on_main = landed(path)
+        if (cached or not name.startswith("agent-")) and not on_main and not pushed(path):
+            continue
+        touched = last_touched(path)
+        if touched is None or (now - touched) / 3600 < hours:
+            continue
+        if busy(path):
+            log("skip_busy", path=path)
+            continue
+        before = gib_free()
+        sha, ref, why = snapshot(path, name)
+        # Taking the snapshot reads the index, so the age is read again, not assumed.
+        if not why and not DRY:
+            again = last_touched(path)
+            why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main)
+        if why:
+            log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
+            # Only a state the checks saw: a quick read that moved since may have ended the refusal.
+            if LASTING_REFUSAL.match(why) and last_touched(path, deep=False) == quick:
+                still_unsafe[path] = {"quick": quick, "at": now, "reason": why}
+            continue
+        if not DRY:
+            # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.
+            git(repo, "worktree", "remove", path)
+        after = gib_free()
+        log("removed_worktree", path=path, age_h=round((now - touched) / 3600, 1), ref=ref,
+            sha=sha, freed_gib=round(after - before, 2))
+        removed += 1
+        # A snapshot Time Machine took during the pass keeps every file it deletes, so urgently low, a removal
+        # that freed nothing thins before the next (Atlas, 2026-12-20: a run started before that night's deploy
+        # logged -1.06, -2.49 and -1.11 GiB after a local snapshot while free space fell to 4 GiB).
+        if not DRY and after < URGENT_BELOW_GIB and after <= before:
+            thin_snapshots()
+    # A refusal of a worktree this pass didn't reach, and that is still there, is kept for the next.
+    still_unsafe.update({p: v for p, v in unsafe.items()
+                         if p not in visited and p not in still_unsafe and os.path.lexists(p)})
     if not DRY:
         save_unsafe(still_unsafe)
     return removed
@@ -849,6 +917,258 @@ def cap_tsx_cache(tmp=None):
         if e.name.startswith(name + TSX_ASIDE) and e.is_dir(follow_symlinks=False):
             remove_tree(e.path)
     return count
+
+
+# macOS copies an app bundle into <temp>/../X/<bundle id>.code_sign_clone/code_sign_clone.XXXXXX for each launch of
+# some apps and removes it when the app quits cleanly, so every killed launch leaves one. They are APFS clones,
+# so du counts each one in full, far more than deleting them can free.
+# Each launch gets a new one, so an hour-old one no process has open is a leftover.
+CODE_SIGN_CLONE_HOURS = 1
+CODE_SIGN_CLONE_SECONDS = 600  # the pass stops after this long; the next run goes on with the rest
+
+
+def code_sign_clone_root(tmp=None):
+    """The X folder beside this user's temp folder, where macOS keeps its per-launch app copies, or None."""
+    tmp = (tmp or user_temp() or "").rstrip("/")
+    return os.path.join(os.path.dirname(tmp), "X") if tmp else None  # getconf's form ends in /T/
+
+
+def launch_time(st):
+    """When an entry of a launch copy last changed. The executable in each is a hard link to the installed app's (on
+    Atlas, 94 links to Chrome's), and every launch adds one, which moves the ctime of them all: for a file with other
+    links only its mtime counts."""
+    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+        return st.st_mtime
+    return max(st.st_mtime, st.st_ctime)
+
+
+def launch_copy_newest(path, stop=None):
+    """launch_time's newest of path and everything in it. None when some of it can't be read or is on another disk, or
+    when the clock passes stop (time.monotonic()) first."""
+    try:
+        st = lstat(path)
+        latest, dev, todo = launch_time(st), st.st_dev, [path] if stat.S_ISDIR(st.st_mode) else []
+        while todo:
+            if stop is not None and time.monotonic() > stop:
+                return None
+            with os.scandir(todo.pop()) as entries:
+                for e in entries:
+                    st = e.stat(follow_symlinks=False)
+                    if st.st_dev != dev:
+                        return None
+                    latest = max(latest, launch_time(st))
+                    if stat.S_ISDIR(st.st_mode):
+                        todo.append(e.path)
+        return latest
+    except (OSError, ValueError):
+        return None
+
+
+def launch_copies(root, cutoff, index):
+    """[(folder's own time, path)] of the launch copies under root, oldest first, leaving out any whose folder changed
+    since cutoff or that index (held_index of one lsof listing) has open. Both are cheap, so a copy in use or just made
+    never costs a walk, and the oldest go first when the pass runs out of time."""
+    found = []
+    for app in scan_safe(root):
+        if not app.name.endswith(".code_sign_clone") or not app.is_dir(follow_symlinks=False):
+            continue
+        for e in scan_safe(app.path):
+            if not e.name.startswith("code_sign_clone.") or not e.is_dir(follow_symlinks=False):
+                continue
+            try:
+                own = launch_time(e.stat(follow_symlinks=False))
+            except OSError:
+                continue
+            if own < cutoff and not held_in(index, e.path):
+                found.append((own, e.path))
+    return sorted(found)
+
+
+def prune_code_sign_clones(root=None, now=None):
+    """Removes the per-launch app copies under root (code_sign_clone_root()) that nothing changed for
+    CODE_SIGN_CLONE_HOURS and no process has open, its executable included, at any free space. The pass stops at
+    CODE_SIGN_CLONE_SECONDS, mid-walk or mid-removal: a copy left half removed goes in the next run. The number removed.
+
+    One lsof listing serves the whole pass. Each launch makes a new copy, so a process started after the listing runs
+    from one under an hour old, which the age rule keeps. Asking lsof again for each copy took about 2 minutes a copy
+    on Atlas at a load of 90 (2026-12-22): 816 copies would have taken over a day."""
+    root = root or code_sign_clone_root()
+    if not root:
+        return 0
+    found = open_paths()
+    if found is None:  # lsof can't say, so every copy counts as open
+        return 0
+    index = held_index(found)
+    cutoff = (now or time.time()) - CODE_SIGN_CLONE_HOURS * 3600
+    stop, removed = time.monotonic() + CODE_SIGN_CLONE_SECONDS, 0
+
+    def check(entry, st):
+        if time.monotonic() > stop:
+            raise Refused("the launch copy pass ran out of time")
+        if not stat.S_ISDIR(st.st_mode) and launch_time(st) >= cutoff:
+            raise Refused(f"{entry} changed")
+    for _, path in launch_copies(root, cutoff, index):
+        if time.monotonic() > stop:
+            break
+        # The age is read again just before (the walk, then each file as it goes); the listing stays the pass's own.
+        latest = launch_copy_newest(path, stop)
+        if latest is None or latest >= cutoff:
+            continue
+        if DRY:
+            log("would_delete", path=path)
+            removed += 1
+        elif remove_tree(path, check=check):
+            removed += 1
+    return removed
+
+
+CLAUDE_TMP_DAYS = 2           # a dead session's scratchpad or task output untouched this long goes, at any free space
+CLAUDE_TMP_SECONDS = 600      # the pass stops after this long; the next run goes on with the rest
+CLAUDE_LIVE_REUSE = 15        # how old the live sessions may be when a folder goes
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SESSION_RECORDS = ["~/.claude/sessions/*.json"]  # with <dir>/sessions/*.json for each CLAUDE_CONFIG_DIR a process names
+
+
+def claude_tmp_root():
+    """Claude Code's own temp folder, which holds each session's scratchpad (s/<12 digits>/) and task output
+    (<cwd with / as ->/<session id>/)."""
+    return f"/private/tmp/claude-{os.getuid()}"
+
+
+def scratchpad_key(session):
+    """The s/<12 digits> folder Claude Code names a session's scratchpad by: the first 8 bytes of the id's sha256 as a
+    big-endian number, mod 10^12. Checked against two live sessions on Atlas (2026-12-22)."""
+    return str(int.from_bytes(hashlib.sha256(session.encode()).digest()[:8], "big") % 10**12).zfill(12)
+
+
+def config_dirs(rest):
+    """The folders a CLAUDE_CONFIG_DIR value in ps's output may be. ps joins a process's arguments and environment
+    with spaces, so a value with a space in it (a folder in ~/Library/Application Support) reads as
+    several words: each run of the words that follow it that names a folder counts."""
+    words = rest.split(" ")
+    runs = (" ".join(words[:n]) for n in range(1, min(len(words), 64) + 1))
+    return [d for d in runs if d.startswith("/") and os.path.isdir(d)]
+
+
+def live_claude_sessions():
+    """The ids of every Claude Code session a running process has: any session id in a process's arguments or
+    environment, and each session record (<config dir>/sessions/<pid>.json) whose pid runs. None when that can't be
+    told, a record that can't be read included, which keeps every session's folders."""
+    try:
+        r = subprocess.run(["/bin/ps", "eww", "-axo", "pid=,command="], capture_output=True, text=True,
+                           errors="surrogateescape", timeout=120)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    live = set(SESSION_ID.findall(r.stdout))
+    pids = {line.split(None, 1)[0] for line in r.stdout.splitlines() if line.strip()}
+    patterns = set(SESSION_RECORDS)
+    for line in r.stdout.split("\n"):
+        for m in re.finditer(r"(?:^| )CLAUDE_CONFIG_DIR=", line):
+            dirs = config_dirs(line[m.end():])
+            if not dirs:  # its sessions can't be read, so any could be live
+                log("claude_tmp_skipped", reason="a process's CLAUDE_CONFIG_DIR names no folder")
+                return None
+            patterns |= {os.path.join(glob.escape(d), "sessions", "*.json") for d in dirs}
+    for pattern in patterns:
+        folder = os.path.dirname(os.path.expanduser(pattern))
+        # glob hides a folder it can't list, which would read as no live sessions: a sessions
+        # folder that exists but can't be listed means any of its sessions could be live, so nothing goes.
+        # A wildcard folder (cswap's accounts) is checked at its fixed parent and at each folder it expands to.
+        fixed = folder.split("*", 1)[0].rstrip("/") if "*" in folder else folder
+        for f in [fixed] + (glob.glob(folder) if "*" in folder else []):
+            if not os.path.lexists(f):
+                continue
+            try:
+                os.listdir(f)
+            except OSError as e:
+                log("claude_tmp_skipped", reason=f"can't list {f} ({type(e).__name__})")
+                return None
+        for record in glob.glob(os.path.expanduser(pattern)):
+            try:
+                with open(record, errors="surrogateescape") as f:
+                    data, _ = json.JSONDecoder().raw_decode(f.read())
+                pid, session = str(int(data["pid"])), data["sessionId"]
+            except FileNotFoundError:
+                continue  # its session ended while this read
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log("claude_tmp_skipped", reason=f"can't read {record} ({type(e).__name__})")
+                return None
+            if pid in pids and isinstance(session, str):
+                live.add(session)
+    return live
+
+
+def claude_tmp_folders_of(live):
+    """The folder names the sessions in live use: their ids and their scratchpads' keys."""
+    return set(live) | {scratchpad_key(s) for s in live}
+
+
+def claude_tmp_folders(root, live):
+    """[(folder's own time, path)] of the scratchpads and task output folders under root whose session isn't in live,
+    oldest first."""
+    names = claude_tmp_folders_of(live)
+    found = [e for e in scan_safe(os.path.join(root, "s")) if re.fullmatch(r"\d{12}", e.name) and e.name not in names]
+    for slug in scan_safe(root):
+        if slug.name.startswith("-") and slug.is_dir(follow_symlinks=False):
+            found += [e for e in scan_safe(slug.path) if SESSION_ID.fullmatch(e.name) and e.name not in names]
+    out = []
+    for e in found:
+        try:
+            st = e.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            out.append((max(st.st_mtime, st.st_ctime), e.path))
+    return sorted(out)
+
+
+def prune_claude_tmp(root=None, now=None):
+    """Removes the scratchpads and task output folders of Claude Code sessions no running process has, once nothing in
+    one changed for CLAUDE_TMP_DAYS, at any free space. Never one that holds a repo (a worktree there can hold work
+    nothing else has) or that a process has open. Stops at CLAUDE_TMP_SECONDS. The number removed.
+
+    Atlas on 2026-12-22: the folder held 63 GiB, 21.6 of them live sessions' and 19.8 of dead sessions' untouched
+    2 days, 4.2 of those in folders holding a repo."""
+    root = root or claude_tmp_root()
+    if not os.path.isdir(root):
+        return 0
+    live = live_claude_sessions()
+    found = open_paths() if live is not None else None
+    if found is None:  # a session or an open file can't be told apart from none
+        return 0
+    index = held_index(found)
+    cutoff = (now or time.time()) - CLAUDE_TMP_DAYS * 86400
+    stop, removed, asked = time.monotonic() + CLAUDE_TMP_SECONDS, 0, [time.monotonic(), live]
+
+    def check(entry, st):
+        if time.monotonic() > stop:
+            raise Refused("the Claude temp pass ran out of time")
+        if not stat.S_ISDIR(st.st_mode) and max(st.st_mtime, st.st_ctime) >= cutoff:
+            raise Refused(f"{entry} changed")
+    for own, path in claude_tmp_folders(root, live):
+        if time.monotonic() > stop:
+            log("claude_tmp_out_of_time", seconds=CLAUDE_TMP_SECONDS)
+            break
+        # A folder's own time moves only for an entry made or removed right in it, so it can rule one out but not in.
+        if own >= cutoff or held_in(index, path):
+            continue
+        latest = newest(path, stop)
+        if latest is None or latest >= cutoff or holds_repo(path, stop):
+            continue
+        # Asked again after the walk, which can take minutes, so a session resumed since keeps its folders. An answer up
+        # to CLAUDE_LIVE_REUSE old will do: asking takes 0.4 s on Atlas, which for 1,595 folders was the whole budget.
+        if time.monotonic() - asked[0] > CLAUDE_LIVE_REUSE:
+            asked[:] = [time.monotonic(), live_claude_sessions()]
+        if asked[1] is None or os.path.basename(path) in claude_tmp_folders_of(asked[1]):
+            continue
+        if DRY:
+            log("would_delete", path=path)
+            removed += 1
+        elif remove(path, want_dir=True, check=check, link_ok=False):
+            removed += 1
+    return removed
 
 
 def runtimes_ready():
@@ -1162,6 +1482,11 @@ def main():
         cap_log(path)
     start = gib_free()
     watchdog(start)
+    # Quick, at any free space, and before any thin, so the thin also frees what a snapshot kept of them.
+    PHASE[0] = "removing apps' leftover launch copies"
+    clones = prune_code_sign_clones()
+    PHASE[0] = "removing dead Claude Code sessions' temp folders"
+    claude_tmp = prune_claude_tmp()
     if gib_free() < FLOOR_GIB:   # after any thin, so space it freed keeps young worktrees (land review 1)
         stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"
@@ -1183,7 +1508,8 @@ def main():
     problems = problem_list(end)
     status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(end, 1),
               "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "worktrees_removed": removed,
-              "builds_dropped": builds_dropped, "tsx_cache_entries": tsx_entries,
+              "builds_dropped": builds_dropped, "tsx_cache_entries": tsx_entries, "launch_copies_removed": clones,
+              "claude_tmp_removed": claude_tmp,
               "low": end < ALERT_BELOW_GIB, "problems": problems, "dry": DRY}
     if not DRY:
         write_status(status)

@@ -666,9 +666,10 @@ struct SubRow: View {
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
-            if !sub.extras.isEmpty {
+            let lines = [Offer.rowLine(sub)].compactMap { $0 } + sub.extras
+            if !lines.isEmpty {
                 HStack(spacing: 8) {
-                    Text(sub.extras.joined(separator: " · "))
+                    Text(lines.joined(separator: " · "))
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         .contentShape(Rectangle())
                         .onTapGesture(perform: onTap)

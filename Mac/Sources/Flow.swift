@@ -177,7 +177,8 @@ struct FlowPanel: View {
                 GridRow {
                     HStack(spacing: 5) {
                         Circle().fill(colors[name] ?? .secondary).frame(width: 6, height: 6)
-                        Text(name).font(.caption)
+                        ProjectIcon(project: name)
+                        Text(ProjectName.title(name)).font(.caption)
                     }
                     .gridColumnAlignment(.leading)
                     ForEach(FlowReading.stages, id: \.0) { key, _ in cell(FlowReading.stats(FlowReading.values(rows, key))) }

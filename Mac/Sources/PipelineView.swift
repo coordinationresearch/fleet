@@ -127,8 +127,8 @@ struct PipelineView: View {
     private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && Folds(toggled: toggled, expandAll: expandAll).isOpen(name, opens) }
 
     private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool, accessory: AnyView? = nil,
-                         @ViewBuilder _ body: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, toggle: {
+                         note: String = "", @ViewBuilder _ body: @escaping () -> some View) -> some View {
+        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, toggle: {
             if toggled.contains(name) { toggled.remove(name) } else { toggled.insert(name) }
         }, content: body)
     }
@@ -303,11 +303,13 @@ struct PipelineView: View {
         // Each count named, in its kind's color as the chart draws it, and what the last 24 hours started: "today"
         // read 0 just after midnight. Agents splits the same sessions by Mac, so this header counts them by kind.
         let started = store.starts.isEmpty ? nil : store.starts.filter { $0.kind == .yours && $0.at > Date.now.addingTimeInterval(-86400) }.count
+        // What's running now and the last hour's peak come first and never drop; the kinds, which the bars color, follow while they fit.
         let lines = l.map { l in
-            Header.lines([Header.num("\(l.now.sessions)", SessionKind.yours.color) + Text(" yours"),
+            Header.lines([Header.num("\(l.now.total)", "agents now"), Header.num("\(l.peak())", "peak 1h"),
+                        Header.num("\(l.now.sessions)", SessionKind.yours.color) + Text(" yours"),
                         Header.num("\(l.now.local - l.now.sessions)", SessionKind.subagent.color) + Text(" spawned"),
                         Header.num("\(l.now.total - l.now.local)", SessionKind.cloud.color) + Text(" cloud")]
-                       + (started.map { [Text("\($0) started in 24h")] } ?? []))
+                       + (started.map { [Text("\($0) started in 24h")] } ?? []), keep: 2)
         } ?? []
         // The last two hours in 5-minute averages, stacked by kind in the line's colors, so the header shows the shape and not a flat run.
         let shape: [[(Double, Color)]] = l.map { l in
@@ -322,8 +324,10 @@ struct PipelineView: View {
                 }
             }
         } ?? []
+        // Open, the chart draws neither number, so the header keeps both.
         return section("Sessions", summary: "reading…", lines: lines, opens: false,
-                       accessory: l.map { _ in AnyView(StackedMiniBars(bars: shape)) }) {
+                       accessory: l.map { _ in AnyView(StackedMiniBars(bars: shape)) },
+                       note: l.map { "\($0.now.total) agents now · \($0.peak()) peak 1h" } ?? "") {
             SessionsPanel(live: l, day: store.live.day, hours: store.sessions, days: store.sessionDays, starts: store.starts)
         }
     }
@@ -390,7 +394,7 @@ struct PipelineView: View {
         let top = shown.map { ($0.name, $0.counts.reduce(0, +)) }.max { $0.1 < $1.1 }
         let lines = Header.lines([Header.num(total.formatted()) + Text(" in \(over)"), Text(rate)]
                                + (stale ? [Text("old").foregroundStyle(Theme.amber)] : [])
-                               + (top.map { t in total > 0 ? [Text("\(t.0) \(Int((Double(t.1) / Double(total) * 100).rounded()))%")] : [] } ?? []),
+                               + (top.map { t in total > 0 ? [Text("\(ProjectName.title(t.0)) \(Int((Double(t.1) / Double(total) * 100).rounded()))%")] : [] } ?? []),
                                keep: stale ? 3 : 1)
         // A legend with each total and "/d" (detail 0), totals alone (1), or names alone (2).
         let legend = { (detail: Int) in
@@ -399,10 +403,11 @@ struct PipelineView: View {
                     let total = s.counts.reduce(0, +)
                     let n = recent ? total : total / days
                     let kind = prs.contains(s.name) ? "Merged PRs" : s.name == "Other" ? "Lands in "
-                        + (folded.isEmpty ? "every other project" : folded.map { "\($0.0) \($0.1)" }.joined(separator: ", ")) : "Lands"
+                        + (folded.isEmpty ? "every other project" : folded.map { "\(ProjectName.title($0.0)) \($0.1)" }.joined(separator: ", ")) : "Lands"
                     HStack(spacing: 4) {
                         Circle().fill(colors[i]).frame(width: 7, height: 7)
-                        Text(detail == 2 ? s.name : "\(s.name) \(n)" + (detail == 0 && !recent ? "/d" : "")).fixedSize()
+                        ProjectIcon(project: s.name)
+                        Text(detail == 2 ? ProjectName.title(s.name) : "\(ProjectName.title(s.name)) \(n)" + (detail == 0 && !recent ? "/d" : "")).fixedSize()
                         if r.merges[s.name]?.stale == true || (days > 1 && h?.missing.contains(s.name) == true) {
                             Text("old").foregroundStyle(Theme.amber).fixedSize()
                         }
@@ -827,7 +832,8 @@ struct MergeSlotDetail: View {
                     GridRow {
                         HStack(spacing: 4) {
                             Circle().fill(r.color).frame(width: 6, height: 6)
-                            Text(r.name).foregroundStyle(.secondary)
+                            ProjectIcon(project: r.name)
+                            Text(ProjectName.title(r.name)).foregroundStyle(.secondary)
                         }
                         Text("\(r.n)").monospacedDigit().gridColumnAlignment(.trailing)
                     }

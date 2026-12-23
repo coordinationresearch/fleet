@@ -9,11 +9,11 @@
 
 A bottleneck is where work waits, so this counts session-hours by what each session waited on, in 5-minute ticks:
 
-- working: the session's turn runs, or it ended "Running until".
+- working: the session's turn runs, or it ended "Running until" or "Peek until" on anything but a land queue wait.
 - owner: it stopped on Quick, Grill or Review and you haven't answered, for its first 24 hours there (PARKED). One
   left longer is parked and counts nowhere.
 - systems: it stopped on an API error or a lapsed login, or a dialog holds it mid-turn (the stage log's
-  `failed` and `blocked` lines).
+  `failed` and `blocked` lines), or it ended "Running until" or "Peek until" only waiting to land (land_wait).
 - tokens: Claude reported a usage limit or session-watch saw one during the same stop.
 - compute: the time heavy runs waited to start (build_waits): for a slot here (`waited`) and from the send to the
   start on another Mac (`queued`, the copy included). They fall inside working time, so the column is "of which", and
@@ -22,7 +22,7 @@ A bottleneck is where work waits, so this counts session-hours by what each sess
 
 Done and Later sessions count nowhere. The stage log doesn't say when a workspace was deleted, so a deleted
 workspace's last state ends at its last line of any kind (ParaDev's list says which still exist), and a working
-stretch counts 6 hours at most (MAX_WORKING), the longest "Running until" the hook takes. By default only the hours
+stretch or land wait counts 6 hours at most (MAX_WORKING), the longest "Running until" the hook takes. By default only the hours
 you were answering sessions count, since you aren't a bottleneck while asleep; --all-hours counts every hour, which is
 when tokens and compute show. The largest of owner, systems, tokens and compute is the day's bottleneck. Each Mac's
 stage hook logs only the sessions it runs, so the sessions read every Mac's log in hosts.json (stage_lines).
@@ -61,6 +61,43 @@ OWNER = {"Quick", "Grill", "Review"}
 ANY = re.compile(r"(\S+ \S+) ([0-9a-f]{8}) ")
 EVENT = re.compile(r"(\S+ \S+) ([0-9a-f]{8}) (submit|stop|failed|blocked|resume|start) -> \S+ (\w+)")
 
+# The closing text of a stop -> Running or Peek line, after the workspace's name and the "until" time.
+CLOSING = re.compile(r"\S+ \S+ \S+ stop -> \S+ (?:Running|Peek) \| .*? \| (?:changed|same) \| ((?:Running|Peek) until .*?: +(.+))")
+CLOSING_CUT = 80  # the stage hook logs this much of the closing line
+_QUEUE = r"(?:(?:the|its|our|\w+'s) )?(?:land|landing|merge) queue"
+_COUNT = r"(?:the|both|all|this|these|my|two|three|four|five|six|seven|eight|nine|ten|\d+)"
+_LANDS = rf"(?:{_COUNT} ){{0,2}}(?:lands?|landings?|merges?)"
+# A change without a verb must be a simple noun phrase. "The reviewer checks both PRs" is work.
+_SUBJECT = (rf"(?:(?:{_COUNT} ){{1,2}}(?:prs?|pull requests?|changes?|fix(?:es)?|branch(?:es)?|commits?|lands?|batch)"
+            r"|(?:pr |slice )?#?\d+|it|they|both)")
+_CHANGE = (rf"(?:{_SUBJECT}|the (?:[\w-]+ ){{1,2}}(?:pr|fix|change|batch)(?: \(#?\d+\))?)")
+_IS = r"(?:(?:is|are) (?:still |now |back )?(?:waiting |queued )?|waits? )"
+_BEHIND = r"(?: behind (?:about )?\d+(?: \w+){1,2})?"
+LAND_WAIT = re.compile("|".join((
+    _QUEUE,
+    rf"(?:(?:i'm|still) )?waiting (?:for|on|in) (?:{_QUEUE}|the next land batch|{_LANDS}|{_CHANGE} to (?:land|merge))",
+    rf"waiting in {_QUEUE} with {_CHANGE}",
+    rf"waiting for {_QUEUE} to merge {_CHANGE}",
+    rf"{_CHANGE} (?:(?:is|are) )?(?:waiting|queued) to (?:land|merge)",
+    rf"(?:{_CHANGE} {_IS}|{_SUBJECT} )in {_QUEUE}{_BEHIND}",
+    rf"{_LANDS} (?:{_IS})?in the queue{_BEHIND}",
+    rf"{_LANDS} (?:is|are) (?:still |now )?queued{_BEHIND}",
+    rf"{_CHANGE} (?:is|are) (?:still |now )?queued for (?:{_QUEUE}|the next land batch)",
+)), re.I)
+# What may follow the wait: the step after it, or that nothing is needed. Anything else may be work under way.
+AFTER_WAIT = re.compile(
+    r"(?:nothing(?: else)? needed(?: from you)?|i'll check then|then (?:the |i )?"
+    r"(?:deploy|check|install)(?:ing)?(?: it)?(?: to (?:the )?[\w-]+)?)", re.I)
+
+
+def land_wait(line):
+    """Whether a stage log line is a stop whose closing text says the session only waits to land."""
+    m = CLOSING.match(line.replace("\u2019", "'"))
+    if not m or len(m[1]) >= CLOSING_CUT:
+        return False  # even a period at the cutoff can hide another sentence
+    first, *rest = re.split(r"[.;,] +", m[2].strip().rstrip("."))
+    return bool(LAND_WAIT.fullmatch(first)) and all(AFTER_WAIT.fullmatch(part) for part in rest)
+
 
 def stage_events(lines):
     """({workspace: [(epoch, event, state)]} from the stage log's transition lines, {workspace: epoch of its
@@ -80,6 +117,8 @@ def stage_events(lines):
             event = m[3]
             if event == "failed" and line.rstrip().endswith((" | changed | usage_limit_reached", " | same | usage_limit_reached")):
                 event = "limit"
+            elif event == "stop" and m[4] in ("Running", "Peek") and land_wait(line):
+                event = "landing"
             out[m[2]].append((t, event, m[4]))
     for es in out.values():  # A workspace moved between Macs has lines in two logs.
         es.sort(key=lambda e: e[0])
@@ -250,7 +289,7 @@ def bucket(event, state):
     """What a workspace is doing after this event: working, owner, systems, or None (Done, Later)."""
     if event in ("submit", "resume", "start"):
         return "working"
-    if event in ("failed", "blocked", "limit"):
+    if event in ("failed", "blocked", "limit", "landing"):
         return "systems"
     if state in ("Running", "Peek"):
         return "working"
@@ -300,11 +339,12 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
                 stop = es[i + 1][0]
             else:
                 stop = end if live is None or ws in live else (seen or {}).get(ws, t)
-            if b == "working":
+            if b == "working" or event == "landing":
                 stop = min(stop, t + MAX_WORKING)
             elif b == "owner":
                 stop = min(stop, asked + PARKED)
-            if event == "limit" or (b == "systems" and limits and any(t <= at < stop for at in limits.get(ws, ()))):
+            failed = event in ("failed", "blocked")  # a land wait is independent of outages and limits
+            if event == "limit" or (failed and limits and any(t <= at < stop for at in limits.get(ws, ()))):
                 b = "tokens"
             for tick in range(int(max(t, start) // TICK) + 1, int(min(stop, end) // TICK) + 1):
                 # A tick ends at tick * TICK: a day counts it there, a bin by the 5 minutes before, and the awake
@@ -313,7 +353,7 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
                 if not all_hours and int(stamp // 3600) not in awake:
                     continue
                 kind = b
-                if b == "systems" and tick in down:
+                if failed and tick in down:
                     kind = "tokens"
                 days[key(stamp)][kind] += TICK / 3600
                 if kind == "working":

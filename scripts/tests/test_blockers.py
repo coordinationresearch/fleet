@@ -105,6 +105,127 @@ class Ledger(unittest.TestCase):
         days = blockers.ledger(events, start=T0, end=T0 + 86400, all_hours=True)
         self.assertAlmostEqual(sum(c["working"] for c in days.values()), 6)
 
+    def closing(self, minutes, text, state="Running", event="stop", name="Example project"):
+        until = "Running" if state == "Running" else "Peek"
+        return line(minutes, "abababab", event, state).replace("name | changed | text",
+                                                               f"{name} | changed | {until} until 17:30: {text}")
+
+    def test_a_stop_waiting_in_the_land_queue_counts_as_systems(self):
+        real = ("2026-12-22 14:39:49 abababab stop -> 🏃 Running | Example project 🟢 3h | changed | "
+                "Running until 17:30: both changes wait in the land queue, then the deploy.")
+        waits = [real, real.replace("changed", "same"), self.closing(0, "waiting for the merge queue.").replace("until 17:30", "until 5:30 PM, done ~6:00 PM")]
+        waits += [self.closing(0, text, state) for state in ("Running", "Peek") for text in (
+            "waiting for the merge queue",
+            "waiting in the land queue",
+            "both PRs are in the land queue",
+            "the fix is queued for the next land batch",
+            "waiting on the land",
+            "three lands in the queue, then the deploy",
+            "123 is in the land queue. Nothing needed from you.",
+            "the land is queued behind about 20 PRs; I'll check then",
+            "the land is in the queue, then I deploy to the Mac",
+            "the PR is waiting in Worker's land queue; then deploy.",
+            "waiting for the two PRs to land. Nothing needed",
+            "slice 7 in the land queue",
+            "waiting for the PR to merge, then the deploy",
+            "waiting in the land queue with the search PR, then deploy",
+            "the build review PR (123) waiting to land.",
+            "waiting for the merge, then I install it.",
+            "merge queue, then deploying.",
+            "waiting for the land queue to merge the fix.",
+            "waiting for the next batch to land.",
+            "the PR is queued to merge.",
+        )]
+        for text in waits:
+            with self.subTest(text):
+                events, _ = blockers.stage_events([text])
+                es = events["abababab"]
+                self.assertEqual(blockers.bucket(*es[0][1:]), "systems")
+
+    def test_a_stop_that_only_mentions_a_queue_or_a_land_is_working(self):
+        for text in (
+            "fixing the land queue",
+            "fixing a bug in the merge queue, then the deploy",
+            "the bug is in the land queue",
+            "waiting on the land queue fix",
+            "waiting on the land queue tests, then landing",
+            "both PRs already landed, and the deploy is running",
+            "the fix left the land queue, then the deploy",
+            "the fix is not in the land queue",
+            "the tests run, then both PRs wait in the land queue",
+            "I'll check the land queue at 5:30",
+            "both PRs will wait in the land queue",
+            "waiting on the test run, then landing",
+            "the land queue and the captures, then deploy",
+            "waiting on the land and the three retakes",
+            "both PRs are in the land queue, and the builder writes slice 3",
+            "both PRs are in the land queue while I fix the tests",
+            "waiting on the land. I'm fixing the next slice",
+            "Waiting in the land queue. I'll fix the tests now.",
+            "waiting on the merge. I'll check the build now.",
+            "waiting in the land queue. Nothing needed, tests are running.",
+            "waiting in the land queue. Nothing needed, tests run.",
+            "the agents rebase two PRs in the land queue",
+            "the reviewer checks both PRs in the land queue",
+            "merge queue, then deploy, and the builder writes slice 3",
+            "waiting on the land, then the deploy; meanwhile the tests run",
+            "both PRs are in the land queue, and the rebuild ",
+            "waiting for the test queue",
+            "waiting in the queue",
+            "waiting for the merge conflict tests",
+            "waiting for the land queue to merge the fix and testing it",
+            "not waiting on the land queue",
+            "the tests are queued on Worker",
+            "three builds in the queue, then the deploy",
+        ):
+            with self.subTest(text):
+                events, _ = blockers.stage_events([self.closing(0, text)])
+                self.assertEqual(blockers.bucket(*events["abababab"][0][1:]), "working")
+
+    def test_a_wait_cut_off_by_the_logs_80_characters_is_working(self):
+        said = "Running until 17:30, done ~18:30: the new backend fix is waiting in the land queue"
+        suffix = "Running until 17:30: the new backend fix is waiting in the land queue, then the deploy. Tests are running."
+        period = said.replace("backend", "sync") + "."
+        self.assertEqual(len(period), 80)
+        for text, want in ((said, "working"), (period, "working"), (suffix[:80], "working")):
+            events, _ = blockers.stage_events([line(0, "abababab", "stop", "Running").replace("text", text)])
+            self.assertEqual(blockers.bucket(*events["abababab"][0][1:]), want, text)
+
+    def test_only_the_closing_text_of_a_running_or_peek_stop_is_a_land_wait(self):
+        wait = "waiting in the land queue"
+        for text, want in ((self.closing(0, "fixing the tests", name=wait), "working"),
+                           (self.closing(0, "fixing the tests", name=f"Running until 17:30: {wait}"), "working"),
+                           (self.closing(0, wait, event="submit"), "working"),
+                           (self.closing(0, wait, event="resume"), "working"),
+                           (self.closing(0, wait, state="Review"), "owner"),
+                           (self.closing(0, wait, state="Done"), None)):
+            with self.subTest(text):
+                events, _ = blockers.stage_events([text])
+                self.assertEqual(blockers.bucket(*events["abababab"][0][1:]), want)
+
+    def test_a_land_wait_keeps_the_six_hours_and_ends_on_the_next_turn(self):
+        wait = self.closing(0, "waiting in the land queue")
+        events, _ = blockers.stage_events([wait])
+        days = blockers.ledger(events, start=T0, end=T0 + 86400, all_hours=True)
+        self.assertAlmostEqual(sum(c["systems"] for c in days.values()), 6)
+        self.assertEqual(sum(c["working"] for c in days.values()), 0)
+        c = self.run_ledger([wait, line(30, "abababab", "submit", "Running"), line(40, "abababab", "stop", "Done")], all_hours=True)
+        self.assertAlmostEqual(c["systems"], 0.5)
+        self.assertAlmostEqual(c["working"], 10 / 60)
+
+    def test_a_land_wait_is_never_tokens_and_a_failed_stop_still_is(self):
+        rows = [{"t": T0 + 300 * k, "api_down": True, "stops": [{"ws": "abababab", "kind": "limit"}]} for k in range(13)]
+        limits, down = blockers.limit_ticks(rows)
+        c = self.run_ledger([self.closing(0, "waiting in the land queue")], limits=limits, down=down, all_hours=True)
+        self.assertAlmostEqual(c["systems"], 1)
+        self.assertEqual(c["tokens"], 0)
+        c = self.run_ledger([line(0, "abababab", "failed", "Quick")], down=down, all_hours=True)
+        self.assertAlmostEqual(c["tokens"], 1)
+
+    def test_the_sessions_now_count_a_land_wait_as_the_ledger_does(self):
+        events, _ = blockers.stage_events([self.closing(0, "waiting in the land queue"), line(0, "cccccccc", "stop", "Running")])
+        self.assertEqual(blockers.now_counts(events, {"abababab", "cccccccc"}), {"working": 1, "owner": 0, "systems": 1})
+
     def test_heavy_waits_add_to_compute(self):
         busy = [line(0, "aaaaaaaa", "submit", "Running")]
         c = self.run_ledger(busy, waits=[(T0 + 60, 1800), (T0 - 900, 600)], all_hours=True)

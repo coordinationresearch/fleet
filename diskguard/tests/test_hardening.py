@@ -926,6 +926,75 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertEqual(os.listdir(os.path.join(self.repo, ".scratch", "worktrees")), ["mine"])
 
+    def cache_wt(self, rel, *extra):
+        """A linked worktree in this HOME's ~/Library/Caches, with .claude/worktrees' own one gone."""
+        if os.path.isdir(self.wt):
+            shutil.rmtree(self.wt)
+            self.g("worktree", "prune")
+        self.patch(CACHE_WORKTREE_ROOTS=[os.path.join(self.d, "Library", "Caches")])
+        wt = os.path.join(self.d, "Library", "Caches", *rel.split("/"))
+        os.makedirs(os.path.dirname(wt), exist_ok=True)
+        self.g("worktree", "add", "-q", *(extra or ("--detach",)), wt)
+        return wt
+
+    def test_a_main_checkout_under_a_cache_root_is_never_a_cache_worktree(self):
+        # Land review 2: git lists the main checkout first.
+        self.patch(CACHE_WORKTREE_ROOTS=[os.path.dirname(os.path.realpath(self.repo))])
+        listed = [os.path.realpath(p) for _, p in dg.cache_worktrees([self.repo])]
+        self.assertNotIn(os.path.realpath(self.repo), listed)
+
+    def test_a_cache_worktree_on_main_goes_after_three_days(self):
+        # Atlas on 2026-12-22: 42 GiB of them untouched 3 days, 40 of it on a main line or pushed.
+        wt = self.cache_wt("safari-wave/plain-tile")
+        self.file("Library", "Caches", "safari-wave", "plain-tile", "out.log")  # ignored: goes with it, on main
+        young, old = time.time() - 2.9 * 86400, time.time() - 3.1 * 86400
+        self.patch(last_touched=lambda p, deep=True: young)
+        self.assertEqual(self.prune(), 0)  # under 3 days, though the pass's own wait is an hour
+        self.patch(last_touched=lambda p, deep=True: old)
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(wt))
+        self.assertNotIn("plain-tile", self.g("worktree", "list"))
+        self.assertTrue(os.path.isdir(os.path.join(self.d, "Library", "Caches", "safari-wave")))
+
+    def test_a_cache_worktree_goes_only_landed_or_pushed_whatever_its_name(self):
+        wt = self.cache_wt("safari-wave/agent-tabs", "-b", "tabs")
+        self.file("Library", "Caches", "safari-wave", "agent-tabs", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.assertEqual(self.prune(), 0)  # agent-* in .claude/worktrees would go; here its commit is nowhere else
+        self.assertTrue(os.path.isdir(wt))
+        self.g("update-ref", "refs/remotes/origin/tabs", "tabs")
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(wt))
+
+    def test_a_cache_worktree_with_uncommitted_work_keeps_it_in_a_snapshot(self):
+        wt = self.cache_wt("edges-wt")
+        self.file("Library", "Caches", "edges-wt", "a.txt", text="changed\n")
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(wt))
+        (ref, sha), = self.refs().items()
+        self.assertEqual(self.g("show", f"{sha}:a.txt"), "changed\n")
+
+    def test_a_cache_worktree_a_process_has_open_stays(self):
+        wt = self.cache_wt("verify-edges-wt")
+        self.open = [os.path.join(wt, "a.txt")]
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_only_worktrees_in_the_cache_folders_are_added(self):
+        shutil.rmtree(self.wt)
+        self.g("worktree", "prune")
+        self.patch(CACHE_WORKTREE_ROOTS=[os.path.join(self.d, "Library", "Caches")])
+        elsewhere = os.path.join(self.d, "elsewhere-wt")
+        self.g("worktree", "add", "-q", "--detach", elsewhere)
+        lookalike = os.path.join(self.d, "Library", "Caches-old", "x-wt")
+        self.g("worktree", "add", "-q", "--detach", lookalike)
+        wt = self.cache_wt("c1fix-wt")
+        self.patch(REPO_GLOBS=[self.repo, self.repo, os.path.join(self.d, "*")])  # one repo, named three ways
+        self.assertEqual(dg.cache_worktrees([self.repo, self.repo]), [(self.repo, wt)])
+        self.assertEqual(self.prune(), 1)
+        self.assertTrue(os.path.isdir(elsewhere) and os.path.isdir(lookalike))
+
     def test_age_and_open_files(self):
         self.patch(last_touched=lambda p, deep=True: time.time())
         self.kept()

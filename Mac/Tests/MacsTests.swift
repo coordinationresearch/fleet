@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import Quotas
 
@@ -269,6 +270,13 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(MacsItemController.levelColor(0), .labelColor)
         XCTAssertEqual(MacsItemController.levelColor(1), .barAmber)
         XCTAssertEqual(MacsItemController.levelColor(2), .systemRed)
+        // A list row's load number and CPU bar, from the bottleneck he asked about on 2026-12-22.
+        XCTAssertEqual([nil, 0.7, 2.7, 5.3, 11].map { MachineRow<EmptyView>.loadLevel($0) }, [0, 0, 1, 2, 2])
+        XCTAssertEqual([nil, 27, 74.9, 75, 89.9, 90, 100].map(MacsItem.cpuLevel), [0, 0, 0, 1, 1, 2, 2])
+        XCTAssertEqual(UseBar.Fill.cpu(64).color, Color(nsColor: MacsItem.cpuColor))
+        XCTAssertEqual(UseBar.Fill.cpu(95).color, Theme.red)
+        XCTAssertEqual(UseBar.Fill.memory(80).color, Color(nsColor: .systemTeal), "normal memory never wears a warning's orange")
+        XCTAssertEqual(UseBar.Fill.memory(81).color, Theme.red)
         XCTAssertEqual(MacsItem.loadText(4.3), "4.3")
         XCTAssertEqual(MacsItem.loadText(12.4), "12")
         XCTAssertEqual(MacsItem.hostColor("teal"), .systemTeal)

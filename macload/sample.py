@@ -267,6 +267,8 @@ def reading(now=None):
     except Exception:  # noqa: BLE001 - a reading without slots still counts
         res = dict(hostload.memory())
     rec["mem_used"] = res.get("used_pct")
+    # Memory macOS can't compress or swap: an app's leaked graphics memory shows here and not in its own footprint (docs/facts.md, 2026-12-22).
+    rec["wired_gb"] = res.get("wired_gb")
     rec["swap_gb"] = res.get("swap_gb")
     rec["pressure"] = res.get("pressure")
     try:

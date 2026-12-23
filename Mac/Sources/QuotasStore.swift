@@ -45,6 +45,9 @@ final class QuotasStore {
     private let alerts = Alerts()
     private let burnLog = BurnLog()
     private var remote: [RemoteLogins.Reading] = []
+    /// Other Macs' samples since the free resets began, by the Mac's key, read only while this Mac's leave an account's
+    /// reset unknown. A Mac that doesn't answer keeps its last ones.
+    private var farReadings: [String: [HistoryStore.Reading]] = [:]
     private var remoteReadAt = Date.distantPast
     /// Points left at each weekly reset, by the reset's local day, for Claude and Codex.
     private(set) var unused: [String: UnusedDay] = [:]
@@ -257,14 +260,21 @@ final class QuotasStore {
         settle(now: now)
     }
 
+    /// From a day before the free resets began, so the first reading after one has another to compare with.
+    private static let freeResetsFrom = Offer.freeReset.start.addingTimeInterval(-86_400)
+
+    /// Which of `subs` still have their free reset, by this Mac's samples, and the others' where it has a gap.
+    private func freeResets(_ subs: [Sub], now: Date) -> [String: Bool] {
+        now < Offer.freeReset.start || now >= Offer.freeReset.end ? [:]
+            : Offer.freeResets(history.readings(since: Self.freeResetsFrom), others: Array(farReadings.values), ids: subs.map(\.id), now: now)
+    }
+
     /// Everything worked out from `claude`, `others` and the logs after a read.
     func settle(now: Date) {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
         let steps = burnLog.read(now: now)
         let lastHour = burnLog.lastHour(now: now)
-        // From a day before it began, so the first reading after a reset has one to compare with.
-        let freeResets = now < Offer.freeReset.start || now >= Offer.freeReset.end ? [:]
-            : Offer.freeResets(history.readings(since: Offer.freeReset.start.addingTimeInterval(-86_400)), ids: claude.map(\.id), now: now)
+        let freeResets = freeResets(claude, now: now)
         claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; s.freeReset = freeResets[s.id]; return s }
         burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
         burnSteps = steps
@@ -479,7 +489,7 @@ extension QuotasStore {
     /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws. `fleetClaude`
     /// is already in the days the state carries. `devLedger` is your private money and never leaves this Mac.
     static let localOnly: Set<String> = {
-        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "version",
+        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "farReadings", "version",
                                   "fleetClaude", "codexbarDays", "codexbarHistory"]
         return names
     }()

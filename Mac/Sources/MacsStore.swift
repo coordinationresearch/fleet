@@ -181,8 +181,12 @@ struct MacsReading: Codable, Equatable {
         var color: String?
         var symbol: String?
         var here: Bool?
-        /// The worker marked "ui" in hosts.json, where away and Check-in move sessions. Nil from an older menu.py.
+        /// The worker marked "ui" in hosts.json, where away sends Fleet and Planner sessions and UI work runs. Nil
+        /// from an older menu.py.
         var ui: Bool?
+        /// A worker away and Check-in may move sessions to (menu.py's hostload.takes_sessions, and only the ui one
+        /// while the spread is off). Nil from an older menu.py.
+        var away: Bool?
         var host: String?
         /// calm, busy, overloaded, or unreachable.
         var status: String
@@ -726,17 +730,41 @@ final class MacsStore {
         return age < (hourly ? Self.hourlyLimit : Self.historyLimit) ? nil : (age, longProblems[key])
     }
 
-    /// Where `away` moves sessions to: the first other Mac whose hosts.json role is worker.
-    var awayTarget: String { awayTargetMac?.name ?? "the worker" }
+    /// Where `away` moves sessions to, by name: "Atlas and Forge" while it spreads them.
+    var awayTarget: String { Self.joined(awayTargetMacs.map(\.name)) ?? "the worker" }
 
-    /// The worker away moves sessions to: the one marked "ui", else (an older menu.py) the first worker.
-    private var awayTargetMac: MacsReading.Mac? {
+    /// The worker marked "ui", where Out sends builds and away sends Fleet and Planner sessions.
+    var uiWorker: String { uiWorkerMac?.name ?? "the worker" }
+
+    private var uiWorkerMac: MacsReading.Mac? {
         let workers = reading?.macs.filter { $0.here != true && $0.role == "worker" } ?? []
         return workers.first { $0.ui == true } ?? workers.first
     }
 
-    /// The target doesn't answer, so nothing can move there: the Away and Check in buttons step aside.
-    var awayTargetDown: Bool { awayTargetMac.map { !$0.reachable } ?? false }
+    /// The workers away may move sessions to: the ones menu.py marks "away", else (an older menu.py) the ui one.
+    private var awayTargetMacs: [MacsReading.Mac] {
+        let others = reading?.macs.filter { $0.here != true } ?? []
+        guard others.contains(where: { $0.away != nil }) else { return uiWorkerMac.map { [$0] } ?? [] }
+        return others.filter { $0.away == true }
+    }
+
+    /// No target answers, so nothing can move: the Away and Check in buttons step aside. One down still leaves
+    /// the other, and away says which took nothing.
+    var awayTargetDown: Bool {
+        let targets = awayTargetMacs
+        // A reading that marks no worker "away" names nowhere to move to (land review).
+        if targets.isEmpty { return reading?.macs.contains { $0.here != true && $0.away != nil } ?? false }
+        return targets.allSatisfy { !$0.reachable }
+    }
+
+    /// "A", "A and B", "A, B and C", or nil for none.
+    static func joined(_ names: [String]) -> String? {
+        switch names.count {
+        case 0: nil
+        case 1: names[0]
+        default: names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        }
+    }
 
     /// The power picker: `menu.py act powermode KEY MODE SOURCE`, on that Mac over ssh when it isn't this one.
     /// The picker shows `mode` at once, and keeps it after the press ran until the Mac reads it or `Pressed.holdFor`
