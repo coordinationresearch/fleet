@@ -10,7 +10,8 @@ other ParaDev project on this Mac, from its reflog, and every PR the gh account 
 
 Prints {"start": <epoch of the first local midnight>, "days": DAYS, "repos": {name: [hours]},
 "projects": {each other project's ParaDev name: [hours]}, "missing": [names whose gh query failed
-for some day, and "Other" when ParaDev didn't list its projects]}. repos["Other"] is the projects added up. A Mac without
+for some day, and "Other" when ParaDev didn't list its projects]}. A day gh didn't answer for shows its last reading,
+kept under LAST, and its name is still in "missing". repos["Other"] is the projects added up. A Mac without
 gh or ParaDev leaves out what they'd read, as fleet.py does, and names nothing missing for them. Usage: merges.py [days]
 """
 import json
@@ -41,6 +42,9 @@ DAYS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 90
 PRS = "Other PRs"
 SKIP = "_other_skip"
 SOURCES = "_sources"
+# The last reading of each day that isn't final yet, {name: {day: what the cache would keep}}. A failed query falls back
+# to it: on 2026-12-23 a used-up GraphQL limit read today as 0 and took about 900 off the 30-day total.
+LAST = "_last"
 
 
 def sh(*cmd, cwd=None, timeout=60):
@@ -75,9 +79,10 @@ def day_hours(repo, start, end):
     return hours
 
 
-def other(first, prs):
+def other(first, prs, unread=()):
     """(Lands per local hour in each other project with any, by name, from the first midnight on; False when
-    ParaDev didn't list its projects, so the lands aren't known to be none). `prs` is github_lands' PRs, or None. The
+    ParaDev didn't list its projects, so the lands aren't known to be none). `prs` is github_lands' PRs, or None. On the
+    local dates in `unread`, whose PRs aren't in `prs`, the checkouts' pulls count, as they all do when it's None. The
     "main" projects count either way; a Mac without ParaDev lists no others and misses nothing."""
     listed, ok = [], True
     if os.access(PARADEV, os.X_OK):
@@ -87,8 +92,14 @@ def other(first, prs):
             ok = False
         if not isinstance(listed, list):
             listed, ok = [], False
-    out = {}
-    for name, stamps in project_lands(checkouts(listed), first.timestamp(), prs).items():
+    out, projects = {}, checkouts(listed)
+    found = project_lands(projects, first.timestamp(), prs)
+    if prs is not None and unread:
+        on = lambda t: datetime.fromtimestamp(int(t)).astimezone().date() in unread
+        pulled = project_lands(projects, first.timestamp(), None)
+        found = {name: [t for t in found.get(name, []) if not on(t)] + [t for t in pulled.get(name, []) if on(t)]
+                 for name in {*found, *pulled}}
+    for name, stamps in found.items():
         hours = [0] * (DAYS * 24)
         for t in stamps:
             d = datetime.fromtimestamp(int(t)).astimezone()
@@ -118,12 +129,15 @@ def main():
     # Without gh no "prs" project is read, which says nothing about what the kept days counted: they stay.
     if GH:
         defaults = pr_projects([dict(p) for p in DEFAULT_PROJECTS]) if SKIP not in cache else []
+        last = cache.get(LAST, {})
         if cache.get(SKIP, sorted(slug(p["path"]) or p["path"] for p in defaults)) != skip:
             cache.pop(PRS, None)
+            last.pop(PRS, None)
         was = cache.get(SOURCES, {p["name"]: source(p) for p in defaults})
-        for name in list(cache):
+        for name in {*cache, *last}:
             if not name.startswith("_") and name != PRS and was.get(name) != sources.get(name):
-                cache.pop(name)
+                cache.pop(name, None)
+                last.pop(name, None)
         cache[SKIP], cache[SOURCES] = skip, sources
     jobs = [(name, repo, s, e) for name, repo in repos_prs for s, e in days
             if s.strftime("%Y-%m-%d") not in cache.get(name, {})]
@@ -132,22 +146,23 @@ def main():
         got = list(pool.map(lambda j: day_hours(j[1], j[2], j[3]), jobs))
         got_prs = list(pool.map(lambda d: github_lands(*d), pr_days))
     out, missing = {}, set()
-    prs = {}
-    for (s, e), day in zip(pr_days, got_prs):
-        if day is None:
-            missing.add("Other")
-            continue
-        prs[s.strftime("%Y-%m-%d")] = day
-        if e < now - timedelta(hours=1):
-            cache.setdefault(PRS, {})[s.strftime("%Y-%m-%d")] = day
-    for (name, _, s, e), hours in zip(jobs, got):
-        if hours is None:
-            missing.add(name)
-            continue
+    last = cache.setdefault(LAST, {}) if GH else {}
+    asked = [(PRS, s, e, day) for (s, e), day in zip(pr_days, got_prs)]
+    asked += [(name, s, e, hours) for (name, _, s, e), hours in zip(jobs, got)]
+    for name, s, e, reading in asked:
+        day = s.strftime("%Y-%m-%d")
+        if reading is None:
+            missing.add("Other" if name == PRS else name)
+            reading = last.get(name, {}).get(day)
+            if reading is None:
+                continue
         # A day that ended over an hour ago is final.
-        if e < now - timedelta(hours=1):
-            cache.setdefault(name, {})[s.strftime("%Y-%m-%d")] = hours
-        out.setdefault(name, {})[s.strftime("%Y-%m-%d")] = hours
+        elif e < now - timedelta(hours=1):
+            cache.setdefault(name, {})[day] = reading
+            last.get(name, {}).pop(day, None)
+        else:
+            last.setdefault(name, {})[day] = reading
+        out.setdefault(name, {})[day] = reading
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     tmp = CACHE.with_suffix(".tmp")
     tmp.write_text(json.dumps(cache, sort_keys=True))
@@ -156,10 +171,11 @@ def main():
     for name, _ in repos_prs:
         known = {**cache.get(name, {}), **out.get(name, {})}
         repos[name] = [h for s, _ in days for h in known.get(s.strftime("%Y-%m-%d"), [0] * 24)]
-    known = {**cache.get(PRS, {}), **prs}
-    # A day gh didn't answer leaves its PRs out, and its checkouts' pulls in, rather than none of either; so does no gh.
-    all_prs = None if "Other" in missing or not GH else [tuple(p) for d, _ in days for p in known.get(d.strftime("%Y-%m-%d"), [])]
-    projects, listed = other(days[0][0], all_prs)
+    known = {**cache.get(PRS, {}), **out.get(PRS, {})}
+    unread = {d.date() for d, _ in days if d.strftime("%Y-%m-%d") not in known}
+    # A PR two days both kept, since their midnights were in different time zones, counts once.
+    all_prs = list(dict.fromkeys(tuple(p) for d, _ in days for p in known.get(d.strftime("%Y-%m-%d"), []))) if GH else None
+    projects, listed = other(days[0][0], all_prs, unread)
     if not listed:
         missing.add("Other")
     repos["Other"] = [sum(h) for h in zip(*projects.values())] or [0] * (DAYS * 24)

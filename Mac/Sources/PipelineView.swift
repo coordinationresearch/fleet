@@ -558,16 +558,21 @@ struct PipelineView: View {
                (Double(r.toLand.count), Color(nsColor: PipelineItem.toLand)),
                (Double(r.stuck.count), Theme.red)]
         // Stuck first, in red; then each Mac's sessions in its color, as the bar splits them, then the cloud's.
-        let lines = Header.lines(
-            (r.stuck.isEmpty ? [] : [Header.num("\(r.stuck.count)", Theme.red) + Text(" stuck")])
-            // An idle Mac (no sessions or spawned agents, as its row reads) is left out; one that didn't answer shows a dash.
-            + (now.allSatisfy { $0.1.map { $0.sessions + $0.spawned == 0 } == true } ? [Text("Macs idle")]
-               : now.filter { $0.1.map { $0.sessions + $0.spawned > 0 } ?? true }
-                .map { host, m in Text("\(host.name) ") + Header.num(m.map { "\($0.sessions)" } ?? "–", Self.color(host)) })
-            + [(r.building.count, "building", Color(nsColor: PipelineItem.cloud)), (r.toLand.count, "to land", Color(nsColor: PipelineItem.toLand)),
-               (rentedJobs, rentedJobs == 1 ? "rented job" : "rented jobs", Self.rentedInk)]
-                .filter { $0.0 > 0 }.map { Header.num("\($0.0)", $0.2) + Text(" \($0.1)") },
-            keep: r.stuck.isEmpty ? 1 : 2)
+        // In typed steps: as one expression, GitHub's macOS runner gives up type-checking it.
+        var line: [Text] = []
+        if !r.stuck.isEmpty { line.append(Header.num("\(r.stuck.count)", "stuck", Theme.red)) }
+        // An idle Mac (no sessions or spawned agents, as its row reads) is left out; one that didn't answer shows a dash.
+        let busy = now.filter { $0.1.map { $0.sessions + $0.spawned > 0 } ?? true }
+        if busy.isEmpty { line.append(Text("Macs idle")) }
+        for (host, m) in busy {
+            let count: String = m.map { "\($0.sessions)" } ?? "–"
+            line.append(Text("\(host.name) ") + Header.num(count, Self.color(host)))
+        }
+        let jobs: [(Int, String, Color)] = [(r.building.count, "building", Color(nsColor: PipelineItem.cloud)),
+                                            (r.toLand.count, "to land", Color(nsColor: PipelineItem.toLand)),
+                                            (rentedJobs, rentedJobs == 1 ? "rented job" : "rented jobs", Self.rentedInk)]
+        for (count, words, ink) in jobs where count > 0 { line.append(Header.num("\(count)", words, ink)) }
+        let lines: [Text] = Header.lines(line, keep: r.stuck.isEmpty ? 1 : 2)
         // Stuck reads red in its own number, so the rest of the line keeps its colors.
         return section("Working", lines: lines, level: 0, opens: true, accessory: AnyView(PartsBar(parts: parts))) {
           VStack(alignment: .leading, spacing: 7) {
