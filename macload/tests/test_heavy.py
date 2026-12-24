@@ -1674,6 +1674,10 @@ class SlotLineLive(unittest.TestCase):
             self.addCleanup(shutil.rmtree, folder, True)
         self.env = dict(os.environ, HEAVY_SLOTS="1", MAC_LOAD_SLOT_DIR=self.folder, MAC_LOAD_PLACEMENTS=scratch[2],
                         MAC_LOAD_EXPRESS=scratch[3], MAC_LOAD_HOLD_DIR=scratch[4])
+        # Earlier tests in this process leave the run marker live, and a newcomer here would count as waiting since then.
+        fresh = mock.patch.object(heavy, "WAIT", heavy.WaitMarker(self.folder))
+        fresh.start()
+        self.addCleanup(fresh.stop)
         self.log = os.path.join(self.work, "started")
         self.slot = heavy.FileLock(os.path.join(self.folder, "slot1.lock"))
         self.assertTrue(self.slot.take())
