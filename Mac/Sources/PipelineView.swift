@@ -537,6 +537,9 @@ struct PipelineView: View {
     // MARK: queue
 
 
+    // MARK: phone checks
+
+
     // MARK: agents
 
     /// Each Mac's hosts.json color, as in the menu bar and the Macs popover.

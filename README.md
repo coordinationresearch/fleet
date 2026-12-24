@@ -41,6 +41,8 @@ For Quotas and Battery alone, download Fleet from [Releases](https://github.com/
 
 The build is signed ad hoc. To sign with your own team, set `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY` in `Mac/project.yml`.
 
+To see your sessions by stage inside ParaDev, add [Paradev Fleet](https://github.com/coordinationresearch/paradev), a ParaDev build with a sidebar for Fleet's stages. It installs beside the official app. The stage hook below fills the sidebar.
+
 ## heavy: run builds where there's room
 
 `heavy` runs a build or test on whichever of your Macs has room, so several agents don't pile onto one:

@@ -343,7 +343,9 @@ def hosts():
     return {r["name"]: r["id"] for r in rows if r.get("online") == "yes"}
 
 
-def loads():
+
+
+def loads(phone=None):
     try:
         d = json.loads(sh(sys.executable, str(HOSTLOAD), timeout=15))
     except json.JSONDecodeError:
@@ -385,8 +387,9 @@ def main():
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     pool = ThreadPoolExecutor(8)
     there = pool.submit(both, mac) if mac else None
+    extra = {}
     jobs = {k: pool.submit(f) for k, f in (("rows", collect), ("merges", lambda: merges(old)), ("other", other),
-                                           ("here", agents), ("worker", worker_agents), ("load", loads))}
+                                           ("here", agents), ("worker", worker_agents), ("load", lambda: loads(extra)))}
     got = {k: j.result() for k, j in jobs.items()}
     rows = got["rows"]
     CLOUD_KEYS = ("repo", "slug", "state", "flag", "building", "age", "account", "url", "pr_url",
@@ -396,6 +399,7 @@ def main():
             [{k: r[k] for k in CLOUD_KEYS}
              for r in rows if r["flag"] == "done"][:3]
     data = {
+        **extra,
         "at": at,
         "merges": {**got["merges"], "Other": got["other"]},
         "queue": queue(there),

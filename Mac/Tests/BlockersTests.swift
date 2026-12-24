@@ -110,7 +110,7 @@ final class BlockersTests: XCTestCase {
 
     func testCausesDecodeInEveryRowAndAreNilInAnOlderOne() throws {
         let parts = #""working": 3, "owner": 1, "systems": 1.5, "tokens": 0, "compute": 0.33"#
-        let causes = #""causes": {"queue": 1.0041, "failures": 0.4959, "dialogs": 0, "build": 0.3333, "cap": 0}"#
+        let causes = #""causes": {"queue": 1.0041, "failures": 0.4959, "dialogs": 0, "build": 0.3333, "loadcap": 0}"#
         let json = #"{"days": [{"day": "2026-12-09", \#(parts)}, {"day": "2026-12-10", \#(parts), \#(causes)}], "hours": [{"start": 5, \#(parts), \#(causes)}], "slots": [{"start": 5, \#(parts), \#(causes)}], "now": null, "replies": null, "missing": []}"#
         let r = try JSONDecoder().decode(BlockersReading.self, from: Data(json.utf8))
         XCTAssertNil(r.days[0].causes)
@@ -122,13 +122,12 @@ final class BlockersTests: XCTestCase {
 
     func testCausesRankAndAddUpOverTheRange() throws {
         // The first day is outside 7d.
-        let r = reading([held(3, systems: 50, compute: 5, ["dialogs": 50, "cap": 5])]
-            + (4...10).map { held($0, systems: 4, compute: 2, ["queue": 1, "failures": 2.996, "dialogs": 0, "build": 0.5, "cap": 1.5]) })
+        let r = reading([held(3, systems: 50, compute: 5, ["dialogs": 50, "build": 5])]
+            + (4...10).map { held($0, systems: 5.5, compute: 0.5, ["queue": 1, "failures": 2.996, "dialogs": 0, "build": 0.5, "loadcap": 1.5]) })
         let systems = try XCTUnwrap(r.causes("Systems", over: .d7)), compute = try XCTUnwrap(r.causes("Compute", over: .d7))
-        XCTAssertEqual(systems.map(\.name), ["API or login", "Land queue", "Dialogs"], "rounding in the total is no unknown cause")
-        XCTAssertEqual(systems.map(\.time), ["20h 58m", "7h 0m", "0m"])
-        XCTAssertEqual(compute.map(\.name), ["Load cap", "Build waits"])
-        XCTAssertEqual(compute.map(\.share), [0.75, 0.25])
+        XCTAssertEqual(systems.map(\.name), ["API or login", "Load cap", "Land queue", "Dialogs"], "rounding in the total is no unknown cause")
+        XCTAssertEqual(systems.map(\.time), ["20h 58m", "10h 30m", "7h 0m", "0m"])
+        XCTAssertEqual(compute.map(\.name), ["Build waits"])
         XCTAssertEqual(compute.reduce(0) { $0 + $1.hours }, try XCTUnwrap(r.total(\.queued, over: .d7)), accuracy: 0.001)
         XCTAssertNil(r.causes("Compute", over: .d90), "8 days have no 90d bars")
         XCTAssertNil(r.causes("Compute", over: .h2), "no slots")
@@ -142,27 +141,43 @@ final class BlockersTests: XCTestCase {
     }
 
     func testHoursWithoutACauseAreUnknownNotZero() throws {
-        let known: [String: Double] = ["queue": 1, "failures": 0, "dialogs": 0, "build": 0, "cap": 0]
+        let known: [String: Double] = ["queue": 1, "failures": 0, "dialogs": 0, "build": 0, "loadcap": 0]
         let old = reading((4...10).map { held($0, systems: 1, nil) })
         XCTAssertNil(old.causes("Systems", over: .d7))
-        XCTAssertEqual(old.causes("Compute", over: .d7)?.map(\.time), ["0m", "0m"], "no hours, so no cause had any")
+        XCTAssertEqual(old.causes("Compute", over: .d7)?.map(\.time), ["0m"], "no hours, so no cause had any")
         let mixed = reading((4...10).map { held($0, systems: 1, $0 < 8 ? nil : known) })
         let rows = try XCTUnwrap(mixed.causes("Systems", over: .d7))
         XCTAssertEqual(rows.map(\.name), ["Land queue", BlockersReading.Cause.unknown], "unknown last, and no zero claimed beside it")
         XCTAssertEqual(rows.map(\.hours), [3, 4])
         XCTAssertEqual(rows.reduce(0) { $0 + $1.share }, 1, accuracy: 1e-9)
         var unread = reading((4...10).map { held($0, systems: 1, known) })
-        XCTAssertEqual(unread.causes("Systems", over: .d7)?.map(\.hours), [7, 0, 0])
+        XCTAssertEqual(unread.causes("Systems", over: .d7)?.map(\.hours), [7, 0, 0, 0])
+        // A reading from before the load cap moved: its hours stay in Compute, unexplained, never dropped.
+        let before = reading((4...10).map { held($0, compute: 3, ["build": 2, "cap": 1]) })
+        XCTAssertEqual(before.causes("Compute", over: .d7)?.map(\.time), ["14h 0m", "7h 0m"])
+        XCTAssertEqual(before.causes("Compute", over: .d7)?.last?.name, BlockersReading.Cause.unknown)
         unread.missing = ["stage log"]
         XCTAssertNil(unread.causes("Systems", over: .d7))
     }
 
-    func testUnreadBuildWaitsMakeComputeAFloor() {
-        let row = { (build: Double) in (4...10).map { self.held($0, compute: build + 1, ["build": build, "cap": 1]) } }
-        let missing = ["Atlas build waits"]
-        XCTAssertEqual(reading(row(2), missing: missing).causes("Compute", over: .d7)?.map(\.time), ["at least 14h 0m", "up to 7h 0m"])
-        XCTAssertEqual(reading(row(0), missing: missing).causes("Compute", over: .d7)?.map(\.time), ["up to 7h 0m", "unknown"])
-        XCTAssertEqual(reading(row(0)).causes("Compute", over: .d7)?.map(\.time), ["7h 0m", "0m"])
+    func testUnreadWaitsAreBoundsOnTheirOwnCauses() {
+        let row = { (build: Double) in (4...10).map { self.held($0, systems: 3, compute: build, ["build": build, "loadcap": 1, "queue": 2]) } }
+        let missing = ["Atlas build waits"], times = { (r: BlockersReading, name: String) in r.causes(name, over: .d7)?.map(\.time) }
+        XCTAssertEqual(times(reading(row(2), missing: missing), "Compute"), ["at least 14h 0m"])
+        XCTAssertEqual(times(reading(row(0), missing: missing), "Compute"), ["unknown"])
+        XCTAssertEqual(times(reading(row(0)), "Compute"), ["0m"])
+        XCTAssertEqual(reading(row(2), missing: missing + ["land sessions"]).unread("Systems"), ["land sessions"] + missing)
+        XCTAssertEqual(times(reading(row(2), missing: missing), "Systems"), ["up to 14h 0m", "up to 7h 0m", "0m", "0m"])
+        // An unread land queue leaves only its own hours short.
+        for unread in ["Atlas land queue", "land sessions"] {
+            let r = reading(row(2), missing: [unread])
+            XCTAssertEqual(times(r, "Systems"), ["at least 14h 0m", "7h 0m", "0m", "0m"])
+            XCTAssertEqual(times(r, "Compute"), ["14h 0m"])
+            XCTAssertEqual([r.unread("Systems"), r.unread("Compute"), r.unread("Tokens")], [[unread], [], []])
+            // With builds unread too, its hours could go either way.
+            XCTAssertEqual(times(reading(row(2), missing: missing + [unread]), "Systems"), ["about 14h 0m", "up to 7h 0m", "0m", "0m"])
+        }
+        XCTAssertEqual(BlockersReading.Cause(name: "Land queue", hours: 0, bound: .either).time, "unknown")
         XCTAssertEqual(reading([], missing: missing + ["Ember stage log"]).unreadBuilds, missing)
         XCTAssertEqual(BlockersReading.Cause(name: "Build waits", hours: 42 / 3600.0, bound: .lower).time, ">0m")
         XCTAssertEqual(BlockersReading.Cause(name: "Load cap", hours: 89 / 3600.0, bound: .upper).time, "up to 2m")

@@ -17,7 +17,7 @@ struct BlockersReading: Codable, Equatable {
         /// before 2026-12-23.
         var causes: [String: Double]? = nil
 
-        /// Builds' waits and the load cap's holds. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
+        /// Builds' waits. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
         var queued: Double { min(compute, working) }
         /// Working with no build waiting.
         var busy: Double { working - queued }
@@ -75,16 +75,16 @@ struct BlockersReading: Codable, Equatable {
         var hours: Double
         /// Of its category's hours, 0 to 1.
         var share = 0.0
-        // An unread build can add time or take an overlapping pause away from Load cap.
-        enum Bound { case lower, upper }
+        // An unread build can add time, or take an overlapping hold away from Load cap or Land queue.
+        enum Bound { case lower, upper, either }
         var bound: Bound?
         var id: String { name }
 
         static let unknown = "Unknown cause"
 
-        /// "38h 40m", "45m", "<1m", "at least 2h 5m", or "unknown" for none found in a partial read.
+        /// "38h 40m", "45m", "<1m", "at least 2h 5m", "about 2h 5m", or "unknown" for none found in a partial read.
         var time: String {
-            if bound == .lower && hours <= 0 { return "unknown" }
+            if bound == .lower || bound == .either, hours <= 0 { return "unknown" }
             // Round outward so a lower bound of 42 seconds never claims a full minute.
             if bound == .lower && hours < 1 / 60.0 { return ">0m" }
             let rounding: FloatingPointRoundingRule = bound == .lower ? .down : bound == .upper ? .up : .toNearestOrAwayFromZero
@@ -93,15 +93,17 @@ struct BlockersReading: Codable, Equatable {
             switch bound {
             case .lower: return "at least \(t)"
             case .upper: return hours > 0 ? "up to \(t)" : t
+            case .either: return "about \(t)"
             case nil: return t
             }
         }
     }
 
-    /// The categories with a breakdown, each with its total and its causes' keys in blockers.py and names.
+    /// The categories with a breakdown, each with its total and its causes' keys in blockers.py and names. The load cap
+    /// moved from Compute to Systems on 2026-12-24 under a new key, so an older reading's shows as an unknown cause.
     static var causeGroups: [(name: String, total: KeyPath<Day, Double>, causes: [(key: String, name: String)])] {
-        [("Systems", \.systems, [("queue", "Land queue"), ("failures", "API or login"), ("dialogs", "Dialogs")]),
-         ("Compute", \.queued, [("build", "Build waits"), ("cap", "Load cap")])]
+        [("Systems", \.systems, [("queue", "Land queue"), ("loadcap", "Load cap"), ("failures", "API or login"), ("dialogs", "Dialogs")]),
+         ("Compute", \.queued, [("build", "Build waits")])]
     }
 
     /// What to get more of, from the last few days (blockers.py `more_of`): which, never how much.
@@ -215,6 +217,30 @@ struct BlockersReading: Codable, Equatable {
     /// The Macs whose build waits didn't read ("Atlas build waits"), so compute is a floor.
     var unreadBuilds: [String] { missing.filter { $0.hasSuffix("build waits") } }
 
+    /// What of the land queue didn't read ("Atlas land queue", or "land sessions" for which session sent each), so
+    /// its hours in systems are a floor.
+    var unreadLands: [String] { missing.filter { $0.hasSuffix("land queue") || $0 == "land sessions" } }
+
+    /// What didn't read of one category's waits. Unread builds count for Systems too, since they can take hours from it.
+    func unread(_ category: String) -> [String] {
+        switch category {
+        case "Compute": unreadBuilds
+        case "Systems": unreadLands + unreadBuilds
+        default: []
+        }
+    }
+
+    /// An unread wait's own hours can only grow. A build comes before the load cap and the land queue where they
+    /// overlap, so unread builds can only take hours from those two.
+    private func bound(_ cause: String) -> Cause.Bound? {
+        switch cause {
+        case "build": unreadBuilds.isEmpty ? nil : .lower
+        case "queue" where !unreadLands.isEmpty: unreadBuilds.isEmpty ? .lower : .either
+        case "queue", "loadcap": unreadBuilds.isEmpty ? nil : .upper
+        default: nil
+        }
+    }
+
     /// A category's causes over the picked range, most hours first. Hours its bars don't explain (a row saved before the
     /// causes, or a cause this build doesn't know) come last as unknown, and a cause at zero shows only without them.
     /// Nil without a known bar, or when none of the category's hours has a cause.
@@ -223,7 +249,7 @@ struct BlockersReading: Codable, Equatable {
         guard !known.isEmpty, let group = Self.causeGroups.first(where: { $0.name == category }) else { return nil }
         var rows = group.causes.map { c in
             Cause(name: c.name, hours: known.reduce(0) { $0 + max($1.causes?[c.key] ?? 0, 0) },
-                  bound: unreadBuilds.isEmpty || category != "Compute" ? nil : (c.key == "build" ? .lower : .upper))
+                  bound: bound(c.key))
         }
         let unknown = known.reduce(0.0) { sum, d in
             let rest = d[keyPath: group.total] - group.causes.reduce(0.0) { $0 + max(d.causes?[$1.key] ?? 0, 0) }
@@ -234,7 +260,7 @@ struct BlockersReading: Codable, Equatable {
         guard explained > 0 || unknown == 0 else { return nil }
         rows.sort { $0.hours != $1.hours ? $0.hours > $1.hours : $0.name < $1.name }
         if unknown > 0 {
-            rows.removeAll { $0.hours == 0 && $0.bound != .lower }
+            rows.removeAll { $0.hours == 0 && $0.time != "unknown" }
             rows.append(Cause(name: Cause.unknown, hours: unknown))
         }
         return rows.map { var c = $0; c.share = all > 0 ? c.hours / all : 0; return c }
@@ -480,8 +506,8 @@ struct CauseRows: View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(name).fontWeight(.semibold).foregroundStyle(color).accessibilityAddTraits(.isHeader)
             if reading.causes(name, over: range) == nil { Text("causes unknown").foregroundStyle(.secondary) }
-            if name == "Compute", !reading.unreadBuilds.isEmpty {
-                Text("\(reading.unreadBuilds.joined(separator: ", ")) unread").foregroundStyle(Theme.amber)
+            if !reading.unread(name).isEmpty {
+                Text("\(reading.unread(name).joined(separator: ", ")) unread").foregroundStyle(Theme.amber)
             }
         }
     }
@@ -629,14 +655,14 @@ struct BlockersPanel: View {
 
     /// Each part's share and total over the picked range: "Working 34% · 715 h".
     private var legend: some View {
-        let hours = { (part: KeyPath<BlockersReading.Day, Double>) in
+        let hours = { (name: String, part: KeyPath<BlockersReading.Day, Double>) in
             guard let h = reading.total(part, over: range) else { return "–" }
-            return (part == \.queued && !reading.unreadBuilds.isEmpty ? "partial " : "") + "\(BlockersReading.percent(reading.share(part, over: range))) · \(BlockersReading.hours(h))"
+            return (reading.unread(name).isEmpty ? "" : "partial ") + "\(BlockersReading.percent(reading.share(part, over: range))) · \(BlockersReading.hours(h))"
         }
         let item = { (name: String, part: KeyPath<BlockersReading.Day, Double>, color: Color) in
             HStack(spacing: 3) {
                 Circle().fill(color).frame(width: 6, height: 6)
-                Text("\(name) \(hours(part))").foregroundStyle(.secondary).lineLimit(1)
+                Text("\(name) \(hours(name, part))").foregroundStyle(.secondary).lineLimit(1)
             }
             .fixedSize()
         }

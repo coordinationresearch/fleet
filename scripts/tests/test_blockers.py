@@ -225,6 +225,10 @@ class Ledger(unittest.TestCase):
     def test_the_sessions_now_count_a_land_wait_as_the_ledger_does(self):
         events, _ = blockers.stage_events([self.closing(0, "waiting in the land queue"), line(0, "cccccccc", "stop", "Running")])
         self.assertEqual(blockers.now_counts(events, {"abababab", "cccccccc"}), {"working": 1, "owner": 0, "systems": 1})
+        events, _ = blockers.stage_events([line(0, "aaaaaaaa", "submit", "Running"), line(0, "bbbbbbbb", "stop", "Quick"),
+                                           line(0, "cccccccc", "stop", "Peek")])
+        self.assertEqual(blockers.now_counts(events, set(events), set(events)), {"working": 1, "owner": 1, "systems": 1},
+                         "a PR in the queue holds only the one between turns")
 
     def test_heavy_waits_add_to_compute(self):
         busy = [line(0, "aaaaaaaa", "submit", "Running")]
@@ -281,8 +285,9 @@ class Causes(unittest.TestCase):
         days, causes = blockers.ledger_causes(events, start=T0, end=T0 + end, seen=seen, **dict({"all_hours": True}, **kw))
         self.assertEqual(days, blockers.ledger(events, start=T0, end=T0 + end, seen=seen, **dict({"all_hours": True}, **kw)))
         for at, c in days.items():
-            self.assertAlmostEqual(c["systems"], sum(causes[at][k] for k in ("queue", "failures", "dialogs")))
-            self.assertAlmostEqual(c["compute"], sum(causes[at][k] for k in ("build", "cap")))
+            self.assertAlmostEqual(c["systems"], sum(causes[at][k] for k in ("queue", "failures", "dialogs", "loadcap")))
+            self.assertAlmostEqual(c["compute"], causes[at]["build"])
+            self.assertGreaterEqual(c["working"], c["compute"] - 1e-9, "compute is inside working")
         return (days, causes) if key is None else (days[key], dict(causes[key]))
 
     def near(self, got, **want):
@@ -311,24 +316,44 @@ class Causes(unittest.TestCase):
     def test_an_hour_a_build_and_the_cap_both_held_is_the_builds(self):
         busy = [line(0, "aaaaaaaa", "submit", "Running")]
         cap = lambda at, secs, ws="aaaaaaaa": (T0 + at, secs, ws, "cap")  # noqa: E731
-        self.near(self.split(busy, waits=[cap(0, 1800), (T0 + 600, 600, "aaaaaaaa")])[1], build=10, cap=20)
+        self.near(self.split(busy, waits=[cap(0, 1800), (T0 + 600, 600, "aaaaaaaa")])[1], build=10, loadcap=20)
         self.near(self.split(busy, waits=[cap(610, 200), (T0 + 600, 600, "aaaaaaaa")])[1], build=10)
-        self.near(self.split(busy, waits=[cap(0, 600), (T0 + 60, 60, "aaaaaaaa"), (T0 + 90, 90, "aaaaaaaa")])[1], build=2, cap=8)
-        self.near(self.split(busy, waits=[cap(0, 600)])[1], cap=10)
+        self.near(self.split(busy, waits=[cap(0, 600), (T0 + 60, 60, "aaaaaaaa"), (T0 + 90, 90, "aaaaaaaa")])[1], build=2, loadcap=8)
+        self.near(self.split(busy, waits=[cap(0, 600)])[1], loadcap=10)
+
+    def test_the_caps_hours_move_from_working_to_systems_once(self):
+        busy = [line(0, "aaaaaaaa", "submit", "Running")]
+        c, _ = self.split(busy, waits=[(T0, 1200, "aaaaaaaa", "cap"), (T0 + 600, 1200, "aaaaaaaa")])
+        self.assertEqual({k: round(c[k] * 60) for k in ("working", "compute", "systems")}, {"working": 50, "compute": 20, "systems": 10})
+
+    def test_a_land_holds_a_session_only_between_turns(self):
+        lines = [line(0, "aaaaaaaa", "submit", "Running"), line(20, "aaaaaaaa", "stop", "Peek"), line(40, "aaaaaaaa", "stop", "Quick")]
+        land = lambda at, secs: (T0 + at, secs, "aaaaaaaa", "queue")  # noqa: E731
+        c, causes = self.split(lines, waits=[land(0, 3600), land(600, 1800)])
+        self.near(causes, queue=20)
+        self.assertEqual({k: round(c[k] * 60) for k in ("working", "owner", "systems")}, {"working": 20, "owner": 20, "systems": 20})
+        cap = (T0 + 1200, 300, "aaaaaaaa", "cap")
+        self.near(self.split(lines, waits=[land(0, 3600), cap, (T0 + 1500, 300, "aaaaaaaa")])[1], build=5, loadcap=5, queue=10)
+
+    def test_a_land_and_the_closing_line_that_names_it_count_once(self):
+        lines = [line(0, "aaaaaaaa", "stop", "Running").replace("text", self.QUEUED)]
+        c, causes = self.split(lines, waits=[(T0, 3600, "aaaaaaaa", "queue")])
+        self.near(causes, queue=60)
+        self.assertEqual(c["working"], 0)
 
     def test_waits_with_no_workspace_fill_what_is_left_builds_first(self):
         busy = [line(0, "aaaaaaaa", "submit", "Running")]
-        self.near(self.split(busy, waits=[(T0, 200), (T0, 250, None, "cap")])[1], build=200 / 60, cap=100 / 60)
-        self.near(self.split(busy, waits=[(T0, 300, "aaaaaaaa", "cap"), (T0, 120)])[1], build=2, cap=3)
+        self.near(self.split(busy, waits=[(T0, 200), (T0, 250, None, "cap")])[1], build=200 / 60, loadcap=100 / 60)
+        self.near(self.split(busy, waits=[(T0, 300, "aaaaaaaa", "cap"), (T0, 120)])[1], build=2, loadcap=3)
         self.near(self.split(busy, waits=[(T0, 300), (T0, 300), (T0, 300, None, "cap")])[1], build=5)
 
     def test_causes_stop_with_the_session_and_the_window_and_fall_in_their_bins(self):
         busy = [line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Done")]
         waits = [(T0 - 600, 900, "aaaaaaaa"), (T0 + 900, 3600, "aaaaaaaa", "cap"), (T0, 3600, "cccccccc")]
-        self.near(self.split(busy, waits=waits)[1], build=5, cap=15)
+        self.near(self.split(busy, waits=waits)[1], build=5, loadcap=15)
         _, causes = self.split(busy, key=None, waits=waits, width=600)
         self.assertEqual({int(at - T0) // 60: {k: round(v * 60) for k, v in c.items()} for at, c in causes.items() if c},
-                         {0: {"build": 5}, 10: {"cap": 5}, 20: {"cap": 10}})
+                         {0: {"build": 5}, 10: {"loadcap": 5}, 20: {"loadcap": 10}})
 
     def test_a_wait_over_midnight_counts_in_both_days(self):
         midnight = (dt.datetime(2026, 12, 10).timestamp() - T0) / 60
@@ -405,7 +430,7 @@ class WorkerWaits(unittest.TestCase):
                          ([(T0, 60, "aaaaaaaa")], ["Ember build waits"]))
         self.assertEqual(blockers.worker_waits(T0, []), ([], []))
 
-    def reading(self, more, lines, missing=()):
+    def reading(self, more, lines, missing=(), lands=((), (), ())):
         import sys
         import types
         from unittest import mock
@@ -417,6 +442,7 @@ class WorkerWaits(unittest.TestCase):
         with mock.patch.dict(sys.modules, stubs), mock.patch.object(blockers, "stage_lines", lambda: (lines, list(missing))), \
                 mock.patch.object(blockers, "live_workspaces", lambda: {"aaaaaaaa", "bbbbbbbb"}), \
                 mock.patch.object(blockers, "BLOCKED", "/nonexistent"), mock.patch.object(blockers, "worker_waits", lambda since: more), \
+                mock.patch.object(blockers, "land_waits", lambda since, now: tuple(map(list, lands)), create=True), \
                 mock.patch.object(blockers, "read_pace", lambda: None, create=True), \
                 mock.patch.object(blockers, "CAP_LOGS", "/nonexistent", create=True):
             return json.loads(json.dumps(blockers.fleet_reading(days=2, now=T0 + 3600)))
@@ -435,8 +461,8 @@ class WorkerWaits(unittest.TestCase):
         for rows in (got["days"], got["hours"], got["slots"]):
             for r in rows:
                 parts = lambda *names: sum(r["causes"].get(k, 0) for k in names)  # noqa: E731
-                self.assertAlmostEqual(r["systems"], parts("queue", "failures", "dialogs"), delta=0.0051)
-                self.assertAlmostEqual(r["compute"], parts("build", "cap"), delta=0.0051)
+                self.assertAlmostEqual(r["systems"], parts("queue", "failures", "dialogs", "loadcap"), delta=0.0051)
+                self.assertAlmostEqual(r["compute"], parts("build"), delta=0.0051)
         for rows in (got["hours"], got["slots"]):
             self.assertAlmostEqual(sum(r["causes"].get("build", 0) for r in rows), 901 / 3600)
 
@@ -445,6 +471,9 @@ class WorkerWaits(unittest.TestCase):
         self.assertEqual((got["missing"], got["now"]), (["Atlas build waits"], {"working": 1, "owner": 0, "systems": 1}))
         self.assertAlmostEqual(got["days"][-1]["causes"]["build"], 600 / 3600)
         self.assertIsNone(self.reading(([], []), self.LINES, ["Atlas stage log"])["now"])
+
+
+
 
 
 class Macs(unittest.TestCase):
@@ -505,6 +534,9 @@ class Macs(unittest.TestCase):
         with mock.patch.object(blockers, "tracked", there), mock.patch.object(blockers, "REMOTE_LOGS", home + "/kept"), \
                 mock.patch.object(blockers, "local_clock", lambda lines, zone: lines):
             self.assertEqual(read(), "-", "no log there")
+            os.rmdir(os.path.dirname(log))
+            self.assertEqual(blockers.remote_lines("atlas"), [], "no session has run there")
+            os.mkdir(os.path.dirname(log))
             write("one é\ntw")
             self.assertEqual(read(), "one é\ntw")
             write("o\n", "a")
@@ -514,7 +546,9 @@ class Macs(unittest.TestCase):
             self.assertEqual(read(), "a new log, longer than the old\n")
             write("short\n")
             self.assertEqual(read(), "short\n")
-        self.assertEqual(sent, [None, 0, 9, 11, 0, 0], "the bytes each read kept")
+            shutil.rmtree(os.path.dirname(log))
+            self.assertIsNone(blockers.remote_lines("atlas"), "a log read before is gone")
+        self.assertEqual(sent, [None, 0, 0, 9, 11, 0, 0, None], "the bytes each read kept")
         self.assertEqual(os.listdir(home + "/kept"), ["atlas"])
 
     def test_a_read_cut_short_is_no_reading_and_keeps_the_copy(self):
