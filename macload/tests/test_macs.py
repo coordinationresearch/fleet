@@ -691,6 +691,24 @@ class PowerRouting(unittest.TestCase):
         self.assertEqual(hostload.choose_among(mine, {"A": mac(0.2, room=4, thermal="fair", adapter_deficit=1.0)}),
                          ("there", "A"))
 
+    def test_a_mac_near_its_ssh_limit_takes_no_sent_run(self):
+        # ForgeB on 2026-12-24: 42 connections, all Remote Login takes, and every new one was dropped.
+        mine = mac(1.0, room=0)
+        full, below = mac(0.2, room=4, ssh=hostload.SSH_GATE), mac(0.2, room=4, ssh=hostload.SSH_GATE - 1)
+        self.assertEqual(hostload.choose_among(mine, {"A": full, "B": mac(1.5, room=1, ssh=3)}), ("there", "B"))
+        self.assertEqual(hostload.choose_among(mine, {"A": below}), ("there", "A"))
+        self.assertEqual(hostload.choose_among(mine, {"A": mac(0.2, room=4, ssh=None)}), ("there", "A"), "no count")
+        self.assertEqual(hostload.choose_among(mac(1.0, room=2, ssh=42), {"A": below}), ("here", None),
+                         "a run started there needs no connection")
+        self.assertIn("32 SSH connections open", hostload.refusal(mine, full))
+        self.assertIsNone(hostload.refusal(mine, below))
+
+    def test_ssh_connections_counts_launchds_sshds(self):
+        rows = [{"ppid": 1, "command": "sshd-session: someone [postauth]"}, {"ppid": 1, "command": "sshd: someone [priv]"},
+                {"ppid": 1, "command": "/usr/sbin/sshd -i"}, {"ppid": 821, "command": "sshd-session: someone@notty"},
+                {"ppid": 1, "command": "/usr/bin/ssh host"}, {"ppid": 1, "command": "sshd-keygen-wrapper-like"}]
+        self.assertEqual(hostload.ssh_connections(rows), 3)
+
     def test_hot_mac_sends_its_own_work_out(self):
         mine = mac(0.5, room=3, thermal="critical")
         self.assertEqual(hostload.choose_among(mine, {"B": mac(1.0, room=1)}), ("there", "B"))

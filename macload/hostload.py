@@ -94,6 +94,9 @@ DAILY_UNDER = 1.5   # load per core under which the daily Mac takes builds, a la
 DAILY_JOBS = 2      # most jobs the daily Mac runs at once, heavy's and untracked ones together
 SWAP_GATE = 0.25    # share of its RAM in swap over which a Mac takes no new job (mem_gate; user, 2026-12-10)
 FREE_GATE = 0.20    # share of its RAM free under which a Mac takes no new job (mem_gate; user, 2026-12-10)
+SSH_CAP = 42        # connections macOS's Remote Login takes at once (launchd's limit on com.openssh.sshd)
+SSH_GATE = 32       # open connections from which a Mac takes no other Mac's run (ssh_full, 2026-12-24)
+SSH_TURN_BACK = 38  # and past which it gives one that still arrives back to its sender (heavy's serve_run)
 CACHE_TTL = 15.0    # seconds a remote reading stays fresh
 SSH_TIMEOUT = 3.0
 # What one heavy job takes, measured 2026-11-19: a test or UI run used 1 to 3 cores and 2 to 5 GB, a Swift
@@ -338,6 +341,19 @@ def cant_sign(mac):
 def ui_macs():
     """The Macs marked "ui" in hosts.json, where agents' UI checks run (the worker)."""
     return [mac for mac, facts in MACS.items() if facts.get("ui")]
+
+
+def runs_ui_checks(mac):
+    """Whether agents' UI checks and captures run on mac: the "ui" Mac, or one marked "ui_checks", which takes the
+    checks without that Mac's other jobs (away's pinned sessions, Check-in, relogin's Safari). Added 2026-12-23: of
+    40 checks Forge sent to Atlas, 36 ran on Forge after all, most after waiting 20 minutes for Atlas."""
+    facts = MACS.get(mac) or {}
+    return bool(facts.get("ui") or facts.get("ui_checks"))
+
+
+def ui_check_macs():
+    """The Macs that run agents' UI checks, in file order (runs_ui_checks)."""
+    return [mac for mac in MACS if runs_ui_checks(mac)]
 
 
 def mac_name(mac):
@@ -1294,6 +1310,9 @@ def process_rows(strict=False):
     return rows
 
 
+SSHD = re.compile(r"(?:/usr/(?:sbin|libexec)/)?sshd(?:-session|-auth)?(?::|\s|$)")
+
+
 def read_processes():
     """{"v": 1, "ts", "rows": [[pid, ppid, cpu]], "untracked": untracked_jobs, "sims": booted_simulators} from
     this Mac's two ps, with ts taken before the first, or None when ps -ax fails, exits nonzero or lists nothing.
@@ -1308,7 +1327,13 @@ def read_processes():
     except (subprocess.SubprocessError, OSError):
         sims = None
     return {"v": 1, "ts": ts, "rows": [[r["pid"], r["ppid"], r["cpu"]] for r in rows],
-            "untracked": untracked_jobs(rows) if rows else [], "sims": sims}
+            "untracked": untracked_jobs(rows) if rows else [], "sims": sims, "ssh": ssh_connections(rows)}
+
+
+def ssh_connections(rows):
+    """How many SSH connections this Mac has open: launchd starts one sshd for each, so they're the ones whose parent
+    is process 1. It matched launchd's own count on Forge (38) and ForgeB (42) on 2026-12-24."""
+    return sum(1 for r in rows if r["ppid"] == 1 and SSHD.match(r["command"]))
 
 
 def _number(x):
@@ -1346,7 +1371,8 @@ def _table_file(path, now, max_age):
               and all(_fields(j, _JOB_FIELDS) for j in table["untracked"])
               and all(_fields(s, _SIM_FIELDS) for s in table["sims"])
               and isinstance(table["rows"], list)
-              and all(isinstance(r, list) and len(r) == 3 and all(_number(x) for x in r) for r in table["rows"]))
+              and all(isinstance(r, list) and len(r) == 3 and all(_number(x) for x in r) for r in table["rows"])
+              and (table.get("ssh") is None or _number(table["ssh"])))
     except Exception:  # noqa: BLE001 - whatever another process left there is nothing usable
         return None
     return table if ok and 0 <= age <= max_age else None
@@ -1535,7 +1561,8 @@ def _table_math(table, holders):
     each slot's weight, the untracked load and the cores heavy's jobs use."""
     rows = None if table["rows"] is None else [{"pid": p, "ppid": pp, "cpu": c} for p, pp, c in table["rows"]]
     untracked = table["untracked"]
-    out = {"slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": table["sims"]}
+    out = {"slots_untracked": untracked_slots(untracked), "untracked": untracked, "sims": table["sims"],
+           "ssh": table.get("ssh")}
     if rows is not None:
         cpus = [tree_cpu(rows, pid) if pid else 0.0 for pid, _ in holders]
         out["slot_weights"] = [round(job_weight(c, fresh), 2) for c, (_, fresh) in zip(cpus, holders)]
@@ -1669,8 +1696,8 @@ def takes_project(facts, project_id):
 def takes_sessions(facts, spare=False, rented=False):
     """The fixed part of session_targets' rule, from a Mac's hosts.json entry alone: not the daily Mac, not one marked
     "sessions": false, and, unless spare, not one marked "spare". A rented Mac is one only for a caller that passes
-    rented, and then by "rented_projects": true: away does, since it asks which project each session is in, and nothing
-    else sends a session there. Its "sessions" stays false for the readers that don't call this."""
+    rented, and then by "rented_projects": true: away and a fresh session's pick (session-load.py) do, since they ask
+    which project the session is in. Its "sessions" stays false for the readers that don't call this."""
     if not isinstance(facts, dict) or facts.get("role") == "daily" or (facts.get("spare") and not spare):
         return False
     if facts.get("rented") is True:
@@ -2093,11 +2120,24 @@ def worth_waiting(mac, r):
         and not health_stops(r, "builds")
 
 
+def ssh_full(r):
+    """Why a Mac takes no other Mac's run for its SSH connections, or None. Each sent run holds one until it ends, and
+    past SSH_CAP launchd starts no more: on 2026-12-24 ForgeB sat at 42, about 39 of them runs, and dropped new
+    connections from every Mac. SSH_GATE keeps the rest for readings, syncs and sessions. A reading without the count,
+    from an older copy, passes. Several senders can read 31 at once, so the Mac counts again as each run arrives
+    (SSH_TURN_BACK). A run started on the Mac itself needs no connection, so its own room doesn't change."""
+    n = (r or {}).get("ssh")
+    if n is None or n < SSH_GATE:
+        return None
+    return f"{n} SSH connections open (it stops at {SSH_CAP}, and takes no sent run from {SSH_GATE})"
+
+
 def takes_now(mac, r, fallback=False):
     """Whether mac, at reading r, takes another Mac's run now: it answered, takes builds, isn't held, saving, short of
-    power, failing health or overloaded, and has room (choose_among's fits)."""
+    power, failing health, overloaded or near its SSH limit, and has room (choose_among's fits)."""
     return bool(r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES
-                and not power_busy(r) and not health_stops(r, "builds") and not overloaded(r) and room(r, fallback) >= 1)
+                and not power_busy(r) and not health_stops(r, "builds") and not overloaded(r) and not ssh_full(r)
+                and room(r, fallback) >= 1)
 
 
 def forced_target(snap):
@@ -2142,7 +2182,8 @@ def choose_among(mine, theirs, daily=False):
     deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
     A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
     and sends its own to any Mac that would take one before the rules below.
-    Workers at their load cap count as overloaded even when some cores are idle."""
+    Workers at their load cap count as overloaded even when some cores are idle. A Mac near Remote Login's
+    connection limit takes no sent run (ssh_full)."""
     fallback = all_over(mine, theirs)
     fits = [(mac, r) for mac, r in theirs.items() if takes_now(mac, r, fallback)]
 
@@ -2224,6 +2265,9 @@ def refusal(mine, r, now=None, daily=False, fallback=False):
     if overloaded(r):
         cpu = f", {r['cpu_busy'] * 100:.0f}% of its CPU in use" if r.get("cpu_busy") is not None else ""
         return f"overloaded ({r['per_core']:.1f} per core{cpu})"
+    full = ssh_full(r)
+    if full:
+        return full
     gate = gated(r)
     if gate and room(r, fallback) < 1:
         return f"memory gate: {gate}"

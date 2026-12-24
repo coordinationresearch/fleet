@@ -2464,6 +2464,14 @@ def serve_run(serve, command):
     slots = Slots(slot_count(here))
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     give_back = give_back_check(serve, command, here)
+    if give_back:
+        # This run's own connection is in the count, so of a burst of senders that all read room, the ones past the
+        # limit each see it. A land job, or a run out of moves, stays.
+        open_now = hostload.process_table(max_age=0).get("ssh")
+        if open_now is not None and open_now > hostload.SSH_TURN_BACK:
+            say(f"{mac_name(here)} has {open_now} SSH connections open (it stops at {hostload.SSH_CAP}), so it goes "
+                f"back to {serve.get('from') or 'the sender'} to be placed again.")
+            return GIVE_BACK
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
     try:
         if not mirror_lock.take():
@@ -2626,7 +2634,7 @@ def main(argv):
             except GaveBack as back:
                 gave_back.append(target)
                 PLACED["gave_back"] = [hostload.mac_label(m) for m in gave_back]
-                say(f"{back}, after waiting there for a slot while another Mac had room, so it's placed again "
+                say(f"{back}, so it's placed again "
                     f"without {mac_name(target)} (move {len(gave_back)} of {GIVE_BACKS}).")
                 break
             except StayHere as stay:

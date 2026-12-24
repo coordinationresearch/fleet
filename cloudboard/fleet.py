@@ -17,6 +17,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ["PATH"] = f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")
+def app_env(repo):
+    return None
+
+
 def collect():
     return []
 
@@ -86,12 +90,20 @@ def pr_projects(projects=None):
     return [p for p in (pipeline_projects() if projects is None else projects) if p["lands"] == "prs"]
 
 
-def sh(*cmd, cwd=None, timeout=40):
+def sh(*cmd, cwd=None, timeout=40, env=None):
     try:
-        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
         return r.stdout.strip() if r.returncode == 0 else ""
     except (OSError, subprocess.TimeoutExpired):
         return ""
+
+
+def gh_in(repo, *args, timeout=60):
+    """What a `gh` read of the checkout `repo`'s own GitHub repo prints: on a limit of its own where there's one
+    (app_env), else, or when that fails, on the gh account's. "" when it fails. Never for a search across repos: a
+    token that sees one repo finds nothing in the others."""
+    env = app_env(repo)
+    return (sh("gh", *args, cwd=repo, timeout=timeout, env=env) if env else "") or sh("gh", *args, cwd=repo, timeout=timeout)
 
 
 def alive(pid):
@@ -110,8 +122,8 @@ def merges(old, projects=None):
     out = {}
     for p in pr_projects(projects):
         name, repo = p["name"], p["path"]
-        raw = sh("gh", "pr", "list", "--state", "merged", "--search", f"merged:>={since}", "--json",
-                 "number,mergedAt", "--limit", "500", cwd=repo, timeout=60)
+        raw = gh_in(repo, "pr", "list", "--state", "merged", "--search", f"merged:>={since}", "--json",
+                    "number,mergedAt", "--limit", "500")
         try:
             prs = json.loads(raw)
         except json.JSONDecodeError:

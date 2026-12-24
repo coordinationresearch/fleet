@@ -522,10 +522,20 @@ nonisolated enum HealthAlert {
     /// How many checks pass. One with no answer isn't counted: it wasn't read, or doesn't run on that Mac.
     static func passing(_ h: MacsReading.Health) -> Int { (h.checks ?? []).count { $0.ok == true } }
 
-    /// Whether the menu bar marks this Mac: a fresh check with a failure that stops work there.
+    /// How long the window janitor has a permission prompt to itself. It runs every 5 minutes and starts a session for
+    /// one still up on its third run (STUCK_RUNS), so a prompt older than this got past it.
+    static let promptGrace: Double = 12 * 60
+
+    /// A prompt the window janitor may still answer: it stops work, but nobody needs to look yet.
+    static func waiting(_ c: MacsReading.Health.Check, now: Double) -> Bool {
+        c.name == "System prompt" && c.since.map { now - $0 < promptGrace } ?? false
+    }
+
+    /// Whether the menu bar marks this Mac: a fresh check with a failure that stops work there, once the janitor has
+    /// had its turn at a prompt.
     static func corner(_ mac: MacsReading.Mac, now: Double) -> Bool {
         guard mac.reachable, let h = mac.health, fresh(h, now: now) else { return false }
-        return (h.checks ?? []).contains(where: stopping)
+        return (h.checks ?? []).contains { stopping($0) && !waiting($0, now: now) }
     }
 
     static func work(_ stops: [String]) -> String {

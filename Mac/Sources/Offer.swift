@@ -76,6 +76,7 @@ enum Offer {
         return out
     }
 
+
     private typealias Step = (at: Date, used: Double, reset: Date)
 
     private static func steps(_ samples: [HistoryStore.Reading], _ id: String) -> [Step] {
@@ -104,6 +105,13 @@ enum Offer {
         if said.contains(true) { return true }
         guard let first = steps.first, let last = steps.last, first.at <= from, last.at >= b.at else { return nil }
         return said.contains(nil) ? nil : false
+    }
+
+    /// When the account's points stop being worth saving, as spend-down counts it (offers.py's deadline): its weekly reset,
+    /// or the offer's end while its free reset is unused, since a reset gives back only what was spent before it.
+    static func deadline(_ sub: Sub, now: Date) -> Date? {
+        guard sub.freeReset == true, now >= freeReset.start, now < freeReset.end else { return sub.weekReset }
+        return sub.weekReset.map { min($0, freeReset.end) }
     }
 
     /// The row's line for an account that still has its free reset, with when it expires, as Codex's row has for its banked

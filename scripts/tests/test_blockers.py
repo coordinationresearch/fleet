@@ -665,6 +665,10 @@ class Waiting(unittest.TestCase):
                 mock.patch.object(blockers, "stage_lines", return_value=([], [])), \
                 mock.patch.object(blockers, "last_prompt", return_value=(T0, "aaaaaaaa")):
             self.assertIsNone(blockers.waiting_with_batch(blockers.time.time(), patience=0.5)["batch"])
+            for _ in range(200):  # A loaded Mac can take seconds to start it.
+                if os.path.exists(fake + ".pid") and os.path.getsize(fake + ".pid"):
+                    break
+                blockers.time.sleep(0.05)
             with open(fake + ".pid") as f:
                 pid = int(f.read())
             os.kill(pid, 0)
@@ -740,8 +744,9 @@ class Waiting(unittest.TestCase):
         self.addCleanup(setattr, blockers, "HOSTS", orig)
         blockers.HOSTS = [os.path.join(self.folder.name, "missing.json"), hosts]
         with open(hosts, "w") as f:
-            json.dump({"A": {"host_id": "atlas"}, "B": {"host_id": "ember", "sessions": False}, "C": {"sessions": False},
-                       "D": {"sessions": False, "host_id": ["x"]}, "_note": "x"}, f)
+            json.dump({"A": {"host_id": "atlas"}, "B": {"host_id": "ember", "sessions": False, "rented_projects": True}, "C": {"sessions": False},
+                       "D": {"sessions": False, "host_id": ["x"]}, "_note": "x",
+                       "E": {"sessions": False, "rented": True, "rented_projects": True, "host_id": "atlas"}}, f)
         got = self.read(T0, {"atlas": [], "ember": []})
         self.assertEqual([m.get("builds_only") for m in got["macs"]], [None, True])
         self.assertEqual(self.read(T0 + 60, {"atlas": [], "ember": None})["macs"][1]["builds_only"], True, "a held list too")

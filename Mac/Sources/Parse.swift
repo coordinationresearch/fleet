@@ -230,9 +230,12 @@ enum Format {
     }
     static func weekday(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated)) }
     static func day(_ d: Date) -> String { d.formatted(.dateTime.month(.abbreviated).day()) }
-    /// "5h", "60h" or "4d": hours up to 72, since "2d" could mean 49 hours or 71.
-    static func until(_ d: Date, now: Date = .now) -> String {
-        let h = d.timeIntervalSince(now) / 3600
-        return h < 72.5 ? "\(max(0, Int(h.rounded())))h" : "\(Int((h / 24).rounded()))d"
+    /// "45m", "5h", "60h" or "4d": minutes up to 90, then hours up to 72, since "2d" could mean
+    /// 49 hours or 71.
+    static func span(hours h: Double) -> String {
+        let m = Int((h * 60).rounded())
+        if m <= 90 { return "\(max(0, m))m" }
+        return h < 72.5 ? "\(Int(h.rounded()))h" : "\(Int((h / 24).rounded()))d"
     }
+    static func until(_ d: Date, now: Date = .now) -> String { span(hours: d.timeIntervalSince(now) / 3600) }
 }

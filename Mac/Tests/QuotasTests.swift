@@ -123,7 +123,11 @@ final class QuotasTests: XCTestCase {
         ]
         XCTAssertEqual(QuotasView.summary(subs, now: now), "2 with room · next reset 3h · Test A login",
                        "a reset of an account with room adds none, so the next one is a full account's")
-        XCTAssertEqual(QuotasView.summary(Array(subs[2...2]), now: now), "1 with room · next reset 1h")
+        XCTAssertEqual(QuotasView.summary(Array(subs[2...2]), now: now), "1 with room · next reset 60m")
+        XCTAssertEqual(QuotasView.headerLines(Array(subs[2...2]), words: [], login: true, now: now),
+                       ["1 with room · next reset 60m", "1 with room · reset 60m", "1 with room"], "a narrow header keeps the countdown whole or drops it")
+        XCTAssertEqual(QuotasView.headerLines([], words: ["OpenAI $50", "Claude API $1k"], login: true, now: now),
+                       ["OpenAI $50 · Claude API $1k", "OpenAI $50"])
         var both = dead
         both.needsLogin = true
         XCTAssertEqual(QuotasView.loginWhere([both]), "Test A: here, Nova", "a login expired here and elsewhere names both")
@@ -296,6 +300,14 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(Format.until(now.addingTimeInterval(80 * 3600), now: now), "3d")
     }
 
+    func testResetCountdownIsInMinutesUpTo90() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(Format.until(now.addingTimeInterval(91 * 60), now: now), "2h")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(90 * 60), now: now), "90m")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(31 * 60), now: now), "31m")
+        XCTAssertEqual(Format.until(now.addingTimeInterval(-60), now: now), "0m")
+    }
+
     func testFullRowDropsTomorrowUnder24Hours() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let soon = now.addingTimeInterval(13 * 3600)
@@ -353,6 +365,74 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(band.zone(5), .inside)
         XCTAssertEqual(band.zone(9), .over)
         XCTAssertEqual(band.ratio(6), 0.75, accuracy: 0.001)
+    }
+
+    func testBandSaysWhenItsFloorEnds() {
+        // 28 points due in 2 hours, then 70 over the next 48.
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 72, weekReset: now.addingTimeInterval(2 * 3600)),
+                    Sub(name: "b", kind: .claude, weekUsed: 30, weekReset: now.addingTimeInterval(50 * 3600))]
+        let band = Band.from(subs: subs, forecast: [1], now: now)
+        XCTAssertEqual(band.floor, 14, accuracy: 0.001)
+        XCTAssertEqual(band.legs.map(\.lasts), [2, 48])
+        XCTAssertEqual(band.legs[1].needed, 70.0 / 48, accuracy: 0.001)
+        // The week's steady ceiling, 198 over 50h, is under that floor. Two hours at 14 run nothing dry, so there's green,
+        // but a day at 15 would, so a longer window's rate still reads against the floor.
+        XCTAssertEqual(band.ceilingNow, 16.8, accuracy: 0.001)
+        XCTAssertEqual(band.zoneNow(15), .inside)
+        XCTAssertEqual(band.zoneNow(17), .over)
+        XCTAssertEqual(band.ceiling, 14, accuracy: 0.001)
+        XCTAssertEqual(band.zone(15), .over)
+        // 100 points due in 10 hours, 90 more by 20, one more by 168: each later leg is charged its own pace, not 9 all week.
+        let three = [(0.0, 10.0), (10, 20), (99, 168)].map { used, hours in
+            Sub(name: "\(hours)", kind: .claude, weekUsed: used, weekReset: now.addingTimeInterval(hours * 3600))
+        }
+        let slowing = Band.from(subs: three, forecast: [1], now: now)
+        XCTAssertEqual(slowing.legs.map(\.needed)[1], 9, accuracy: 0.001)
+        XCTAssertEqual(slowing.ceilingNow, 12, accuracy: 0.001)
+        XCTAssertEqual([0.3, 1.5, 1.6, 48, 100].map { Format.span(hours: $0) }, ["18m", "90m", "2h", "48h", "4d"])
+        XCTAssertEqual(Band.from(subs: [], forecast: [1], now: now).legs, [])
+    }
+
+    func testBandCountsAnUnusedFreeResetAsTheDeadline() {
+        let end = Offer.freeReset.end, now = end.addingTimeInterval(-20 * 3600)
+        func sub(_ name: String, resetIn h: Double, free: Bool?) -> Sub {
+            Sub(name: name, kind: .claude, freeReset: free, weekUsed: 20, weekReset: now.addingTimeInterval(h * 3600))
+        }
+        let subs = [sub("free", resetIn: 100, free: true), sub("used", resetIn: 100, free: false), sub("unknown", resetIn: 100, free: nil), sub("sooner", resetIn: 10, free: true)]
+        let band = Band.from(subs: subs, forecast: [1], now: now)
+        XCTAssertEqual(band.deadlines.map(\.name).prefix(2), ["Sooner", "Free"])
+        XCTAssertEqual(band.deadlines.map { ($0.hours * 10).rounded() / 10 }, [10, 20, 100, 100])
+        XCTAssertEqual(band.floor, 8, accuracy: 0.01)  // 80 by 10h, 160 by 20h, 320 by 100h
+        XCTAssertEqual(band.deadlines.map { $0.week != nil }, [false, true, false, false])
+        // Only weekly resets refill the ceiling: before the 10h one 32/h, before the three at 100h (320 + 100) / 100 = 4.2,
+        // so the floor is the ceiling. The offer's end refills nothing, since the reset may go unused.
+        XCTAssertEqual(band.ceiling, 8, accuracy: 0.01)
+        let low = [Sub(name: "a", kind: .claude, freeReset: true, weekUsed: 90, weekReset: now.addingTimeInterval(50 * 3600)),
+                   Sub(name: "b", kind: .claude, freeReset: false, weekUsed: 80, weekReset: now.addingTimeInterval(100 * 3600))]
+        let few = Band.from(subs: low, forecast: [1], now: now)
+        XCTAssertEqual(few.floor, 0.5, accuracy: 0.01)  // 10 by 20h
+        XCTAssertEqual(few.ceiling, 0.6, accuracy: 0.01)  // 30 before a's week comes back at 50h
+        // Once the offer ends the weekly reset is the deadline again.
+        XCTAssertEqual(Band.from(subs: [sub("free", resetIn: 100, free: true)], forecast: [1], now: end).deadlines.first?.hours ?? 0, 80, accuracy: 0.01)
+    }
+
+    @MainActor func testPaceMeterLabelsNeverOverlap() {
+        let l: [CGFloat] = [36, 22, 44, 22, 40], width: CGFloat = 396
+        for floor in stride(from: CGFloat(0), through: width, by: 6) {
+            for ceiling in stride(from: floor, through: width, by: 6) {
+                let c = PaceSection.centers(floor: floor, ceiling: ceiling, width: width, labels: l)
+                XCTAssertTrue(c[1] != nil && c[2] != nil && c[3] != nil, "\(floor) \(ceiling)")
+                var end: CGFloat = -0.01
+                for (at, w) in zip(c, l) {
+                    guard let at else { continue }
+                    XCTAssertGreaterThanOrEqual(at - w / 2, end - 0.01, "\(floor) \(ceiling)")
+                    end = at + w / 2
+                }
+                XCTAssertLessThanOrEqual(end, width + 0.01, "\(floor) \(ceiling)")
+            }
+        }
+        // With room, each number sits under its own edge of the band.
+        XCTAssertEqual(PaceSection.centers(floor: 140, ceiling: 300, width: width, labels: l), [70, 140, 220, 300, 348])
     }
 
     func testBandSkipsResetsMinutesAwayAndDeadLogins() {
@@ -541,6 +621,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertNil(burn.perHour[30])               // 30m is no longer a window
         XCTAssertEqual(burn.perHour[120], 11.0 / 2)
         XCTAssertEqual(burn.rate(picked: 120)?.perHour, 11.0 / 2)
+        XCTAssertEqual(burn.rate(picked: Burn.recent)?.perHour, 11.0 / 4)   // Pace band's 4 hours, never a tile
         XCTAssertEqual(burn.ratio(120), 5.5 / (700.0 / 168), accuracy: 0.001)
         // With the log starting at 9:00, a 30-day window averages the hour it holds and shows a dash.
         let short = Burn.from(steps, subs: 7, now: at, since: f.date(from: "2026-11-23 09:00")!)

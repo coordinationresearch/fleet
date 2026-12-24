@@ -83,7 +83,7 @@ struct QuotasView: View {
             if let spendALand { spendALand.padding(.horizontal, 10) }
             // Pace between spend now and the runway.
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
-            if let band = store.band, let rate = store.pickedRate {
+            if let band = store.band, let rate = store.recentRate {
                 PaceSection(band: band, now: rate.perHour, window: rate.minutes).padding(.horizontal, 10)
             }
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
@@ -180,7 +180,7 @@ struct QuotasView: View {
             } else if fleet.subs.count == 1 && !poolLeads {
                 // One account has no "how many subs" to answer, so the headline is what's left on it.
                 LeftLine(sub: fleet.subs[0])
-                OfferLine(subs: fleet.subs)
+                if Offer.running(.now) != nil { EachMinute { OfferLine(subs: fleet.subs) } }
                 if let burn = store.burn {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
@@ -189,7 +189,7 @@ struct QuotasView: View {
                 // How far past even pace, then what's left: "+22% over pace · 24% left".
                 paceHero(fleet, runway)
                 adviceLine(fleet)
-                OfferLine(subs: fleet.subs)
+                if Offer.running(.now) != nil { EachMinute { OfferLine(subs: fleet.subs) } }
                 if let burn = store.burn {
                     BurnRow(burn: burn, band: store.band, picked: runwayMinutes) { runwayMinutes = $0 }.padding(.top, 8)
                 }
@@ -232,11 +232,11 @@ struct QuotasView: View {
     }
 
     /// When the runway first runs dry, `hour` hours from now: within 48 hours how long until, further off when
-    ///.
+    ///. In whole hours however close, since the runway is worked out by the hour.
     static func dry(_ hour: Int?, now: Date = .now) -> String {
         guard let hour else { return "lasts the week" }
         let at = now.addingTimeInterval(Double(hour) * 3600)
-        return hour < 48 ? "dry in " + Format.until(at, now: now) : "dry " + Format.when(at, now: now)
+        return hour < 48 ? "dry in \(hour)h" : "dry " + Format.when(at, now: now)
     }
 
     /// The phone's copy before its first quotas part: it reads no accounts itself, and the line over the screen says
@@ -293,6 +293,19 @@ struct QuotasView: View {
 
     static let switchLine = 97.0
 
+    /// A closed account header's lines, longest first, so a narrow one drops its last parts whole. Claude's drops the word "next"
+    /// before the countdown, which many accounts' bars left no room for ("next reset…").
+    static func headerLines(_ subs: [Sub], words: [String], login: Bool, now: Date = .now) -> [String] {
+        let first = subs.isEmpty ? [] : [summary(subs, now: now, login: login)]
+        let parts = first + words
+        var lines = stride(from: parts.count, through: min(1, parts.count), by: -1).map { parts.prefix($0).joined(separator: " · ") }
+        if let whole = first.first, let cut = whole.range(of: " · next reset ") {
+            let short = whole.replacingCharacters(in: cut, with: " · reset ")
+            lines += [short, String(whole[..<cut.lowerBound])]
+        }
+        return lines
+    }
+
 
     /// The account whose login expired, here or on another Mac: "Test A login", or "2 logins". Short, so the header keeps it
     /// whole; `loginWhere` names the Macs for its tooltip.
@@ -335,11 +348,13 @@ struct QuotasView: View {
                         let note = key == "Claude" ? Self.loginNote(subs) : nil
                         HStack(spacing: 0) {
                             // Longest first, so a narrow header drops its last parts whole rather than ending in an ellipsis.
-                            let parts = (subs.isEmpty ? [] : [Self.summary(subs, login: note == nil)]) + words
-                            ViewThatFits(in: .horizontal) {
-                                ForEach(Array(stride(from: parts.count, through: min(1, parts.count), by: -1)), id: \.self) { n in
-                                    // The shortest keeps the old truncation, so a header too narrow for even its first part still fits.
-                                    Text(parts.prefix(n).joined(separator: " · ")).lineLimit(1).fixedSize(horizontal: n > min(1, parts.count), vertical: false)
+                            EachMinute {
+                                let lines = Self.headerLines(subs, words: words, login: note == nil)
+                                ViewThatFits(in: .horizontal) {
+                                    ForEach(lines.indices, id: \.self) { i in
+                                        // The shortest keeps the old truncation, so a header too narrow for even its first part still fits.
+                                        Text(lines[i]).lineLimit(1).fixedSize(horizontal: i < lines.count - 1, vertical: false)
+                                    }
                                 }
                             }
                             .font(.caption).monospacedDigit()
@@ -393,7 +408,8 @@ struct QuotasView: View {
         let extraName: [CGFloat] = [], extraTrail: [CGFloat] = []
         return SubRow.Widths(
             name: ((store.all.map { w($0.label, name) + ($0.active || $0.lastHour != nil ? 10 : 0) } + extraName).max() ?? 80) + 4,
-            trailing: ((store.all.map { w(SubRow.trailingText($0), trail) } + extraTrail).max() ?? 90) + 2)
+            // Measured a refresh ahead too: "2h" turning into "90m" is wider, and the columns are sized once per refresh.
+            trailing: ((store.all.flatMap { s in [0, 360].map { w(SubRow.trailingText(s, now: .now.addingTimeInterval($0)), trail) } } + extraTrail).max() ?? 90) + 2)
     }
 
 
@@ -492,36 +508,54 @@ struct BurnRow: View {
 
 /// The Pace section.
 /// One meter in points an hour: amber under the floor, where points expire; the band hatched green, which wastes
-/// nothing and doesn't run dry; red over the ceiling; the marker is the last 4 hours, as the menu bar shows. Under
+/// nothing and doesn't run dry; red over the ceiling; the marker is the last 4 hours, whatever window is picked (Burn.recent). Under
 /// it, each reset as a deadline.
 struct PaceSection: View {
     var band: Band
-    /// Points an hour over the picked window.
+    /// Points an hour lately.
     var now: Double
-    /// That window, in minutes.
+    /// Over how long, in minutes: Burn.recent, or longer while cswap's reads fail.
     var window: Int
 
     private func rate(_ v: Double) -> String { String(format: "%.1f", v) }
 
     var body: some View {
         // Closed by default: the menu bar's color already says where the pace sits.
-        let line = (Text(rate(now)).fontWeight(.semibold).foregroundStyle(color) + Text(" pts/h last \(TimeRange(rawValue: window)?.label ?? "") · ") + Text(word).foregroundStyle(color))
-            .foregroundStyle(.secondary).monospacedDigit()
-        // Open, the big meter replaces the small one, but neither shows the rate, so the line stays.
+        let lately = Text(rate(now)).fontWeight(.semibold).foregroundStyle(color)
+            + Text(" pts/h last \(TimeRange(rawValue: window)?.label ?? "\(window / 60)h") · ")
+        let zone = Text(word).foregroundStyle(color)
+        // Closed, what the floor is and when it ends, since it can halve within hours.
+        let need = band.legs.first.flatMap { leg in
+            band.zoneNow(now) == .over ? nil : Text("needs ") + Text(rate(leg.needed)).fontWeight(.semibold) + Text(" for \(Format.span(hours: leg.lasts))")
+        }
+        // Open, the big meter replaces the small one and has the floor, but not the rate, so that stays.
         Card(title: "Pace band", opens: false, summary: {
-            MiniMeter(value: now, floor: band.floor, ceiling: band.ceiling)
-            line
-        }, note: { line }) {
+            MiniMeter(value: now, floor: band.floor, ceiling: band.ceilingNow)
+            (lately + (need ?? zone)).foregroundStyle(.secondary).monospacedDigit()
+        }, note: { (lately + zone).foregroundStyle(.secondary).monospacedDigit() }) {
             VStack(alignment: .leading, spacing: 8) {
                 meter.frame(height: 32)
+                if let later { Text(later) }
                 deadlines
                 if let d = band.shortest {
-                    Text("The forecast leaves \(Int(d.short.rounded())) pts to expire by \(d.name)'s reset \(Format.when(d.reset)).")
+                    Text(d.week == nil ? "The forecast leaves \(Int(d.short.rounded())) pts to expire by \(d.name)'s reset \(Format.when(d.reset))."
+                         : "The forecast leaves \(Int(d.short.rounded())) pts unspent when \(d.name)'s free reset ends \(Format.when(d.reset)).")
                         .foregroundStyle(Theme.amber).lineLimit(2)
                 }
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
         }
+    }
+
+    /// The paces after the floor's: "Needs 12/h for 2h, then 8/h for 3h, then 4/h."
+    private var later: String? {
+        let legs = band.legs
+        guard legs.count > 1 else { return nil }
+        // The third stands for the rest, each slower than it.
+        let shown = legs.prefix(3)
+        return "Needs " + shown.enumerated().map { i, leg in
+            "\(rate(leg.needed))/h" + (i < shown.count - 1 ? " for \(Format.span(hours: leg.lasts))" : "")
+        }.joined(separator: ", then ") + "."
     }
 
     /// One row per reset, soonest first: points due by then (this account and every one before it), the pace
@@ -538,7 +572,7 @@ struct PaceSection: View {
                 let bold = d.name == binding?.name
                 GridRow {
                     Text(d.name).foregroundStyle(.primary).lineLimit(1)
-                    Text(Format.when(d.reset)).lineLimit(1)
+                    Text(Format.when(d.reset) + (d.week == nil ? "" : " · free reset ends")).lineLimit(1)
                     Text("\(Int(d.cumulative.rounded())) pts")
                     Text("\(rate(d.needed))/h").foregroundStyle(bold ? .primary : .secondary)
                     Text(d.short > 0.5 ? "short \(Int(d.short.rounded()))" : "covers it")
@@ -552,7 +586,7 @@ struct PaceSection: View {
 
 
     private var meter: some View {
-        let top = max(band.ceiling * 1.25, now * 1.1, 1)
+        let top = max(band.ceilingNow * 1.25, now * 1.1, 1)
         return Canvas { ctx, size in
             let w = size.width, x = { (v: Double) in w * min(v, top) / top }
             let y: CGFloat = 3, h: CGFloat = 10
@@ -561,8 +595,8 @@ struct PaceSection: View {
             ctx.drawLayer { ctx in
                 ctx.clip(to: bar)
                 ctx.fill(Path(CGRect(x: 0, y: y, width: x(band.floor), height: h)), with: .color(Theme.amber.opacity(0.35)))
-                ctx.fill(Path(CGRect(x: x(band.ceiling), y: y, width: w - x(band.ceiling), height: h)), with: .color(Theme.red.opacity(0.35)))
-                let zone = CGRect(x: x(band.floor), y: y, width: x(band.ceiling) - x(band.floor), height: h)
+                ctx.fill(Path(CGRect(x: x(band.ceilingNow), y: y, width: w - x(band.ceilingNow), height: h)), with: .color(Theme.red.opacity(0.35)))
+                let zone = CGRect(x: x(band.floor), y: y, width: x(band.ceilingNow) - x(band.floor), height: h)
                 ctx.fill(Path(zone), with: .color(Theme.green.opacity(0.18)))
                 var hatch = Path(), hx = zone.minX - h
                 while hx < zone.maxX { hatch.move(to: CGPoint(x: hx, y: zone.maxY)); hatch.addLine(to: CGPoint(x: hx + h, y: zone.minY)); hx += 4 }
@@ -570,22 +604,31 @@ struct PaceSection: View {
                 ctx.stroke(hatch, with: .color(Theme.green.opacity(0.9)), lineWidth: 1.2)
             }
             ctx.fill(Path(roundedRect: CGRect(x: x(now) - 1.5, y: 0, width: 3, height: 16), cornerRadius: 1.5), with: .color(.primary))
-            func label(_ t: String, _ at: CGFloat, _ c: Color = .secondary) {
-                ctx.draw(Text(t).font(.caption2).foregroundStyle(c).monospacedDigit(), at: CGPoint(x: min(max(at, 22), w - 22), y: 26))
-            }
-            label("expires", x(band.floor) / 2)
-            label(rate(band.floor), x(band.floor))
-            label("no waste", (x(band.floor) + x(band.ceiling)) / 2, Theme.green)
-            label(rate(band.ceiling), x(band.ceiling))
-            label("runs dry", (x(band.ceiling) + w) / 2)
+            let labels = [("expires", Color.secondary), (rate(band.floor), .secondary), ("no waste", Theme.green), (rate(band.ceilingNow), .secondary), ("runs dry", .secondary)]
+                .map { ctx.resolve(Text($0.0).font(.caption2).foregroundStyle($0.1).monospacedDigit()) }
+            let centers = Self.centers(floor: x(band.floor), ceiling: x(band.ceilingNow), width: w, labels: labels.map { $0.measure(in: size).width })
+            for (label, at) in zip(labels, centers) { if let at { ctx.draw(label, at: CGPoint(x: at, y: 26)) } }
         }
     }
 
+    /// Where the meter's five labels sit: each under its own part of the bar while they fit. A narrow band pushes its two
+    /// numbers out to either side of "no waste", and a word left without room is dropped whole.
+    static func centers(floor: CGFloat, ceiling: CGFloat, width: CGFloat, labels l: [CGFloat], gap: CGFloat = 5) -> [CGFloat?] {
+        let left = l[1] / 2 + gap + l[2] / 2, right = l[2] / 2 + gap + l[3] / 2
+        var mid = (floor + ceiling) / 2
+        var low = max(l[1] / 2, min(floor, mid - left)), high = min(width - l[3] / 2, max(ceiling, mid + right))
+        // Against an end of the bar, what's beside it moves in too.
+        if mid < low + left { mid = low + left; high = max(high, mid + right) }
+        if mid > high - right { mid = high - right; low = min(low, mid - left) }
+        let before = min(floor / 2, low - l[1] / 2 - gap - l[0] / 2), after = max((ceiling + width) / 2, high + l[3] / 2 + gap + l[4] / 2)
+        return [before >= l[0] / 2 ? before : nil, low, mid, high, after + l[4] / 2 <= width ? after : nil]
+    }
+
     private var color: Color {
-        switch band.zone(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
+        switch band.zoneNow(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
     }
     private var word: String {
-        switch band.zone(now) { case .under: "under the floor"; case .inside: "in the band"; case .over: "over the ceiling" }
+        switch band.zoneNow(now) { case .under: "under the floor"; case .inside: "in the band"; case .over: "over the ceiling" }
     }
 }
 
@@ -660,14 +703,15 @@ struct SubRow: View {
                 }
                 .frame(width: widths.name, alignment: .leading)
                 UsageBar(sub: sub)
-                trailing.frame(width: widths.trailing, alignment: .trailing)
+                // At least the column's width, never cut: a countdown that outgrows it between refreshes takes the room from its bar.
+                EachMinute { trailing.lineLimit(1).fixedSize() }.frame(minWidth: widths.trailing, alignment: .trailing)
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
             let lines = [Offer.rowLine(sub)].compactMap { $0 } + sub.extras
             if !lines.isEmpty {
                 HStack(spacing: 8) {
-                    Text(lines.joined(separator: " · "))
+                    EachMinute { Text(([Offer.rowLine(sub)].compactMap { $0 } + sub.extras).joined(separator: " · ")) }
                         .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                         .contentShape(Rectangle())
                         .onTapGesture(perform: onTap)
@@ -691,12 +735,12 @@ struct SubRow: View {
             let at = reset.timeIntervalSince(now) < 24 * 3600 ? Format.brief(reset) : Format.weekday(hour).prefix(2) + " " + Format.brief(hour)
             return at + " · " + Format.until(reset, now: now)
         }
-        return "\(Int(sub.left))% left · \(resetText(sub))"
+        return "\(Int(sub.left))% left · \(resetText(sub, now: now))"
     }
 
     /// Time to the reset, or why there isn't one.
-    static func resetText(_ sub: Sub) -> String {
-        if let reset = sub.weekReset { return Format.until(reset) }
+    static func resetText(_ sub: Sub, now: Date = .now) -> String {
+        if let reset = sub.weekReset { return Format.until(reset, now: now) }
         if sub.needsLogin { return "log in" }
         return sub.unstarted ? "unstarted" : "—"
     }
@@ -709,6 +753,12 @@ struct SubRow: View {
             (Text("\(Int(sub.left))%").fontWeight(.semibold) + Text(" left · \(Self.resetText(sub))").foregroundStyle(.secondary))
         }
     }
+}
+
+/// Redraws what it holds each minute, for a countdown in minutes (`Format.until`): the store alone redraws every 5.
+struct EachMinute<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    var body: some View { TimelineView(.everyMinute) { _ in content() } }
 }
 
 /// The closed Claude header's bars, as the menu bar item draws its accounts: one per account, most room first, red for the

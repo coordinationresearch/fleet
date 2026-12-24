@@ -169,7 +169,8 @@ struct BatteryView: View {
         case .d90, .d182: (0...6).compactMap { cal.date(byAdding: .month, value: -$0, to: cal.date(from: cal.dateComponents([.year, .month], from: now))!) }
         default: (0...7).compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }
         }
-        return ticks.filter { weekDomain.contains($0) }
+        // Oldest first, as TrendChart.dateTicks says.
+        return ticks.filter { weekDomain.contains($0) }.sorted()
     }
 
     private var weekAxis: some AxisContent {

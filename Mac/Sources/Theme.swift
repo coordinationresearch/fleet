@@ -43,6 +43,8 @@ enum Theme {
     static let onFill = Color.white
     /// Black in light and dark: a pace tick, text on yellow, a shadow, a pressed button.
     static let ink = Color.black
+    /// Where a far Mac's picture leaves room in its window, and behind that window's notices.
+    static let letterbox = Color.black
 
     static let session = Color(nsColor: .systemTeal)
     /// Fable: its part of Spend's bars and each Claude account's Fable limit.

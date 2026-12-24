@@ -470,6 +470,19 @@ final class HealthAlertTests: XCTestCase {
         XCTAssertEqual(HealthAlert.failing(m, now: 1000 + 3600).first?.name, "Health check")
     }
 
+    /// 2026-12-23: prompts the window janitor clears within 10 minutes kept putting red outlines on the tiles.
+    func testAPromptMarksTheCornerOnlyOnceTheJanitorHadItsTurn() throws {
+        let prompt = #"{"name":"System prompt","ok":false,"stops":["sessions"],"since":1000}"#
+        let m = try mac(#"{"time":1700,"checks":[\#(prompt)]}"#)
+        XCTAssertFalse(HealthAlert.corner(m, now: 1000 + HealthAlert.promptGrace - 1))
+        XCTAssertTrue(HealthAlert.corner(m, now: 1000 + HealthAlert.promptGrace))
+        XCTAssertEqual(HealthAlert.failing(m, now: 1100).map(\.name), ["System prompt"], "the popover still lists it")
+        let both = try mac(#"{"time":1100,"checks":[\#(prompt),{"name":"Claude login","ok":false,"stops":["sessions"],"since":1000}]}"#)
+        XCTAssertTrue(HealthAlert.corner(both, now: 1100), "another failure marks it at once")
+        let undated = try mac(#"{"time":1000,"checks":[{"name":"System prompt","ok":false,"stops":["sessions"]}]}"#)
+        XCTAssertTrue(HealthAlert.corner(undated, now: 1100), "a prompt with no start can't be held back")
+    }
+
     func testOnlyAFailureWithoutStopsLeavesTheCornerClear() throws {
         let m = try mac(#"{"time":1000,"checks":[{"name":"Codex login","ok":false,"stops":[]}]}"#)
         XCTAssertFalse(HealthAlert.corner(m, now: 1100))

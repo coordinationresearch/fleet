@@ -263,15 +263,17 @@ struct MiniBars: View {
     var color: Color = .secondary
     var colors: [Color]? = nil
     var peak: Double? = nil
+    /// Draws an empty bar in its own color, for a run whose colors say more than its values.
+    var colorsZeros = false
     init(values: [Int], color: Color) { self.values = values.map(Double.init); self.color = color }
-    init(values: [Double], color: Color = .secondary, colors: [Color]? = nil, peak: Double? = nil) {
-        self.values = values; self.color = color; self.colors = colors; self.peak = peak
+    init(values: [Double], color: Color = .secondary, colors: [Color]? = nil, peak: Double? = nil, colorsZeros: Bool = false) {
+        self.values = values; self.color = color; self.colors = colors; self.peak = peak; self.colorsZeros = colorsZeros
     }
     var body: some View {
         let peak = max(self.peak ?? values.max() ?? 1, 0.0001)
         HStack(alignment: .bottom, spacing: 1) {
             ForEach(Array(values.enumerated()), id: \.offset) { i, v in
-                let bar = RoundedRectangle(cornerRadius: 0.5).fill(v <= 0 ? Theme.track : colors?[safe: i] ?? color)
+                let bar = RoundedRectangle(cornerRadius: 0.5).fill(v < 0 ? .clear : v == 0 && !colorsZeros ? Theme.track : colors?[safe: i] ?? color)
                     .frame(width: self.peak == nil ? 2 : 3, height: v <= 0 ? 1 : max(1.5, 11 * CGFloat(min(v, peak) / peak)))
                 if self.peak != nil {
                     ZStack(alignment: .bottom) { RoundedRectangle(cornerRadius: 0.5).fill(Theme.track).frame(width: 3, height: 11); bar }

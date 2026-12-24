@@ -140,6 +140,8 @@ struct MacsReading: Codable, Equatable {
             var ok: Bool?
             var detail: String?
             var stops: [String]?
+            /// When the prompt a failing "System prompt" names was first seen.
+            var since: Double?
             /// What the check's script wants told (Alerts.scriptAlerts): nil when its state couldn't be read.
             var alerts: [Alert]?
             /// What the health medic is doing about a failing row (check.py's merge_medic): nil when it says nothing.

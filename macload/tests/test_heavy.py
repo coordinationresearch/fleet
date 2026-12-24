@@ -2716,6 +2716,19 @@ class SharedProcessTable(unittest.TestCase):
         self.assertGreater(self.on_disk()["ts"], old)
         self.assertEqual(self.on_disk()["rows"], found["rows"])
 
+    def test_the_table_carries_the_ssh_count_and_one_without_it_still_reads(self):
+        self.assertEqual(self.table(FakePs())["ssh"], 0)
+        self.assertEqual(self.on_disk()["ssh"], 0)
+        old = self.write(time.time() - 1)  # an older copy's table
+        self.assertIsNone(self.hostload._table_math(self.table(FakePs()), [])["ssh"])
+        self.assertNotIn("ssh", old)
+        self.write(time.time() - 1, ssh=41)
+        self.assertEqual(self.hostload._table_math(self.table(FakePs()), [])["ssh"], 41)
+        self.write(time.time() - 1, ssh="many")
+        ps = FakePs()
+        self.table(ps)
+        self.assertEqual(ps.count(), 2, "a count that isn't a number is read again")
+
     def test_the_age_counts_from_before_the_read(self):
         before = time.time()
         found = self.table(FakePs(delay=0.3))
@@ -2977,10 +2990,11 @@ class SharedProcessTable(unittest.TestCase):
         with mock.patch.object(self.hostload, "PROCS", self.path), \
                 mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
                 mock.patch.object(self.hostload.subprocess, "run", wraps=real) as run:
-            started = time.monotonic()
-            for _ in range(20):
-                self.hostload.resources(None, slots, False)
-            self.assertLess(time.monotonic() - started, self.hostload.PROCS_MAX_AGE)
+            # The first reading's table stands for all twenty, however long they take: 16 s on a full Mac.
+            table = self.hostload.process_table
+            with mock.patch.object(self.hostload, "process_table", lambda *a, **k: table(600.0, *a[1:], **k)):
+                for _ in range(20):
+                    self.hostload.resources(None, slots, False)
         ps = [c[0][0][:2] for c in run.call_args_list if c[0][0][0] == "/bin/ps"]
         self.assertEqual(sorted(ps), [["/bin/ps", "-ax"], ["/bin/ps", "-x"]])
 
@@ -3981,15 +3995,16 @@ class ExpressRun(unittest.TestCase):
 
     def test_a_short_run_records_itself_and_frees_the_lock(self):
         key, slots, express = self.start()
-        self.assertEqual(heavy.run_express(self.command(), express, slots, "Server"), 0)
+        with mock.patch.object(heavy, "EXPRESS_LIMIT", 20.0):  # on a full Mac even `true` took 0.5 s
+            self.assertEqual(heavy.run_express(self.command(), express, slots, "Server"), 0)
         record = heavy.express_read(key, self.store)
         self.assertEqual(record["open"], [])
         self.assertEqual((len(record["runs"]), record["runs"][-1][2]), (3, 0))
-        self.assertLess(record["runs"][-1][1], self.limit)
+        self.assertLess(record["runs"][-1][1], 20.0)
         self.assertFalse(heavy.held_elsewhere(self.lock))
         self.assertEqual((heavy.PLACED["lane"], heavy.PLACED["where"]), ("express", "here"))
         self.assertNotIn("moved", heavy.PLACED)
-        self.assertLess(heavy.PLACED["ran"], self.limit)
+        self.assertLess(heavy.PLACED["ran"], 20.0)
 
     def test_a_run_past_the_limit_takes_a_numbered_slot_and_frees_express(self):
         key, slots, express = self.start()
@@ -4242,8 +4257,9 @@ class ExpressRun(unittest.TestCase):
             slots = heavy.Slots(1, self.folder, held=list)
             code = heavy.run_here(command, slots.take(), slots, "Server")
             return heavy.express_verdict(heavy.express_read(key, self.store), key["files"], time.time()), code
-        self.assertEqual([run(["sh", "-c", "true"]) for _ in range(3)], [("new", 0), ("new", 0), ("short", 0)])
-        self.assertEqual(run(["sh", "-c", "exit 3"]), ("short", 3), "a quick failure says nothing")
+        with mock.patch.object(heavy, "EXPRESS_LIMIT", 20.0):  # on a full Mac even `true` took 0.5 s
+            self.assertEqual([run(["sh", "-c", "true"]) for _ in range(3)], [("new", 0), ("new", 0), ("short", 0)])
+            self.assertEqual(run(["sh", "-c", "exit 3"]), ("short", 3), "a quick failure says nothing")
         self.assertEqual(run(["sh", "-c", "sleep 0.6"]), ("long", 0))
         self.assertEqual(sorted(heavy.express_read(key, self.store)["files"]), ["a.test.ts"])
         self.assertGreaterEqual(heavy.PLACED["ran"], 0.6)
@@ -4404,9 +4420,9 @@ class GiveBack(unittest.TestCase):
         self.assertEqual(heavy.taker_now("Server", {"sender": "Laptop", "skip": ["Spare"]}, "fleet",
                                          ["scripts/mac.sh", "test"], read=free), "Third", "on its list")
 
-    def serve(self, took, taker, offer=True):
-        """serve_run with took() standing for each try for a slot and taker for taker_now: (exit, commands run,
-        stderr)."""
+    def serve(self, took, taker, offer=True, ssh=5):
+        """serve_run with took() standing for each try for a slot, taker for taker_now and ssh for the Mac's open SSH
+        connections: (exit, commands run, stderr)."""
         import contextlib
         import io
         folder = tempfile.mkdtemp()
@@ -4438,6 +4454,7 @@ class GiveBack(unittest.TestCase):
                 mock.patch.object(heavy, "slot_count", return_value=1), \
                 mock.patch.object(heavy, "Slots", Slots), \
                 mock.patch.object(heavy, "taker_now", taker), \
+                mock.patch.object(heavy.hostload, "process_table", return_value={"ssh": ssh}), \
                 mock.patch.object(heavy, "prune_mirrors", return_value=[]), \
                 mock.patch.object(heavy, "space_problem", return_value=None), \
                 mock.patch.object(heavy, "check_out"), mock.patch.object(heavy, "place_local_files"), \
@@ -4450,6 +4467,17 @@ class GiveBack(unittest.TestCase):
             code = heavy.serve_run(serve, ["npm", "test"])
         self.assertEqual(held, [], "no slot held once it ends")
         return code, ran, err.getvalue()
+
+    def test_a_run_past_the_ssh_limit_goes_back_at_once(self):
+        """Senders that all read room at once can't fill Remote Login: each arrival counts itself."""
+        most = heavy.hostload.SSH_TURN_BACK
+        self.assertLess(heavy.hostload.SSH_GATE, most)
+        self.assertLess(most, heavy.hostload.SSH_CAP)
+        code, ran, said = self.serve(lambda: True, lambda *a, **k: None, ssh=most + 1)
+        self.assertEqual((code, ran), (heavy.GIVE_BACK, []))
+        self.assertIn(f"has {most + 1} SSH connections open", said)
+        for offer, ssh in ((True, most), (True, None), (False, most + 1)):
+            self.assertEqual(self.serve(lambda: True, lambda *a, **k: None, offer, ssh)[:1], (0,), (offer, ssh))
 
     def test_a_waiting_run_goes_back_before_it_starts(self):
         code, ran, said = self.serve(lambda: False, lambda *a, **k: "Third")

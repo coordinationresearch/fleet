@@ -21,6 +21,7 @@ struct MacsView: View {
     @FocusState private var focused: Bool
     @Environment(\.popoverWiden) private var widen
     @Environment(\.controlsOn) private var controlsOn
+    @Environment(\.demoPanel) private var demoPanel
 
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
 
@@ -43,7 +44,9 @@ struct MacsView: View {
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
-        .onAppear { focused = true }
+        .onAppear {
+            focused = true
+        }
         // 1, 2, … pick the machine in that row.
         .onKeyPress(characters: .decimalDigits, phases: .down) { press in
             guard let n = Int(press.characters), n >= 1, let rows = store.reading.map(rows), n <= rows.count, let row = rows[n - 1] else { return .ignored }
@@ -1442,7 +1445,7 @@ struct TrendChart: View {
     struct Limit: Equatable { var value: Double; var name: String }
     /// A line with its own points, for a chart whose history isn't a Mac's buckets.
     /// A point with no value is a known hole, where the line stops however short it is.
-    struct Series { var name: String; var color: Color; var fill = false; var points: [(t: Date, v: Double?)] }
+    struct Series { var name: String; var color: Color; var fill = false; var heat: [Heat]? = nil; var points: [(t: Date, v: Double?)] }
     /// `count` is a plain number with no unit.
     enum Unit { case percent, perCore, gb, celsius, rpm, rate, watts, dbm, bits, count }
 
@@ -1460,12 +1463,16 @@ struct TrendChart: View {
     /// Bucket starts to mark with a band along the chart's top, each a bucket of the range wide.
     var flags: [Date] = []
     var flagColor: Color = Theme.red
+    /// Stretches of time to mark with the same band, over a faint tint the chart's height.
+    var spans: [ClosedRange<Date>] = []
     /// The y axis's ticks, in place of round numbers that cover the values.
     var yTicks: [Double]? = nil
     /// Where the range ends, when that isn't now: a summary read a while ago ends at its own time.
     var end: Date? = nil
     var loadingText = "Reading mac-load's records…"
     var emptyText = "No records for this range"
+    /// Each line's name and latest value over the chart. Off for one line whose caption names it.
+    var legend = true
     @Environment(\.popoverWiden) private var widen
 
     /// The stretch of time the chart draws.
@@ -1508,7 +1515,7 @@ struct TrendChart: View {
         let runSize = Dictionary(grouping: pts, by: { "\($0.line)/\($0.run)" }).mapValues(\.count)
         let loading = usesSeries ? series == nil : buckets == nil
         return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 10) {
+            if legend { HStack(spacing: 10) {
                 ForEach(Array(lines.enumerated()), id: \.offset) { j, l in
                     HStack(spacing: 3) {
                         if let heat = l.heat {
@@ -1530,7 +1537,7 @@ struct TrendChart: View {
                     }
                 }
             }
-            .font(.caption2).lineLimit(1)
+            .font(.caption2).lineLimit(1) }
             Chart {
                 ForEach(pts.filter { lines[$0.line].fill && lines[$0.line].heat == nil }) { p in
                     AreaMark(x: .value("t", p.t), y: .value("v", p.v / div), series: .value("s", "\(p.line)/\(p.run)"))
@@ -1578,7 +1585,7 @@ struct TrendChart: View {
             }
             .chartLegend(.hidden)
             .chartOverlay { proxy in
-                if !flags.isEmpty || limit != nil || lines.contains(where: { $0.heat != nil }) {
+                if !flags.isEmpty || !spans.isEmpty || limit != nil || lines.contains(where: { $0.heat != nil }) {
                     GeometryReader { g in
                         if let plot = proxy.plotFrame {
                             let f = g[plot]
@@ -1592,8 +1599,15 @@ struct TrendChart: View {
                                     .fixedSize().frame(width: f.width, alignment: .trailing)
                                     .position(x: f.midX, y: f.minY + y)
                             }
-                            ForEach(flags.filter { $0.addingTimeInterval(size) > start }, id: \.self) { t in
-                                if let a = proxy.position(forX: max(t, start)), let b = proxy.position(forX: min(t.addingTimeInterval(size), now)) {
+                            ForEach(spans.filter { $0.upperBound > start && $0.lowerBound < now }, id: \.lowerBound) { s in
+                                if let a = proxy.position(forX: max(s.lowerBound, start)), let b = proxy.position(forX: min(s.upperBound, now)) {
+                                    let w = max(2, b - a)
+                                    Rectangle().fill(flagColor.opacity(0.1)).frame(width: w, height: f.height).position(x: f.minX + a + w / 2, y: f.midY)
+                                    Rectangle().fill(flagColor).frame(width: w, height: 3).position(x: f.minX + a + w / 2, y: f.minY + 1.5)
+                                }
+                            }
+                            ForEach(Self.bands(flags.filter { $0.addingTimeInterval(size) > start }, size: size), id: \.lowerBound) { s in
+                                if let a = proxy.position(forX: max(s.lowerBound, start)), let b = proxy.position(forX: min(s.upperBound, now)) {
                                     Rectangle().fill(flagColor).frame(width: max(1, b - a), height: 3)
                                         .position(x: f.minX + (a + b) / 2, y: f.minY + 1.5)
                                 }
@@ -1733,7 +1747,7 @@ struct TrendChart: View {
 
     /// Each line's name, color, fill and heat, from whichever way in.
     private var keys: [(name: String, color: Color, fill: Bool, heat: [Heat]?)] {
-        usesSeries ? (series ?? []).map { ($0.name, $0.color, $0.fill, nil) } : lines.map { ($0.name, $0.color, $0.fill, $0.heat) }
+        usesSeries ? (series ?? []).map { ($0.name, $0.color, $0.fill, $0.heat) } : lines.map { ($0.name, $0.color, $0.fill, $0.heat) }
     }
 
     /// The divisor and unit the legend and axis show values in.
@@ -1787,16 +1801,33 @@ struct TrendChart: View {
         return a >= 9.95 || a == 0 ? String(format: "%.0f", v) : String(format: "%.1f", v)
     }
 
-    private func ticks(start: Date, now: Date) -> [Date] {
+    private func ticks(start: Date, now: Date) -> [Date] { Self.dateTicks(range, start: start, now: now) }
+
+    /// The flagged buckets as stretches of time, neighbors joined: drawn one by one, the phone's scaling left a seam
+    /// between each.
+    static func bands(_ flags: [Date], size: TimeInterval) -> [ClosedRange<Date>] {
+        flags.sorted().reduce(into: []) { out, t in
+            let end = t.addingTimeInterval(size)
+            if let last = out.last, t <= last.upperBound {
+                out[out.count - 1] = last.lowerBound...max(last.upperBound, end)
+            } else {
+                out.append(t...end)
+            }
+        }
+    }
+
+    /// The x axis's times, oldest first: Swift Charts centers a label between its tick and the next one in the list, so
+    /// newest first put each weekday under the day before it (until 2026-12-23).
+    static func dateTicks(_ range: TimeRange, start: Date, now: Date) -> [Date] {
         let cal = Calendar.current
         if range > .d7 {
             // A tick every week for 30 days, every month past that.
             let back = range == .d30 ? (0...4).compactMap { cal.date(byAdding: .day, value: -7 * $0, to: cal.startOfDay(for: now)) }
                 : (0...6).compactMap { cal.date(byAdding: .month, value: -$0, to: cal.date(from: cal.dateComponents([.year, .month], from: now))!) }
-            return back.filter { $0 >= start }
+            return back.filter { $0 >= start }.reversed()
         }
         return range == .d7
-            ? (0...7).compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }.filter { $0 >= start }
+            ? (0...7).reversed().compactMap { cal.date(byAdding: .day, value: -$0, to: cal.startOfDay(for: now)) }.filter { $0 >= start }
             : MacsView.clockTicks(from: start, to: now, every: range == .m10 ? 120 : range == .m30 ? 600 : range == .h2 ? 1800 : range == .h12 ? 7200 : 21600)
     }
 }
@@ -1805,10 +1836,10 @@ extension TrendChart {
     /// The second way in: lines that come with their own points. `series` nil shows `loading`, none in the range
     /// `empty`. The gap rule's bucket still comes from the range.
     init(series: [Series]?, range: TimeRange, unit: Unit, marks: [Double] = [], height: CGFloat = 56, flags: [Date] = [],
-         flagColor: Color = Theme.red, yTicks: [Double]? = nil, end: Date? = nil, loading: String = "Reading the history…",
-         empty: String = "No history for this range") {
+         flagColor: Color = Theme.red, spans: [ClosedRange<Date>] = [], yTicks: [Double]? = nil, end: Date? = nil, loading: String = "Reading the history…",
+         empty: String = "No history for this range", legend: Bool = true) {
         self.init(buckets: nil, range: range, lines: [], unit: unit, marks: marks, height: height, series: series, usesSeries: true,
-                  flags: flags, flagColor: flagColor, yTicks: yTicks, end: end, loadingText: loading, emptyText: empty)
+                  flags: flags, flagColor: flagColor, spans: spans, yTicks: yTicks, end: end, loadingText: loading, emptyText: empty, legend: legend)
     }
 }
 

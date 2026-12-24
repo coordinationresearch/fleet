@@ -140,13 +140,16 @@ def other_macs(hostname=None):
 
 
 def build_only():
-    """The ParaDev host ids of the Macs hosts.json keeps sessions off (`"sessions": false`): they take builds, so an
-    empty workspace list there isn't an idle Mac. Empty when no hosts.json reads."""
+    """The ParaDev host ids of the Macs hosts.json keeps sessions off (`"sessions": false`, unless `"rented_projects": true`
+    opens a rented one): they take builds, so an empty workspace list there isn't an idle Mac. Empty when no hosts.json
+    reads."""
     for path in HOSTS:
         try:
             with open(path) as f:
                 return {h["host_id"] for h in json.load(f).values()
-                        if isinstance(h, dict) and h.get("sessions") is False and isinstance(h.get("host_id"), str)}
+                        if isinstance(h, dict) and h.get("sessions") is False
+                        and not (h.get("rented") is True and h.get("rented_projects") is True)
+                        and isinstance(h.get("host_id"), str)}
         except (OSError, ValueError, AttributeError):
             continue
     return set()

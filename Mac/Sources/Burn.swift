@@ -1,12 +1,15 @@
 import Foundation
 
 /// How fast the Claude subs are being used over each picked TimeRange window (2h to 90d), plus the
-/// 4 hours the menu bar colors by, against the rate they can keep up: n subs give n × 100 points a week,
+/// 4 hours Pace band reads, against the rate they can keep up: n subs give n × 100 points a week,
 /// so 7 subs sustain about 4.17 points an hour. A point is one percentage point
 /// of one sub's weekly limit.
 struct Burn: Equatable, Sendable, Codable {
     /// The windows the burn row shows, in minutes.
     static let windows = TimeRange.picks.map(\.minutes)
+    /// The window Pace band reads, whichever is picked: its floor is what the next hours need, and spend-down holds the
+    /// same 4 hours against it. A month's average beside that floor can read as far short when the last hours aren't.
+    static let recent = 240
 
     /// Points an hour over each window, keyed by its minutes, at what a point costs now: hours before an offer began count
     /// as the points the same work takes today (Offer), so they compare with today's band and capacity.
@@ -44,7 +47,7 @@ struct Burn: Equatable, Sendable, Codable {
         darkens(minutes) ? Self.windows.first { $0 > minutes && !darkens($0) } ?? Self.windows.max()! : minutes
     }
 
-    /// The picked window's rate, which the runway, Pace and the menu bar all read. Nil while it's unknown.
+    /// The picked window's rate, which the runway and the menu bar both read. Nil while it's unknown.
     func rate(picked minutes: Int) -> (minutes: Int, perHour: Double)? {
         let m = rateWindow(minutes)
         guard capacity > 0, stopped == nil, !darkens(m), let r = perHour[m] else { return nil }
@@ -58,7 +61,7 @@ struct Burn: Equatable, Sendable, Codable {
         var perHour: [Int: Double] = [:]
         // The failing stretch holds no readings, so each window averages the part before it.
         let darkMinutes = dark.map { max(0, now.timeIntervalSince($0) / 60) } ?? 0
-        for m in windows {
+        for m in windows + [recent] {
             let since = now.addingTimeInterval(-Double(m) * 60)
             // Over the hours the log holds, so a 90-day window on 40 days of log isn't cut by half.
             let span = min(Double(m), first.map { max(60, now.timeIntervalSince($0) / 60) } ?? Double(m))

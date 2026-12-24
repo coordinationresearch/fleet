@@ -78,6 +78,8 @@ final class QuotasStore {
     var pickedMinutes: Int { UserDefaults.standard.object(forKey: "runwayMinutes") as? Int ?? TimeRange.d1.minutes }
     /// Points an hour over that window, and the window it read: the next longer one while failed reads darken it.
     var pickedRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: pickedMinutes) }
+    /// Pace band's rate (Burn.recent), or the picked window's from a Mac whose feed has no such window yet.
+    var recentRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: Burn.recent) ?? pickedRate }
 
     /// The runway's hourly use for the next week: the `minutes` window's rate, spread over the hours the way
     /// last week used it. Before cswap's log loads, Fleet's own last 24 hours, flat.
@@ -275,7 +277,12 @@ final class QuotasStore {
         let steps = burnLog.read(now: now)
         let lastHour = burnLog.lastHour(now: now)
         let freeResets = freeResets(claude, now: now)
-        claude = claude.map { var s = $0; s.lastHour = s.email.flatMap { lastHour[$0] }; s.freeReset = freeResets[s.id]; return s }
+        let listed: Set<String> = []
+        claude = claude.map { var s = $0
+            s.lastHour = s.email.flatMap { lastHour[$0] }
+            s.freeReset = freeResets[s.id] ?? s.email.flatMap { listed.contains($0) ? true : nil }
+            return s
+        }
         burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))
         burnSteps = steps
         // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.

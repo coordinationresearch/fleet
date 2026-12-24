@@ -1177,6 +1177,8 @@ def unfiled_problem(ws_id, text, transcript=None):
             "and name it in the reply. Then end the turn again.")
 
 
+
+
 # A Quick that offers "X or Y" with no pick drew "your rec" back in three sessions on 2026-11-25.
 # A yes-or-no Quick proposes its yes, so it needs no separate pick.
 CHOICE = re.compile(r"\bor\b")
@@ -1534,6 +1536,15 @@ def open_page(ws_id, response):
         # Published last: ParaDev moves updatedAt on pages nobody published.
         items = sorted((p for p in items or [] if p.get("publishedAt", "") is not None), key=lambda p: p.get("publishedAt") or p.get("createdAt") or "", reverse=True)
         slug = items[0].get("slug") if items else None
+    else:  # A command that only mentions publishing, such as a test run, can print a made-up page: its tab was dead.
+        try:
+            cli("pages", "get", slug)
+        except RuntimeError as e:
+            if "page not found" in str(e).lower():
+                log(f"{ws_id[:8]} page not opened: ParaDev has no {slug}")
+                return
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            pass  # Nobody can tell, so it opens as before.
     if not slug:
         return
     cli("panes", "open", "pages", "--workspace", ws_id, "--slug", slug)

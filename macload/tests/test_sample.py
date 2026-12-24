@@ -175,9 +175,12 @@ class Reading(unittest.TestCase):
         import time
         with tempfile.TemporaryDirectory() as d, mock.patch.object(sample, "TICKS", os.path.join(d, "t.json")), \
                 mock.patch.object(sample, "RATES", os.path.join(d, "r.json")):
-            t0 = time.time()
+            t0, cpu0 = time.time(), sum(os.times()[:4])
             r = sample.reading()
-            self.assertLess(time.time() - t0, 3.0)
+            # Quick by the processor time it and its commands take: on a full Mac the same reading waited 7.9 s for its
+            # turn (ForgeB, 2026-12-24). The wall limit is only for a reading that hangs.
+            self.assertLess(sum(os.times()[:4]) - cpu0, 3.0)
+            self.assertLess(time.time() - t0, 60.0)
         for key in ("time", "ts", "host", "load", "cores", "per_core", "busy", "nice", "mem_used", "swap_gb",
                     "disk_free_gb", "gpu", "slots", "slots_used", "slots_untracked"):
             self.assertIn(key, r)

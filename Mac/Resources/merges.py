@@ -31,6 +31,8 @@ from fleet import DEFAULT_PROJECTS, checkouts, github_lands, pr_projects, projec
 # Without gh no PR day is asked for or kept, so one is asked for once gh is there. A deployed fleet.py from before it
 # checked for gh has it.
 GH = getattr(fleet, "GH", True)
+# So does one that reads a repo on a limit of its own.
+GH_IN = getattr(fleet, "gh_in", None) or (lambda repo, *args: sh("gh", *args, cwd=repo))
 
 # Its own name, so a public build beside the private one never drops the other's kept days.
 CACHE = HOME / ".local/state/fleet/public-merge-days.json"
@@ -65,8 +67,8 @@ def midnights(now):
 def day_hours(repo, start, end):
     """Merged PRs in each local hour of one day, or None when gh fails."""
     z = lambda d: d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    raw = sh("gh", "pr", "list", "--state", "merged", "--search", f"merged:{z(start)}..{z(end)}",
-             "--json", "mergedAt", "--limit", "1000", cwd=repo)
+    raw = GH_IN(repo, "pr", "list", "--state", "merged", "--search", f"merged:{z(start)}..{z(end)}",
+                "--json", "mergedAt", "--limit", "1000")
     try:
         prs = json.loads(raw)
     except (TypeError, json.JSONDecodeError):

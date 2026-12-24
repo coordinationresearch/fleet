@@ -20,9 +20,12 @@ LINE = ("Wait on every build, land or timer in the foreground (an `until` loop u
         "SendMessage it your report, a summary of it, or progress notes.")
 
 
+
+
 def main():
     sys.stdin.read()  # Take the event, so Claude Code's write never meets a closed pipe.
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": LINE}}))
+    line = LINE
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": line}}))
     return 0
 
 

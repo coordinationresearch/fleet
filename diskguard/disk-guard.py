@@ -32,7 +32,7 @@ A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the s
 Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
 Log: ~/.local/state/disk-guard/disk-guard.jsonl (moves to disk-guard.jsonl.1 past LOG_CAP)
 """
-import glob, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile, time
+import glob, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile, threading, time
 import argparse
 
 HOME = os.path.expanduser("~")
@@ -1483,8 +1483,6 @@ def last_finished(path=STATUS):
 
 def watchdog(start, hours=MAX_RUN_HOURS):
     """Ends the run after `hours`, with a status that says where it stopped, so the next run can start."""
-    import threading
-
     def fire():
         problem = f"disk guard stopped itself after {hours:g} h, stuck {PHASE[0]}"
         status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(gib_free(), 1),
@@ -1502,6 +1500,8 @@ def watchdog(start, hours=MAX_RUN_HOURS):
     t.daemon = True
     t.start()
     return t
+
+
 
 
 def problem_list(free_gib):
@@ -1581,7 +1581,8 @@ def main():
     for path in (LOG, AGENT_LOG):
         cap_log(path)
     start = gib_free()
-    watchdog(start)
+    began = time.monotonic()
+    timer = watchdog(start)
     # Quick, at any free space, and before any thin, so the thin also frees what a snapshot kept of them.
     PHASE[0] = "removing apps' leftover launch copies"
     clones = prune_code_sign_clones()
