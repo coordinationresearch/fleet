@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import UserNotifications
 
 /// Fleet's alerts. Each keeps its "already told" state in defaults and re-arms when it clears, but only the kinds that

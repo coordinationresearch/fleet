@@ -13,6 +13,9 @@ struct BlockersReading: Codable, Equatable {
         var systems: Double
         var tokens: Double
         var compute: Double
+        /// Unrounded session-hours of systems' and compute's time by cause (`causeGroups`). Nil from a reading saved
+        /// before 2026-12-23.
+        var causes: [String: Double]? = nil
 
         /// Builds' waits and the load cap's holds. blockers.py counts at most the sessions working; a reading saved before 2026-12-15 may hold more.
         var queued: Double { min(compute, working) }
@@ -52,8 +55,11 @@ struct BlockersReading: Codable, Equatable {
         var systems: Double
         var tokens: Double
         var compute: Double
+        var causes: [String: Double]? = nil
 
-        var parts: Day { Day(day: "", working: working, owner: owner, systems: systems, tokens: tokens, compute: compute) }
+        var parts: Day {
+            Day(day: "", working: working, owner: owner, systems: systems, tokens: tokens, compute: compute, causes: causes)
+        }
     }
 
     /// One bar of the picked range: its parts, nil before the stage log began.
@@ -61,6 +67,41 @@ struct BlockersReading: Codable, Equatable {
         var start: Date
         var parts: Day?
         var id: Date { start }
+    }
+
+    /// One row of a category's breakdown over the picked range.
+    struct Cause: Identifiable, Equatable {
+        var name: String
+        var hours: Double
+        /// Of its category's hours, 0 to 1.
+        var share = 0.0
+        // An unread build can add time or take an overlapping pause away from Load cap.
+        enum Bound { case lower, upper }
+        var bound: Bound?
+        var id: String { name }
+
+        static let unknown = "Unknown cause"
+
+        /// "38h 40m", "45m", "<1m", "at least 2h 5m", or "unknown" for none found in a partial read.
+        var time: String {
+            if bound == .lower && hours <= 0 { return "unknown" }
+            // Round outward so a lower bound of 42 seconds never claims a full minute.
+            if bound == .lower && hours < 1 / 60.0 { return ">0m" }
+            let rounding: FloatingPointRoundingRule = bound == .lower ? .down : bound == .upper ? .up : .toNearestOrAwayFromZero
+            let m = Int((hours * 60).rounded(rounding))
+            let t = hours > 0 && m == 0 ? "<1m" : m < 60 ? "\(m)m" : "\(m / 60)h \(m % 60)m"
+            switch bound {
+            case .lower: return "at least \(t)"
+            case .upper: return hours > 0 ? "up to \(t)" : t
+            case nil: return t
+            }
+        }
+    }
+
+    /// The categories with a breakdown, each with its total and its causes' keys in blockers.py and names.
+    static var causeGroups: [(name: String, total: KeyPath<Day, Double>, causes: [(key: String, name: String)])] {
+        [("Systems", \.systems, [("queue", "Land queue"), ("failures", "API or login"), ("dialogs", "Dialogs")]),
+         ("Compute", \.queued, [("build", "Build waits"), ("cap", "Load cap")])]
     }
 
     /// What to get more of, from the last few days (blockers.py `more_of`): which, never how much.
@@ -171,6 +212,34 @@ struct BlockersReading: Codable, Equatable {
         return known.isEmpty ? nil : known.reduce(0, +)
     }
 
+    /// The Macs whose build waits didn't read ("Atlas build waits"), so compute is a floor.
+    var unreadBuilds: [String] { missing.filter { $0.hasSuffix("build waits") } }
+
+    /// A category's causes over the picked range, most hours first. Hours its bars don't explain (a row saved before the
+    /// causes, or a cause this build doesn't know) come last as unknown, and a cause at zero shows only without them.
+    /// Nil without a known bar, or when none of the category's hours has a cause.
+    func causes(_ category: String, over range: TimeRange) -> [Cause]? {
+        let known = (bars(range) ?? []).compactMap(\.parts)
+        guard !known.isEmpty, let group = Self.causeGroups.first(where: { $0.name == category }) else { return nil }
+        var rows = group.causes.map { c in
+            Cause(name: c.name, hours: known.reduce(0) { $0 + max($1.causes?[c.key] ?? 0, 0) },
+                  bound: unreadBuilds.isEmpty || category != "Compute" ? nil : (c.key == "build" ? .lower : .upper))
+        }
+        let unknown = known.reduce(0.0) { sum, d in
+            let rest = d[keyPath: group.total] - group.causes.reduce(0.0) { $0 + max(d.causes?[$1.key] ?? 0, 0) }
+            // The totals are rounded to 0.01 h and the causes aren't.
+            return sum + (rest > 0.0051 ? rest : 0)
+        }
+        let explained = rows.reduce(0.0) { $0 + $1.hours }, all = explained + unknown
+        guard explained > 0 || unknown == 0 else { return nil }
+        rows.sort { $0.hours != $1.hours ? $0.hours > $1.hours : $0.name < $1.name }
+        if unknown > 0 {
+            rows.removeAll { $0.hours == 0 && $0.bound != .lower }
+            rows.append(Cause(name: Cause.unknown, hours: unknown))
+        }
+        return rows.map { var c = $0; c.share = all > 0 ? c.hours / all : 0; return c }
+    }
+
     /// Your share of the picked range's session-hours, of every part's hours.
     func ownerShare(over range: TimeRange) -> Double? { share(\.owner, over: range) }
 
@@ -178,11 +247,11 @@ struct BlockersReading: Codable, Equatable {
     /// from an edge and compare across bars. Compute is its own band since 2026-12-15 (user: "Is
     /// compute the bottleneck or tokens the bottleneck?").
     static var parts: [(String, KeyPath<Day, Double>, Color)] {
-        [("Working", \.busy, Color(nsColor: .systemBlue)),
-         ("Compute", \.queued, Color(nsColor: .systemPurple)),
-         ("Tokens", \.tokens, Color(nsColor: .systemMint)),
+        [("Working", \.busy, Theme.working.opacity(0.70)),
+         ("Compute", \.queued, Theme.compute),
+         ("Tokens", \.tokens, Theme.tokens),
          ("Systems", \.systems, Theme.red),
-         ("You", \.owner, Color(nsColor: .cloudYellow))]
+         ("You", \.owner, Theme.attention.opacity(0.66))]
     }
 
     static func color(_ name: String) -> Color { parts.first { $0.0 == name }?.2 ?? .secondary }
@@ -249,6 +318,14 @@ struct WaitingNow: Codable, Equatable {
         var name: String
         var at: Double?
         var workspaces: [Workspace]?
+        /// True for a Mac hosts.json keeps sessions off. With no workspaces it reads "builds only", since "idle" beside
+        /// a Mac busy with builds was wrong.
+        var buildsOnly: Bool? = nil
+
+        enum CodingKeys: String, CodingKey { case name, at, workspaces, buildsOnly = "builds_only" }
+
+        /// What an empty list says in place of a count.
+        var none: String { buildsOnly == true ? "builds only" : "idle" }
     }
 
     /// What came to wait on him since he last typed to a session (blockers.py's `batch_now`). It only shows: no
@@ -378,6 +455,57 @@ struct MoreRow: View {
 }
 
 
+/// Systems' and compute's hours by cause under the legend, most first, each bar its share of the category (user,
+/// 2026-12-23).
+struct CauseRows: View {
+    var reading: BlockersReading
+    var range: TimeRange
+    @Environment(\.popoverWiden) private var widen
+
+    var body: some View {
+        // One grid, so both categories' bars start and end together.
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 5) {
+            ForEach(BlockersReading.causeGroups, id: \.name) { g in
+                let color = BlockersReading.color(g.name)
+                if g.name != BlockersReading.causeGroups.first?.name { Divider() }
+                title(g.name, color)
+                ForEach(reading.causes(g.name, over: range) ?? []) { row($0, color) }
+            }
+        }
+        .font(.caption).monospacedDigit()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func title(_ name: String, _ color: Color) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(name).fontWeight(.semibold).foregroundStyle(color).accessibilityAddTraits(.isHeader)
+            if reading.causes(name, over: range) == nil { Text("causes unknown").foregroundStyle(.secondary) }
+            if name == "Compute", !reading.unreadBuilds.isEmpty {
+                Text("\(reading.unreadBuilds.joined(separator: ", ")) unread").foregroundStyle(Theme.amber)
+            }
+        }
+    }
+
+    private func row(_ c: BlockersReading.Cause, _ color: Color) -> some View {
+        GridRow {
+            Text(c.name).frame(minWidth: 84 * widen, alignment: .leading).accessibilityHidden(true)
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Theme.track)
+                    // A few minutes beside days still shows as a dot.
+                    if c.hours > 0 { Capsule().fill(color).frame(width: max(g.size.height, g.size.width * min(c.share, 1))) }
+                }
+            }
+            .frame(height: 5)
+            .opacity(c.bound == nil ? 1 : 0) // Shares can shift in either direction when a worker returns.
+            .accessibilityHidden(true)
+            Text(c.time).foregroundStyle(c.time == "unknown" ? .secondary : .primary).lineLimit(1).fixedSize()
+                .frame(minWidth: 64 * widen, alignment: .trailing).gridColumnAlignment(.trailing)
+                .accessibilityLabel("\(c.name), \(c.time)")
+        }
+    }
+}
+
 /// The open Blockers section: who holds the sessions now, the picked range's slots, hours or days stacked by what
 /// held them as shares of each bar, and the reply rates against the week before. A bar is 100% since 2026-12-15: an
 /// hours axis left the plot's top half empty, and the daily total barely moves (user:
@@ -408,6 +536,8 @@ struct BlockersPanel: View {
                 }
             }
             legend
+            // Without rows for this range the chart's place already says so.
+            if !(reading.bars(range) ?? []).isEmpty { CauseRows(reading: reading, range: range) }
             rates
             if let r = reading.rhythm { RhythmRows(rhythm: r) }
         }
@@ -432,7 +562,8 @@ struct BlockersPanel: View {
     /// Which counts are unknown. A Mac whose stage log didn't read may hold sessions in any state, so blockers.py sends
     /// no counts then.
     private func unknown(_ owner: Int?) -> [String] {
-        let why = reading.missing.filter { $0 != "ParaDev" }
+        // Unread build waits leave only compute short, never these counts.
+        let why = reading.missing.filter { $0 != "ParaDev" && !reading.unreadBuilds.contains($0) }
         let because = why.isEmpty ? "ParaDev didn't list its workspaces" : "\(why.joined(separator: ", ")) unread"
         guard waiting != nil else { return reading.now == nil ? ["Sessions now: unknown, \(because)"] : [] }
         return (owner == nil ? ["Waiting on you: unknown"] : []) + (reading.now == nil ? ["Working and stopped: unknown, \(because)"] : [])
@@ -500,7 +631,7 @@ struct BlockersPanel: View {
     private var legend: some View {
         let hours = { (part: KeyPath<BlockersReading.Day, Double>) in
             guard let h = reading.total(part, over: range) else { return "–" }
-            return "\(BlockersReading.percent(reading.share(part, over: range))) · \(BlockersReading.hours(h))"
+            return (part == \.queued && !reading.unreadBuilds.isEmpty ? "partial " : "") + "\(BlockersReading.percent(reading.share(part, over: range))) · \(BlockersReading.hours(h))"
         }
         let item = { (name: String, part: KeyPath<BlockersReading.Day, Double>, color: Color) in
             HStack(spacing: 3) {

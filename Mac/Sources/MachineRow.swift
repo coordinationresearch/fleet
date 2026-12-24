@@ -37,7 +37,7 @@ struct MachineRow<Status: View>: View {
         }
     }
 
-    static func loadLevel(_ perCore: Double?) -> Int { perCore.map { MacsReading.level($0, 2, 4) } ?? 0 }
+    static func loadLevel(_ perCore: Double?) -> Int { MacsItem.loadLevel(perCore) }
 
     static var nameW: CGFloat { 96 }
     static var loadW: CGFloat { 26 }
@@ -48,17 +48,17 @@ struct MachineRow<Status: View>: View {
 /// One icon in a row's status column, with a count beside it when it has one: grey for why a Mac takes no more builds,
 /// green for its room, amber for builds waiting, red for what stops work. The row's hover says each in words.
 struct StatusIcon: Hashable {
-    enum Tone { case grey, green, amber, red }
+    enum Tone { case idle, good, warn, bad }
     var symbol: String
     var count: String? = nil
-    var tone: Tone = .grey
+    var tone: Tone = .idle
 
     var color: Color {
         switch tone {
-        case .grey: .secondary
-        case .green: Theme.green
-        case .amber: Theme.amber
-        case .red: Theme.red
+        case .idle: .secondary
+        case .good: Theme.green
+        case .warn: Theme.amber
+        case .bad: Theme.red
         }
     }
 }
@@ -76,11 +76,11 @@ struct StatusIcons: View {
     }
 
     static func folded(_ icons: [StatusIcon]) -> [StatusIcon] {
-        let grey = icons.filter { $0.tone == .grey && $0.count == nil }
+        let grey = icons.filter { $0.tone == .idle && $0.count == nil }
         guard grey.count > 1 else { return icons }
         var first = grey[0]
         first.count = "+\(grey.count - 1)"
-        return [first] + icons.filter { !($0.tone == .grey && $0.count == nil) }
+        return [first] + icons.filter { !($0.tone == .idle && $0.count == nil) }
     }
 
     private func row(_ icons: [StatusIcon]) -> some View {

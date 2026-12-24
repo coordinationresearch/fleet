@@ -30,7 +30,8 @@ class MatchMac(unittest.TestCase):
 
     def test_live_file(self):
         for key, facts in hostload.MACS.items():
-            self.assertEqual(hostload.match_mac([(facts.get("hostnames") or [key])[0]]), key)
+            for name in facts.get("hostnames") or [key]:  # one Mac's name can start with another's
+                self.assertEqual(hostload.match_mac([name]), key)
 
 
 if __name__ == "__main__":

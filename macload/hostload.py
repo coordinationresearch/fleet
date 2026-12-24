@@ -307,9 +307,11 @@ def match_mac(names, macs=None):
     on 2026-11-25 Nova took Laptop's role and Atlas became a worker."""
     macs = MACS if macs is None else macs
     for name in names:
-        for key, facts in macs.items():
-            if any(name.startswith(prefix) for prefix in (facts.get("hostnames") or [key])):
-                return key
+        # The longest prefix wins, since one Mac's name can start with another's.
+        fits = [(len(prefix), key) for key, facts in macs.items() for prefix in (facts.get("hostnames") or [key])
+                if name.startswith(prefix)]
+        if fits:
+            return max(fits)[1]
     return None
 
 

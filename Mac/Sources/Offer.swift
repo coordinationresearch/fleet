@@ -106,11 +106,11 @@ enum Offer {
         return said.contains(nil) ? nil : false
     }
 
-    /// The row's line for an account that still has its free reset, in the header's words; Codex's row has the same for its
-    /// banked one. Nothing for a used one or one Fleet can't tell.
+    /// The row's line for an account that still has its free reset; Codex's row has the same for its banked one, with its own
+    /// deadline. These all share the one in the header, so no row repeats it. Nothing for a used one or one Fleet can't tell.
     static func rowLine(_ sub: Sub, now: Date = .now) -> String? {
         guard sub.freeReset == true, now >= freeReset.start, now < freeReset.end else { return nil }
-        return "1 free reset · \(Format.until(freeReset.end, now: now)) left"
+        return "1 free reset"
     }
 }
 
@@ -129,11 +129,15 @@ struct OfferLine: View {
                 (times + until).fixedSize()
                 Spacer(minLength: 0)
                 if !left.isEmpty, now < Offer.freeReset.end {
-                    let count = Text("\(left.count) free reset\(left.count == 1 ? "" : "s")").fontWeight(.semibold)
-                        .foregroundStyle(Offer.freeReset.end.timeIntervalSince(now) < 24 * 3600 ? Theme.amber : .primary)
+                    let noun = "reset\(left.count == 1 ? "" : "s")", hours = Format.until(Offer.freeReset.end, now: now)
+                    let count = { (words: String) in
+                        Text("\(left.count) \(words)").fontWeight(.semibold)
+                            .foregroundStyle(Offer.freeReset.end.timeIntervalSince(now) < 24 * 3600 ? Theme.amber : .primary)
+                    }
+                    // A narrow header drops words, never the deadline: the account rows leave it to this line.
                     ViewThatFits(in: .horizontal) {
-                        (count + Text(" · \(Format.until(Offer.freeReset.end, now: now)) left")).fixedSize()
-                        count.fixedSize()
+                        (count("free " + noun) + Text(" · \(hours) left")).fixedSize()
+                        (count(noun) + Text(" · \(hours)")).fixedSize()
                     }
                     .tip(left.map(\.label).joined(separator: ", "))
                 }

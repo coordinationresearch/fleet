@@ -12,19 +12,24 @@ enum Screenshots {
         return URL(fileURLWithPath: args[i + 1])
     }
 
-    /// Sections flipped from their defaults, so the four popovers end at about the same height in fleet.jpg.
+    /// Sections open or closed against their defaults, so the four popovers end at about the same height in fleet.jpg.
     /// FLEET_SHOTS_FLIP overrides them, for trying others.
-    static var macs: Set<String> { flips("macs", ["Controls"]) }
-    static var pipeline: Set<String> { flips("pipeline", ["Working", "Workspaces"]) }
-    static var battery: Set<String> { flips("battery", ["Energy"]) }
+    static var macs: Folds { folds("Macs", ["Controls": true]) }
+    static var pipeline: Folds { folds("Pipeline", ["Working": false, "Workspaces": true]) }
+    static var battery: Folds { folds("Battery", ["Energy": false]) }
     /// Quotas' one closed card, Pace band, opens with every other card.
-    static var quotasCards: Bool { flips("quotas", []).contains("Pace band") }
-    private static func flips(_ name: String, _ standard: Set<String>) -> Set<String> {
+    static var quotasCards: Bool { flips("quotas", [:])["Pace band"] == true }
+    private static func folds(_ popover: String, _ standard: [String: Bool]) -> Folds {
+        Folds(Dictionary(uniqueKeysWithValues: flips(popover.lowercased(), standard).map { ("\(popover)/\($0.key)", $0.value) }))
+    }
+    private static func flips(_ name: String, _ standard: [String: Bool]) -> [String: Bool] {
         guard let all = ProcessInfo.processInfo.environment["FLEET_SHOTS_FLIP"] else { return standard }
-        // "macs=CPU,Memory;pipeline=Workspaces"
+        // "macs=CPU,Memory;pipeline=-Working": a name opens its section, and one after a minus closes it.
         for part in all.split(separator: ";") {
             let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            if kv.count == 2, kv[0] == Substring(name) { return Set(kv[1].split(separator: ",").map(String.init)) }
+            guard kv.count == 2, kv[0] == Substring(name) else { continue }
+            return Dictionary(kv[1].split(separator: ",").map { $0.hasPrefix("-") ? (String($0.dropFirst()), false) : (String($0), true) },
+                              uniquingKeysWith: { $1 })
         }
         return standard
     }
@@ -50,16 +55,16 @@ enum Screenshots {
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key
         if let first = reading.macs.first { await macs.readLong(first) }
-        popover(MacsView(store: macs, scrolls: false, toggled: Self.macs), "macs")
+        popover(MacsView(store: macs, scrolls: false).environment(\.folds, Self.macs), "macs")
 
         let battery = demoBattery(now: .now)
-        popover(BatteryView(store: battery, macs: macs, closed: Self.battery), "battery")
+        popover(BatteryView(store: battery, macs: macs).environment(\.folds, Self.battery), "battery")
 
         guard let pipeline = demoPipeline(now: .now) else {
             FileHandle.standardError.write(Data("No pipeline/ readings in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
             exit(1)
         }
-        popover(PipelineView(store: pipeline, scrolls: false, toggled: Self.pipeline), "pipeline")
+        popover(PipelineView(store: pipeline, scrolls: false).environment(\.folds, Self.pipeline), "pipeline")
         // With the live reading, as App.swift hands it over, so the Spend card shows as it does in the app.
         popover(QuotasView(store: store, live: pipeline.live, scrolls: false).environment(\.cardsOpen, Self.quotasCards), "quotas")
         let pipelineItem = PipelineItemController.image(pipeline.reading, macs: pipeline.live.series?.macs, waiting: pipeline.waitingNow)

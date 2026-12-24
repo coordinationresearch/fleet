@@ -21,8 +21,7 @@ struct BatteryView: View {
     private var longRows: [BatteryHour] { (minutes > Self.weekMinutes ? store.days : store.week).filter { $0.t >= weekDomain.lowerBound } }
     private var longUnit: Calendar.Component { minutes > Self.weekMinutes ? .day : .hour }
 
-    /// Sections clicked closed; each starts open, and a flip holds for as long as Fleet runs.
-    @State var closed: Set<String> = []
+    var folds = FoldState("Battery")
     @Environment(\.popoverWiden) private var widen
     @Environment(\.controlsOn) private var controlsOn
 
@@ -565,8 +564,9 @@ struct BatteryView: View {
     /// A section that folds to its title and a one-line summary, open until clicked closed.
     private func fold(_ name: String, summary: String = "", lines: [Text] = [], note: String = "", level: Int = 0, spacing: CGFloat,
                       @ViewBuilder _ content: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, lines: lines, level: level, open: !closeAll && !closed.contains(name), note: note, toggle: {
-            if closed.contains(name) { closed.remove(name) } else { closed.insert(name) }
+        let open = !closeAll && folds.isOpen(name, true)
+        return Fold(name: name, summary: summary, lines: lines, level: level, open: open, note: note, toggle: {
+            folds.click(name, from: open)
         }) {
             VStack(alignment: .leading, spacing: spacing) { content() }
         }
@@ -617,7 +617,7 @@ struct OutBanner: View {
     }
 
     var body: some View {
-        let ink = Color.black.opacity(0.88)
+        let ink = Theme.ink.opacity(0.88)
         HStack(spacing: 8) {
             Image(systemName: "leaf.fill").font(.system(size: 13, weight: .semibold))
             VStack(alignment: .leading, spacing: 1) {
@@ -632,14 +632,14 @@ struct OutBanner: View {
         }
         .foregroundStyle(ink)
         .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .systemYellow)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(Theme.saverOut))
     }
 
     private func pill(_ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label).font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
                 .padding(.horizontal, 9).padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Color.black.opacity(0.12)))
+                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.ink.opacity(0.12)))
         }
         .buttonStyle(.plain).disabled(ending)
     }
@@ -682,8 +682,8 @@ struct BatteryMeter: View {
                 }
                 if let mark {
                     Image(systemName: mark).font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
-                        .shadow(color: .black.opacity(0.5), radius: 1)
+                        .foregroundStyle(Theme.onFill)
+                        .shadow(color: Theme.ink.opacity(0.5), radius: 1)
                         .frame(maxWidth: .infinity)
                 }
             }

@@ -221,6 +221,8 @@ class SendBack(unittest.TestCase):
                "CLAUDE_CODE_ENTRYPOINT": entrypoint}
         if ws:
             env["SUPERSET_WORKSPACE_ID"] = ws
+        if os.environ.get("TZ"):  # clock_in reads this process's clock, so the hook must run on it too.
+            env["TZ"] = os.environ["TZ"]
         event = {"last_assistant_message": f"{text}\n\n{line}"}
         if retry:
             event["stop_hook_active"] = True

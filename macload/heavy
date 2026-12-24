@@ -36,6 +36,9 @@ numbered slot like any job and gives express back once it holds one. Histories l
 While a run waits to start, it keeps a run-<ns>-<pid>.wait marker in the slot folder, removed when the
 command starts or heavy exits (WaitMarker). hostload.waiting_runs lists the live ones.
 
+Runs waiting for a numbered slot here take the free ones in the order they started waiting. Each keeps a
+line-<ns>-<pid>.wait file in the slot folder while it can take a slot here (LinePlace).
+
 Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
 link to the other Mac dropped mid-run.
 """
@@ -100,6 +103,11 @@ DEFAULT_SLOTS = 2
 # couldn't move, an offload this Mac took). place() sets it from each snapshot; serve_run and local_snapshot open it.
 GATE_OPEN = [False]
 POLL = 7.0          # seconds between tries while waiting
+# A place in line for a slot (LinePlace) counts for this long after its run's last try. Six polls, 42 s: a live run's
+# slowest usual gap is 34 s, a POLL, one read of Macs that don't answer (hostload.snapshot gives up at 21 s, CONNECT_WAIT
+# included) and the longest JITTER, and the rest is for a loaded Mac. A wait for take.lock keeps a place fresh itself. So
+# a stopped run holds a free slot back for 42 s at most, and one slower than that only misses a turn: it keeps its place.
+LINE_FRESH = 6 * POLL
 SAY_EVERY = 60.0    # seconds between waiting lines
 JITTER = (0.5, 6.0)  # seconds, after a wait, so waiters don't all start on the same dip
 CACHE_ROOT = "Library/Caches/mac-load/offload"  # under the other Mac's home folder
@@ -441,11 +449,15 @@ class WaitMarker:
         os.makedirs(folder, mode=0o700, exist_ok=True)
         self.prune(folder)
         ns = time.time_ns()
-        lock = FileLock(os.path.join(folder, f"run-{ns:020d}-{os.getpid()}.wait"))
-        if not lock.take():
-            return
-        self.lock, self.since, self.where = lock, ns / 1e9, None
-        self.catch()
+        self.catch()  # and self.lock, before the file: a signal between the two would leave it
+        self.lock, self.since, self.where = FileLock(os.path.join(folder, f"run-{ns:020d}-{os.getpid()}.wait")), ns / 1e9, None
+        try:
+            taken = self.lock.take()
+        except Exception:
+            self.lock = None
+            raise
+        if not taken:
+            self.lock = None
 
     def prune(self, folder):
         now = time.time()
@@ -477,6 +489,8 @@ class WaitMarker:
         if threading.current_thread() is not threading.main_thread():
             return
         for sig in self.SIGNALS:
+            if sig in self.previous:
+                continue  # still in the chain, under a handler set since: going on top too would make it a ring
             current = signal.getsignal(sig)
             if current != self.on_signal and current != signal.SIG_IGN:
                 self.previous[sig] = current
@@ -535,6 +549,101 @@ class WaitMarker:
 WAIT = WaitMarker()
 
 
+LINE_WAIT = re.compile(r"line-(\d+)-(\d+)\.wait")
+
+
+def line_waiting(folder, busy, fixed=False, now=None):
+    """[(ns, pid)] for each other process's run in line for a numbered slot in folder, oldest first (LinePlace): a
+    line-<ns>-<pid>.wait file whose flock its run holds and whose run tried within LINE_FRESH. A file whose flock is free
+    is a dead run's and is removed. busy is how many slots are held: a run whose own fixed count (HEAVY_SLOTS)
+    is that full can't take the free one, so it doesn't count, and for a caller with a fixed count (fixed) neither does
+    one whose slot math is. Two runs on the slot math read the same Mac, so between them the count may have grown since
+    the earlier one looked. Call it under take.lock, which every place's creation holds too, so a file never goes
+    between its creation and its flock."""
+    now = time.time() if now is None else now
+    found = []
+    for name in os.listdir(folder):
+        match = LINE_WAIT.fullmatch(name)
+        if not match or int(match.group(2)) == os.getpid():
+            continue
+        path = os.path.join(folder, name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a FIFO by that name can't hang it
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                pass  # held: its run is alive
+            else:
+                os.unlink(path)
+                continue
+            if abs(now - info.st_mtime) > LINE_FRESH:
+                continue
+            try:
+                body = json.loads(os.read(fd, 256))
+                count = body["count"] if fixed or body["fixed"] else None
+                if count is not None and count <= busy:
+                    continue
+            except (ValueError, TypeError, KeyError):
+                pass  # not whole: it counts, for LINE_FRESH at most
+            found.append((int(match.group(1)), int(match.group(2))))
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return sorted(found)
+
+
+class LinePlace(WaitMarker):
+    """This run's place in line for a numbered slot here: line-<ns>-<pid>.wait in the slot folder, under this process's
+    flock, where ns is when the run started waiting. Its mtime is the run's last try, and it holds {"count", "fixed"},
+    the slot count that try saw and whether that count is fixed. The run markers (run-*.wait) can't be the line: they
+    also cover waits for a worker, the load cap or another Mac. Copies of heavy from before 2026-12-23 read neither
+    name nor file, so they race as they did and nothing here holds them back.
+
+    keep() makes or refreshes it, leave() removes it, and end() removes it for good. A signal removes it first, as it
+    does a run marker. Nothing here ever fails a run: without its file a run waits as before, and only the runs that
+    came later stop seeing it."""
+
+    def keep(self, since, count, fixed):
+        """Under take.lock, after a try that took no slot."""
+        with self.guard:
+            if self.ended:
+                return
+            try:
+                if self.lock is None:
+                    self.catch()  # before the file, so no signal leaves one
+                    self.lock = FileLock(os.path.join(self.folder, f"line-{since:020d}-{os.getpid()}.wait"))
+                    if not self.lock.take():
+                        raise OSError(f"{self.lock.path} is held")
+                # Padded over the old body, the pid FileLock wrote included.
+                os.pwrite(self.lock.fd, json.dumps({"count": count, "fixed": fixed}).encode().ljust(64), 0)
+                self.touch()
+            except Exception:  # noqa: BLE001 - the line never stops a run
+                self.leave()
+
+    def touch(self):
+        """Says this run is trying now."""
+        with self.guard:
+            try:
+                if self.lock is not None:
+                    os.utime(self.lock.fd)
+            except Exception:  # noqa: BLE001 - it counts as stopped after LINE_FRESH, and waits on
+                pass
+
+    def leave(self):
+        self.drop()
+        try:
+            self.uncatch()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 class Slots:
     """This Mac's slots. A plain UI hold leaves them as they are: builds run beside it at nice 10 (user,
     2026-12-08). While an exclusive hold (a pixel or timing capture, hostload.exclusive) holds the Mac, every slot
@@ -550,7 +659,12 @@ class Slots:
     A land-queue job (land, hostload.LAND unless given) goes first: while it waits it keeps a marker in the slot
     folder (land_waiting), and no other job takes a free slot while a live marker exists. Land jobs go among
     themselves in marker order. When every numbered slot is held, a land job may take the land slot
-    (hostload.LAND_SLOT), which only one land job holds at a time and no other job ever takes."""
+    (hostload.LAND_SLOT), which only one land job holds at a time and no other job ever takes.
+
+    The other jobs go in the order they started waiting (2026-12-23): one that could take a slot here keeps a place
+    (LinePlace), and a run takes a free slot only when more are free than earlier runs wait for (line_waiting). A run
+    that can't take one now, for a hold, a saver mode, a memory gate or elsewhere, keeps none, and gets its old place
+    back once it can."""
 
     def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None, ui=False, land=None):
         self.counter = count if callable(count) else (lambda: count)
@@ -566,11 +680,17 @@ class Slots:
         self.ui = ui
         self.land = hostload.LAND[0] if land is None else land
         self.marker, self.reserved = None, False
+        self.fixed = not callable(count)
+        self.line = LinePlace(folder)
+        self.arrived = None  # when this run started waiting, in ns: its place in line
 
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
         whatever the command), or a hold stops this command (an exclusive one, or any for a UI run), unless the
         command is an offscreen check, or this Mac is rented and the command off its list (elsewhere)."""
+        if self.arrived is None:
+            # A run that waited for a worker or the UI Mac first has waited since then.
+            self.arrived = int(WAIT.since * 1e9) if WAIT.live and WAIT.since else time.time_ns()
         if self.elsewhere:
             self.why = self.elsewhere
             self.unqueue()
@@ -587,6 +707,8 @@ class Slots:
                 self.why = hold_why  # Notes's land reads this line as written
                 if self.land:
                     self.queue_in_turn()  # its place in line holds through the hold
+                else:
+                    self.line.leave()  # a run the hold doesn't stop may go first
                 return None
             beside = not self.offscreen
             if not beside and not self.told:
@@ -602,6 +724,7 @@ class Slots:
             mine = os.path.basename(self.marker.path) if self.marker else None
             waiting = land_waiting(self.folder, mine)
             free = self.count - len(busy)
+            ahead = [] if self.land else self.earlier(len(busy))
             if self.land:
                 # Earlier land jobs get the free slots first, and the land slot.
                 ahead = [w for w in waiting if mine is None or w[0] < mine]
@@ -616,8 +739,17 @@ class Slots:
                 more = f" and {len(waiting) - 1} more" if len(waiting) > 1 else ""
                 self.why = (f"yielding to a land-queue job (pid {pid}{more}) waiting here for "
                             f"{hold_age(time.time() - since)}, which goes first")
+                self.keep_place()
+                return None
+            elif ahead and 0 < free <= len(waiting) + len(ahead):
+                since, pid = ahead[0]
+                more = f" and {len(ahead) - 1} more" if len(ahead) > 1 else ""
+                self.why = (f"yielding to an earlier run (pid {pid}{more}) waiting here for "
+                            f"{hold_age(time.time() - since / 1e9)}, which go{'' if more else 'es'} first")
+                self.keep_place()
                 return None
             if len(busy) >= self.count:
+                self.keep_place()
                 return None
             if beside and not self.told:
                 self.told = True
@@ -632,9 +764,27 @@ class Slots:
                         self.out(f"this land-queue job goes ahead of every other job waiting here, into slot {i}.")
                     self.unqueue()
                     return i
+            self.keep_place()
             return None
         finally:
             turn.release()
+
+    def earlier(self, busy):
+        """The runs ahead of this one in line (line_waiting), or none after any error: then it races, as before."""
+        try:
+            return [run for run in line_waiting(self.folder, busy, self.fixed) if run < (self.arrived, os.getpid())]
+        except Exception:  # noqa: BLE001 - the line never stops a run
+            return []
+
+    def keep_place(self):
+        """This run's place in line, made or refreshed, under take.lock. A land job has its own line, and a run a closed
+        memory gate keeps out (slot_count's shut) can't take a slot another run may."""
+        if self.land:
+            return
+        if getattr(self.counter, "shut", False):
+            self.line.leave()
+        else:
+            self.line.keep(self.arrived, self.count, self.fixed)
 
     def take_land(self, top):
         """take() for a land job when every numbered slot is held: the land slot, or None (queued) when another land
@@ -670,6 +820,7 @@ class Slots:
         if not turn.take():
             WAIT.begin(f"a slot on {mac_name(self.here_mac())}: another heavy holds take.lock")
             while not turn.take():
+                self.line.touch()
                 time.sleep(0.05)
         return turn
 
@@ -692,7 +843,9 @@ class Slots:
             self.marker = lock
 
     def unqueue(self):
-        """Removes this job's marker, while it still holds its flock, so no reader takes it for stale in between."""
+        """Removes this job's marker, while it still holds its flock, so no reader takes it for stale in between, and
+        its place in the other jobs' line."""
+        self.line.leave()
         if self.marker:
             try:
                 os.unlink(self.marker.path)
@@ -733,6 +886,7 @@ def slot_count(mac, env=None):
         try:
             r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
             computed.gate = r.get("mem_gate")  # Slots reads it: a gated Mac's land slot stays shut too
+            computed.shut = bool(r.get("mem_gate")) and not GATE_OPEN[0]  # no slot for this run, though others may get one
             # The land slot is outside the count: its job fills the slot math's load, but never a numbered slot.
             used = r.get("slots_used", 0) - (0 if r.get("land_free", True) else 1)
             if r.get("worker_capped"):
@@ -750,9 +904,9 @@ def slot_count(mac, env=None):
                 return max(1, used + r["room"])
             return max(1, r["slots"] - r.get("slots_untracked", 0))
         except Exception:  # noqa: BLE001
-            computed.gate = None
+            computed.gate, computed.shut = None, False
             return DEFAULT_SLOTS
-    computed.gate = None
+    computed.gate, computed.shut = None, False
     return computed
 
 
@@ -838,9 +992,14 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     worker too, and before a move mid-wait: ("express", express) once it holds it. The tries and sleeps for a slot
     are the same with it as without it."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
-    result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express)
+    unqueue = getattr(slots, "unqueue", lambda: None)
+    try:
+        result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express)
+    except BaseException:
+        unqueue()
+        raise
     if result[0] != "here":
-        getattr(slots, "unqueue", lambda: None)()  # a land job that goes elsewhere keeps no place in line here
+        unqueue()  # a run that goes elsewhere keeps no place in line here
     return result
 
 
@@ -872,6 +1031,8 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             holding, expired = False, True
             out(f"no worker had room for {hostload.DAILY_WAIT / 60:g} minutes, so this runs on {mac_name(snap['here'])} "
                 "at nice 10 once a slot is free.")
+        if holding and getattr(slots, "line", None):
+            slots.line.leave()  # it takes no slot here for now
         slot = None if holding else slots.take()
         if slot is not None:
             if waited:
@@ -1488,6 +1649,7 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
     if done.wait(max(0.0, EXPRESS_LIMIT - (clock() - started))):
         return
     told = False
+    slots.arrived = None  # the command runs, so a wait before it started gives it no place ahead of runs that wait
     while True:
         with express.guard:
             if done.is_set():
@@ -1557,6 +1719,8 @@ def run_express(command, express, slots, here_mac):
         with express.guard:
             if not express.taking:
                 slots.release()
+        if getattr(slots, "line", None):
+            slots.line.end()  # a try still under way, which heavy may not outlive, gets no place in line either
         express.release()
     say(f"exit {code} on {mac_name(here_mac)}, after {duration(ran)}.")
     return code

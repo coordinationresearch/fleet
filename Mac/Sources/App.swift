@@ -33,6 +33,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     lazy var store = QuotasStore()
     private var statusItem: StatusItemController?
     private let popover = NSPopover()
+    /// The sections he opened or closed, in every popover.
+    private let folds = Folds(in: .standard)
     let pipeline = PipelineStore()
     private var pipelineItem: PipelineItemController?
     private var live: LiveStore { pipeline.live }
@@ -97,26 +99,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             batteryItem = BatteryItemController(store: battery, target: self, action: #selector(toggleBattery))
             batteryPopover.behavior = .transient
             batteryPopover.delegate = self
-            batteryPopover.contentViewController = NSHostingController(rootView: BatteryView(store: battery, macs: macs))
+            batteryPopover.contentViewController = NSHostingController(rootView: BatteryView(store: battery, macs: macs).environment(\.folds, folds))
             battery.start()
             macs.onHereEnergy = { [battery] groups in battery.noteEnergy(groups) }
         }
         statusItem = StatusItemController(store: store, target: self, action: #selector(togglePopover))
         popover.behavior = .transient
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: QuotasView(store: store, live: live))
+        popover.contentViewController = NSHostingController(rootView: QuotasView(store: store, live: live).environment(\.folds, folds))
         store.start()
         // Created third, so it sits left of the usage item.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
         macsPopover.behavior = .transient
         macsPopover.delegate = self
-        macsPopover.contentViewController = NSHostingController(rootView: MacsView(store: macs))
+        macsPopover.contentViewController = NSHostingController(rootView: MacsView(store: macs).environment(\.folds, folds))
         macs.start()
         // Created last, so it sits leftmost, left of the Macs item.
         pipelineItem = PipelineItemController(store: pipeline, target: self, action: #selector(togglePipeline))
         pipelinePopover.behavior = .transient
         pipelinePopover.delegate = self
-        pipelinePopover.contentViewController = NSHostingController(rootView: PipelineView(store: pipeline))
+        pipelinePopover.contentViewController = NSHostingController(rootView: PipelineView(store: pipeline).environment(\.folds, folds))
         pipeline.live.subs = { [unowned self] in max(self.store.claude.count, 1) }
         pipeline.start()
         hotKeys = [
@@ -152,16 +154,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func toggleMacs() {
-        guard let item = macsItem, let button = item.button else { return }
+        guard let button = macsItem?.button else { return }
         // The popover opens on this Mac wherever the click lands; while it's open, a click on
-        // another Mac's graph switches to that Mac.
-        let key = NSApp.currentEvent.flatMap { e in e.window === button.window ? item.key(at: button.convert(e.locationInWindow, from: nil).x) : nil }
-        if open === macsPopover, let key, !macs.shows(key) {
-            macs.selected = key
-            Task { await macs.refreshSelected() }
-            return
-        }
+        // another machine's tile switches to that one.
+        // A press dragged off the item has no release here, so only a release ends one; the shortcut always toggles.
+        let picked = pressPicked && NSApp.currentEvent?.type == .leftMouseUp
+        pressPicked = false
+        if picked || pickClicked() { return }
         toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
+    }
+
+    /// Whether the press under way already switched machines, so its release doesn't close the popover.
+    private var pressPicked = false
+
+    /// Switches the open Macs popover to the machine whose tile was clicked. False when there's none, or it's showing.
+    private func pickClicked() -> Bool {
+        guard open === macsPopover, let key = macsItem?.clickedKey else { return false }
+        if macs.shows(key) { return false }
+        macs.selected = key
+        Task { await macs.refreshSelected() }
+        return true
+    }
+
+    /// On macOS 27 a press on the item closes its transient popover and the button's action never runs (docs/facts.md),
+    /// so a press on another machine's tile switches to it here and keeps the popover open.
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        pressPicked = popover === macsPopover && NSApp.currentEvent?.type == .leftMouseDown && pickClicked()
+        return !pressPicked
     }
 
     @objc private func togglePipeline() {
@@ -218,6 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverWillClose(_ notification: Notification) {
+        pressPicked = false
         if let p = notification.object as? NSPopover, p === open { open = nil }
         if (notification.object as? NSPopover) === batteryPopover { battery.popoverClosed() }
         if (notification.object as? NSPopover) === macsPopover { macs.popoverClosed() }

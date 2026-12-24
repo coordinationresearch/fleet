@@ -1107,9 +1107,9 @@ final class QuotasTests: XCTestCase {
             m.here = here
             calm.here = here
             XCTAssertEqual(MacsItem.flag(m, now: now), 1)
-            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].tint, 0)
-            XCTAssertEqual(MacsItemController.columns([m], now: now)[0].x.upperBound,
-                           MacsItemController.columns([calm], now: now)[0].x.upperBound, accuracy: 0.5)
+            XCTAssertEqual(MacsItemController.tiles([m], now: now)[0].tint, 0)
+            XCTAssertEqual(MacsItemController.tiles([m], now: now)[0].rect.maxX,
+                           MacsItemController.tiles([calm], now: now)[0].rect.maxX, accuracy: 0.5)
         }
     }
 

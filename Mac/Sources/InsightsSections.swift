@@ -65,7 +65,7 @@ struct InsightsSections: View, Equatable {
         }
         .menuStyle(.borderlessButton).fixedSize()
         // The picker is a control, so it stays open or closed.
-        return Card(title: "Runway at the last \(window)'s rate", summary: { picker }, note: { picker }) {
+        return Card(title: "Runway at the last \(window)'s rate", key: "Runway", summary: { picker }, note: { picker }) {
             Chart {
                 // Each empty hour is shaded by how many extra subs would fill it: light for +1, dark for more than +5.
                 ForEach(needs.keys.sorted(), id: \.self) { h in
@@ -292,10 +292,10 @@ struct InsightsSections: View, Equatable {
                 // The picked day: a white tick under its bar.
                 if let sel {
                     BarMark(x: .value("day", sel.date), yStart: .value("spend", -peak * 0.06), yEnd: .value("spend", -peak * 0.02))
-                        .foregroundStyle(Color.white).cornerRadius(1)
+                        .foregroundStyle(Theme.onFill).cornerRadius(1)
                 }
                 if let target {
-                    RuleMark(y: .value("target", target)).foregroundStyle(Color.white.opacity(0.9))
+                    RuleMark(y: .value("target", target)).foregroundStyle(Theme.onFill.opacity(0.9))
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
                 }
             }
@@ -357,21 +357,23 @@ struct InsightsSections: View, Equatable {
 ///.
 struct Card<Summary: View, Note: View, Content: View>: View {
     var title: String
-    /// Whether the card starts open; a click flips it for as long as Fleet runs.
+    /// The name his click on it is kept under: the title, unless the title changes with a picked range.
+    var key: String
+    /// Whether the card starts open, until he clicks it.
     var opens = true
     @ViewBuilder var summary: () -> Summary
     @ViewBuilder var note: () -> Note
     @ViewBuilder var content: () -> Content
 
-    /// Nil until clicked: until then the card follows `opens`.
-    @State private var flipped: Bool?
+    private let folds = FoldState("Quotas")
     @Environment(\.cardsOpen) private var cardsOpen
-    private var open: Bool { flipped ?? (opens || cardsOpen) }
+    private var open: Bool { folds.isOpen(key, opens || cardsOpen) }
 
-    init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
+    init(title: String, key: String? = nil, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
          @ViewBuilder note: @escaping () -> Note, @ViewBuilder content: @escaping () -> Content) {
         assert(Summary.self != EmptyView.self, "Card \(title) needs a summary beside its chevron")
         self.title = title
+        self.key = key ?? title
         self.opens = opens
         self.summary = summary
         self.note = note
@@ -381,7 +383,7 @@ struct Card<Summary: View, Note: View, Content: View>: View {
     var body: some View {
         VStack(alignment: .leading, spacing: SectionTitle.below) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Button { flipped = !open } label: {
+                Button { folds.click(key, from: open) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         SectionTitle(title)
                         FoldChevron(open: open)
@@ -408,9 +410,9 @@ extension EnvironmentValues {
 
 extension Card where Note == EmptyView {
     /// A card whose open rows say everything its summary does.
-    init(title: String, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
+    init(title: String, key: String? = nil, opens: Bool = true, @ViewBuilder summary: @escaping () -> Summary,
          @ViewBuilder content: @escaping () -> Content) {
-        self.init(title: title, opens: opens, summary: summary, note: { EmptyView() }, content: content)
+        self.init(title: title, key: key, opens: opens, summary: summary, note: { EmptyView() }, content: content)
     }
 }
 

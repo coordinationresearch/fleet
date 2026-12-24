@@ -96,7 +96,7 @@ final class StatusItemController {
 
     /// A band zone's color in the menu bar, as the popover's: red over, green at or under.
     nonisolated static func color(_ zone: Band.Zone) -> NSColor {
-        zone == .over ? .alertRed : .systemGreen
+        zone == .over ? .alertRed : .barGreen
     }
 
     /// Small bars, each filled to what's left this week with a white tick where even pace would be: the Claude
@@ -115,15 +115,6 @@ final class StatusItemController {
         // The pool's percent leads in place of the pace number when there's a pool (one-builder-pool.md, decision 1).
         let pool = loading || real.first?.kind != .claude ? nil : pool
         let barW: CGFloat = 3, gap: CGFloat = 1, barH: CGFloat = 16, h: CGFloat = 22, pad: CGFloat = 3
-        // Faded inside a dynamic color: withAlphaComponent on labelColor fixes it to the app's
-        // appearance, which drew the % white on a light menu bar.
-        func faded(_ color: NSColor) -> NSColor {
-            NSColor(name: nil) { appearance in
-                var resolved = color
-                appearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) ?? color }
-                return resolved.withAlphaComponent(resolved.alphaComponent * 0.7)
-            }
-        }
         // A number running vertically, reading bottom to top, in rounded heavy type, with its % at two thirds size and
         // 70% opacity so the number stands out. A long one ("+150%") steps down a size until it fits the bar's height.
         func number(_ digits: String, _ color: NSColor) -> NSAttributedString {
@@ -133,7 +124,7 @@ final class StatusItemController {
                 let rounded = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: size) } ?? base
                 let small = NSFont(descriptor: rounded.fontDescriptor.withSize(size * 2 / 3), size: size * 2 / 3) ?? rounded
                 out = NSMutableAttributedString(string: digits, attributes: [.font: rounded, .foregroundColor: color])
-                out.append(NSAttributedString(string: "%", attributes: [.font: small, .foregroundColor: faded(color)]))
+                out.append(NSAttributedString(string: "%", attributes: [.font: small, .foregroundColor: color.faded(0.7)]))
                 if out.size().width <= h - 1 { break }
             }
             return out
@@ -170,7 +161,7 @@ final class StatusItemController {
                 NSColor.alertRed.setFill()
                 NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
                 if sub.left > 0.5 {
-                    NSColor.systemGreen.setFill()
+                    NSColor.barGreen.setFill()
                     NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, barH * sub.left / 100)), xRadius: r, yRadius: r).fill()
                 }
                 if let pace = sub.pace {
@@ -199,11 +190,11 @@ final class StatusItemController {
                 NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
                 let c = barH * min(1, max(0, pool.claude)), k = barH * min(1, max(0, pool.codex))
                 if c + k > 0.5 {
-                    NSColor.systemTeal.setFill()
+                    NSColor.codex.setFill()
                     NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c + k)), xRadius: r, yRadius: r).fill()
                 }
                 if c > 0.5 {
-                    NSColor.systemGreen.setFill()
+                    NSColor.barGreen.setFill()
                     NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c)), xRadius: r, yRadius: r).fill()
                 }
                 x += splitW

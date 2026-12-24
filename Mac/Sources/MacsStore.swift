@@ -284,7 +284,7 @@ struct MacsReading: Codable, Equatable {
         var icons: [StatusIcon] {
             let full = full ?? []
             if full.isEmpty {
-                return [room.map { StatusIcon(symbol: "plus.circle", count: "\($0)", tone: $0 > 0 ? .green : .grey) }
+                return [room.map { StatusIcon(symbol: "plus.circle", count: "\($0)", tone: $0 > 0 ? .good : .idle) }
                     ?? StatusIcon(symbol: "questionmark.circle")]
             }
             let known = full.compactMap { Self.symbols[$0].map { StatusIcon(symbol: $0) } }

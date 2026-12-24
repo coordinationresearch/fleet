@@ -33,7 +33,7 @@ struct LiveSpend: View {
         } else if minutes > TimeRange.d7.minutes, let daily {
             let range = TimeRange(rawValue: minutes) ?? .d30
             let shown = Array(days.suffix(range.days))
-            Card(title: "Spend · last \(range.label)", summary: {
+            Card(title: "Spend · last \(range.label)", key: "Spend", summary: {
                 MiniBars(values: MiniBars.binned(shown.map(\.total)), color: Theme.amber)
                 Text("\(Self.dollars(shown.reduce(0) { $0 + $1.total })) last \(shown.count)d").foregroundStyle(.secondary).monospacedDigit()
             }) { daily }
@@ -78,7 +78,7 @@ struct LiveSpend: View {
         // Colored by Claude's part alone, as the open chart is: the line is what the Claude subs sustain.
         let claudeRecent = daily ? MiniBars.binned(shown.map(\.claude)) : recent
         let paceText = ratio.map { Text(Format.vsPace($0)).fontWeight(.semibold).foregroundStyle(paceColor($0)) }
-        return Card(title: "Spend · last \(range.label)", summary: {
+        return Card(title: "Spend · last \(range.label)", key: "Spend", summary: {
             MiniBars(values: recent, color: Theme.amber,
                      colors: recent.count == buckets.count ? line.map { l in claudeRecent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
             // No pace read yet: the span's dollars, so the closed header still says something.
@@ -140,8 +140,8 @@ struct LiveSpend: View {
                     }
                 }
                 if let line {
-                    // Color.white, not .primary: inside a chart .primary resolves to the accent blue, which barely showed.
-                    RuleMark(y: .value("sustainable", line)).foregroundStyle(Color.white.opacity(0.9))
+                    // White, not .primary: inside a chart .primary resolves to the accent blue, which barely showed.
+                    RuleMark(y: .value("sustainable", line)).foregroundStyle(Theme.onFill.opacity(0.9))
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
                 }
             }
@@ -178,7 +178,7 @@ struct LiveSpend: View {
     static func barColor(_ ratio: Double) -> Color {
         guard ratio >= 1.1 else { return color(ratio) }
         let f = 0.4 + 0.6 * min((ratio - 1.1) / 1.4, 1)
-        return Color(nsColor: PlatformColor.systemOrange.blended(withFraction: f, of: .alertRed) ?? .alertRed)
+        return Color(nsColor: PlatformColor.warning.blended(withFraction: f, of: .alertRed) ?? .alertRed)
     }
 
     static func dollars(_ v: Double) -> String {

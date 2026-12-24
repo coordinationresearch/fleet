@@ -1,15 +1,51 @@
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 import Charts
 import SwiftUI
 
+/// Fleet's palette: the one file that says which color a meaning has, on the Mac and in FleetKit on the iPhone. A view
+/// uses a meaning's name, at full strength unless it fades one itself. `scripts/palette_check.py` fails on a stock
+/// color or a color literal anywhere else, so a color that's missing gets a name here first.
 enum Theme {
-    static let green = Color(nsColor: .systemGreen)
-    static let amber = Color(nsColor: .systemOrange)
+    /// Went through, or fine.
+    static let green = Color(nsColor: .barGreen)
+    /// A warning.
+    static let amber = Color(nsColor: .warning)
+    /// A failure, or what stops work.
     static let red = Color(nsColor: .alertRed)
+
+    /// An agent at work.
+    static let working = Color(nsColor: .working)
+    /// Waiting on the user, and the sessions they started. Its own name beside `cloud`, which draws the same yellow.
+    static let attention = Color(nsColor: .cloudYellow)
+    /// Waiting for a machine: silver, so it reads as neither a state nor a Mac.
+    static let compute = Color(nsColor: .compute)
+    /// Waiting for tokens.
+    static let tokens = Color(nsColor: .tokens)
+
+    /// Cloud sessions.
+    static let cloud = Color(nsColor: .cloudYellow)
+    /// Sessions by who runs them, beside `attention` for the user's own.
+    static let subagent = Color(nsColor: .systemMint)
+    static let unattended = Color(nsColor: .systemBlue)
+    /// Power coming in from the adapter.
+    static let adapter = Color(nsColor: .systemYellow)
+    /// The battery saver's Out banner.
+    static let saverOut = Color(nsColor: .saverOut)
+    /// What has no color of its own: Later, Other, a series that isn't the point.
+    static let neutral = Color(nsColor: .neutral)
+    /// Past red on a graph that heats up.
+    static let deepRed = Color(red: 0.6, green: 0.03, blue: 0.1)
+    /// White in light and dark: text on a fill, a line over bars, a lit button.
+    static let onFill = Color.white
+    /// Black in light and dark: a pace tick, text on yellow, a shadow, a pressed button.
+    static let ink = Color.black
+
     static let session = Color(nsColor: .systemTeal)
-    /// Fable: its part of Spend's bars and each Claude account's Fable limit. Indigo, since purple is to-land.
+    /// Fable: its part of Spend's bars and each Claude account's Fable limit.
     static let fable = Color(nsColor: .systemIndigo)
     static let claude = Color(nsColor: .systemBlue)
     /// Codex, and wired memory beside the app's blue: teal, since Fleet draws no purple.
@@ -18,6 +54,7 @@ enum Theme {
     static let unused = Color(nsColor: .systemGray).opacity(0.9)
     static let track = Color.primary.opacity(0.12)
     static let raised = Color.primary.opacity(0.06)
+
 
     /// Each popover's headline: one big value, a label beside it, a chip at the right.
     static let hero = Font.system(size: 30, weight: .bold, design: .rounded)
@@ -88,7 +125,7 @@ struct UsageBar: View {
                 .overlay(alignment: .leading) {
                     if let pace = sub.pace {
                         GeometryReader { g in
-                            RoundedRectangle(cornerRadius: 1).fill(.black)
+                            RoundedRectangle(cornerRadius: 1).fill(Theme.ink)
                                 .frame(width: 2, height: 12)
                                 .offset(x: g.size.width * pace / 100 - 1, y: -3)
                         }
@@ -122,15 +159,119 @@ struct UsageBar: View {
 }
 
 extension PlatformColor {
+    /// A color with one value on a light background and another on a dark one.
+    static func dynamic(_ name: String, light: PlatformColor, dark: PlatformColor) -> PlatformColor {
+        #if os(macOS)
+        return NSColor(name: name) { a in a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light }
+        #else
+        return UIColor { $0.userInterfaceStyle == .dark ? dark : light }
+        #endif
+    }
+}
+
+/// The palette's AppKit side, for the menu bar's drawing and what it shares with the popovers.
+extension PlatformColor {
+    static let working = PlatformColor.systemBlue
+    static let compute = dynamic("compute", light: PlatformColor(srgbRed: 0.48, green: 0.48, blue: 0.48, alpha: 1),
+                                 dark: PlatformColor(srgbRed: 0.79, green: 0.79, blue: 0.79, alpha: 1))
+    static let tokens = PlatformColor.systemMint
+    static let warning = PlatformColor.systemOrange
+    static let barGreen = PlatformColor.systemGreen
+    /// The menu bar's failures and stops, as a fill or a tint.
+    static let barRed = PlatformColor.systemRed
+    static let neutral = PlatformColor.systemGray
+    static let onFill = PlatformColor.white
+    /// A batch landing, on the queue's Q.
+    static let landing = PlatformColor.systemBlue
+    /// Codex's share of the pool's bar.
+    static let codex = PlatformColor.systemTeal
+
+    /// The Macs tile's and graphs' CPU and GPU, and memory: teal, so orange and red on a bar always mean a warning
+    ///.
+    static let cpu = PlatformColor(srgbRed: 77 / 255, green: 160 / 255, blue: 255 / 255, alpha: 1)
+    static let gpu = PlatformColor(srgbRed: 48 / 255, green: 192 / 255, blue: 80 / 255, alpha: 1)
+    static let memory = PlatformColor.systemTeal
+    /// The tile of a Mac that doesn't answer.
+    static let tileOff = PlatformColor.gray.withAlphaComponent(0.18)
+
+    /// The battery icon while a charge limit holds it or it drains on the adapter.
+    static let batteryHeld = PlatformColor.systemOrange
+    /// The battery saver's modes: Apple's Low Power yellow for Out, blue for Check-in.
+    static let saverOut = PlatformColor.systemYellow
+    static let saverCheckIn = PlatformColor.systemBlue
+    /// On Out's yellow: near-black, and at the 20% warning a dark red, about 5:1, where the usual amber would vanish.
+    static let saverInk = PlatformColor(white: 0, alpha: 0.88)
+    static let saverWarnInk = PlatformColor(srgbRed: 0xA8 / 255.0, green: 0x20 / 255.0, blue: 0x0D / 255.0, alpha: 1)
+
+    /// A project with no color of its own: Other's, then the spares for one that makes a chart's top three.
+    static let projectOther = PlatformColor.systemTeal
+    static let projectSpares: [PlatformColor] = [.systemMint, .systemCyan]
+
+    /// A Mac's or a project's own color: hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
+    /// The files choose these, so every name they may use is here.
+    static func named(_ name: String?) -> PlatformColor {
+        switch name?.lowercased() ?? "" {
+        case "green": return .systemGreen
+        case "teal": return .systemTeal
+        case "blue": return .systemBlue
+        case "indigo": return .systemIndigo
+        case "purple": return .systemPurple
+        case "pink": return .systemPink
+        case "red": return .systemRed
+        case "orange": return .systemOrange
+        case "yellow": return .systemYellow
+        case "mint": return .systemMint
+        case "cyan": return .systemCyan
+        case "brown": return .systemBrown
+        case let s where s.hasPrefix("#") && s.count == 7:
+            guard let v = Int(s.dropFirst(), radix: 16) else { return .systemGray }
+            return PlatformColor(srgbRed: CGFloat(v >> 16 & 255) / 255, green: CGFloat(v >> 8 & 255) / 255, blue: CGFloat(v & 255) / 255, alpha: 1)
+        default: return .systemGray
+        }
+    }
+
     /// Amber for menu bar text and tints: systemOrange is too pale on a light menu bar, so light mode gets a darker one.
     static let barAmber = dynamic("barAmber", light: PlatformColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1), dark: .systemOrange)
     /// Red for text and fills: Apple's Increase Contrast reds, since systemRed's dark #FF453A sank into a dark popover
     /// or menu bar over a warm wallpaper.
     static let alertRed = dynamic("alertRed", light: PlatformColor(srgbRed: 0.84, green: 0, blue: 0.08, alpha: 1),
                                   dark: PlatformColor(srgbRed: 1, green: 0.41, blue: 0.38, alpha: 1))
-    /// Cloud sessions: yellow, which no Mac, repo or state uses, darkened on light backgrounds where systemYellow washes out.
+    /// Gold for Cloud and attention, darkened on light backgrounds where systemYellow washes out.
     static let cloudYellow = dynamic("cloudYellow", light: PlatformColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1), dark: .systemYellow)
 }
+
+#if os(macOS)
+extension NSColor {
+    /// This color at `opacity` of its own, still following the appearance it draws in: withAlphaComponent on labelColor
+    /// fixes it to the app's appearance, which drew the % white on a light menu bar.
+    func faded(_ opacity: CGFloat) -> NSColor {
+        NSColor(name: nil) { appearance in
+            var resolved = self
+            appearance.performAsCurrentDrawingAppearance { resolved = self.usingColorSpace(.sRGB) ?? self }
+            return resolved.withAlphaComponent(resolved.alphaComponent * opacity)
+        }
+    }
+}
+#else
+// AppKit's color calls that the palette uses, on UIKit's type.
+extension UIColor {
+    convenience init(srgbRed red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {
+        self.init(red: red, green: green, blue: blue, alpha: alpha)
+    }
+
+    /// `fraction` of the way from this color to `other`, in sRGB, resolved for the light or dark trait it draws in.
+    func blended(withFraction fraction: CGFloat, of other: UIColor) -> UIColor? {
+        UIColor { traits in
+            var a = (r: CGFloat(0), g: CGFloat(0), b: CGFloat(0), a: CGFloat(0)), b = a
+            guard self.resolvedColor(with: traits).getRed(&a.r, green: &a.g, blue: &a.b, alpha: &a.a),
+                  other.resolvedColor(with: traits).getRed(&b.r, green: &b.g, blue: &b.b, alpha: &b.a) else { return self }
+            let f = min(max(fraction, 0), 1)
+            return UIColor(red: a.r + (b.r - a.r) * f, green: a.g + (b.g - a.g) * f, blue: a.b + (b.b - a.b) * f,
+                           alpha: a.a + (b.a - a.a) * f)
+        }
+    }
+}
+#endif
 
 #if os(macOS)
 extension NSImage {

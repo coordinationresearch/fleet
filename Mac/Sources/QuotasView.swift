@@ -17,19 +17,17 @@ struct QuotasView: View {
     /// Only the header, for a snapshot of it.
     var headerOnly = false
     @State private var selected: String?
-    /// Sections clicked away from how they start, by title's first word. Claude's accounts start closed, since its
-    /// header's bars and summary already say what's in it; the rest start open.
-    @State private var flipped: Set<String> = QuotasView.startFlipped
-    /// Sections a snapshot draws flipped from how they start, since an offscreen draw can't click.
-    nonisolated(unsafe) static var startFlipped: Set<String> = []
+    /// Sections by title's first word. Claude's accounts start closed, since its header's bars and summary already say
+    /// what's in it; the rest start open.
+    var folds = FoldState("Quotas")
     @Environment(\.cardsOpen) private var cardsOpen
     /// Claude's and Other's rows start closed, and Bills too; with no Claude,
     /// the one Accounts section starts open.
-    private func isOpen(_ key: String) -> Bool { (!["Claude", "Other", "Dev"].contains(key) || cardsOpen) != flipped.contains(key) }
+    private func isOpen(_ key: String) -> Bool { folds.isOpen(key, !["Claude", "Other", "Dev"].contains(key) || cardsOpen) }
     /// Opens the section holding `id`, so a row the keys select or a curve something asks for has a row to show from.
     private func reveal(_ id: String) {
         let key = store.claude.contains { $0.id == id } ? "Claude" : store.claude.isEmpty ? "Accounts" : "Other"
-        if !isOpen(key) { flipped.formSymmetricDifference([key]) }
+        if !isOpen(key) { folds.bring(key) }
     }
     /// The sub whose curve pops out beside the sheet: the hovered row, or the one Return opened.
     @State private var expanded: String?
@@ -315,7 +313,7 @@ struct QuotasView: View {
         let key = String(title.prefix { $0 != " " }), open = isOpen(key)
         let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
         return VStack(alignment: .leading, spacing: 0) {
-            Button { if flipped.contains(key) { flipped.remove(key) } else { flipped.insert(key) } } label: {
+            Button { folds.click(key, from: open) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     SectionTitle(title)
                     FoldChevron(open: open)

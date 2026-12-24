@@ -26,8 +26,8 @@ stretch or land wait counts 6 hours at most (MAX_WORKING), the longest "Running 
 you were answering sessions count, since you aren't a bottleneck while asleep; --all-hours counts every hour, which is
 when tokens and compute show. The largest of owner, systems, tokens and compute is the day's bottleneck. Each Mac's
 stage hook logs only the sessions it runs, so the sessions read every Mac's log in hosts.json (stage_lines).
-Placements are this Mac's only: runs started on another Mac log there, and a run sent from here logs a copy here, so
-adding another Mac's would count those twice.
+Builds started on another Mac log only there, since heavy's receiving side of a sent run logs nothing, so the
+other Macs' placements that name a workspace count too (worker_waits).
 """
 import argparse
 import collections
@@ -137,6 +137,19 @@ def other_macs(hostname=None):
         return [(h.get("label") or key, h["ssh"]) for key, h in hosts.items()
                 if h.get("ssh") and short not in [n.lower() for n in h.get("hostnames") or [key]]]
     return []  # Without hosts.json this Mac is the only one, so its own log and marks are the whole count.
+
+
+def build_only():
+    """The ParaDev host ids of the Macs hosts.json keeps sessions off (`"sessions": false`): they take builds, so an
+    empty workspace list there isn't an idle Mac. Empty when no hosts.json reads."""
+    for path in HOSTS:
+        try:
+            with open(path) as f:
+                return {h["host_id"] for h in json.load(f).values()
+                        if isinstance(h, dict) and h.get("sessions") is False and isinstance(h.get("host_id"), str)}
+        except (OSError, ValueError, AttributeError):
+            continue
+    return set()
 
 
 def zone_name(link):
@@ -319,13 +332,25 @@ def limit_ticks(rows):
     return limits, down
 
 
-def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None, all_hours=False,
-           live=None, seen=None, width=None):
-    """{day: {bucket: session-hours}} over [start, end), or keyed by each `width`-second bin's start epoch when
-    width is given. waits are (start epoch, seconds[, workspace]) of compute waits (compute_waits). live is the workspaces that still exist (None:
-    all of them) and seen each one's last line."""
+# What a systems hour waited on, by the stage log's event.
+SYSTEM_CAUSES = {"landing": "queue", "failed": "failures", "blocked": "dialogs"}
+
+
+def ledger(*args, **kw):
+    """ledger_causes' hours by bucket alone."""
+    return ledger_causes(*args, **kw)[0]
+
+
+def ledger_causes(events, limits=None, down=frozenset(), waits=(), start=None, end=None, all_hours=False,
+                  live=None, seen=None, width=None):
+    """({day: {bucket: session-hours}}, {day: {cause: session-hours}}) over [start, end), or keyed by each
+    `width`-second bin's start epoch when width is given. waits are (start epoch, seconds[, workspace[, cause]]) of
+    compute waits (compute_waits), "build" when they name no cause. live is the workspaces that still exist (None: all
+    of them) and seen each one's last line. The causes split the same hours: "queue", "failures" and "dialogs" add up
+    to systems, and "build" and "cap" to compute, where an hour both held counts as build."""
     key = (lambda t: dt.date.fromtimestamp(t).isoformat()) if width is None else (lambda t: int(t // width) * width)
     days = collections.defaultdict(lambda: collections.Counter())
+    causes = collections.defaultdict(collections.Counter)
     working = collections.defaultdict(collections.Counter)  # hours by tick, then workspace
     awake = awake_ticks(events)
     for ws, es in events.items():
@@ -356,28 +381,52 @@ def ledger(events, limits=None, down=frozenset(), waits=(), start=None, end=None
                 if failed and tick in down:
                     kind = "tokens"
                 days[key(stamp)][kind] += TICK / 3600
+                if kind == "systems":
+                    causes[key(stamp)][SYSTEM_CAUSES[event]] += TICK / 3600
                 if kind == "working":
                     working[tick][ws] += TICK / 3600
+    waits = list(waits)
+    held = wait_ticks(waits, start, end)
+    builds = wait_ticks([w for w in waits if len(w) < 4 or w[3] == "build"], start, end)
+    for tick, waiting in held.items():
+        here = working.get(tick)
+        if here:  # he was answering then, or every hour counts: working holds only those ticks
+            at = key(tick * TICK if width is None else tick * TICK - 1)
+            both = held_up(waiting, here)
+            build = held_up(builds[tick], here) if tick in builds else 0
+            cap = both - build  # what the load cap adds to the builds' own waits
+            if cap < 1e-9:  # none, or the rounding of two sums
+                build, cap = both, 0
+            days[at]["compute"] += both
+            for cause, hours in (("build", build), ("cap", cap)):
+                if hours:
+                    causes[at][cause] += hours
+    return days, causes
+
+
+def wait_ticks(waits, start, end):
+    """{tick: {workspace: hours}} of the waits inside [start, end), a workspace's overlapping ones joined. The waits
+    that name no workspace (None) add up."""
     spans = collections.defaultdict(list)
-    for t, secs, *ws in waits:
-        spans[ws[0] if ws else None].append((t, t + secs))
-    waiting = collections.defaultdict(collections.Counter)  # hours by tick, then workspace (None: not logged)
+    for t, secs, *more in waits:
+        spans[more[0] if more else None].append((t, t + secs))
+    out = collections.defaultdict(collections.Counter)
     for ws, held in spans.items():
         for t, stop in merged(held) if ws else held:
             at, stop = max(t, start), min(stop, end)
             while at < stop:  # a piece a tick, so a long wait counts in each hour it spans
                 tick = int(at // TICK) + 1
                 to = min(stop, tick * TICK)
-                waiting[tick][ws] += (to - at) / 3600
+                out[tick][ws] += (to - at) / 3600
                 at = to
-    for tick, held in waiting.items():
-        here = working.get(tick)
-        if here:  # he was answering then, or every hour counts: working holds only those ticks
-            # A session is held up for at most the time it worked. A wait with no workspace takes what those leave.
-            known = sum(min(h, here[ws]) for ws, h in held.items() if ws)
-            days[key(tick * TICK if width is None else tick * TICK - 1)]["compute"] += \
-                known + min(held[None], sum(here.values()) - known)
-    return days
+    return out
+
+
+def held_up(waiting, here):
+    """The session-hours one tick's waits held up, of the hours each workspace worked in it (`here`): a session at most
+    the time it worked, and a wait with no workspace what those leave."""
+    known = sum(min(h, here[ws]) for ws, h in waiting.items() if ws)
+    return known + min(waiting[None], sum(here.values()) - known)
 
 
 def merged(spans):
@@ -409,10 +458,62 @@ def build_waits(rows):
 
 
 def compute_waits():
-    """Every wait on compute this Mac logged, for `ledger`."""
+    """Every wait on compute this Mac logged, for `ledger`: its builds' and its load cap's."""
     files = lambda d: read_jsonl(sorted(glob.glob(os.path.join(d, "*.jsonl"))))  # noqa: E731
     waits = build_waits(files(PLACEMENTS))
     return waits
+
+
+# Prints [end, secs, waited, queued, workspace] of each run in another Mac's archive that waited, named its workspace and
+# ended after an epoch, gzipped. Commands stay there. A folder or file that doesn't read exits nonzero.
+REMOTE_WAITS = """/usr/bin/python3 -c '
+import gzip, json, os, sys
+folder, first, since = os.path.expanduser("~/%s"), "%s", %d
+out = []
+for name in sorted(os.listdir(folder)):
+    if not name.endswith(".jsonl") or name[:10] < first:
+        continue
+    with open(os.path.join(folder, name), errors="replace") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+                if r["t"] > since and (r.get("waited") or 0) + (r.get("queued") or 0) > 0 and r.get("workspace"):
+                    out.append([r["t"], r.get("secs"), r.get("waited"), r.get("queued"), r["workspace"][:8]])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+                pass
+sys.stdout.buffer.write(gzip.compress(json.dumps(out).encode()))'"""
+
+
+def remote_waits(alias, since, timeout=30):
+    """build_waits of one other Mac's runs that ended after `since` and name a workspace, or None when it doesn't
+    answer. A run that names none can't be told from this Mac's sessions, so it stays out."""
+    first = (dt.date.fromtimestamp(since) - dt.timedelta(days=1)).isoformat()  # its files are named in its own zone
+    try:
+        r = tracked(["ssh", "-o", "ConnectTimeout=8", "-o", "BatchMode=yes", alias,
+                     REMOTE_WAITS % (os.path.relpath(PLACEMENTS, HOME), first, since)], text=False, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        rows = json.loads(gzip.decompress(r.stdout))
+        # Compare before conversion. An oversized JSON integer can overflow math.isfinite itself.
+        number = lambda v: type(v) in (int, float) and 0 <= v < 2**53  # noqa: E731
+        return build_waits([{"t": t, "secs": secs, "waited": waited, "queued": queued, "workspace": ws}
+                            for t, secs, waited, queued, ws in rows
+                            if number(t) and all(v is None or number(v) for v in (secs, waited, queued))
+                            and isinstance(ws, str) and ws])
+    except (OSError, EOFError, TypeError, ValueError, zlib.error, subprocess.SubprocessError):
+        return None
+
+
+def worker_waits(since, macs=None, read=remote_waits):
+    """(the build waits every other Mac logged since then, the names `missing` gets for the Macs that didn't read). A
+    run is logged once, by the Mac that placed it, so these add to compute_waits without counting one twice. The Macs
+    are read at once. Without a hosts.json there are none to read, and stage_lines names it."""
+    from concurrent.futures import ThreadPoolExecutor
+    macs = (other_macs() if macs is None else macs) or []
+    with ThreadPoolExecutor(max_workers=max(1, len(macs))) as pool:
+        got = list(pool.map(lambda m: read(m[1], since), macs))
+    return ([w for more in got for w in more or []],
+            [f"{label} build waits" for (label, _), more in zip(macs, got) if more is None])
 
 
 MORE_DAYS = 3  # recent enough that a Mac bought this week already shows
@@ -593,7 +694,7 @@ def waiting_reading(now, hosts=None, read=host_waits, path=None):
     """{"count", "oldest", "until", "held", "missing", "macs"}: the sessions the sidebar shows on Quick, Grill or Review, and
     the epoch the longest of them stopped. `macs` is [{"id", "name", "at", "workspaces"}] for every Mac in ParaDev's order:
     its list and when it was read, now or held, or both None for a Mac with no list (unread, or held from before lists),
-    so a partial total never reads as the whole. A Review over a day old is left out: an open review he never closed would hold the
+    so a partial total never reads as the whole. A Mac that takes builds and no sessions also has `"builds_only": true`. A Review over a day old is left out: an open review he never closed would hold the
     count up for good (user, 2026-12-11).
 
     It reads ParaDev alone. Until 2026-12-17 it copied every Mac's stage log over SSH, so one Mac asleep or on a slow
@@ -662,6 +763,8 @@ def waiting_reading(now, hosts=None, read=host_waits, path=None):
     finally:
         if lock:
             lock.close()
+    builds = build_only()
+    macs = [dict(m, builds_only=True) if m["id"] in builds else m for m in macs]
     stops = [t for stage, t, *_ in waits if not (stage == "review" and now - t >= STALE_REVIEW)]
     return {"count": None if missing else len(stops), "oldest": min(stops) if stops and not missing else None,
             "until": None if missing else until, "held": held, "missing": missing, "macs": macs}
@@ -766,7 +869,8 @@ def fleet_reading(days=90, now=None):
     days, the last 24 clock hours and the last 12 ten-minute slots, so the chart follows the Pipeline's picked range;
     when the stage log begins; the sessions in each state now; and the reply rates for the last 7 days and the 7
     before, how often he acts on each kind of alert (responses.py), his batches and breaks (rhythm.py), what to get more of (more_of). `missing`
-    names what couldn't be read, so the popover shows it as unknown rather than as zero."""
+    names what couldn't be read, so the popover shows it as unknown rather than as zero. Each day, hour and slot has
+    `causes`, the unrounded hours of each cause in it (ledger_causes), without the ones at zero."""
     from concurrent.futures import ThreadPoolExecutor
 
     import replies
@@ -774,9 +878,11 @@ def fleet_reading(days=90, now=None):
     began = time.monotonic()
     # The reads that wait on other Macs, ParaDev and the transcripts run at once: one after another they took 80 of
     # the 430 seconds on 2026-12-19, beside the transcripts' 340.
-    pool = ThreadPoolExecutor(max_workers=5)
+    pool = ThreadPoolExecutor(max_workers=6)
     alerts = pace = None
     got_lines, got_live, got_rows = pool.submit(stage_lines), pool.submit(live_workspaces), pool.submit(replies.collect, 14)
+    # A day more than the ledgers below reach back, for a day the clocks change.
+    got_waits = pool.submit(worker_waits, (now or time.time()) - (max(days, MORE_DAYS) + 1) * 86400)
     pool.shutdown(wait=False)
     alerts = alerts and alerts.result()
     end = now or dt.datetime.now().timestamp()
@@ -790,31 +896,35 @@ def fleet_reading(days=90, now=None):
     if live is None:
         missing.append("ParaDev")
     limits, down = limit_ticks(read_jsonl([BLOCKED]))
-    waits = compute_waits()
+    # A Mac that didn't answer may hold sessions in any state, so the counts are unknown, not partial.
+    counts = None if missing else now_counts(events, live)
+    more_waits, unread = got_waits.result()
+    missing += unread  # after the counts: only compute's hours are short without them
+    waits = compute_waits() + more_waits
     cols = ("working", "owner", "systems", "tokens", "compute")
     row = lambda c: {k: round(c.get(k, 0), 2) for k in cols}  # noqa: E731
-    ledger_days = ledger(events, limits, down, waits, start, end, False, live, seen)
+    ledger_days, causes = ledger_causes(events, limits, down, waits, start, end, False, live, seen)
     out_days = []
     for i in range(days):
         day = (today - dt.timedelta(days=days - 1 - i)).isoformat()
-        out_days.append(dict({"day": day}, **row(ledger_days.get(day, {}))))
+        out_days.append(dict({"day": day}, **row(ledger_days.get(day, {})), causes=dict(causes.get(day, {}))))
     bins = {}
     for name, width, n in (("hours", 3600, 24), ("slots", 600, 12)):
         first = int(end // width) * width - width * (n - 1)
-        got = ledger(events, limits, down, waits, first, end, False, live, seen, width=width)
-        bins[name] = [dict({"start": first + width * i}, **row(got.get(first + width * i, {}))) for i in range(n)]
+        got, causes = ledger_causes(events, limits, down, waits, first, end, False, live, seen, width=width)
+        bins[name] = [dict({"start": at}, **row(got.get(at, {})), causes=dict(causes.get(at, {})))
+                      for at in (first + width * i for i in range(n))]
     # The last MORE_DAYS times 24 hours, so this morning isn't judged on a few hours.
     recent = [dict(sum(ledger(events, limits, down, waits, end - 86400 * (i + 1), end - 86400 * i, False, live, seen).values(),
                        collections.Counter())) for i in reversed(range(MORE_DAYS))]
     ahead = None
-    logs = [m for m in missing if m.endswith("stage log")]
+    logs = [m for m in missing if m.endswith(("stage log", "build waits"))]
     more = None if lines is None else more_of(recent, ahead, logs)
     rows = got_rows.result()
     spent = None
     week = end - 7 * 86400
     return {"days": out_days, **bins, "first": min((es[0][0] for es in events.values() if es), default=None),
-            # A Mac that didn't answer may hold sessions in any state, so the counts are unknown, not partial.
-            "now": None if missing else now_counts(events, live),
+            "now": counts,
             "replies": {"week": replies.rates([r for r in rows if r["t"] >= week]),
                         "prior": replies.rates([r for r in rows if r["t"] < week])},
             "more": more, "friction": spent, "alerts": alerts, "rhythm": rhythm.reading(today), "missing": missing}
@@ -864,13 +974,18 @@ def main(argv=None):
         return
     end = dt.datetime.now().timestamp()
     start = (dt.datetime.combine(dt.date.today(), dt.time()) - dt.timedelta(days=args.days - 1)).timestamp()
-    lines, missing = stage_lines()
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        got_waits = pool.submit(worker_waits, start)
+        lines, missing = stage_lines()
     if lines is None:
         raise SystemExit(f"can't read {STAGE_LOG}")
+    more_waits, unread = got_waits.result()
+    missing += unread
     events, seen = stage_events(lines)
     live = live_workspaces()
     limits, down = limit_ticks(read_jsonl([BLOCKED]))
-    waits = compute_waits()
+    waits = compute_waits() + more_waits
     days = ledger(events, limits, down, waits, start, end, args.all_hours, live, seen)
     if args.json:
         print(json.dumps({d: {k: round(v, 1) for k, v in c.items()} for d, c in sorted(days.items())}))

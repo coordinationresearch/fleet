@@ -272,6 +272,181 @@ class Ledger(unittest.TestCase):
 
 
 
+class Causes(unittest.TestCase):
+    """ledger_causes: what makes up the systems and compute hours."""
+    QUEUED = "Running until 17:30: waiting in the land queue"
+
+    def split(self, lines, end=3600, key="2026-12-09", **kw):
+        events, seen = blockers.stage_events(lines)
+        days, causes = blockers.ledger_causes(events, start=T0, end=T0 + end, seen=seen, **dict({"all_hours": True}, **kw))
+        self.assertEqual(days, blockers.ledger(events, start=T0, end=T0 + end, seen=seen, **dict({"all_hours": True}, **kw)))
+        for at, c in days.items():
+            self.assertAlmostEqual(c["systems"], sum(causes[at][k] for k in ("queue", "failures", "dialogs")))
+            self.assertAlmostEqual(c["compute"], sum(causes[at][k] for k in ("build", "cap")))
+        return (days, causes) if key is None else (days[key], dict(causes[key]))
+
+    def near(self, got, **want):
+        self.assertEqual(sorted(got), sorted(want))
+        for k, minutes in want.items():
+            self.assertAlmostEqual(got[k], minutes / 60, msg=k)
+
+    def test_systems_hours_split_by_what_the_session_waited_on(self):
+        _, causes = self.split([line(0, "aaaaaaaa", "stop", "Running").replace("text", self.QUEUED),
+                                line(0, "bbbbbbbb", "failed", "Quick"), line(20, "bbbbbbbb", "submit", "Running"),
+                                line(30, "bbbbbbbb", "blocked", "Quick"), line(40, "bbbbbbbb", "stop", "Done")])
+        self.near(causes, queue=60, failures=20, dialogs=10)
+
+    def test_a_failure_that_was_a_limit_or_an_outage_has_no_cause(self):
+        lines = [line(0, "aaaaaaaa", "failed", "Quick"), line(0, "bbbbbbbb", "failed", "Quick"),
+                 line(0, "cccccccc", "stop", "Running").replace("text", self.QUEUED)]
+        down = {int(T0 // blockers.TICK) + k for k in range(1, 7)}
+        c, causes = self.split(lines, limits={"aaaaaaaa": [T0 + 60]}, down=down)
+        self.near(causes, queue=60, failures=30)
+        self.assertAlmostEqual(c["tokens"], 1.5)
+
+    def test_only_the_hours_he_answered_have_causes(self):
+        lines = [line(0, "aaaaaaaa", "failed", "Quick"), line(0, "bbbbbbbb", "submit", "Running")]
+        self.assertEqual(self.split(lines, waits=[(T0, 600, "bbbbbbbb")], all_hours=False)[1], {})
+
+    def test_an_hour_a_build_and_the_cap_both_held_is_the_builds(self):
+        busy = [line(0, "aaaaaaaa", "submit", "Running")]
+        cap = lambda at, secs, ws="aaaaaaaa": (T0 + at, secs, ws, "cap")  # noqa: E731
+        self.near(self.split(busy, waits=[cap(0, 1800), (T0 + 600, 600, "aaaaaaaa")])[1], build=10, cap=20)
+        self.near(self.split(busy, waits=[cap(610, 200), (T0 + 600, 600, "aaaaaaaa")])[1], build=10)
+        self.near(self.split(busy, waits=[cap(0, 600), (T0 + 60, 60, "aaaaaaaa"), (T0 + 90, 90, "aaaaaaaa")])[1], build=2, cap=8)
+        self.near(self.split(busy, waits=[cap(0, 600)])[1], cap=10)
+
+    def test_waits_with_no_workspace_fill_what_is_left_builds_first(self):
+        busy = [line(0, "aaaaaaaa", "submit", "Running")]
+        self.near(self.split(busy, waits=[(T0, 200), (T0, 250, None, "cap")])[1], build=200 / 60, cap=100 / 60)
+        self.near(self.split(busy, waits=[(T0, 300, "aaaaaaaa", "cap"), (T0, 120)])[1], build=2, cap=3)
+        self.near(self.split(busy, waits=[(T0, 300), (T0, 300), (T0, 300, None, "cap")])[1], build=5)
+
+    def test_causes_stop_with_the_session_and_the_window_and_fall_in_their_bins(self):
+        busy = [line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Done")]
+        waits = [(T0 - 600, 900, "aaaaaaaa"), (T0 + 900, 3600, "aaaaaaaa", "cap"), (T0, 3600, "cccccccc")]
+        self.near(self.split(busy, waits=waits)[1], build=5, cap=15)
+        _, causes = self.split(busy, key=None, waits=waits, width=600)
+        self.assertEqual({int(at - T0) // 60: {k: round(v * 60) for k, v in c.items()} for at, c in causes.items() if c},
+                         {0: {"build": 5}, 10: {"cap": 5}, 20: {"cap": 10}})
+
+    def test_a_wait_over_midnight_counts_in_both_days(self):
+        midnight = (dt.datetime(2026, 12, 10).timestamp() - T0) / 60
+        busy = [line(midnight - 60, "aaaaaaaa", "submit", "Running")]
+        days, causes = self.split(busy, key=None, end=(midnight + 60) * 60, waits=[(T0 + (midnight - 20) * 60, 50 * 60, "aaaaaaaa")])
+        # A day counts a tick where it ends, so the 5 minutes before midnight are the next day's.
+        self.near(causes["2026-12-09"], build=15)
+        self.near(causes["2026-12-10"], build=35)
+
+
+
+class WorkerWaits(unittest.TestCase):
+    """The build waits other Macs logged."""
+
+    def setUp(self):
+        from unittest import mock
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = folder.name
+        self.logs = os.path.join(self.home, "logs/placements")
+        self.sent = []
+        for name, value in (("HOME", self.home), ("PLACEMENTS", self.logs), ("tracked", self.there)):
+            patch = mock.patch.object(blockers, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def there(self, cmd, text=True, timeout=None):
+        self.assertTrue(timeout)
+        r = subprocess.run(["/bin/zsh", "-fc", cmd[-1]], capture_output=True, env={"HOME": self.home, "PATH": "/usr/bin:/bin"})
+        self.sent.append(r.stdout)
+        return r
+
+    def write(self, day, *rows):
+        os.makedirs(self.logs, exist_ok=True)
+        with open(f"{self.logs}/{day}.jsonl", "a") as f:
+            f.writelines((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in rows)
+
+    def test_reads_named_waits_since_a_time_and_sends_no_command(self):
+        import gzip
+        run = lambda at, **more: dict({"t": T0 + at, "secs": 100, "waited": 40, "cmd": "secret", "workspace": "aaaaaaaa-0000"}, **more)  # noqa: E731
+        self.write("2026-12-01", run(50, waited=99))  # a file from before, never opened
+        self.write("2026-12-09", run(100), run(200, waited=None, queued=30), run(-50), run(300, workspace=None), run(300, workspace=7),
+                   run(300, secs=10**400), run(300, waited=10**400, queued=1.5),
+                   run(300, waited=0), run(300, waited="9"), run(300, secs="9"), dict(run(300), t=None), "null", "[1]", "half {")
+        self.assertEqual(blockers.remote_waits("atlas", T0), [(T0, 40, "aaaaaaaa"), (T0 + 100, 30, "aaaaaaaa")])
+        self.assertEqual(json.loads(gzip.decompress(self.sent[0]))[0], [T0 + 100, 100, 40, None, "aaaaaaaa"])
+        self.assertNotIn(b"secret", gzip.decompress(self.sent[0]))
+
+    def test_no_waits_is_a_reading_and_no_archive_isnt(self):
+        self.assertIsNone(blockers.remote_waits("atlas", T0), "no folder there")
+        self.write("2026-12-09")
+        self.assertEqual(blockers.remote_waits("atlas", T0), [])
+
+    def test_a_reply_cut_short_or_late_is_no_reading(self):
+        import gzip
+        from unittest import mock
+        whole = gzip.compress(b"[]")
+        for out in (b"", whole[:-9], b"junk", gzip.compress(b"[[1]]"), gzip.compress(b"3")):
+            with mock.patch.object(blockers, "tracked", lambda *a, **k: subprocess.CompletedProcess(a, 0, out, b"")):
+                self.assertIsNone(blockers.remote_waits("atlas", T0), out)
+        with mock.patch.object(blockers, "tracked", lambda *a, **k: subprocess.CompletedProcess(a, 255, whole, b"")):
+            self.assertIsNone(blockers.remote_waits("atlas", T0))
+        with mock.patch.object(blockers, "tracked", side_effect=subprocess.TimeoutExpired("ssh", 30)):
+            self.assertIsNone(blockers.remote_waits("atlas", T0))
+
+    def test_the_macs_are_read_at_once_and_a_silent_one_is_named(self):
+        import threading
+        both = threading.Barrier(2, timeout=10)
+
+        def read(alias, since):
+            both.wait()
+            return {"atlas": [(since, 60, "aaaaaaaa")]}.get(alias)
+        self.assertEqual(blockers.worker_waits(T0, [("Atlas", "atlas"), ("Ember", "ember")], read),
+                         ([(T0, 60, "aaaaaaaa")], ["Ember build waits"]))
+        self.assertEqual(blockers.worker_waits(T0, []), ([], []))
+
+    def reading(self, more, lines, missing=()):
+        import sys
+        import types
+        from unittest import mock
+        rates = types.SimpleNamespace(collect=lambda days: [], rates=lambda rows: None)
+        stubs = {"replies": rates, "rhythm": types.SimpleNamespace(reading=lambda day: None),
+                 "responses": types.SimpleNamespace(reading=lambda: None),
+                 "friction": types.SimpleNamespace(reading=lambda *a, **k: None, ASK=0)}
+        self.write("2026-12-09", {"t": T0 + 1200, "secs": 600, "waited": 600, "workspace": "aaaaaaaa-0000"})
+        with mock.patch.dict(sys.modules, stubs), mock.patch.object(blockers, "stage_lines", lambda: (lines, list(missing))), \
+                mock.patch.object(blockers, "live_workspaces", lambda: {"aaaaaaaa", "bbbbbbbb"}), \
+                mock.patch.object(blockers, "BLOCKED", "/nonexistent"), mock.patch.object(blockers, "worker_waits", lambda since: more), \
+                mock.patch.object(blockers, "read_pace", lambda: None, create=True), \
+                mock.patch.object(blockers, "CAP_LOGS", "/nonexistent", create=True):
+            return json.loads(json.dumps(blockers.fleet_reading(days=2, now=T0 + 3600)))
+
+    LINES = [line(0, "aaaaaaaa", "submit", "Running"), line(0, "bbbbbbbb", "stop", "Quick"), line(1, "bbbbbbbb", "submit", "Running"),
+             line(30, "bbbbbbbb", "blocked", "Quick")]
+
+    def test_every_row_has_causes_that_add_up_and_a_workers_waits_count_once(self):
+        # The worker's own wait overlaps this Mac's of the same session by 5 minutes; its other names no session here.
+        got = self.reading(([(T0 + 900, 601, "aaaaaaaa"), (T0, 3600, "cccccccc")], []), self.LINES)
+        self.assertEqual((got["missing"], got["now"]), ([], {"working": 1, "owner": 0, "systems": 1}))
+        today = got["days"][-1]
+        self.assertAlmostEqual(today["causes"]["build"], 901 / 3600, places=9, msg="not rounded")
+        self.assertAlmostEqual(today["causes"]["dialogs"], 25 / 60, msg="a day counts the last tick at 11:00, when he answered nothing")
+        self.assertEqual(got["days"][0]["causes"], {}, "a day with no hours")
+        for rows in (got["days"], got["hours"], got["slots"]):
+            for r in rows:
+                parts = lambda *names: sum(r["causes"].get(k, 0) for k in names)  # noqa: E731
+                self.assertAlmostEqual(r["systems"], parts("queue", "failures", "dialogs"), delta=0.0051)
+                self.assertAlmostEqual(r["compute"], parts("build", "cap"), delta=0.0051)
+        for rows in (got["hours"], got["slots"]):
+            self.assertAlmostEqual(sum(r["causes"].get("build", 0) for r in rows), 901 / 3600)
+
+    def test_a_worker_whose_waits_didnt_read_is_missing_and_the_sessions_now_still_count(self):
+        got = self.reading(([], ["Atlas build waits"]), self.LINES)
+        self.assertEqual((got["missing"], got["now"]), (["Atlas build waits"], {"working": 1, "owner": 0, "systems": 1}))
+        self.assertAlmostEqual(got["days"][-1]["causes"]["build"], 600 / 3600)
+        self.assertIsNone(self.reading(([], []), self.LINES, ["Atlas stage log"])["now"])
+
+
 class Macs(unittest.TestCase):
     def test_another_macs_log_joins_in_time_order_and_a_silent_one_is_named(self):
         here = [line(0, "aaaaaaaa", "submit", "Running"), line(30, "aaaaaaaa", "stop", "Quick")]
@@ -558,6 +733,20 @@ class Waiting(unittest.TestCase):
                          "a damaged list costs the list, not the count, and says the Mac has none")
         got = self.read(T0 + 9 * 3600, {"atlas": None, "ember": [["quick", T0]]})
         self.assertEqual((got["count"], got["macs"][0]), (None, {"id": "atlas", "name": "Atlas", "at": None, "workspaces": None}), "unread, named")
+
+    def test_a_mac_kept_off_sessions_says_it_takes_only_builds(self):
+        hosts = os.path.join(self.folder.name, "hosts.json")
+        orig = blockers.HOSTS
+        self.addCleanup(setattr, blockers, "HOSTS", orig)
+        blockers.HOSTS = [os.path.join(self.folder.name, "missing.json"), hosts]
+        with open(hosts, "w") as f:
+            json.dump({"A": {"host_id": "atlas"}, "B": {"host_id": "ember", "sessions": False}, "C": {"sessions": False},
+                       "D": {"sessions": False, "host_id": ["x"]}, "_note": "x"}, f)
+        got = self.read(T0, {"atlas": [], "ember": []})
+        self.assertEqual([m.get("builds_only") for m in got["macs"]], [None, True])
+        self.assertEqual(self.read(T0 + 60, {"atlas": [], "ember": None})["macs"][1]["builds_only"], True, "a held list too")
+        os.unlink(hosts)
+        self.assertEqual([m.get("builds_only") for m in self.read(T0 + 120, {"atlas": [], "ember": []})["macs"]], [None, None])
 
     def test_a_renamed_wait_keeps_its_start_in_the_list_too(self):
         old = T0 - 3600

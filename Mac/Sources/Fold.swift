@@ -145,14 +145,64 @@ struct FoldChevron: View {
     }
 }
 
-/// Which sections were clicked away from their default, by name. A flip holds for as long as Fleet runs.
-struct Folds {
-    var toggled: Set<String> = []
-    var expandAll = false
-    func isOpen(_ name: String, _ opens: Bool) -> Bool { expandAll || (opens != toggled.contains(name)) }
-    mutating func flip(_ name: String) {
-        if toggled.contains(name) { toggled.remove(name) } else { toggled.insert(name) }
+/// The sections he opened or closed, by popover and name, shared by the app's popovers. A click holds until his next
+/// one, relaunches included: every install relaunches Fleet, so a section he had closed kept coming back open (user,
+/// 2026-12-23). It keeps open or closed, not "flipped", since some sections start open only at times (Inbox, Heavy now)
+/// and a kept flip would turn over with them.
+@MainActor @Observable
+final class Folds {
+    /// The UserDefaults key, one dictionary of "Pipeline/Working" to open.
+    nonisolated static let key = "folds"
+    struct Choices: Equatable {
+        var kept: [String: Bool] = [:]
+        /// Opened by the app to show something inside, not by him, so never kept.
+        var brought: Set<String> = []
     }
+    private(set) var choices: Choices
+    @ObservationIgnored private let defaults: UserDefaults?
+
+    /// With no `defaults`, as in snapshots and demos, nothing is read or kept.
+    init(_ kept: [String: Bool] = [:], in defaults: UserDefaults? = nil) {
+        self.defaults = defaults
+        choices = Choices(kept: defaults?.dictionary(forKey: Self.key)?.compactMapValues { $0 as? Bool } ?? kept)
+    }
+
+    /// `opens` is how the section starts, until he clicks it.
+    func isOpen(_ id: String, _ opens: Bool) -> Bool { choices.brought.contains(id) || (choices.kept[id] ?? opens) }
+
+    func click(_ id: String, open: Bool) {
+        choices.brought.remove(id)
+        choices.kept[id] = open
+        defaults?.set(choices.kept, forKey: Self.key)
+    }
+
+    /// One popover's choices, for its picture on the phone.
+    func choices(in popover: String) -> Choices {
+        Choices(kept: choices.kept.filter { $0.key.hasPrefix(popover + "/") }, brought: choices.brought.filter { $0.hasPrefix(popover + "/") })
+    }
+
+    /// Opens a section until he closes it or Fleet quits.
+    func bring(_ id: String) { choices.brought.insert(id) }
+}
+
+extension EnvironmentValues {
+    /// The app's kept folds. Nil gives each view its own, which start fresh.
+    @Entry var folds: Folds?
+}
+
+/// One popover's sections in the app's `Folds`, or in the view's own when it has none.
+@MainActor struct FoldState: @MainActor DynamicProperty {
+    private let popover: String
+    @Environment(\.folds) private var shared
+    @State private var own = Folds()
+
+    init(_ popover: String) { self.popover = popover }
+
+    private var folds: Folds { shared ?? own }
+    @MainActor func isOpen(_ name: String, _ opens: Bool) -> Bool { folds.isOpen("\(popover)/\(name)", opens) }
+    /// His click on a section that now shows `open`.
+    @MainActor func click(_ name: String, from open: Bool) { folds.click("\(popover)/\(name)", open: !open) }
+    @MainActor func bring(_ name: String) { folds.bring("\(popover)/\(name)") }
 }
 
 /// Counts as parts of one short bar, left to right, for a section header.

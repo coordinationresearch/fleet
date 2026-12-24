@@ -85,7 +85,7 @@ enum ProjectColor {
 
     /// The colors projects.json names, each by its hosts.json name, and Other's teal.
     static func colors(_ projects: [PipelineProject]) -> [String: PlatformColor] {
-        var out: [String: PlatformColor] = ["Other": .systemTeal]
+        var out: [String: PlatformColor] = ["Other": .projectOther]
         for p in projects { if let c = p.color { out[p.name] = MacsItem.hostColor(c) } }
         return out
     }
@@ -98,9 +98,9 @@ enum ProjectColor {
         return out
     }
     /// For a project without a color of its own that makes a chart's top three.
-    static let spare: [PlatformColor] = [.systemMint, .systemCyan]
+    static let spare = PlatformColor.projectSpares
 
-    static func of(_ project: String) -> PlatformColor { fixed[project] ?? fixed["Other"] ?? .systemTeal }
+    static func of(_ project: String) -> PlatformColor { fixed[project] ?? fixed["Other"] ?? .projectOther }
 }
 
 /// What the Pipeline item shares with the popover, on every platform.
@@ -108,8 +108,8 @@ enum PipelineItem {
     /// Colors shared with the popover. Projects take ProjectColor's, and each Mac its hosts.json color.
     static let cloud = PlatformColor.cloudYellow
     /// Green, as merges are: a cloud session waiting to land is the next merge. Purple until 2026-11-30.
-    static let toLand = PlatformColor.systemGreen
-    static let stuck = PlatformColor.systemRed
+    static let toLand = PlatformColor.barGreen
+    static let stuck = PlatformColor.barRed
     /// A PR waiting this long to land turns the queue count amber, here and in the popover.
     static let lateMinutes = 30
 
@@ -122,7 +122,7 @@ enum PipelineItem {
     /// Each bar's color, bottom up: a project's own, a spare for one without, and Other's teal.
     static func barColors(_ names: [String] = barProjects) -> [PlatformColor] {
         var spare = ProjectColor.spare.makeIterator()
-        return names.map { $0 == "Other" ? ProjectColor.of("Other") : ProjectColor.fixed[$0] ?? spare.next() ?? .systemGray }
+        return names.map { $0 == "Other" ? ProjectColor.of("Other") : ProjectColor.fixed[$0] ?? spare.next() ?? .neutral }
     }
 
     /// Each bar project's merges ("prs") or lands ("main") in the last 24 hours, oldest first, then Other's: every
@@ -257,12 +257,12 @@ final class PipelineItemController {
                 s.append(text("–", .secondaryLabelColor))
                 return s
             }
-            if q.stopped { return text("Q!", .systemRed) }
+            if q.stopped { return text("Q!", .barRed) }
             let waiting = PipelineItem.queueCount(q)
             let late = PipelineItem.queueState(q) == "late"
             // Only the Q takes the state's color: a blue or amber count was hard to read on a light menu bar.
             let digits: NSColor = waiting == 0 ? .secondaryLabelColor : .labelColor
-            let s = queueMark(late ? .barAmber : q.batch != nil ? .systemBlue : .tertiaryLabelColor)
+            let s = queueMark(late ? .barAmber : q.batch != nil ? .landing : .tertiaryLabelColor)
             s.append(text("\(waiting)", digits))
             return s
         }() : nil
@@ -306,7 +306,7 @@ final class PipelineItemController {
             // Alone, the working count sits on the middle line.
             let topY = waits ? h / 2 - 0.5 : (h - waitText.size().height) / 2, botY = h / 2 - waitText.size().height + 0.5
             let lineH = waitText.size().height
-            (ink ?? (working == nil ? NSColor.secondaryLabelColor : NSColor.systemBlue)).setFill()
+            (ink ?? (working == nil ? NSColor.secondaryLabelColor : NSColor.working)).setFill()
             NSBezierPath(ovalIn: NSRect(x: x, y: topY + lineH / 2 - 0.5 - dot / 2, width: dot, height: dot)).fill()
             workText.draw(at: NSPoint(x: x + mark + countW - workText.size().width, y: topY))
             if waits {
@@ -328,10 +328,10 @@ final class PipelineItemController {
     /// (never wider). The project colors, amber and the blue dot come back once nothing urgent waits.
     static func item(_ r: PipelineReading?, macs: [LiveSeries.MacNow]?, waiting: WaitingNow?, urgent: Int, drift: Bool = false) -> NSImage {
         guard urgent > 0 else { return image(r, macs: macs, waiting: waiting, drift: drift) }
-        return SaverFill.filled(image(r, macs: macs, waiting: waiting, ink: .white), urgentFill)
+        return SaverFill.filled(image(r, macs: macs, waiting: waiting, ink: .onFill), urgentFill)
     }
 
-    static let urgentFill = NSColor.systemRed
+    static let urgentFill = NSColor.barRed
 
     static let showsQueue = false
 }

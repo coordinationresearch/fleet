@@ -358,9 +358,10 @@ def held_in(index, path):
     return any(n in index for n in names)
 
 
-def newest(path, stop=None):
+def newest(path, stop=None, enough=None):
     """The newest change (mtime or ctime) of path or anything in it. None when some of it can't be read, or when the
-    walk is still going at stop (time.monotonic())."""
+    walk is still going at stop (time.monotonic()). With enough, it returns as soon as it finds a change at or after
+    it: the caller only needs to know the folder is too new, not how new."""
     try:
         st = lstat(path)
         latest, dev, todo = max(st.st_mtime, st.st_ctime), st.st_dev, []
@@ -375,6 +376,8 @@ def newest(path, stop=None):
                     if st.st_dev != dev:
                         return None
                     latest = max(latest, st.st_mtime, st.st_ctime)
+                    if enough is not None and latest >= enough:
+                        return latest
                     if stat.S_ISDIR(st.st_mode):
                         todo.append(e.path)
         return latest
@@ -396,8 +399,29 @@ def remove_old(path, cutoff, reuse=0):
     return remove(path, check=check, link_ok=True)
 
 
+def reflog_time(path):
+    """When HEAD last moved, from its reflog; None with no reflog or an empty one. `git reflog expire` and `git gc` write every
+    worktree's reflog again without anyone using one, which makes checkouts idle for days look hours old, so they never
+    reach CACHE_WORKTREE_HOURS and the disk stays full. They write a new file, so its birth and its mtime match, and only then does the last entry's own time
+    count, capped by the mtime. A move of HEAD adds to the file there is, and its mtime counts: the entry takes
+    GIT_COMMITTER_DATE, which can say any day."""
+    try:
+        with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            if abs(st.st_mtime - getattr(st, "st_birthtime", 0)) >= 1:
+                return st.st_mtime
+            if not st.st_size:
+                return None  # expired to nothing: it says nothing of when HEAD moved
+            f.seek(max(0, st.st_size - 8192))
+            tail = f.read()
+    except FileNotFoundError:
+        return None
+    last = re.search(rb"> (\d{9,11}) [+-]\d{4}(?:\t[^\n]*)?\n?\Z", tail)
+    return min(int(last.group(1)), st.st_mtime) if last else st.st_mtime
+
+
 def last_touched(path, deep=True):
-    """Newest mtime among the worktree's top level and its git admin files (index, HEAD, logs), and with `deep`,
+    """Newest of the mtimes of the worktree's top level, index and HEAD and its reflog's last entry, and with `deep`,
     the newest change of anything in it. None when it can't be read, which callers treat as just touched. The deep
     walk reads every file, node_modules too, about 2.5 seconds for one of Notes's worktrees, so callers ask for it
     only once the quick read says the worktree may go."""
@@ -409,11 +433,14 @@ def last_touched(path, deep=True):
         gd = r.stdout.rstrip("\n")
         if r.returncode != 0 or not gd:
             return None
-        for f in ("index", "HEAD", "logs/HEAD"):
+        for f in ("index", "HEAD"):
             try:
                 times.append(os.stat(os.path.join(gd, f)).st_mtime)
             except FileNotFoundError:
                 pass
+        moved = reflog_time(os.path.join(gd, "logs", "HEAD"))
+        if moved is not None:
+            times.append(moved)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if not deep:
@@ -863,11 +890,6 @@ def prune_agent_worktrees(stale_hours):
         log("removed_worktree", path=path, age_h=round((now - touched) / 3600, 1), ref=ref,
             sha=sha, freed_gib=round(after - before, 2))
         removed += 1
-        # A snapshot Time Machine took during the pass keeps every file it deletes, so urgently low, a removal
-        # that freed nothing thins before the next (Atlas, 2026-12-20: a run started before that night's deploy
-        # logged -1.06, -2.49 and -1.11 GiB after a local snapshot while free space fell to 4 GiB).
-        if not DRY and after < URGENT_BELOW_GIB and after <= before:
-            thin_snapshots()
     # A refusal of a worktree this pass didn't reach, and that is still there, is kept for the next.
     still_unsafe.update({p: v for p, v in unsafe.items()
                          if p not in visited and p not in still_unsafe and os.path.lexists(p)})
@@ -1024,6 +1046,8 @@ def prune_code_sign_clones(root=None, now=None):
 
 CLAUDE_TMP_DAYS = 2           # a dead session's scratchpad or task output untouched this long goes, at any free space
 CLAUDE_TMP_SECONDS = 600      # the pass stops after this long; the next run goes on with the rest
+CLAUDE_TMP_SKIP = os.path.join(STATE, "claude-tmp-skip.json")  # folders a walk ruled out, and until when
+CLAUDE_TMP_REPO_RECHECK = 6 * 3600  # a folder holding a repo is walked again after this long
 CLAUDE_LIVE_REUSE = 15        # how old the live sessions may be when a folder goes
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SESSION_RECORDS = ["~/.claude/sessions/*.json"]  # with <dir>/sessions/*.json for each CLAUDE_CONFIG_DIR a process names
@@ -1050,10 +1074,34 @@ def config_dirs(rest):
     return [d for d in runs if d.startswith("/") and os.path.isdir(d)]
 
 
+def args_listing():
+    """Each process's arguments by pid, from `ps ww` (no environment), or {} when unread."""
+    try:
+        r = subprocess.run(["/bin/ps", "ww", "-axo", "pid=,command="], capture_output=True, text=True,
+                           errors="surrogateescape", timeout=120)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if r.returncode != 0:
+        return {}
+    return {pid: rest for pid, _, rest in (line.strip().partition(" ") for line in r.stdout.splitlines())}
+
+
+def environments(with_env, before, after):
+    """Each process's line from `ps eww` with its arguments cut off, so only its environment is left. A command that
+    only mentions the variable (`export CLAUDE_CONFIG_DIR=/x;`, a grep pattern) holds it in its arguments, and read as
+    a value naming no folder: one such command stops every temp pass while the Claude temp folder grows. The arguments are cut only when the readings taken before and after the `ps eww` one agree
+    and start its line, so a process that started, ended or exec'd between them keeps its whole line, as before."""
+    for line in with_env.splitlines():
+        pid, _, rest = line.strip().partition(" ")
+        a = before.get(pid)
+        yield rest[len(a):] if a and a == after.get(pid) and rest.startswith(a) else line
+
+
 def live_claude_sessions():
     """The ids of every Claude Code session a running process has: any session id in a process's arguments or
     environment, and each session record (<config dir>/sessions/<pid>.json) whose pid runs. None when that can't be
     told, a record that can't be read included, which keeps every session's folders."""
+    before = args_listing()
     try:
         r = subprocess.run(["/bin/ps", "eww", "-axo", "pid=,command="], capture_output=True, text=True,
                            errors="surrogateescape", timeout=120)
@@ -1064,7 +1112,7 @@ def live_claude_sessions():
     live = set(SESSION_ID.findall(r.stdout))
     pids = {line.split(None, 1)[0] for line in r.stdout.splitlines() if line.strip()}
     patterns = set(SESSION_RECORDS)
-    for line in r.stdout.split("\n"):
+    for line in environments(r.stdout, before, args_listing()):
         for m in re.finditer(r"(?:^| )CLAUDE_CONFIG_DIR=", line):
             dirs = config_dirs(line[m.end():])
             if not dirs:  # its sessions can't be read, so any could be live
@@ -1147,15 +1195,29 @@ def prune_claude_tmp(root=None, now=None):
             raise Refused("the Claude temp pass ran out of time")
         if not stat.S_ISDIR(st.st_mode) and max(st.st_mtime, st.st_ctime) >= cutoff:
             raise Refused(f"{entry} changed")
+    # Many folders are old by their own time and still hold a change under 2 days old. When every run walked those
+    # again first, the 10-minute budget ran out after a few removals. A
+    # walk that rules a folder out records until when it stays out: a change at T keeps it until T + CLAUDE_TMP_DAYS,
+    # and a newer change only moves that later, so skipping until then can only keep a folder, never remove one.
+    clock = now or time.time()
+    skip = load_tmp_skip(clock)
     for own, path in claude_tmp_folders(root, live):
         if time.monotonic() > stop:
             log("claude_tmp_out_of_time", seconds=CLAUDE_TMP_SECONDS)
             break
         # A folder's own time moves only for an entry made or removed right in it, so it can rule one out but not in.
-        if own >= cutoff or held_in(index, path):
+        if own >= cutoff or held_in(index, path) or skip.get(path, 0) > clock:
             continue
-        latest = newest(path, stop)
-        if latest is None or latest >= cutoff or holds_repo(path, stop):
+        latest = newest(path, stop, enough=cutoff)
+        if latest is None:
+            continue
+        if latest >= cutoff:
+            # Never past now + CLAUDE_TMP_DAYS: a future mtime from a clock error would otherwise hold it for years.
+            skip[path] = min(latest, clock) + CLAUDE_TMP_DAYS * 86400
+            continue
+        if holds_repo(path, stop):
+            if time.monotonic() <= stop:  # a scan the deadline cut short says nothing about a repo
+                skip[path] = clock + CLAUDE_TMP_REPO_RECHECK
             continue
         # Asked again after the walk, which can take minutes, so a session resumed since keeps its folders. An answer up
         # to CLAUDE_LIVE_REUSE old will do: asking takes 0.4 s on Atlas, which for 1,595 folders was the whole budget.
@@ -1168,7 +1230,30 @@ def prune_claude_tmp(root=None, now=None):
             removed += 1
         elif remove(path, want_dir=True, check=check, link_ok=False):
             removed += 1
+    if not DRY:  # a preview leaves the live runs' record as it was
+        save_tmp_skip(skip, clock)
     return removed
+
+
+def load_tmp_skip(now):
+    """The skip record's entries still in force; an unreadable record is an empty one, which only costs walks."""
+    try:
+        with open(CLAUDE_TMP_SKIP) as f:
+            record = json.load(f)
+        return {p: float(t) for p, t in record.items() if isinstance(p, str) and float(t) > now}
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        return {}
+
+
+def save_tmp_skip(skip, now):
+    try:
+        os.makedirs(os.path.dirname(CLAUDE_TMP_SKIP), exist_ok=True)
+        tmp = CLAUDE_TMP_SKIP + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({p: t for p, t in skip.items() if t > now}, f)
+        os.replace(tmp, CLAUDE_TMP_SKIP)
+    except OSError:
+        pass
 
 
 def runtimes_ready():
@@ -1382,6 +1467,20 @@ def prune_device_support():
 PHASE = ["starting"]
 
 
+def last_finished(path=STATUS):
+    """When a run last got to its end, from the status the last one left, or None. A status with no "finished_ts" is
+    from before 2026-12-23, when a run the watchdog cut read as finished."""
+    try:
+        with open(path) as f:
+            old = json.load(f)
+        if "finished_ts" in old:
+            return old["finished_ts"]
+        cut = any("stopped itself" in str(p) for p in old.get("problems") or [])
+        return None if cut else old.get("ts")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
 def watchdog(start, hours=MAX_RUN_HOURS):
     """Ends the run after `hours`, with a status that says where it stopped, so the next run can start."""
     import threading
@@ -1389,6 +1488,7 @@ def watchdog(start, hours=MAX_RUN_HOURS):
     def fire():
         problem = f"disk guard stopped itself after {hours:g} h, stuck {PHASE[0]}"
         status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(gib_free(), 1),
+                  "finished_ts": last_finished(),  # kept from the last run that ended by itself: this one didn't
                   "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "low": gib_free() < ALERT_BELOW_GIB,
                   "problems": [problem], "dry": DRY}
         try:
@@ -1506,7 +1606,8 @@ def main():
     PHASE[0] = "writing the status"
     end = gib_free()
     problems = problem_list(end)
-    status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "free_gib": round(end, 1),
+    status = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ts": round(time.time()), "finished_ts": round(time.time()),
+              "free_gib": round(end, 1),
               "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "worktrees_removed": removed,
               "builds_dropped": builds_dropped, "tsx_cache_entries": tsx_entries, "launch_copies_removed": clones,
               "claude_tmp_removed": claude_tmp,

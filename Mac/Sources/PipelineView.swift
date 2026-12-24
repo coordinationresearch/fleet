@@ -21,8 +21,7 @@ struct PipelineView: View {
     /// day for 30d and longer (90 at most).
     @AppStorage("pipelineRange") private var rangeMinutes = TimeRange.h2.minutes
     private var range: TimeRange { TimeRange(rawValue: rangeMinutes) ?? .h2 }
-    /// Sections clicked away from their default, by name; the README picture starts some flipped.
-    @State var toggled: Set<String> = []
+    var folds = FoldState("Pipeline")
     /// The Merged bar under the pointer, as its offset from the newest slot (0), whose breakdown shows beside the popover.
     @State private var mergeHover: Int?
     @State private var contentHeight: CGFloat = 500
@@ -51,6 +50,8 @@ struct PipelineView: View {
         // Rows are links; without this the first one shows a focus ring when the popover opens.
         .focusEffectDisabled()
         .task {
+            // The phone's -demoPanel blockers fixture opens just this folded section.
+            if demoPanel == "blockers" { folds.bring("Blockers"); return }
             // A demo screenshot on the phone opens the newest Merged bar's breakdown or the first cloud session's detail
             // once the screen has read its parts.
             guard demoPanel == "merge" || demoPanel == "cloud" else { return }
@@ -124,12 +125,12 @@ struct PipelineView: View {
     }
 
 
-    private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && Folds(toggled: toggled, expandAll: expandAll).isOpen(name, opens) }
+    private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && (expandAll || folds.isOpen(name, opens)) }
 
     private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool, accessory: AnyView? = nil,
                          note: String = "", @ViewBuilder _ body: @escaping () -> some View) -> some View {
         Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, toggle: {
-            if toggled.contains(name) { toggled.remove(name) } else { toggled.insert(name) }
+            folds.click(name, from: isOpen(name, opens))
         }, content: body)
     }
 
@@ -150,7 +151,7 @@ struct PipelineView: View {
                 guard let l = latest, let u = lead else { return .secondary }
                 return l.median < u.median * 0.9 ? Theme.green : l.median > u.median * 1.1 ? Theme.amber : .secondary
             }()
-            let unread = f.missing.isEmpty ? [] : [Text("\(f.missing.joined(separator: ", ")) unread").foregroundStyle(Theme.amber)]
+            let unread = Self.unreadRepos(f.missing).map { Text($0).foregroundStyle(Theme.amber) }
             let lines = lead.map { u in
                 Header.lines([Header.num(FlowReading.duration(u.median)) + Text(" median \(picked.1.lowercased())")] + unread
                            + (latest.map { [Text("now ") + Header.num(FlowReading.duration($0.median), tone == .secondary ? .primary : tone)] } ?? [])
@@ -161,11 +162,17 @@ struct PipelineView: View {
                  // Log scale, so one slow stretch doesn't flatten the rest; the newest bar takes the trend's color.
                  accessory: AnyView(MiniBars(values: mini, colors: mini.indices.map { $0 == mini.count - 1 ? tone : .secondary })),
                  note: "\(n.formatted()) changes", toggle: {
-                     if toggled.contains("Land time") { toggled.remove("Land time") } else { toggled.insert("Land time") }
+                     folds.click("Land time", from: isOpen("Land time", false))
                  }) {
                 FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))))
             }
         }
+    }
+
+    /// The repos whose lands didn't read, as one header part: a lone repo by name, more as a count, since two names ran
+    /// past the header and were cut mid-word.
+    static func unreadRepos(_ missing: [String]) -> [String] {
+        missing.isEmpty ? [] : [missing.count == 1 ? "\(ProjectName.title(missing[0])) unread" : "\(missing.count) repos unread"]
     }
 
 
@@ -173,7 +180,7 @@ struct PipelineView: View {
     /// his share of the range. A late wait and a stale read are warnings and the batch is what he opens it for, so a
     /// narrow header drops only what comes after them.
     static func waitingLines(_ b: BlockersReading, waiting: WaitingNow.Read?, range: TimeRange, stale: String, now: Date = .now) -> [Text] {
-        let you = Color(nsColor: .cloudYellow)
+        let you = Theme.attention
         let known = waiting?.known
         let held = waiting?.warnings(now: now, short: true) ?? []
         let oldest = known?.oldest.map { now.timeIntervalSince1970 - $0 }
@@ -206,7 +213,7 @@ struct PipelineView: View {
                  level: store.blockersFailed || !b.missing.isEmpty ? 1 : 0, open: isOpen("Blockers", false),
                  accessory: AnyView(PartsBar(parts: BlockersReading.parts.map { (b.total($0.1, over: range) ?? 0, $0.2) })),
                  note: old.isEmpty ? "" : String(old.dropFirst(3)), toggle: {
-                     if toggled.contains("Blockers") { toggled.remove("Blockers") } else { toggled.insert("Blockers") }
+                     folds.click("Blockers", from: isOpen("Blockers", false))
                  }) {
                 BlockersPanel(reading: b, range: range, waiting: store.waitingRead)
             }
@@ -342,7 +349,7 @@ struct PipelineView: View {
     /// One color per legend entry: each project's own (ProjectColor), and the spares, mint then cyan, for one without.
     static func colors(_ names: [String]) -> [Color] {
         var extra = ProjectColor.spare.makeIterator()
-        return names.map { Color(nsColor: ProjectColor.fixed[$0] ?? extra.next() ?? .systemGray) }
+        return names.map { Color(nsColor: ProjectColor.fixed[$0] ?? extra.next() ?? .neutral) }
     }
 
     /// Merged PRs in each "prs" project and lands in every other project, by name. The
@@ -588,10 +595,10 @@ struct PipelineView: View {
     ///: his three in the yellow of Blockers' "You", the working
     /// ones in its blue, Done green, then Later and no stage gray.
     nonisolated static let stages: [(key: String?, icon: String, label: String, color: Color)] = {
-        let you = Color(nsColor: .cloudYellow), working = Color(nsColor: .systemBlue)
+        let you = Theme.attention, working = Theme.working
         return [("quick", "✋", "Quick", you), ("grill", "🔥", "Grill", you.opacity(0.72)), ("peek", "🔍", "Peek", working.opacity(0.6)),
                 ("review", "👀", "Review", you.opacity(0.45)), ("done", "✅", "Done", Theme.green), ("running", "🏃", "Running", working),
-                ("later", "💤", "Later", Color(nsColor: .systemGray)), ("standby", "⏸", "Standby", working.opacity(0.35)),
+                ("later", "💤", "Later", Theme.neutral), ("standby", "⏸", "Standby", working.opacity(0.35)),
                 (nil, "", "No stage", Color.primary.opacity(0.22))]
     }()
 
@@ -636,7 +643,7 @@ struct PipelineView: View {
                         } counts: {
                             if let ws = mac.workspaces {
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Self.tally([(ws.count, .primary), (ws.filter { $0.onYou(now: now) }.count, Color(nsColor: .cloudYellow))])
+                                    Self.tally([(ws.count, .primary), (ws.filter { $0.onYou(now: now) }.count, Theme.attention)], none: mac.none)
                                     if let held { Text("\(held) old").font(.caption2).foregroundStyle(Theme.amber).lineLimit(1) }
                                 }
                             }
@@ -665,10 +672,13 @@ struct PipelineView: View {
 
     /// One Agents or Workspaces line: the name, its counts beside it, then its squares across the rest of the width
     ///. An idle line dims.
+    static let agentName: CGFloat = 72
+
     private func agentRow(name: some View, idle: Bool, @ViewBuilder dots: () -> some View,
                           @ViewBuilder counts: () -> some View) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            name.font(.callout.weight(.semibold)).foregroundStyle(idle ? .secondary : .primary).frame(width: 62 * widen, alignment: .leading)
+            // As wide as "VForge", which broke across two lines at 62.
+            name.font(.callout.weight(.semibold)).foregroundStyle(idle ? .secondary : .primary).frame(width: Self.agentName * widen, alignment: .leading)
             // A wider count (a stuck cloud, a rented Mac's "unknown · 2h") pushes its own squares over rather than clip.
             counts().fixedSize().frame(minWidth: 50 * widen, alignment: .leading).padding(.top, 1.5)
             dots().frame(maxWidth: .infinity, alignment: .leading).padding(.top, 1.5)
@@ -677,12 +687,12 @@ struct PipelineView: View {
     }
 
     /// "10 · 5": each count in the color of its squares, so the numbers read as the row's dots do. Trailing zeros drop,
-    /// a zero before a count stays, and all zeros read idle.
-    private static func tally(_ parts: [(Int, Color)]) -> some View {
+    /// a zero before a count stays, and all zeros read `none`.
+    private static func tally(_ parts: [(Int, Color)], none: String = "idle") -> some View {
         let shown = Array(parts.prefix((parts.lastIndex { $0.0 > 0 } ?? -1) + 1))
         return Group {
             if shown.isEmpty {
-                Text("idle").foregroundStyle(.tertiary)
+                Text(none).foregroundStyle(.tertiary)
             } else {
                 shown.enumerated().reduce(Text("")) { t, e in
                     t + Text(e.offset == 0 ? "" : " · ").foregroundStyle(.tertiary)

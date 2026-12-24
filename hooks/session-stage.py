@@ -25,7 +25,7 @@ Commands:
   `session-stage.py sweep`, every 2 minutes: redraws the tags as time passes, files a stop no event filed, clears
       a dialog refused after the turn ended, files a session whose Claude process died as Quick, and gives ⭐ to a
       workspace stuck 10 minutes on a dialog or an API error until it runs again.
-  `session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]`: puts 🚨 or ⭐ before the name, as
+  `session-stage.py priority <urgent|important|normal> [--workspace <id>] [--json]`: puts 🚨 or ⭐ before the name, as
       in "🚨 👀 🚀 Launch post", and pins a foldered workspace. The name is the setting: a mark typed by hand counts.
 
 A long run gets a check-in: a "Running until" stop goes back for a four-line summary when the user last wrote to
@@ -812,8 +812,8 @@ def split_name(name, icon):
 
 
 # Priority marks before the stage icon (docs/plans/pinned-priority.md, decision 1): "🚨 👀 🐦 Launch post" is
-# urgent, "⭐ 👀 …" high. The name is the setting. A mark counts only when an emoji follows it, so "🚨 Alarm fix"
-# keeps 🚨 as its own emoji.
+# urgent, "⭐ 👀 …" important. The name is the setting. A mark counts only when an emoji follows it, so "🚨 Alarm fix"
+# keeps 🚨 as its own emoji. ⭐ was called high until 2026-12-23, and state files, notices and --json still say "high".
 MARKS = {"urgent": "🚨", "high": "⭐"}
 
 
@@ -1023,6 +1023,15 @@ _START = r"(?:^|[.;:,!?–—(]\s*|\b(?:please|just)\s+)"
 _LOOK = r"(?:review|look|read|open|check|see|try|watch|go|pick|choose|confirm|approve|decide|settle|answer|say|send|reply)"
 HIDDEN_ASK = re.compile(r"\banswers? (?:to )?q\d+\b|\bsay yes\b|\b(?:say|reply) [\"'“‘]"
                         rf"|{_START}(?:or )?reply with\b|{_START}{_LOOK}\b[^.;:?!]{{0,80}}?\b(?:and|or) reply with\b", re.I)
+# An answer to type in backticks, with each code span read as one token (hidden_ask), and "answer those two if you have a minute": 15 lines in
+# two sessions said these on 2026-12-22 and 12-23 and filed as countdowns. "Answer those two findings, then land" is the
+# session's own work.
+TYPE_ASK = re.compile(rf"(?:{_START}(?:or )?|{_START}{_LOOK}\b[^.;:?!]{{0,80}}?\b(?:and|or) )(?:reply|say) ‹code›", re.I)
+ANSWER_THOSE = re.compile(rf"{_START}answer (?:those|these|the) (?:two|three|four|five|six|seven|eight|nine|ten|\d{{1,3}})"
+                          r"(?: questions?\b|(?=\s*(?:[.;,!)]|$))|(?= (?:if|when|whenever|please)\b)"
+                          r"|(?= (?:on|in) (?:the|this|that) (?:[\w'’-]+ ){0,3}page\b))", re.I)
+# A code span, opened and closed by the same number of backticks.
+CODE_SPAN = re.compile(r"(?<!`)(`{1,3})(?!`)[^\n]{1,400}?(?<!`)\1(?!`)")
 HANDS = re.compile(r"\bneeds? your hands\b", re.I)
 # What undoes it, read in its own clause: "no builds failed, but account 7 needs your hands" still asks.
 NO_HANDS = re.compile(r"\b(?:nothing|nobody|no one|none|neither|not|no|never|hardly|rarely)\b|n['’]t\b", re.I)
@@ -1051,7 +1060,10 @@ def hidden_ask(line, text):
     """The ask a Running or Peek line hides, else None."""
     raw = raw_line(line, text)
     words = re.sub(r"`[^`]*`", " ", raw)  # Code asks nothing: "checking the `say yes` fixture".
-    m = HIDDEN_ASK.search(words) or his_hands(words) or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
+    # One word for each span: what a span holds never asks, and "answer those two `findings`" keeps its noun.
+    spans = CODE_SPAN.sub("‹code›", raw)
+    m = TYPE_ASK.search(spans) or HIDDEN_ASK.search(words) or ANSWER_THOSE.search(spans) or his_hands(words) \
+        or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
         or (not SETTLED.search(words) and Q_RANGE.search(words))
     return m and m.group(0)
 
@@ -1359,7 +1371,8 @@ def checkin_ask(why, now_text):
     return (f"Check-in: {why}, and he's at his desk now. Post a short check-in in four lines: what "
             "shipped, what's left, the new ETA, and anything you need from him. While any work still runs, end this "
             "turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`), with your waker "
-            "running, and keep working after it: the check-in only reports and never pauses the work. End on "
+            "running, and keep working after it: the check-in only reports and never pauses the work. If you need an "
+            "answer from him, end on `Quick:` or `Grill:` instead, since a Peek line never shows him a question. End on "
             "`Review:` only when nothing is left to do, since he closes a workspace from Review. Until he replies, "
             "end every turn the same way: say what's new and where things stand now, and never point to an earlier "
             "message, since it has scrolled out of view. After his "
@@ -1414,13 +1427,22 @@ def stage_of(line):
     return QUICK
 
 
-def cli(*args):
+def cli(*args, once=False):
+    """The CLI's answer. RuntimeError means it refused, so nothing was written. TimeoutExpired means a write may have
+    landed, also when the second try was refused. With `once` there's no second try: the caller reads again first."""
+    late = None
     try:
         out = subprocess.run([PARADEV, *args, "--json"], capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:  # A loaded Mac can stall the CLI; try once more.
+    except subprocess.TimeoutExpired as e:  # A loaded Mac can stall the CLI; try once more.
+        if once:
+            raise
+        late = e
         out = subprocess.run([PARADEV, *args, "--json"], capture_output=True, text=True, timeout=60)
     if out.returncode:
-        raise RuntimeError(out.stderr.strip()[:300])
+        refused = RuntimeError(out.stderr.strip()[:300])
+        if late:
+            raise late from refused
+        raise refused
     return json.loads(out.stdout) if out.stdout.strip() else None
 
 
@@ -1755,6 +1777,18 @@ def tail_rows(path, size):
         yield None
 
 
+def task_said(text):
+    """A Bash result's own sentence, taken out of the JSON the harness can wrap it in (seen 2026-12-23)."""
+    if text.lstrip().startswith("{"):
+        try:
+            said = json.loads(text)
+        except (ValueError, RecursionError):  # Output of its own, nested past the decoder's limit.
+            return text
+        if said.get("resultType") == "task":
+            return str(said.get("statusMessage") or "")
+    return text
+
+
 def running_tasks(transcript, ids=False):
     """What the session started in the background and hasn't ended, from the transcript's tail: a (tool, command)
     pair for each, and ("ScheduleWakeup", "") once it scheduled one. None when the transcript can't be read.
@@ -1801,7 +1835,7 @@ def running_tasks(transcript, ids=False):
                     m = AGENT_BG.search(text)
                     started[part["tool_use_id"]][2] = m.group(1) if m else ""
                     continue
-                m = BASH_BG.match(text) if kind == "Bash" else BG_ID.search(text)
+                m = BASH_BG.match(task_said(text)) if kind == "Bash" else BG_ID.search(text)
                 started[part["tool_use_id"]][2] = (m.group(1) or m.group(2)) if m else ""
     # A task whose result named no task id ran in the foreground or failed to start.
     tasks = [(name, command, task) for name, command, task in started.values() if task and task not in ended]
@@ -2003,13 +2037,20 @@ class Busy(Exception):
     """An event holds the workspace's lock: the sweep leaves this row to the next sweep."""
 
 
-def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
+class Renamed(Exception):
+    """The name changed between the read and the write, so nothing was written."""
+
+
+def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None, change=None, moved=False):
     """Puts the mark `level` on the workspace, or with KEEP the one its name holds, under the workspace lock: the
     mark goes in front, a foldered workspace pins with its stage icon, and `priority` is saved. Sends nothing.
     Returns (name, level, pinned, tags). Raises when the workspace isn't on this Mac or the CLI fails, and Busy when
     `block` is False and an event holds the lock. With `auto`, a stall from stalls(), it's the hook's own ⭐: only if the
     name still has no mark and that stall still stands, and it never pins. `stuck` stands in for stalls(): [] takes the
-    hook's ⭐ off whatever still stands."""
+    hook's ⭐ off whatever still stands. `change` is a function that gets the state, the mark as it stands and the one the
+    name shows, edits the state and returns the mark to write; what it raises stops the write, and so does a rename since
+    the name was read (Renamed). With `moved` (carry_command's), `change` gets the state before anything settles it, and
+    what it decides is saved before the name is written, so a try after a timeout knows the mark in the name."""
     os.makedirs(STATE, exist_ok=True)
     with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
         try:
@@ -2020,13 +2061,15 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
         if not ws:
             raise LookupError(f"workspace {ws_id} isn't in this Mac's workspace list")
         st = load_names(ws_id)
-        was_auto = st.get("auto")
+        before, was_auto = dict(st), st.get("auto")
         mark, bare = split_mark(ws["name"])
         if level is not KEEP:
-            his_mark(st, stalls(ws_id, st, ws), ws)
+            his_mark(st, stalls(ws_id, st, ws), ws, level, seen=True)
             mark = level
-        else:
+        elif not moved:
             mark = settle_auto(ws_id, st, ws, mark, stuck)
+        if change:
+            mark = change(st, mark, split_mark(ws["name"])[0])
         if auto:
             if mark or auto not in undone(st, stalls(ws_id, st, ws)):
                 log(f"{ws_id[:8]} auto ⭐ skipped: an event or a mark came first")
@@ -2049,8 +2092,15 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
             raise ValueError(f"{ws['name']!r} has no emoji for the mark to stand before; let the hook file it "
                              "first (its next event adds the stage icon), then mark it")
         if name != ws["name"]:
+            if change and (cli("ws", "get", ws_id, "--local") or {}).get("name") != ws["name"]:
+                raise Renamed(ws_id)
             args += ["--name", name]
-        if st.get("auto"):  # Before the name: a ⭐ with no `auto` would read as his, and pin. A clear drops `priority`.
+        if moved:
+            st.update(seen_at=st.get("seen_at", time.time()), last_set=st.get("last_set", base), priority=mark)
+            if not mark:
+                st.pop("priority")
+            save_names(ws_id, st)
+        elif st.get("auto"):  # Before the name: a ⭐ with no `auto` would read as his, and pin. A clear drops `priority`.
             if not mark:
                 st.pop("priority", None)
             save_names(ws_id, st)
@@ -2058,9 +2108,11 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
             save_names(ws_id, st)
         if args:
             try:
-                cli("ws", "update", ws_id, "--local", *args)
+                cli("ws", "update", ws_id, "--local", *args, **({"once": True} if change else {}))
             except RuntimeError:  # Refused. After a timeout the name may have landed, so `auto` stays.
-                if auto:
+                if change:
+                    save_names(ws_id, before)
+                elif auto:
                     st.pop("auto")
                     save_names(ws_id, st)
                 elif was_auto and mark and not st.get("auto"):
@@ -2080,11 +2132,11 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None):
 
 
 def priority_command(args):
-    """`session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]`: sets the mark, pins, and says
-    what it did. The workspace defaults to $SUPERSET_WORKSPACE_ID. With --json (the launcher's) it prints one line,
-    {"ws", "priority", "name", "tags"}, the name and folder tag it wrote or found. A failure exits 1 with the reason
-    on stderr and nothing on stdout."""
-    usage = "usage: session-stage.py priority <urgent|high|normal> [--workspace <id>] [--json]"
+    """`session-stage.py priority <urgent|important|normal> [--workspace <id>] [--json]`: sets the mark, pins, and
+    says what it did. The workspace defaults to $SUPERSET_WORKSPACE_ID. With --json (the launcher's) it prints one
+    line, {"ws", "priority", "name", "tags"}, the name and folder tag it wrote or found. A failure exits 1 with the
+    reason on stderr and nothing on stdout. Important is stored as "high", which --json prints and the launcher sends."""
+    usage = "usage: session-stage.py priority <urgent|important|normal> [--workspace <id>] [--json]"
     level, rest, as_json = (args[0] if args else ""), list(args[1:]), False
     ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
     while rest:
@@ -2095,16 +2147,20 @@ def priority_command(args):
             ws_id = rest.pop(0)
         else:
             sys.exit(usage)
+    level = "high" if level == "important" else level
     if level not in ("urgent", "high", "normal") or not ws_id or not SAFE_ID.fullmatch(ws_id):
         sys.exit(usage)
+    said = "important" if level == "high" else level
     try:
         name, mark, pinned, tags = remark(ws_id, None if level == "normal" else level)
     except Exception as e:
-        sys.exit(f"priority {level} failed: {e}")
+        sys.exit(f"priority {said} failed: {e}")
     if as_json:
         print(json.dumps({"ws": ws_id, "priority": mark, "name": name, "tags": tags}, ensure_ascii=False))
     else:
-        print(f"{(mark or 'normal').capitalize()}: {name}" + (f", moved to {PINNED}" if pinned else ""))
+        print(f"{said.capitalize()}: {name}" + (f", moved to {PINNED}" if pinned else ""))
+
+
 
 
 def replied(ws_id, st):
@@ -2173,8 +2229,16 @@ def undone(st, stuck):
     return [s for s in stuck if s[0] > (st.get("auto_done") or 0)]
 
 
-def his_mark(st, stuck, ws):
-    """He set, changed or cleared the mark: it's his now, and nothing the workspace is stuck on gets the hook's ⭐."""
+def hooks_own(st, mark):
+    """Whether `mark`, read from the name, is the one `auto` says the hook wrote and not him. A stall's is ⭐. `level` is
+    another mark's level, and `from` the level it replaces until the name shows the new one."""
+    auto = st.get("auto")
+    return bool(auto and mark) and mark in (auto.get("level", "high"), auto.get("from"))
+
+
+def his_mark(st, stuck, ws, mark, seen=None):
+    """He set, changed or cleared the mark, which is now `mark`: it's his, and nothing the workspace is stuck on gets the
+    hook's ⭐."""
     auto = st.pop("auto", None)
     ruled = [s[0] for s in stuck] + ([auto["since"]] if auto else [])
     if stage_now(ws, st.get("icon")) == LATER.lower():  # stalls() lists nothing in Later, and what's there can still stand.
@@ -2183,18 +2247,18 @@ def his_mark(st, stuck, ws):
         st["auto_done"] = max(ruled + [st.get("auto_done") or 0])
 
 
-def settle_auto(ws_id, st, ws, mark, stuck=None):
+def settle_auto(ws_id, st, ws, mark, stuck=None, seen=None):
     """The mark to write for a workspace whose name holds `mark`, under its lock and before `priority` is cached again:
     the same one, or None when it's the hook's own ⭐ and the stall is over. `auto` stays in `st` then, and the caller
     drops it once the name is written: a ⭐ left by a failed write is still the hook's, never taken for his. `stuck` is
-    stalls()'s answer when the caller has it."""
+    stalls()'s answer when the caller has it, and `seen` whether an event had filed the workspace, when `st` can't say."""
     auto, was = st.get("auto"), st.get("priority")
     if was in MARKS and mark != was and (auto or not mark):
-        his_mark(st, stalls(ws_id, st, ws) if stuck is None else stuck, ws)
+        his_mark(st, stalls(ws_id, st, ws) if stuck is None else stuck, ws, mark, seen)
         return mark
     if not auto:
         return mark
-    if mark != "high":  # The hook's write never landed, or its ⭐ is off already.
+    if not hooks_own(st, mark):  # The hook's write never landed, or its ⭐ is off already.
         st.pop("auto")
         return mark
     # The second of two dialogs, when it's as old, keeps the ⭐ after he answers the first. An API-error stop doesn't:
@@ -2328,8 +2392,8 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
     if release:
         st["autopinned"] = True
         log(f"{ws_id[:8]} pinned: a release workspace | {base}")
-    now = time.time()
-    st.setdefault("seen_at", 0 if "last_set" in st else now)
+    now, filed = time.time(), "last_set" in st
+    st.setdefault("seen_at", 0 if filed else now)
     st.setdefault("last_set", base)
     if base != st["last_set"]:
         # The title policy names a workspace just after its first prompt, and a real name
@@ -2355,6 +2419,14 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             log(f"{ws_id[:8]} repair: {base} -> {new or 'none'}")
             if new:
                 base, st["manual"] = new, False
+    # Any other plain name keeps its words and gets an emoji, an automation run's included, once a turn has ended: by
+    # then the title policy has had its try.
+    if (kind == "stop" and transcript and os.path.exists(transcript) and not has_emoji(base)
+            and ws.get("type") != "main" and not in_workstreams(ws) and now - st.get("emoji_at", 0) > 600):
+        first = owner_prompts(transcript)[0]
+        if first and not prompt_title(ws, base, first):
+            st["emoji_at"] = time.time()
+            base = add_emoji(base, first)
     st["automation"], st["answered"] = cron, answered
     st["page"] = bool(page)
     st["page_seen"] = bool(page) and kind != "page" and (seen or bool(st.get("page_seen")))
@@ -2446,9 +2518,10 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             if his != read_base:
                 log(f"{ws_id[:8]} renamed during the event: kept {his} over {base}")
                 base, last_set = his, read_base  # The next event sees his rename as one by hand.
-    marked, mark = mark, settle_auto(ws_id, st, ws, mark)
-    if marked and not mark:
-        log(f"{ws_id[:8]} auto ⭐ off: the stall is over | {base}")
+    marked, mark = mark, settle_auto(ws_id, st, ws, mark, seen=filed)
+    if marked != mark and mark != "urgent":  # Not a session's ⭐ on its way to 🚨.
+        why = "the stall is over"
+        log(f"{ws_id[:8]} auto {MARKS[marked]} off: {why} | {base}")
     pin = release or (bool(mark) and foldered and not st.get("auto"))
     if pin and not release:
         log(f"{ws_id[:8]} pinned: marked {mark} | {base}")
@@ -2481,7 +2554,7 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
     # path") and refile it on every sweep. Only once the write went through: a failed one leaves the icon on screen.
     dropped = not mark and st.pop("auto", None)  # The name is written, so no ⭐ of the hook's is left on it.
     if foldered and "icon" in st:
-        dropped = st.pop("icon")
+        dropped = st.pop("icon") or dropped
     if dropped:
         save_names(ws_id, st)
     log(f"{ws_id[:8]} {kind} -> {folder} | {name} | {'changed' if args else 'same'} | {line[:80]}")
@@ -2522,13 +2595,19 @@ def superseded(w, st):
             and not dirty(w.get("worktreePath")))
 
 
+def topic(name):
+    """A name without its leading emoji."""
+    return name.partition(" ")[2] if has_emoji(name) and " " in name else name
+
+
 def supersede(ws_id, name):
     """A new automation run replaces the earlier runs' workspaces, so each automation keeps
-    one open."""
-    autos = [a for a in cli("automations", "list") or [] if a.get("name") == name]
-    olds = set()
-    for a in autos:
-        olds |= {r.get("v2WorkspaceId") for r in cli("automations", "logs", a["id"]) or []}
+    one open. The automation is the one whose log lists this run, since the hook may have added an emoji to the
+    run's name alone. When no log lists it, only the exact name counts."""
+    autos = [a for a in cli("automations", "list") or [] if topic(a.get("name") or "") == topic(name)]
+    runs = [(a["name"], {r.get("v2WorkspaceId") for r in cli("automations", "logs", a["id"]) or []}) for a in autos]
+    own = [ids for _, ids in runs if ws_id in ids] or [ids for named, ids in runs if named == name]
+    olds = set().union(*own)
     olds.discard(ws_id)
     olds.discard(None)
     spaces = {w["id"]: w for w in cli("ws", "list", "--local")}
@@ -3234,7 +3313,7 @@ def sweep():
         # a marked workspace in a stage folder, whatever put it there (a drag, a pin that failed), except Later.
         mark = split_mark(spaces[ws_id]["name"])[0]
         parked = stage_now(spaces[ws_id], st.get("icon")) == LATER.lower()
-        if parked and mark != st.get("priority") and not (st.get("auto") and mark == "high"):
+        if parked and mark != st.get("priority") and not hooks_own(st, mark):
             # Only he moves a workspace out of Later: a mark he changed there is cached, never pinned (land review).
             with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3334,7 +3413,8 @@ def sweep():
         except OSError:
             pass
     for ws_id, stuck in over.items():
-        if load_names(ws_id).get("auto"):  # Not when the replay above took it off.
+        again = load_names(ws_id)
+        if again.get("auto") or again.get("due"):  # Not when the replay above took it off.
             repair(ws_id, stuck=stuck)
     login = False
     for ws_id, stall in due:

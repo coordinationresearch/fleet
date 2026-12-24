@@ -408,7 +408,7 @@ final class BatteryTests: XCTestCase {
         XCTAssertFalse(SaverFill.on(nil))
         XCTAssertEqual(SaverFill.fill("out", level: 0), .systemYellow, "Apple's Low Power yellow")
         XCTAssertEqual(SaverFill.fill("out", level: 1), .systemYellow, "the 20% warning is in the ink")
-        XCTAssertEqual(SaverFill.ink("out", level: 1), SaverFill.warnInk)
+        XCTAssertEqual(SaverFill.ink("out", level: 1), .saverWarnInk)
         XCTAssertEqual(SaverFill.fill("out", level: 2), .systemRed)
         XCTAssertEqual(SaverFill.ink("out", level: 2), .white)
         XCTAssertEqual(SaverFill.fill("check-in", level: 0), .systemBlue)

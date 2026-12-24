@@ -63,9 +63,9 @@ struct SessionBand: Equatable {
     @MainActor static func mac(_ reported: String) -> String { mac(reported, in: macs) }
     #endif
     /// Sessions on a Mac hosts.json doesn't list, and archive minutes from before 2026-11-30 that don't say which Mac.
-    static let other = SessionBand(label: "Other", color: Color(nsColor: .systemGray).opacity(0.55))
+    static let other = SessionBand(label: "Other", color: Theme.neutral.opacity(0.55))
     /// Yellow, as the Agents rows draw cloud sessions: By Mac has no Yours band, and Atlas is blue.
-    static let cloud = SessionBand(label: SessionKind.cloud.label, color: Color(nsColor: .cloudYellow))
+    static let cloud = SessionBand(label: SessionKind.cloud.label, color: Theme.cloud)
     static let byKind = SessionKind.stack.map { SessionBand(label: $0.label, color: $0.color) }
 
     private static func ordered(_ hosts: [Host]) -> [Host] {

@@ -24,10 +24,10 @@ enum SessionKind: Int, CaseIterable, Sendable, Codable, CodingKeyRepresentable {
         if let c = Self.overrides[self] { return c }
         // Brightest for what matters most: Yours, then Subagents, Cloud, Headless. Headless was grey, then mint, that day.
         return switch self {
-        case .yours: Color(nsColor: .cloudYellow)
-        case .subagent: Color(nsColor: .systemMint).opacity(0.8)
-        case .cloud: Color(nsColor: .systemBlue)
-        case .headless: Color(nsColor: .systemBlue).opacity(0.6)
+        case .yours: Theme.attention
+        case .subagent: Theme.subagent.opacity(0.8)
+        case .cloud: Theme.unattended
+        case .headless: Theme.unattended.opacity(0.6)
         }
     }
 
@@ -196,7 +196,7 @@ struct SessionHourGrid: View {
                             .overlay {
                                 if v > 0 {
                                     Text("\(v)").font(.system(size: 8, weight: .semibold)).monospacedDigit()
-                                        .foregroundStyle(.white.opacity(0.9)).minimumScaleFactor(0.5).lineLimit(1)
+                                        .foregroundStyle(Theme.onFill.opacity(0.9)).minimumScaleFactor(0.5).lineLimit(1)
                                 }
                             }
                             .overlay { if on { RoundedRectangle(cornerRadius: 2).stroke(Color.primary.opacity(0.7), lineWidth: 1) } }

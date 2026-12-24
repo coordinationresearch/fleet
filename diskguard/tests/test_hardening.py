@@ -353,6 +353,47 @@ class Checks(Base):
         os.utime(head, (now, now))
         self.assertAlmostEqual(dg.last_touched(repo), now, delta=5)
 
+    def test_a_reflog_written_again_by_git_upkeep_is_no_use_of_the_worktree(self):
+        repo, wt, now = self.dir("r"), os.path.join(self.d, "wt"), time.time()
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        date = "%d +0000" % (now - 10 * 86400)
+        env = dict(os.environ, GIT_COMMITTER_DATE=date, GIT_AUTHOR_DATE=date, GIT_CONFIG_GLOBAL="/dev/null")
+
+        def git(*args):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", *args],
+                           check=True, env=env)
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        git("commit", "-q", "--allow-empty", "-m", "y")
+        git("worktree", "add", "-q", "--detach", wt)
+        log = os.path.join(repo, ".git", "worktrees", "wt", "logs", "HEAD")
+        self.age(repo, 10)
+        self.age(wt, 10)
+        self.assertLess(dg.last_touched(wt, deep=False), now - 9 * 86400)
+        git("reflog", "expire", "--expire=never", "--all")
+        self.assertGreater(os.stat(log).st_mtime, now - 60)  # git wrote it again
+        self.assertLess(dg.last_touched(wt, deep=False), now - 9 * 86400)
+        # A move of HEAD counts as now, even one dated ten days ago that changes no other file.
+        time.sleep(1.1)
+        subprocess.run(["git", "-C", wt, "-c", "user.name=T", "-c", "user.email=t@example.com", "update-ref",
+                        "--no-deref", "HEAD", "HEAD~1"], check=True, env=env)
+        os.utime(os.path.join(os.path.dirname(os.path.dirname(log)), "HEAD"), (now - 864000, now - 864000))
+        self.assertGreater(dg.last_touched(wt, deep=False), now - 60)
+
+    def test_reflog_time_falls_back_to_the_mtime(self):
+        now = time.time()
+
+        def write(text, name):
+            return self.file("logs", name, text=text)
+        for i, text in enumerate(("not a reflog\n", "a b T <t@e> 1000000000 -0800\tx\ncut sh")):
+            self.assertAlmostEqual(dg.reflog_time(write(text, f"bad{i}")), now, delta=5, msg=text)
+        self.assertAlmostEqual(dg.reflog_time(write("a b T <t@e> %d +0000\tahead\n" % (now + 9999), "ahead")), now, delta=5)
+        whole = write("a b T <t@e> 1000000000 -0800\n", "whole")  # an entry with no message
+        self.assertEqual(dg.reflog_time(whole), 1000000000)
+        os.utime(whole, (now + 5, now + 5))  # added to since it was made
+        self.assertAlmostEqual(dg.reflog_time(whole), now + 5, delta=1)
+        self.assertIsNone(dg.reflog_time(whole + ".none"))
+        self.assertIsNone(dg.reflog_time(write("", "empty")))  # every entry expired
+
     def test_recently_changed_fails_closed(self):
         c = self.dir("c")
         self.age(c, 2)
@@ -598,20 +639,6 @@ class Worktrees(Base):
         return dict(l.split(" ") for l in
                     self.g("for-each-ref", "--format=%(refname) %(objectname)", "refs/disk-guard").splitlines())
 
-    def test_urgently_low_a_removal_that_frees_nothing_thins(self):
-        thins = []
-        self.patch(gib_free=lambda: dg.URGENT_BELOW_GIB - 5, thin_snapshots=lambda: thins.append(1))
-        self.assertEqual(self.prune(), 1)
-        self.assertEqual(thins, [1])
-
-    def test_a_removal_that_frees_space_or_above_the_line_never_thins(self):
-        thins, free = [], iter([10.0, 12.0])
-        self.patch(gib_free=lambda: next(free), thin_snapshots=lambda: thins.append(1))
-        self.assertEqual(self.prune(), 1)
-        self.wt = self.add("agent-y")
-        self.patch(gib_free=lambda: dg.URGENT_BELOW_GIB + 5)
-        self.assertEqual(self.prune(), 1)
-        self.assertEqual(thins, [])
 
     def test_a_refused_worktree_untouched_since_is_kept_without_a_snapshot(self):
         calls = []

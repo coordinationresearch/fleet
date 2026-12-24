@@ -1,10 +1,12 @@
-import importlib.util, os, tempfile, unittest
+import importlib.util, os, plistlib, tempfile, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("disk_guard_settings", os.path.join(HERE, "disk-guard.py"))
 dg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dg)
+
+
 
 
 class Settings(unittest.TestCase):

@@ -1154,6 +1154,18 @@ class WaitMarkers(unittest.TestCase):
         self.marker.end()
         self.assertEqual({sig: signal.getsignal(sig) for sig in before}, before, "handlers given back")
 
+    def test_a_signal_as_the_file_is_made_leaves_none(self):
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        real = heavy.FileLock.take
+
+        def take(lock):
+            real(lock)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(1)
+        with mock.patch.object(heavy.FileLock, "take", take), self.assertRaises(KeyboardInterrupt):
+            self.marker.begin("a slot on this Mac")
+        self.assertEqual(self.runs(), [])
+
     def test_an_ignored_signal_stays_ignored(self):
         saved = signal.signal(signal.SIGHUP, signal.SIG_IGN)
         self.addCleanup(signal.signal, signal.SIGHUP, saved)
@@ -1323,6 +1335,436 @@ class WaitMarkersLive(unittest.TestCase):
         runner.wait(timeout=10)
         self.assertEqual(len(self.runs()), 1, "SIGKILL runs no cleanup")
         self.assertEqual(heavy.hostload.waiting_runs(self.folder), [])
+
+
+# A real heavy with its waits cut short: argv is POLL, LINE_FRESH, the gate, then heavy's own arguments. With "gated" the
+# Mac's memory gate is closed, so its slot math gives one job at a time to runs that can't go elsewhere.
+QUICK_HEAVY = """
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("heavy", sys.argv[1])
+heavy = importlib.util.module_from_spec(importlib.util.spec_from_loader("heavy", loader))
+loader.exec_module(heavy)
+heavy.POLL, heavy.LINE_FRESH, heavy.JITTER = float(sys.argv[2]), float(sys.argv[3]), (0.0, 0.0)
+heavy.hostload.this_mac = lambda: "Server"
+heavy.hostload.saver_state = lambda mac=None, **_kw: None
+if sys.argv[4] == "gated":
+    heavy.hostload.resources = lambda *_a: {"slots_used": heavy.hostload.slots_in_use(heavy.SLOT_DIR)[0], "land_free": True,
+                                            "mem_gate": "swap at 37 GB", "room": 0}
+sys.exit(heavy.run_main(sys.argv[5:]))
+"""
+
+
+class SlotLine(unittest.TestCase):
+    """Runs waiting for a numbered slot here start in the order they came: each keeps a line-<ns>-<pid>.wait file."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.said = []
+        heavy.hostload.LAND[0] = False
+        self.addCleanup(heavy.PLACED.clear)
+
+    def slots(self, count=1, **kw):
+        kw = dict({"held": list, "saver": lambda: None, "out": self.said.append, "land": False}, **kw)
+        slots = heavy.Slots(count, self.folder, **kw)
+        self.addCleanup(slots.release)
+        return slots
+
+    def line(self):
+        return sorted(n for n in os.listdir(self.folder) if n.startswith("line-"))
+
+    def waiter(self, age, pid=None, tried=0.0, body=None):
+        """Another run's place: it came age seconds ago and last tried for a slot tried seconds ago."""
+        path = os.path.join(self.folder, f"line-{time.time_ns() - int(age * 1e9):020d}-{pid or os.getppid()}.wait")
+        lock = heavy.FileLock(path)
+        self.assertTrue(lock.take())
+        self.addCleanup(lock.release)
+        if body is not None:
+            os.pwrite(lock.fd, body.encode().ljust(48), 0)
+        os.utime(path, (time.time() - tried,) * 2)
+        return lock
+
+    # 1: the oldest first
+
+    def test_a_newcomer_yields_the_free_slot_to_an_earlier_run(self):
+        earlier = self.waiter(300)
+        newcomer = self.slots()
+        self.assertIsNone(newcomer.take())
+        self.assertEqual(newcomer.why, f"yielding to an earlier run (pid {os.getppid()}) waiting here for 5 min, which goes first")
+        self.assertEqual(len(self.line()), 2, "and gets in line itself")
+        os.unlink(earlier.path)
+        earlier.release()
+        self.assertEqual(newcomer.take(), 1)
+        self.assertEqual(self.line(), [])
+
+    def test_a_newcomer_takes_a_slot_only_past_one_for_each_earlier_run(self):
+        self.waiter(300)
+        self.waiter(200)
+        two = self.slots(count=2)
+        self.assertIsNone(two.take(), "two free slots, two earlier runs")
+        self.assertIn("and 1 more) waiting here for 5 min, which go first", two.why)
+        self.assertEqual(self.slots(count=3).take(), 1, "three free slots, two earlier runs")
+
+    def test_a_later_run_never_holds_back_an_earlier_one(self):
+        holder = self.slots()
+        self.assertEqual(holder.take(), 1)
+        first = self.slots()
+        self.assertIsNone(first.take())
+        self.assertIsNone(first.why, "a full Mac says its slots are held, as before")
+        self.waiter(-1)
+        holder.release()
+        self.assertEqual(first.take(), 1)
+
+    def test_the_waiting_line_names_the_yield(self):
+        self.waiter(120)
+        slots, clock, said = self.slots(), Clock(), []
+        with mock.patch.object(heavy, "WAIT", heavy.WaitMarker(self.folder)):
+            tries = iter([None, None, 1])
+            real = slots.take
+            slots.take = lambda: real() if next(tries) is None else 1
+            heavy.place("here", lambda _c: snap("here"), slots, sleep=clock.sleep, clock=clock, jitter=lambda: 0.0,
+                        out=said.append)
+        self.assertIn(f"yielding to an earlier run (pid {os.getppid()}) waiting here for 2 min, which goes first; waiting.", said)
+
+    def test_a_run_that_first_waited_for_a_worker_keeps_that_wait(self):
+        marker = heavy.WaitMarker(self.folder)
+        marker.arm("make")
+        self.addCleanup(marker.end)
+        marker.begin("a worker")
+        self.waiter(-1)  # came after that wait began
+        with mock.patch.object(heavy, "WAIT", marker):
+            time.sleep(1.1)
+            self.assertEqual(self.slots().take(), 1)
+
+    # 2: land-queue jobs
+
+    def test_a_land_job_passes_every_waiting_run(self):
+        self.waiter(300)
+        land = self.slots(land=True)
+        self.assertEqual(land.take(), 1)
+        self.assertEqual(len(self.line()), 1, "only the waiting run's own place")
+
+    def test_free_slots_go_to_land_jobs_then_to_earlier_runs(self):
+        self.waiter(300)
+        land = heavy.FileLock(os.path.join(self.folder, f"land-{time.time_ns():020d}-1.wait"))
+        self.assertTrue(land.take())
+        self.addCleanup(land.release)
+        one = self.slots()
+        self.assertIsNone(one.take())
+        self.assertIn("yielding to a land-queue job (pid 1)", one.why)
+        two = self.slots(count=2)
+        self.assertIsNone(two.take(), "one is the land job's and one the earlier run's")
+        self.assertIn("yielding to an earlier run", two.why)
+        self.assertEqual(self.slots(count=3).take(), 1)
+
+    def test_a_waiting_land_job_has_no_place_in_the_other_line(self):
+        self.assertEqual(self.slots().take(), 1)
+        self.slots(land=True).take()
+        land = self.slots(land=True)
+        self.assertIsNone(land.take())
+        self.assertEqual(self.line(), [])
+
+    # 3: a place that can't be used never holds others back
+
+    def test_a_run_that_stopped_trying_holds_nobody_back(self):
+        for tried in (heavy.LINE_FRESH + 5, -heavy.LINE_FRESH - 5):  # -: the clock went back since
+            with self.subTest(tried=tried):
+                place = self.waiter(300, tried=tried)
+                newcomer = self.slots()
+                self.assertEqual(newcomer.take(), 1)
+                self.assertTrue(os.path.exists(place.path), "its run is alive and may try again")
+                newcomer.release()
+                os.utime(place.path)
+                self.assertIsNone(self.slots().take(), "once it tries again it has its place back")
+                os.unlink(place.path)
+                place.release()
+
+    def test_the_limit_has_room_for_a_slow_poll(self):
+        slowest = heavy.POLL + heavy.hostload.SSH_TIMEOUT * 2 + 3 + heavy.hostload.CONNECT_SECS + heavy.JITTER[1]
+        self.assertGreater(heavy.LINE_FRESH, slowest)
+        self.assertLessEqual(heavy.LINE_FRESH, 60)
+
+    def test_a_dead_runs_place_is_removed(self):
+        place = self.waiter(300)
+        place.release()
+        self.assertEqual(self.slots().take(), 1)
+        self.assertFalse(os.path.exists(place.path))
+
+    def test_a_run_that_cant_start_here_gives_up_its_place_and_gets_it_back(self):
+        plain = [{"pid": 1, "what": "a bench"}]
+        exclusive = [dict(plain[0], exclusive=True)]
+        cases = ["ui hold", "exclusive hold", "elsewhere"]
+        for case in cases:
+            with self.subTest(case):
+                now = {"held": [], "saver": None}
+                holder = self.slots()
+                self.assertEqual(holder.take(), 1)
+                slots = self.slots(held=lambda: now["held"], saver=lambda: now["saver"], ui=case == "ui hold")
+                self.assertIsNone(slots.take())
+                name = self.line()
+                self.assertEqual(len(name), 1)
+                if case == "saver":
+                    now["saver"] = OUT
+                elif case == "elsewhere":
+                    slots.elsewhere = "rented"
+                else:
+                    now["held"] = plain if case == "ui hold" else exclusive
+                self.assertIsNone(slots.take())
+                self.assertEqual(self.line(), [])
+                now.update(held=[], saver=None)
+                slots.elsewhere = None
+                self.assertIsNone(slots.take())
+                self.assertEqual(self.line(), name, "back where it was, by when it came")
+                slots.release()
+                holder.release()
+
+    def test_a_gated_mac_keeps_no_place_for_a_run_it_wont_start(self):
+        reading = {"slots_used": 1, "land_free": True, "mem_gate": "swap at 37 GB", "room": 0}
+        saved = heavy.GATE_OPEN[0]
+        self.addCleanup(heavy.GATE_OPEN.__setitem__, 0, saved)
+        self.assertEqual(self.slots().take(), 1)
+        with mock.patch.object(heavy.hostload, "resources", lambda *_a: reading):
+            slots = self.slots(count=heavy.slot_count("Server", {}))
+            heavy.GATE_OPEN[0] = True
+            self.assertIsNone(slots.take())
+            self.assertEqual(len(self.line()), 1, "it runs here once the slot frees")
+            heavy.GATE_OPEN[0] = False
+            self.assertIsNone(slots.take())
+            self.assertEqual(self.line(), [], "it waits for another Mac or the gate, not for a slot")
+            reading.pop("mem_gate")
+            reading["worker_capped"] = True
+            self.assertIsNone(slots.take())
+            self.assertEqual(len(self.line()), 1, "the worker load cap still runs one at a time")
+
+    def test_a_run_whose_own_count_is_full_holds_nobody_back(self):
+        self.assertEqual(self.slots(count=3).take(), 1)
+        self.assertEqual(self.slots(count=3).take(), 2)
+        self.waiter(300, body='{"count": 1, "fixed": true}')  # HEAVY_SLOTS=1: the third slot isn't for it
+        self.assertEqual(self.slots(count=3).take(), 3)
+
+    def test_the_slot_maths_waiters_count_when_the_mac_grows(self):
+        self.assertEqual(self.slots().take(), 1)
+        self.waiter(300, body='{"count": 1, "fixed": false}')
+        grown = self.slots(count=lambda: 2)
+        self.assertIsNone(grown.take(), "the earlier run sees the second slot at its next try too")
+
+    def test_a_wait_for_a_worker_keeps_no_place(self):
+        self.assertEqual(self.slots().take(), 1)
+        slots = self.slots()
+        self.assertIsNone(slots.take())  # main()'s light_here try
+        clock, seen = Clock(), []
+
+        def sleep(seconds):
+            seen.append(self.line())
+            clock.sleep(seconds)
+        found = [snap("wait"), snap("there")]
+        heavy.place("auto", lambda _c: found.pop(0) if len(found) > 1 else found[0], slots, sleep=sleep, clock=clock,
+                    jitter=lambda: 0.0, out=self.said.append)
+        self.assertEqual(seen[0], [])
+
+    # 4: no file left behind
+
+    def test_a_run_that_moves_or_goes_express_or_fails_leaves_the_line(self):
+        self.assertEqual(self.slots().take(), 1)
+
+        class Free:
+            def take(self):
+                return True
+        for case in ("there", "express", "gave up", "error"):
+            with self.subTest(case):
+                slots, clock = self.slots(), Clock()
+                self.assertIsNone(slots.take())
+                self.assertEqual(len(self.line()), 1)
+                broken = mock.Mock(side_effect=RuntimeError("boom"))
+                try:
+                    where, _ = heavy.place("auto" if case == "there" else "here",
+                                           broken if case == "error" else lambda _c: snap("there" if case == "there" else "here"),
+                                           slots, sleep=clock.sleep, clock=clock, jitter=lambda: 0.0, out=self.said.append,
+                                           express=Free() if case == "express" else None,
+                                           give_up=(lambda _s, _w: "over") if case == "gave up" else None)
+                    self.assertEqual(where, case)
+                except RuntimeError:
+                    self.assertEqual(case, "error")
+                self.assertEqual(self.line(), [])
+
+    def test_a_signal_after_leaving_and_rejoining_is_passed_on_once(self):
+        """The place and the wait marker each put a handler in front of INT; one that leaves and comes back under the
+        other must not pass the signal round in a ring."""
+        # A suite started in the background has INT ignored, and then neither catches it.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        held = []
+        self.assertEqual(self.slots().take(), 1)
+        slots = self.slots(held=lambda: held, ui=True)
+        marker = heavy.WaitMarker(self.folder)
+        marker.arm("make")
+        self.addCleanup(marker.end)
+        self.assertIsNone(slots.take())
+        marker.begin("a slot on this Mac")
+        held.append({"pid": 1, "what": "a bench"})
+        self.assertIsNone(slots.take())
+        held.clear()
+        self.assertIsNone(slots.take())
+        self.assertEqual(len(self.line()), 1)
+        with self.assertRaises(KeyboardInterrupt):
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(1)
+        self.assertEqual([n for n in os.listdir(self.folder) if n.endswith(".wait")], [])
+        marker.end()
+        slots.release()
+        self.assertEqual(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    # 6: older copies beside this one
+
+    def test_older_readers_pass_the_line_by(self):
+        self.waiter(300)
+        name = self.line()[0]
+        self.assertIsNone(heavy.LAND_WAIT.fullmatch(name))
+        self.assertIsNone(heavy.hostload.RUN_WAIT.fullmatch(name))
+        self.assertEqual(heavy.land_waiting(self.folder), [])
+        self.assertEqual(heavy.hostload.waiting_runs(self.folder), [])
+        self.assertEqual(heavy.hostload.slot_holders(self.folder), [])
+        marker = heavy.WaitMarker(self.folder)
+        marker.arm("make")
+        self.addCleanup(marker.end)
+        marker.begin("a slot on this Mac")
+        self.assertEqual(self.line(), [name], "a new run marker's prune leaves it")
+
+    # 7: an error in the line never stops a run
+
+    def test_an_error_reading_the_line_leaves_the_race(self):
+        self.waiter(300)
+        with mock.patch.object(heavy, "line_waiting", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.slots().take(), 1)
+
+    def test_an_odd_file_in_the_line_stops_nobody(self):
+        os.mkfifo(os.path.join(self.folder, f"line-{1:020d}-1.wait"))
+        os.symlink("/etc/hosts", os.path.join(self.folder, f"line-{2:020d}-1.wait"))
+        os.mkdir(os.path.join(self.folder, f"line-{3:020d}-1.wait"))
+        self.assertEqual(self.slots().take(), 1)
+        for body in ("[]", "{", '{"count": "x"}', "7"):
+            with self.subTest(body):
+                place = self.waiter(300, body=body)
+                self.assertIsNone(self.slots().take(), "a place it can't read whole still counts")
+                os.unlink(place.path)
+                place.release()
+
+    def test_a_run_that_cant_write_its_place_still_waits_and_starts(self):
+        holder, slots = self.slots(), self.slots()
+        self.assertEqual(holder.take(), 1)
+        real = os.open
+
+        def full(path, *args, **kw):
+            if os.path.basename(str(path)).startswith("line-"):
+                raise OSError(28, "No space left on device")
+            return real(path, *args, **kw)
+        with mock.patch.object(heavy.os, "open", full):
+            self.assertIsNone(slots.take())
+            self.assertEqual(self.line(), [])
+            holder.release()
+            self.assertEqual(slots.take(), 1)
+
+
+class SlotLineLive(unittest.TestCase):
+    """Real heavies in a temporary slot folder whose one slot is held, waiting side by side."""
+
+    def setUp(self):
+        self.folder, self.work = tempfile.mkdtemp(), tempfile.mkdtemp()
+        scratch = [self.folder, self.work] + [tempfile.mkdtemp() for _ in range(3)]
+        for folder in scratch:
+            self.addCleanup(shutil.rmtree, folder, True)
+        self.env = dict(os.environ, HEAVY_SLOTS="1", MAC_LOAD_SLOT_DIR=self.folder, MAC_LOAD_PLACEMENTS=scratch[2],
+                        MAC_LOAD_EXPRESS=scratch[3], MAC_LOAD_HOLD_DIR=scratch[4])
+        self.log = os.path.join(self.work, "started")
+        self.slot = heavy.FileLock(os.path.join(self.folder, "slot1.lock"))
+        self.assertTrue(self.slot.take())
+        self.addCleanup(self.slot.release)
+
+    def stop(self, runner):
+        if runner.poll() is None:
+            runner.kill()
+        runner.wait()
+        runner.stderr.close()
+
+    def start(self, name, poll=0.1, fresh=30.0, gate="open"):
+        """A heavy that waits for the slot, then writes name to the log. Returns once it says it waits."""
+        env = dict(self.env)
+        if gate == "gated":
+            env.pop("HEAVY_SLOTS")
+        runner = subprocess.Popen([sys.executable, "-c", QUICK_HEAVY, os.path.join(ROOT, "heavy"), str(poll), str(fresh), gate,
+                                   "--here", "--", "sh", "-c", f"echo {name} >> {shlex.quote(self.log)}"],
+                                  env=env, cwd=self.work, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                  preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        self.addCleanup(self.stop, runner)
+        said = []
+        for line in runner.stderr:
+            said.append(line)
+            if "waiting." in line:
+                break
+        self.assertIn("waiting.", "".join(said))
+        return runner
+
+    def newcomer(self, count=1):
+        slots = heavy.Slots(count, self.folder, held=list, saver=lambda: None, out=lambda _t: None, land=False)
+        self.addCleanup(slots.release)
+        return slots
+
+    def files(self):
+        return sorted(n for n in os.listdir(self.folder) if n.endswith(".wait"))
+
+    def in_order(self, gate):
+        # The later a run comes the faster it polls, so a race goes to the last one.
+        runners = [self.start(name, poll, gate=gate) for name, poll in (("a", 0.8), ("b", 0.5), ("c", 0.3), ("d", 0.05))]
+        self.slot.release()
+        for runner in runners:
+            self.assertEqual(runner.wait(timeout=60), 0)
+        self.assertEqual(read(self.log).split(), ["a", "b", "c", "d"])
+        self.assertEqual(self.files(), [])
+
+    def test_waiting_runs_start_in_the_order_they_came(self):
+        self.in_order("open")
+
+    def test_a_gated_macs_waiting_runs_start_in_the_order_they_came(self):
+        self.in_order("gated")
+
+    def test_newcomers_never_pass_a_waiting_run(self):
+        runner = self.start("a", poll=30)
+        self.slot.release()
+        newcomer = self.newcomer()
+        self.assertIsNone(newcomer.take(), "the slot is free, and the run between two tries is first")
+        self.assertIn(f"yielding to an earlier run (pid {runner.pid})", newcomer.why)
+        self.assertEqual(self.newcomer(count=2).take(), 1, "with a slot to spare it starts")
+
+    def test_a_killed_or_stopped_run_holds_nobody_back_for_long(self):
+        killed = self.start("a", poll=30)
+        killed.kill()
+        killed.wait(timeout=10)
+        stopped = self.start("b", poll=0.1)
+        self.assertEqual(len([n for n in self.files() if n.startswith("line-")]), 1, "b's try removed the dead run's place")
+        turn = heavy.FileLock(os.path.join(self.folder, "take.lock"))
+        while not turn.take():
+            time.sleep(0.01)
+        stopped.send_signal(signal.SIGSTOP)  # never with take.lock in hand, which would stop every try here
+        turn.release()
+        self.slot.release()
+        place, = [os.path.join(self.folder, n) for n in self.files() if n.startswith("line-")]
+        os.utime(place)
+        newcomer = self.newcomer()
+        self.assertIsNone(newcomer.take(), "it tried a moment ago")
+        os.utime(place, (time.time() - heavy.LINE_FRESH - 1,) * 2)
+        self.assertEqual(newcomer.take(), 1)
+        stopped.send_signal(signal.SIGCONT)
+        newcomer.release()
+        self.assertEqual(stopped.wait(timeout=60), 0, "and it starts later as usual")
+        self.assertEqual(read(self.log).split(), ["b"])
+
+    def test_a_signal_ends_a_waiting_run_and_its_place(self):
+        for sig, code in ((signal.SIGTERM, -signal.SIGTERM), (signal.SIGHUP, -signal.SIGHUP), (signal.SIGINT, 130)):
+            with self.subTest(sig=sig):
+                runner = self.start("a", poll=5)
+                self.assertEqual(len([n for n in self.files() if n.startswith("line-")]), 1)
+                runner.send_signal(sig)
+                self.assertEqual(runner.wait(timeout=20), code)
+                self.assertEqual(self.files(), [])
 
 
 
@@ -3742,6 +4184,51 @@ class ExpressRun(unittest.TestCase):
         self.assertFalse(heavy.held_elsewhere(self.slot1), "the watcher gave back the slot it took after the end")
         self.assertFalse(heavy.held_elsewhere(self.lock))
         self.assertNotIn("moved", heavy.PLACED)
+
+    def line(self):
+        return [n for n in os.listdir(self.folder) if n.startswith("line-")]
+
+    def test_past_the_limit_it_waits_in_line_behind_an_earlier_run(self):
+        other = heavy.FileLock(self.slot1)
+        self.assertTrue(other.take())
+        self.addCleanup(other.release)
+        earlier = heavy.FileLock(os.path.join(self.folder, f"line-{time.time_ns():020d}-{os.getppid()}.wait"))
+        self.assertTrue(earlier.take())
+        self.addCleanup(earlier.release)
+        _key, slots, express = self.start()
+        slots.arrived = 1  # a wait before it got express is over: its command runs
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: len(self.line()) == 2)
+        other.release()
+        time.sleep(0.3)  # a few more tries for the free slot
+        self.assertNotIn("moved", heavy.PLACED, "the run that has waited longer goes first")
+        self.assertTrue(heavy.held_elsewhere(self.lock))
+        os.unlink(earlier.path)
+        earlier.release()
+        self.until(lambda: "moved" in heavy.PLACED)
+        self.assertEqual(self.line(), [])
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+
+    def test_the_end_of_a_run_gives_up_its_place_with_a_try_still_under_way(self):
+        other = heavy.FileLock(self.slot1)
+        self.assertTrue(other.take())
+        self.addCleanup(other.release)
+        _key, slots, express = self.start()
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: len(self.line()) == 1)
+        turn = heavy.FileLock(os.path.join(self.folder, "take.lock"))
+        self.until(turn.take)
+        self.addCleanup(turn.release)
+        self.until(lambda: express.taking)
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertEqual(self.line(), [], "heavy exits now, with its watcher still waiting for take.lock")
+        turn.release()
+        self.until(lambda: not express.taking)
+        self.assertEqual(self.line(), [], "and that try gets in no line")
 
     def test_a_normal_run_records_its_length_for_the_next_verdict(self):
         key = {"shape": [self.work, ".", "npx tsx --test <files>"], "files": ["a.test.ts"]}

@@ -143,6 +143,12 @@ def proc_start(pid):
     return int.from_bytes(raw[120:128], "little") * 1000000 + int.from_bytes(raw[128:136], "little")
 
 
+def proc_parent(pid):
+    """The process's parent pid, or 0 when it can't be read."""
+    n = _libc.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, _bsd_buf, 136)
+    return int.from_bytes(_bsd_buf.raw[16:20], "little") if n >= 136 else 0
+
+
 SAMPLE_DIR = os.path.join(HOME, MACLOAD_REL, "logs/load")  # sample.py's minute records
 SAMPLE_SLACK = 150  # seconds a record may sit from the moment it stands for
 
@@ -446,6 +452,9 @@ def _command_re(rx):
 
 
 PRIORITY = [(pr["name"], label, _command_re(rx)) for pr in PROJECTS for label, rx in pr.get("priority", [])]
+# The same scripts without _command_re's whole-word test. A command with none of these can't match PRIORITY, and they
+# search this Mac's command lines about 30 times faster.
+PRIORITY_NAMES = [re.compile(rx) for pr in PROJECTS for _, rx in pr.get("priority", [])]
 BACKGROUND = [(pr["name"], label, re.compile(rx)) for pr in PROJECTS for label, rx in pr.get("background", [])]
 TEMP_TREES = [(pr["name"], label, re.compile(rx)) for pr in PROJECTS for label, rx in pr.get("temp_trees", [])]
 REPO_NAMES = dict((d, pr["name"]) for pr in PROJECTS for d in pr.get("repo_dirs", []))
@@ -458,6 +467,8 @@ _TEST_RE = re.compile("|".join([r"vitest", r"playwright", r"\.test\.", r"(?:^|[\
 
 
 def priority_match(args):
+    if not any(rx.search(args) for rx in PRIORITY_NAMES):
+        return None
     if any(rx.search(args) for _, _, rx in BACKGROUND):
         return None
     for name, label, rx in PRIORITY:

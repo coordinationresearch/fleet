@@ -109,7 +109,7 @@ final class BatteryItemController {
 
     /// The icon's fill: red at 10% or under, else the label color.
     static func iconFill(pct: Int) -> NSColor {
-        pct <= 10 ? .systemRed : .labelColor
+        pct <= 10 ? .barRed : .labelColor
     }
 
     /// The image without a saver fill. `over` is the one ink for everything when it sits on a fill.
@@ -130,7 +130,7 @@ final class BatteryItemController {
         let boltW: CGFloat = bolt ? 7 : 0, gap: CGFloat = bolt ? 2 : 0
         return NSImage.bar(NSSize(width: boltW + gap + numW, height: h)) { _ in
             if bolt {
-                (over ?? (held || r.state == .draining ? NSColor.systemOrange : short ? NSColor.barAmber : NSColor.labelColor)).setFill()
+                (over ?? (held || r.state == .draining ? NSColor.batteryHeld : short ? NSColor.barAmber : NSColor.labelColor)).setFill()
                 boltPath(in: NSRect(x: 0, y: (h - 12) / 2, width: boltW, height: 12)).fill()
             }
             let x = boltW + gap
@@ -204,8 +204,6 @@ enum SaverFill {
     /// Design points, about 28 pt on screen: 5 pt short of a notched Mac's menu bar at each edge.
     static let height: CGFloat = 24.5
     static let radius: CGFloat = 4.8
-    /// Dark red for the 20% warning on yellow, about 5:1; the usual amber would vanish there.
-    static let warnInk = NSColor(srgbRed: 0xA8 / 255.0, green: 0x20 / 255.0, blue: 0x0D / 255.0, alpha: 1)
 
     static func on(_ mode: String?) -> Bool { fill(mode, level: 0) != nil }
 
@@ -225,8 +223,8 @@ enum SaverFill {
     /// Red at the 10% warning in either mode; amber at the 20% one in Check-in, whose blue can't carry a colored ink.
     static func fill(_ mode: String?, level: Int) -> NSColor? {
         switch mode {
-        case "out": level >= 2 ? .systemRed : .systemYellow
-        case "check-in": level >= 2 ? .systemRed : level == 1 ? .barAmber : .systemBlue
+        case "out": level >= 2 ? .barRed : .saverOut
+        case "check-in": level >= 2 ? .barRed : level == 1 ? .barAmber : .saverCheckIn
         default: nil
         }
     }
@@ -234,8 +232,8 @@ enum SaverFill {
     /// The one ink on the fill: near-black on yellow, dark red at Out's 20% warning, white on red, blue and amber.
     static func ink(_ mode: String?, level: Int) -> NSColor? {
         switch mode {
-        case "out": level >= 2 ? .white : level == 1 ? warnInk : NSColor(white: 0, alpha: 0.88)
-        case "check-in": .white
+        case "out": level >= 2 ? .onFill : level == 1 ? .saverWarnInk : .saverInk
+        case "check-in": .onFill
         default: nil
         }
     }
@@ -250,8 +248,8 @@ enum SaverMark {
     /// doesn't use it: color there means warnings only.
     static func color(_ mode: String?) -> PlatformColor? {
         switch mode {
-        case "out": .systemYellow
-        case "check-in": .systemBlue
+        case "out": .saverOut
+        case "check-in": .saverCheckIn
         default: nil
         }
     }

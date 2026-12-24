@@ -21,6 +21,17 @@ class Status(unittest.TestCase):
             self.assertEqual(json.load(open(path)), {"free_gib": 2})
             self.assertEqual(os.listdir(os.path.dirname(path)), ["status.json"])
 
+    def test_a_run_the_watchdog_cut_never_reads_as_finished(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "status.json")
+            self.assertIsNone(dg.last_finished(path))
+            for old, want in (({"ts": 50, "problems": []}, 50),  # both from before finished_ts
+                              ({"ts": 60, "problems": ["disk guard stopped itself after 3 h, stuck x"]}, None),
+                              ({"ts": 90, "finished_ts": 50, "problems": ["disk guard stopped itself"]}, 50),
+                              ({"ts": 90, "finished_ts": None}, None), ([], None)):
+                dg.write_status(old, path)
+                self.assertEqual(dg.last_finished(path), want)
+
     def test_no_notification_code(self):
         src = open(os.path.join(HERE, "disk-guard.py")).read()
         self.assertNotIn("osascript", src)

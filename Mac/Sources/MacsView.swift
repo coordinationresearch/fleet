@@ -12,8 +12,7 @@ struct MacsView: View {
     var scrolls = true
     /// Every section open, for snapshots.
     var expandAll = false
-    /// Sections clicked away from their default, by name; the README picture starts some flipped.
-    @State var toggled: Set<String> = []
+    var folds = FoldState("Macs")
     @State private var tab = "CPU"
     /// The popover's one range in minutes (TimeRange): the Mac's charts and the land servers' history both draw it
     ///.
@@ -174,7 +173,7 @@ struct MacsView: View {
                 } else {
                     Text("no reading").foregroundStyle(.secondary)
                 }
-                if !stops.isEmpty { StatusIcons(icons: [StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)]) }
+                if !stops.isEmpty { StatusIcons(icons: [StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)]) }
             } else {
                 StatusIcons(icons: Self.icons(mac, stops: stops))
             }
@@ -189,8 +188,8 @@ struct MacsView: View {
     static func icons(_ mac: MacsReading.Mac, stops: [String]) -> [StatusIcon] {
         var out = mac.builds?.icons ?? [StatusIcon(symbol: "questionmark.circle")]
         if mac.stale_s != nil { out.append(StatusIcon(symbol: "clock")) }
-        if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)", tone: .amber)) }
-        if !stops.isEmpty { out.append(StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .red)) }
+        if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)", tone: .warn)) }
+        if !stops.isEmpty { out.append(StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)) }
         return out
     }
 
@@ -534,16 +533,17 @@ struct MacsView: View {
 
     // MARK: sections
 
-    /// A section opens by default when `opens` says so; a click flips it from there, and the flip holds for
-    /// as long as Fleet runs, across Macs and popover opens.
-    private func isOpen(_ name: String, _ opens: Bool) -> Bool { Folds(toggled: toggled, expandAll: expandAll).isOpen(name, opens) }
+    /// A section opens by default when `opens` says so; his click holds from there, across Macs and
+    /// relaunches.
+    private func isOpen(_ name: String, _ opens: Bool) -> Bool { expandAll || folds.isOpen(name, opens) }
 
     private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool = false,
                          accessory: AnyView? = nil, @ViewBuilder _ body: @escaping () -> some View) -> some View {
         // A quiet Mac's last reading starts closed, whatever is open on the others.
         let id = showsLast ? "last " + name : name
-        return Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(id, opens && !showsLast), accessory: accessory, toggle: {
-            if toggled.contains(id) { toggled.remove(id) } else { toggled.insert(id) }
+        let open = isOpen(id, opens && !showsLast)
+        return Fold(name: name, summary: summary, lines: lines, level: level, open: open, accessory: accessory, toggle: {
+            folds.click(id, from: open)
         }, content: body)
     }
 
@@ -772,7 +772,7 @@ struct MacsView: View {
             trend([.init(metric: .fanRpm, name: "Fans", color: Theme.session)], .rpm, height: 40)
             trend([.init(metric: .sysW, name: "System", color: .primary.opacity(0.75),
                          heat: p?.adapter_w.map { TrendChart.drawHeat(adapterW: $0, base: .primary.opacity(0.75)) }), .init(metric: .cpuW, name: "CPU", color: Color(nsColor: MacsItem.cpuColor)),
-                   .init(metric: .gpuW, name: "GPU", color: Color(nsColor: MacsItem.gpuColor)), .init(metric: .inW, name: "Adapter in", color: Color(nsColor: .systemYellow))], .watts)
+                   .init(metric: .gpuW, name: "GPU", color: Color(nsColor: MacsItem.gpuColor)), .init(metric: .inW, name: "Adapter in", color: Theme.adapter)], .watts)
             if noTemp {
                 label("Temp") {
                     unit("unknown")
@@ -1083,14 +1083,14 @@ struct MacsView: View {
             let total = p.here + p.there + p.cloud
             let otherName = others.count == 1 ? others[0].name : "others"
             let thereColor = others.count == 1 ? hostColor(others[0]) : Theme.codex
-            let parts: [(Double, Color)] = [(Double(p.here), hostColor(mac)), (Double(p.there), thereColor), (Double(p.cloud), Color(nsColor: .cloudYellow))]
+            let parts: [(Double, Color)] = [(Double(p.here), hostColor(mac)), (Double(p.there), thereColor), (Double(p.cloud), Theme.cloud)]
             // Amber only while memory is tight, when the cloud lane should have taken them.
             let tight = (MemoryAlert.swapShare(mac) ?? 0) >= 0.75 || (mac.pressure ?? 1) >= 2
             let linuxLevel = p.here_linux > 0 && tight ? 1 : 0
             // Each count in its bar's color; Linux runs here lead while memory is tight, when they're the warning.
             let linux = p.here_linux > 0 ? Header.num("\(p.here_linux)", "Linux here", linuxLevel > 0 ? Theme.amber : .primary) : nil
             let counts = [Header.num("\(p.here)", "here", hostColor(mac)), Header.num("\(p.there)", otherName, thereColor),
-                          Header.num("\(p.cloud)", "cloud", Color(nsColor: .cloudYellow))]
+                          Header.num("\(p.cloud)", "cloud", Theme.cloud)]
             section("Heavy, last hour", lines: total == 0 ? [Text("none")] : Header.lines(
                         linuxLevel > 0 ? [linux!] + counts : counts + [linux].compactMap { $0 }),
                     level: linuxLevel,
@@ -1101,7 +1101,7 @@ struct MacsView: View {
                         trail {
                             key(hostColor(mac), "\(p.here)", "here")
                             key(thereColor, "\(p.there)", otherName)
-                            key(Color(nsColor: .cloudYellow), "\(p.cloud)", "cloud")
+                            key(Theme.cloud, "\(p.cloud)", "cloud")
                         }
                     }
                 }
@@ -1704,7 +1704,7 @@ struct TrendChart: View {
     static let cpuBlue = Color(nsColor: MacsItem.cpuColor)
     static let gpuGreen = Color(nsColor: MacsItem.gpuColor)
     static let memTeal = Color(nsColor: MacsItem.memColor)
-    static let deepRed = Color(red: 0.6, green: 0.03, blue: 0.1)
+    static let deepRed = Theme.deepRed
 
     /// The share of the recorded time at or over `limit`, each point weighed by the time it covers (`TimeRange.timeMean`),
     /// so the 10-minute range's 10-second readings count no more than the minute records beside them; nil with none.

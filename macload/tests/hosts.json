@@ -1,5 +1,5 @@
 {
   "Laptop": {"name": "Laptop", "label": "Nova", "role": "daily", "hostnames": ["Nova", "MacBook-Pro"], "ssh": "daily-mac", "ram_gb": 128, "min_slots": 3, "max_slots": 4, "symbol": "laptopcomputer", "color": "green"},
   "Atlas": {"name": "Atlas", "label": "Atlas", "role": "worker", "hostnames": ["Atlas", "Laptop-MacBook-Pro"], "ssh": "atlas", "ram_gb": 64, "min_slots": 4, "max_slots": 4, "ui": true, "symbol": "server.rack", "color": "blue"},
-  "Server": {"name": "the worker", "label": "Ember", "role": "worker", "hostnames": ["Ember", "Server-MacBook-Pro"], "ssh": "ember", "ram_gb": 32, "min_slots": 1, "max_slots": 2, "symbol": "server.rack", "color": "teal"}
+  "Server": {"name": "the worker", "label": "Ember", "role": "worker", "hostnames": ["Ember", "Server-MacBook-Pro"], "ssh": "ember", "ram_gb": 32, "min_slots": 1, "max_slots": 2, "spare": true, "symbol": "server.rack", "color": "teal"}
 }

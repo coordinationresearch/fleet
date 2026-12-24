@@ -80,38 +80,9 @@ enum Platform {
     }
 }
 
-extension PlatformColor {
-    /// A color with one value on a light background and another on a dark one.
-    static func dynamic(_ name: String, light: PlatformColor, dark: PlatformColor) -> PlatformColor {
-        #if os(macOS)
-        return NSColor(name: name) { a in a.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light }
-        #else
-        return UIColor { $0.userInterfaceStyle == .dark ? dark : light }
-        #endif
-    }
-}
-
 #if !os(macOS)
-// AppKit's spellings that shared code uses, on UIKit's types, so a view or color written on the Mac builds for iOS
-// unchanged.
-
-extension UIColor {
-    convenience init(srgbRed red: CGFloat, green: CGFloat, blue: CGFloat, alpha: CGFloat) {
-        self.init(red: red, green: green, blue: blue, alpha: alpha)
-    }
-
-    /// `fraction` of the way from this color to `other`, in sRGB, resolved for the light or dark trait it draws in.
-    func blended(withFraction fraction: CGFloat, of other: UIColor) -> UIColor? {
-        UIColor { traits in
-            var a = (r: CGFloat(0), g: CGFloat(0), b: CGFloat(0), a: CGFloat(0)), b = a
-            guard self.resolvedColor(with: traits).getRed(&a.r, green: &a.g, blue: &a.b, alpha: &a.a),
-                  other.resolvedColor(with: traits).getRed(&b.r, green: &b.g, blue: &b.b, alpha: &b.a) else { return self }
-            let f = min(max(fraction, 0), 1)
-            return UIColor(red: a.r + (b.r - a.r) * f, green: a.g + (b.g - a.g) * f, blue: a.b + (b.b - a.b) * f,
-                           alpha: a.a + (b.a - a.a) * f)
-        }
-    }
-}
+// AppKit's spellings that shared code uses, on UIKit's types, so a view written on the Mac builds for iOS
+// unchanged. The palette's are in Theme.swift.
 
 extension Color {
     init(nsColor: UIColor) { self.init(uiColor: nsColor) }
