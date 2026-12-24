@@ -106,11 +106,12 @@ enum Offer {
         return said.contains(nil) ? nil : false
     }
 
-    /// The row's line for an account that still has its free reset; Codex's row has the same for its banked one, with its own
-    /// deadline. These all share the one in the header, so no row repeats it. Nothing for a used one or one Fleet can't tell.
+    /// The row's line for an account that still has its free reset, with when it expires, as Codex's row has for its banked
+    /// one. The header has the same deadline, but the user looked for it on the row. Nothing for a used one
+    /// or one Fleet can't tell.
     static func rowLine(_ sub: Sub, now: Date = .now) -> String? {
         guard sub.freeReset == true, now >= freeReset.start, now < freeReset.end else { return nil }
-        return "1 free reset"
+        return "1 free reset · expires in \(Format.until(freeReset.end, now: now))"
     }
 }
 
@@ -134,9 +135,12 @@ struct OfferLine: View {
                         Text("\(left.count) \(words)").fontWeight(.semibold)
                             .foregroundStyle(Offer.freeReset.end.timeIntervalSince(now) < 24 * 3600 ? Theme.amber : .primary)
                     }
-                    // A narrow header drops words, never the deadline: the account rows leave it to this line.
+                    // "Expire", since "left" beside a count didn't say they lapse. A narrow header drops words, never
+                    // the deadline: the account rows are folded away.
+                    let expire = left.count == 1 ? "expires" : "expire"
                     ViewThatFits(in: .horizontal) {
-                        (count("free " + noun) + Text(" · \(hours) left")).fixedSize()
+                        (count("free " + noun) + Text(" \(expire) in \(hours)")).fixedSize()
+                        (count(noun) + Text(" \(expire) in \(hours)")).fixedSize()
                         (count(noun) + Text(" · \(hours)")).fixedSize()
                     }
                     .tip(left.map(\.label).joined(separator: ", "))

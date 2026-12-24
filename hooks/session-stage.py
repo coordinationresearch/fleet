@@ -1520,6 +1520,8 @@ def pages_open(ws_ids):
 SLUG = re.compile(r'"slug"\s*:\s*"([\w-]+)"|/page/([\w-]+)')
 
 
+
+
 # Agents often published a page and never opened it, so he never saw it.
 def open_page(ws_id, response):
     """Show the page just published in the workspace's sidebar."""
@@ -1559,6 +1561,8 @@ def verify_scan(transcript):
     paths = [transcript] + [p for p in glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
                             if time.time() - os.path.getmtime(p) < 2 * 86400]
     edits, published, page, where = [], set(), "", None
+    asked = []  # (when, tool id, command, its folder, whether it's a Verify page) of each publish
+    answers = {}  # tool id: (when, its answer)
     for path in paths:
         try:
             with open(path, "rb") as f:
@@ -1587,8 +1591,11 @@ def verify_scan(transcript):
                     target = publish_target(str(args.get("command")), cwd)
                     if target:
                         published.add(target)
-                    if ts > page and verify_page(str(args.get("command")), cwd):
-                        page, where = ts, target
+                    asked.append((ts, part.get("id"), str(args.get("command")), target,
+                                  verify_page(str(args.get("command")), cwd)))
+    for ts, use, command, target, verify in asked:
+        if verify and ts > page:
+            page, where = ts, target
     in_page = lambda fp: any(os.path.normpath(fp) == p or os.path.normpath(fp).startswith(p.rstrip("/") + "/") for p in published)
     edit = max((e for e in edits if not in_page(e[1])), default=None)
     return edit, page, where
@@ -1686,7 +1693,7 @@ def shown_pages(transcript, since, artifacts=True):
     out = []
     paths = [transcript] + glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
     for path in paths:
-        published, done = {}, set()
+        published, done, commands = {}, {}, {}
         try:
             if os.path.getmtime(path) < since:
                 continue
@@ -1702,7 +1709,8 @@ def shown_pages(transcript, since, artifacts=True):
                         if not isinstance(part, dict):
                             continue
                         if part.get("type") == "tool_result" and not part.get("is_error"):
-                            done.add(part.get("tool_use_id"))
+                            done[part.get("tool_use_id")] = (stamp_of(entry.get("timestamp")), part.get("content")) \
+                                if part.get("tool_use_id") in commands else None
                         if part.get("type") != "tool_use" or (stamp_of(entry.get("timestamp")) or 0) < since:
                             continue
                         args = part.get("input") or {}
@@ -1715,6 +1723,8 @@ def shown_pages(transcript, since, artifacts=True):
                                 stamp_of(entry.get("timestamp")) or 0,
                                 publish_target(command, entry.get("cwd") or "") if command else None,
                                 title.group(2) if title else "")
+                            if part.get("name") == "Bash":
+                                commands[part.get("id")] = command
         except OSError:
             continue
         out += [page for i, page in published.items() if i in done]
@@ -2286,7 +2296,9 @@ def write_off(ws_id, since):
         save_names(ws_id, st)
 
 
-def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, look=False):
+def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, look=False, put_up=True):
+    """Files the event. put_up: whether a `page` event's publish put a page up, which the state file keeps as `page`."""
+    given = ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up
     blocked = os.path.exists(os.path.join(STATE, ws_id + ".blocked"))
     mine = kind == "submit" and owners(prompt)
     chap = False
@@ -2319,9 +2331,10 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
                  and (ws.get("tags") or "").lower() == AUTOMATION)
     cron = bool(known.get("automation")) or first_run
     answered = bool(known.get("answered")) or (cron and mine and not first_run)
-    page = (kind == "page" or (known.get("page") and not mine)) and not (cron and not answered)
+    new_page = kind == "page" and put_up
+    page = not (cron and not answered) and (new_page or (not mine and known.get("page")))
     seen = False
-    if page and kind != "page":
+    if page and not new_page:
         shown = page_open(ws_id)
         seen = bool(shown)
         if shown is False and known.get("page_seen"):
@@ -2369,6 +2382,9 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
         time.sleep(MOVE_DELAY)  # A newer event that lands meanwhile wins below.
     lock = open(os.path.join(STATE, ws_id + ".lock"), "a+")
     fcntl.flock(lock, fcntl.LOCK_EX)
+    if not new_page and load_names(ws_id).get("page_at") != known.get("page_at"):
+        lock.close()  # A page was filed since this read the state: judge the event again with that page.
+        return apply(*given)
     latest = os.path.join(STATE, ws_id + ".latest")
     if os.path.exists(latest) and float(open(latest).read() or 0) > stamp:
         log(f"{ws_id[:8]} {kind} skipped: a newer event already ran")
@@ -2428,8 +2444,10 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
             st["emoji_at"] = time.time()
             base = add_emoji(base, first)
     st["automation"], st["answered"] = cron, answered
-    st["page"] = bool(page)
-    st["page_seen"] = bool(page) and kind != "page" and (seen or bool(st.get("page_seen")))
+    st["page"] = page or False
+    if kind == "page":
+        st["page_at"] = stamp
+    st["page_seen"] = bool(page) and not new_page and (seen or bool(st.get("page_seen")))
     if kind == "resume" and not replay and answered_stop and (st.get("failed") or st.get("dead")):
         # He answered the failure and the new turn's dialog closed before his submit's apply ran: the turn runs.
         st.pop("failed", None)
@@ -2966,14 +2984,15 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
         line = USAGE_LIMIT  # Before the notice: a usage limit isn't an ask, so it must not alert High.
     # A loaded Mac can stall the ParaDev CLI for minutes, and a lost update leaves the wrong
     # stage until the next event, so try again; a newer event that lands meanwhile wins.
-    opened_page = kind != "page"
+    opened_page, put_up = kind != "page", True
     for wait in RETRY_WAITS:
         time.sleep(wait)
         try:
             if not opened_page:
                 open_page(ws_id, event.get("tool_response"))
                 opened_page = True
-            folder = apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look)
+            folder = apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look,
+                           put_up=put_up)
             break
         except Exception as e:  # A hook must never break the session.
             log(f"{ws_id[:8]} {kind} error: {e}")

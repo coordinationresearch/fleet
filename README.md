@@ -2,7 +2,7 @@
 
 A macOS menu bar app for people who run AI coding agents across one or more Macs. It adds four items:
 
-- **Macs**: one small graph per Mac for CPU, GPU and memory, with load per core and free memory beside it. The popover opens any Mac for its cores, memory, GPU, sensors, disk, network and the process groups using the most of each.
+- **Macs**: a tile per Mac with its load per core. This Mac's tile is larger, with bars for CPU and memory in use. The popover opens any Mac for its cores, memory, GPU, sensors, disk, network and the process groups using the most of each.
 - **Quotas**: how much of each Claude, Codex and Devin subscription is left, how fast you're spending it, and how many Claude accounts your last 24 hours of use would need.
 - **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
 - **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
