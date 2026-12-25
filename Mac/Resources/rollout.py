@@ -147,6 +147,8 @@ def lines(path, tail=None, start=0):
     lost = "no row ends at byte %d" % start
     if not os.path.exists(path) and os.path.exists(path + ".zst"):
         path += ".zst"  # Packed since its path was noted.
+    elif path.endswith(".zst") and not os.path.exists(path) and os.path.exists(path[:-4]):
+        path = path[:-4]  # Unpacked since, by a Codex that resumed it.
     if not path.endswith(".zst"):
         with open(path, "rb") as f:
             first = f.readline()

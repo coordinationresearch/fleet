@@ -397,9 +397,9 @@ final class QuotasStore {
     }
 
     private func remerge(now: Date = .now) {
-        days = Self.overlay(Self.overlay(Self.window(codexbarDays, now: now), fleetClaude), codex: fleetCodex, least: fleetCodexLeast, short: fleetCodexShort)
+        days = Self.overlay(Self.overlay(Self.window(codexbarDays, now: now), fleetClaude), codex: fleetCodex, least: fleetCodexLeast, short: fleetCodexShort, now: now)
         spendHistory = Self.overlay(Self.overlay(codexbarHistory, fleetClaude, adding: true), codex: fleetCodex, least: fleetCodexLeast,
-                                    short: fleetCodexShort, adding: true)
+                                    short: fleetCodexShort, adding: true, now: now)
     }
 
     /// The 30 calendar days ending today, each CodexBar's row or an empty one, so a cache a day old still ends on today
@@ -445,11 +445,17 @@ final class QuotasStore {
     }
 
     /// The days with Codex's spend from `fleet`: exactly its number, a zero included. A day only `least` has takes the
-    /// larger of the two, since neither holds all of it, and a day neither knows keeps its own. With `adding`, a row for
-    /// each day only the ledger has Codex on, oldest first.
+    /// larger of the two, since neither holds all of it, and a day neither knows keeps its own. One that ended is marked
+    /// even with no reason in `short`: it was today's total so far when the ledger was last read. With `adding`, a row
+    /// for each day only the ledger has Codex on, oldest first.
     nonisolated static func overlay(_ days: [Day], codex fleet: [String: Double], least: [String: Double] = [:], short: [String: String] = [:],
-                                    adding: Bool = false) -> [Day] {
+                                    adding: Bool = false, now: Date = .now) -> [Day] {
         guard !fleet.isEmpty || !least.isEmpty else { return days }
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        let today = f.string(from: now)
+        let short = least.keys.filter { fleet[$0] == nil && $0 < today }
+            .reduce(into: short) { $0[$1] = $0[$1] ?? "not read whole" }
         let out = days.map { d in
             var d = d
             if let f = fleet[d.date] ?? least[d.date].map({ max($0, d.codex) }) { (d.codex, d.codexShort) = (f, short[d.date]) }
