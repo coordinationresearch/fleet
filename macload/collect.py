@@ -559,7 +559,20 @@ def is_electron(p):
 
 
 def is_claude(p):
+    # Claude only: is_codex() below finds Codex.
     return p.base == "claude" or "/.local/share/claude/versions/" in p.exe
+
+
+def is_codex(p):
+    """Codex itself, the program it runs commands from, or the script that started it (ParaDev's wrapper, npm's launcher)."""
+    if p.base in ("codex", "codex-code-mode-host"):
+        return True
+    if p.base not in ("", "bash", "zsh", "sh", "node"):
+        return False
+    words = p.args.split(None, 2)
+    if not p.base:  # Once an update replaces a program, macOS gives no path for the ones still running it.
+        return bool(words) and os.path.basename(words[0]) in ("codex", "codex-code-mode-host")
+    return len(words) > 1 and words[1].endswith(("/bin/codex", "/bin/codex.js"))
 
 
 def never_label(p):
@@ -630,6 +643,8 @@ class Grouper(object):
             return ("never:" + label, label)
         if is_claude(p):
             return ("claude", "Claude Code")
+        if is_codex(p):  # Before the patterns below: the wrapper's arguments hold the prompt.
+            return ("codex", "Codex")
         if p.uid == ME and p.base in GENERIC_BASES and p.args:
             m = background_match(p.args)
             if m:
@@ -723,8 +738,8 @@ def stop_refusal(table, kids, p, exempt):
     procs = [table[t] for t in tree if t in table]
     if any(t in exempt for t in tree):
         return "a priority command (release, deploy) is in or above its tree"
-    if any(is_never(q) or is_claude(q) for q in procs):
-        return "Claude Code or a never-touch path is in its tree"
+    if any(is_never(q) or is_claude(q) or is_codex(q) for q in procs):
+        return "Claude Code, Codex or a never-touch path is in its tree"
     if not is_test_runner(p):
         return "its top process is not a test command"  # e.g. a landing that runs tests on the way
     return None
@@ -1654,6 +1669,41 @@ def apply_fans(per_core, temp=cpu_temp, now=None, tool=FAN_TOOL, pin=FAN_PIN, mo
     return None, info
 
 
+FAN_LOCK_WAIT = 10  # seconds a fan pick waits for another fan change before it gives up, changing nothing
+
+
+class FanBusy(Exception):
+    """Another fan change held fan_lock past the wait."""
+
+
+@contextlib.contextmanager
+def fan_lock(wait=0, mode_path=FAN_MODE):
+    """Held by each pick (action_fans) and each minute's step (tick_fans), so a step that read `follow` can't send the
+    fans to max after a pick of `auto`, which nothing would then correct. Raises FanBusy past `wait` seconds. Never
+    taken inside apply_fans, which action_fans calls."""
+    os.makedirs(os.path.dirname(mode_path), exist_ok=True)
+    deadline = time.time() + wait
+    with open(mode_path + ".lock", "a") as held:
+        while True:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise FanBusy("another fan change is running") from None
+                time.sleep(0.1)
+        yield
+
+
+def tick_fans(per_core, mode_path=FAN_MODE, **kw):
+    """sample.py's apply_fans, under fan_lock; a minute when a pick is running does nothing."""
+    try:
+        with fan_lock(0, mode_path):
+            return apply_fans(per_core, mode_path=mode_path, **kw)
+    except FanBusy:
+        return None, None
+
+
 def repin_fans(tool=FAN_TOOL, pin=FAN_PIN, mode_path=FAN_MODE):
     """The pinned half of apply_fans, for callers that have no load reading."""
     if fan_mode(mode_path, pin) != "pinned":
@@ -1663,10 +1713,19 @@ def repin_fans(tool=FAN_TOOL, pin=FAN_PIN, mode_path=FAN_MODE):
 
 def action_fans(mode, tool=FAN_TOOL, pin=FAN_PIN, mode_path=FAN_MODE, follow_path=FAN_FOLLOW, temp=cpu_temp):
     """The menu's three fan items. `follow` (follow load), `pin` or `max` (pin at max), `auto` (automatic).
-    Each sets FAN_MODE and moves the fans now."""
+    Each sets FAN_MODE and moves the fans now, under fan_lock."""
     mode = {"max": "pinned", "pin": "pinned"}.get(mode, mode)
     if mode not in FAN_MODES:
         return Refused("bad fan mode %r" % mode)
+    try:
+        with fan_lock(FAN_LOCK_WAIT, mode_path):
+            return _set_fans(mode, tool, pin, mode_path, follow_path, temp)
+    except FanBusy as error:
+        return Refused("%s; try again in a moment" % error)
+
+
+def _set_fans(mode, tool, pin, mode_path, follow_path, temp):
+    """action_fans once it holds fan_lock."""
     if mode == "pinned":
         ok, msg = fan_run("max", tool)
         if not ok:

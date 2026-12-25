@@ -67,5 +67,43 @@ class Memory(unittest.TestCase):
         self.assertIn(collect.pressure(), (1, 2, 4))
 
 
+class CodexGroup(unittest.TestCase):
+    """Codex has a group of its own in the Macs popover, as Claude Code does."""
+    CWD = "/Users/someone/.paradev/worktrees/app/a-feature"
+    BIN = "/Users/someone/.local/lib/node_modules/@openai/codex/vendor/bin/"
+    ROWS = [(9100001, 1, "/bin/zsh", "/bin/zsh -l"),
+            # ParaDev's wrapper carries the prompt, so words in it must not file the session as background work.
+            (9100002, 9100001, "/bin/bash", "/bin/bash /Users/someone/.paradev/bin/codex -c x=y fix the xcodebuild and npm run land"),
+            (9100003, 9100002, BIN + "codex", "codex -c x=y fix the xcodebuild"),
+            (9100004, 9100003, BIN + "codex-code-mode-host", "codex-code-mode-host"),
+            (9100005, 9100003, "/opt/homebrew/bin/node", "node some-mcp"),
+            (9100006, 1, "/opt/homebrew/bin/node", "node /opt/homebrew/bin/codex exec look"),
+            (9100007, 1, "/bin/bash", "/bin/bash scripts/check.sh codex"),
+            (9100008, 9100001, "/opt/homebrew/bin/node", "node node_modules/.bin/vitest run"),
+            (9100009, 9100008, BIN + "codex", "codex exec look"),
+            # An update replaced its program, so macOS gives no path for it any more (6 of 10 on 2026-12-24).
+            (9100010, 9100002, "", BIN + "codex -c x=y fix the xcodebuild")]
+
+    def setUp(self):
+        self.table = {}
+        for pid, ppid, exe, args in self.ROWS:
+            p = collect.Proc(pid, ppid, collect.ME, 0, 50.0, 1024)
+            p._exe, p._args, p._cwd = exe, args, self.CWD
+            self.table[pid] = p
+
+    def test_its_processes_are_one_group(self):
+        group = collect.Grouper(self.table).group
+        for pid in (9100002, 9100003, 9100004, 9100006, 9100009, 9100010):
+            self.assertEqual(group(pid), ("codex", "Codex"), self.table[pid].args)
+        for pid in (9100001, 9100005, 9100007, 9100008):
+            self.assertNotEqual(group(pid)[0], "codex", self.table[pid].args)
+
+    def test_stop_never_reaches_one(self):
+        kids = collect.children_map(self.table)
+        self.assertIn("Codex", collect.stop_refusal(self.table, kids, self.table[9100008], set()))
+        del self.table[9100009]
+        self.assertIsNone(collect.stop_refusal(self.table, collect.children_map(self.table), self.table[9100008], set()))
+
+
 if __name__ == "__main__":
     unittest.main()

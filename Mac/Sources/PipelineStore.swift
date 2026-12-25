@@ -194,6 +194,8 @@ final class PipelineStore {
     private(set) var sessionsAt: Date?
     private(set) var sessionMacs: [String] = []
     private(set) var sessionsFailed = false
+    /// What that read left out of Codex's sessions.
+    private(set) var sessionsCodex: CodexStarts?
     @ObservationIgnored private var sessionsReadAt: Date?
     /// Agents at work and spend, minute by minute, on every Mac; read every 30 seconds.
     let live = LiveStore()
@@ -283,6 +285,7 @@ final class PipelineStore {
         if h != sessions || d != sessionDays || starts != self.starts { rolling { sessions = h; sessionDays = d; self.starts = starts } }
         sessionsAt = .now
         if read.macs != sessionMacs { sessionMacs = read.macs }
+        if read.codex != sessionsCodex { sessionsCodex = read.codex }
     }
 
     func refresh() async {
@@ -375,6 +378,8 @@ extension PipelineStore {
         var sessionsAt: Date?
         var sessionMacs: [String]
         var sessionsFailed: Bool
+        /// Nil in a feed from before it was counted.
+        var sessionsCodex: CodexStarts? = nil
     }
 
     /// What reads on this Mac: the timers, the archive, the guards and clocks on each read, and the waiting count.
@@ -391,7 +396,7 @@ extension PipelineStore {
     var historyState: HistoryState {
         HistoryState(history: history, historyAt: historyAt, historyFailed: historyFailed, flow: flow, flowAt: flowAt,
                      flowFailed: flowFailed, sessions: sessions, sessionDays: sessionDays, starts: starts, sessionsAt: sessionsAt,
-                     sessionMacs: sessionMacs, sessionsFailed: sessionsFailed)
+                     sessionMacs: sessionMacs, sessionsFailed: sessionsFailed, sessionsCodex: sessionsCodex)
     }
 
     /// Shows a reading taken elsewhere. It runs nothing and archives nothing.
@@ -422,6 +427,7 @@ extension PipelineStore {
         sessionsAt = h.sessionsAt
         if h.sessionMacs != sessionMacs { sessionMacs = h.sessionMacs }
         sessionsFailed = h.sessionsFailed
+        if h.sessionsCodex != sessionsCodex { sessionsCodex = h.sessionsCodex }
     }
 
 }
@@ -429,7 +435,7 @@ extension PipelineStore {
 extension PipelineStore.HistoryState {
     private enum Keys: String, CodingKey {
         case history, historyAt, historyFailed, flow, flowAt, flowFailed, sessions, sessionDays, starts, sessionsAt, sessionMacs,
-             sessionsFailed
+             sessionsFailed, sessionsCodex
     }
 
     /// `starts` as counts: a week holds 10,000 or more starts, each 40 bytes as an object, and starts.py dates them to
@@ -453,6 +459,7 @@ extension PipelineStore.HistoryState {
         sessionsAt = try c.decodeIfPresent(Date.self, forKey: .sessionsAt)
         sessionMacs = try c.decode([String].self, forKey: .sessionMacs)
         sessionsFailed = try c.decode(Bool.self, forKey: .sessionsFailed)
+        sessionsCodex = try c.decodeIfPresent(CodexStarts.self, forKey: .sessionsCodex)
         let counted = try c.decode(Counted.self, forKey: .starts)
         var starts: [SessionStart] = []
         for row in counted.rows {
@@ -477,6 +484,7 @@ extension PipelineStore.HistoryState {
         try c.encodeIfPresent(sessionsAt, forKey: .sessionsAt)
         try c.encode(sessionMacs, forKey: .sessionMacs)
         try c.encode(sessionsFailed, forKey: .sessionsFailed)
+        try c.encodeIfPresent(sessionsCodex, forKey: .sessionsCodex)
         var macs: [String] = [], place: [String: Int] = [:], rows: [[Int]] = []
         for s in SessionStart.canonical(starts) {
             let mac: Int

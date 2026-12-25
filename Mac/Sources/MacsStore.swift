@@ -89,6 +89,8 @@ struct MacsReading: Codable, Equatable {
         var level: Int?  // percent of max while follow holds the fans
         var since: Double?
         var forced: Bool?
+        /// The mode as read: an older reading gives only `pinned`.
+        var picked: String { mode ?? (pinned == true ? "pinned" : "auto") }
     }
     struct Heavy: Codable, Equatable { var slot: Int; var pid: Int; var cmd: String; var `where`: String?; var secs: Double? }
     struct Untracked: Codable, Equatable { var pid: Int; var cmd: String; var cpu: Double; var secs: Double? }
@@ -144,6 +146,8 @@ struct MacsReading: Codable, Equatable {
             var since: Double?
             /// What the check's script wants told (Alerts.scriptAlerts): nil when its state couldn't be read.
             var alerts: [Alert]?
+            /// The ids of alerts whose state the script couldn't read, "*" for each one `alerts` doesn't hold.
+            var unread: [String]?
             /// What the health medic is doing about a failing row (check.py's merge_medic): nil when it says nothing.
             var medic: Medic?
         }
@@ -286,7 +290,7 @@ struct MacsReading: Codable, Equatable {
         var icons: [StatusIcon] {
             let full = full ?? []
             if full.isEmpty {
-                return [room.map { StatusIcon(symbol: "plus.circle", count: "\($0)", tone: $0 > 0 ? .good : .idle) }
+                return [room.map { StatusIcon(symbol: "plus.circle", count: "\($0)") }
                     ?? StatusIcon(symbol: "questionmark.circle")]
             }
             let known = full.compactMap { Self.symbols[$0].map { StatusIcon(symbol: $0) } }
@@ -404,6 +408,7 @@ final class MacsStore {
     private(set) var reading: MacsReading? {
         didSet {
             if !powerPress.isEmpty { settlePowerPresses() }
+            if !fanPress.isEmpty { settleFanPresses() }
         }
     }
     private(set) var updatedAt: Date?
@@ -412,6 +417,8 @@ final class MacsStore {
     private(set) var lastAction: String?
     /// The power picker's presses shown before the Mac answers, by Mac key and power source (`pressKey`).
     private(set) var powerPress: [String: Pressed<String>] = [:]
+    /// The fan picker's presses shown before the Mac answers, by Mac key.
+    private(set) var fanPress: [String: Pressed<String>] = [:]
     /// The Mac open in the popover, by key. Picking one, even the same one, puts the land servers and a rented Mac away.
     var selected: String? {
         didSet {
@@ -770,20 +777,64 @@ final class MacsStore {
 
     /// The power picker: `menu.py act powermode KEY MODE SOURCE`, on that Mac over ssh when it isn't this one.
     /// The picker shows `mode` at once, and keeps it after the press ran until the Mac reads it or `Pressed.holdFor`
-    /// passes; a press that didn't run shows the Mac's reading again.
-    func setPowerMode(_ mac: MacsReading.Mac, _ mode: String, source: String) async {
+    /// passes; a press that didn't run shows the Mac's reading again. True when it ran, or may have.
+    @discardableResult
+    func setPowerMode(_ mac: MacsReading.Mac, _ mode: String, source: String) async -> Bool {
+        let id = expectPower(mac, mode, source: source)
+        let outcome = await act(.powerMode(mac: mac.key, mode: mode, source: source), host: nil, label: "\(mac.name) power \(PowerMode.word(mode))")
+        let ran = Self.mayHaveRun(outcome)
+        settlePress(\.powerPress, Self.pressKey(mac.key, source), id, ran: ran)
+        return ran
+    }
+
+    private static func mayHaveRun(_ outcome: ControlOutcome?) -> Bool { outcome.map { $0.kind != .refused } ?? false }
+
+    private func expectPower(_ mac: MacsReading.Mac, _ mode: String, source: String) -> UUID {
         let key = Self.pressKey(mac.key, source)
         let p = Pressed.replacing(powerPress[key], with: mode,
                                   from: PowerMode.of(mac).map { source == "battery" ? $0.battery : $0.charger } ?? nil)
         powerPress[key] = p
-        let outcome = await act(.powerMode(mac: mac.key, mode: mode, source: source), host: nil, label: "\(mac.name) power \(PowerMode.word(mode))")
-        guard powerPress[key]?.id == p.id else { return }  // he picked again while it ran
-        guard let outcome, outcome.kind != .refused else { powerPress[key] = nil; return }
-        powerPress[key]?.until = .now.addingTimeInterval(Pressed<String>.holdFor)
+        return p.id
+    }
+
+    private func expectFans(_ mac: MacsReading.Mac, _ mode: String) -> UUID {
+        let p = Pressed.replacing(fanPress[mac.key], with: mode, from: mac.fans?.picked)
+        fanPress[mac.key] = p
+        return p.id
+    }
+
+    /// The press `id` ended: one that ran holds until the Mac reads it or `Pressed.holdFor` passes; one that didn't
+    /// shows the Mac's reading again. A newer press on the same control is left alone.
+    private func settlePress(_ presses: ReferenceWritableKeyPath<MacsStore, [String: Pressed<String>]>, _ key: String, _ id: UUID, ran: Bool) {
+        guard self[keyPath: presses][key]?.id == id else { return }
+        guard ran else { self[keyPath: presses][key] = nil; return }
+        self[keyPath: presses][key]?.until = .now.addingTimeInterval(Pressed<String>.holdFor)
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(Pressed<String>.holdFor + 0.5))
-            if self?.powerPress[key]?.id == p.id { self?.powerPress[key] = nil }
+            if let self, self[keyPath: presses][key]?.id == id { self[keyPath: presses][key] = nil }
         }
+    }
+
+    /// Go out or End out, run by `press` (BatteryStore's, true when it ran), with what saver sets along with Out shown
+    /// on this Mac's pickers at once: Low power and automatic fans going out, High and follow load coming back.
+    func withOut(_ out: Bool, _ press: () async -> Bool) async {
+        await expecting(low: out, fans: out ? "auto" : "follow", press)
+    }
+
+    /// The Out banner's Low power or Full power, run by `press`, with both sources' power mode shown at once.
+    func withLowPower(_ low: Bool, _ press: () async -> Bool) async { await expecting(low: low, fans: nil, press) }
+
+    private func expecting(low: Bool, fans mode: String?, _ press: () async -> Bool) async {
+        guard let mac = own else { _ = await press(); return }
+        var power: [(key: String, id: UUID)] = []
+        if PowerMode.of(mac)?.installed == true {
+            power = ["battery", "charger"].map { (Self.pressKey(mac.key, $0), expectPower(mac, low ? "low" : "high", source: $0)) }
+        }
+        let fans = mac.fans?.installed == true ? mode.map { expectFans(mac, $0) } : nil
+        let ran = await press()
+        for p in power { settlePress(\.powerPress, p.key, p.id, ran: ran) }
+        if let fans { settlePress(\.fanPress, mac.key, fans, ran: ran) }
+        await refresh()
     }
 
     /// The power mode the picker shows for a Mac: the one he picked for its current source while the Mac still reads
@@ -806,9 +857,25 @@ final class MacsStore {
         }
     }
 
-    /// The fans picker: `menu.py act HOST fans MODE`.
+    /// The fans picker: `menu.py act HOST fans MODE`, shown at once as `setPowerMode` is.
     func setFans(_ mac: MacsReading.Mac, _ mode: String) async {
-        await act(.fans(mac: mac.key, mode: mode), host: actionHost(mac), label: "Fans \(mode)")
+        let id = expectFans(mac, mode)
+        let outcome = await act(.fans(mac: mac.key, mode: mode), host: actionHost(mac), label: "Fans \(mode)")
+        settlePress(\.fanPress, mac.key, id, ran: Self.mayHaveRun(outcome))
+    }
+
+    /// The fan mode the picker shows for a Mac: the one he picked while the Mac still reads the one before it.
+    func shownFans(_ mac: MacsReading.Mac, now: Date = .now) -> String? {
+        let read = mac.fans?.picked
+        return fanPress[mac.key].map { $0.shown(read, now: now) } ?? read
+    }
+
+    /// Ends each fan press whose Mac now reads something other than the mode from before it.
+    private func settleFanPresses(now: Date = .now) {
+        for (key, p) in fanPress {
+            guard let mac = reading?.macs.first(where: { $0.key == key }) else { continue }
+            if !p.setsAside(mac.fans?.picked, now: now) { fanPress[key] = nil }
+        }
     }
 
 
@@ -857,6 +924,18 @@ final class MacsStore {
         return out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
     }
 
+
+    /// The outcome line `--outcome` ends with, from menu.py or saver.py. Anything else may have run.
+    static func outcome(_ text: String) -> ControlOutcome {
+        let last = text.split(separator: "\n").last.map(String.init) ?? ""
+        guard let json = try? JSONSerialization.jsonObject(with: Data(last.utf8)) as? [String: Any],
+              let line = json["line"] as? String else { return .unsure(text.isEmpty ? "no answer" : text) }
+        switch json["outcome"] as? String {
+        case "ran": return .ran(line)
+        case "refused": return .refused(line)
+        default: return .unsure(line)
+        }
+    }
 
     /// What `menu.py act` takes for one of the Macs item's controls: `powermode KEY MODE SOURCE`, which finds the Mac
     /// itself, and the others after `host`. Nil for any other control, or with no host to run it on.
@@ -907,7 +986,7 @@ extension MacsStore {
     /// store with its own state.
     static let localOnly: Set<String> = {
         var names: Set<String> = [
-            "acting", "lastAction", "powerPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
+            "acting", "lastAction", "powerPress", "fanPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
             "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink", "openShare",
             "controlRunner",
         ]

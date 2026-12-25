@@ -18,9 +18,15 @@ enum MacsItem {
     /// CPU in use's level: 0 plain, 1 amber, 2 red.
     static func cpuLevel(_ v: Double?) -> Int { v.map { MacsReading.level($0, cpuAmber, cpuRed) } ?? 0 }
 
-    /// Load per core's level: 0 plain, 1 amber from 2, 2 red from 4. The tile's tint and the popover row's number both
-    /// read it, so they can't disagree.
+    /// Load per core's level: 0 plain, 1 amber from 2, 2 red from 4. The menu bar's tile and the popover
+    /// row's both read it, so they can't disagree.
     static func loadLevel(_ perCore: Double?) -> Int { perCore.map { MacsReading.level($0, 2, 4) } ?? 0 }
+
+    /// A tile's tint at a load level, in the menu bar and the popover's rows: nil when plain, `tilePlain` of the label color.
+    static func tileTint(_ level: Int) -> (color: PlatformColor, alpha: CGFloat)? {
+        level >= 2 ? (.barRed, 0.34) : level == 1 ? (.barAmber, 0.30) : nil
+    }
+    static let tilePlain: CGFloat = 0.09
 
     /// hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
     static func hostColor(_ name: String?) -> PlatformColor { .named(name) }
@@ -51,9 +57,10 @@ extension Host {
 /// The Macs menu bar item: this Mac as a large tile, then every other Mac in hosts.json, rented ones too, and the land
 /// servers as small tiles in two rows, in the popover's order. Every tile has the load per core. This Mac's has two bars
 /// under it on 0 to 100%: CPU in use (blue, amber from 75%, red from 90%) and memory in use (teal, red over 80%, where
-/// heavy stops sending builds). A tile turns amber from 2 per core and red from 4, as the number does in the popover,
+/// heavy stops sending builds). A tile turns amber from 2 per core and red from 4, as its row's does in the popover,
 /// gets a red outline while a health failure stops work there, and goes grey with "–" when it doesn't answer. Builds
-/// waiting show in the popover only. Every state recolors a tile, so the item keeps its width.
+/// waiting show in the popover only. Every state recolors a tile, so the item keeps its width. A click anywhere on the
+/// item opens or closes the popover, whose rows pick the machine.
 @MainActor
 final class MacsItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -67,22 +74,6 @@ final class MacsItemController {
     }
 
     var button: NSStatusBarButton? { item.button }
-
-    /// The machine whose tile the pointer just clicked, nil for a press with no pointer on the item (VoiceOver, a shortcut).
-    /// It reads the pointer itself: on macOS 27 a status item's click event is always at the item's center (docs/facts.md).
-    var clickedKey: String? {
-        guard let button, let window = button.window, [.leftMouseDown, .leftMouseUp].contains(NSApp.currentEvent?.type),
-              window.frame.insetBy(dx: 0, dy: -1).contains(NSEvent.mouseLocation) else { return nil }
-        return key(at: button.convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil))
-    }
-
-    /// The machine under a click in the button's coordinates: a Mac's key, or `landKey`.
-    private func key(at p: NSPoint) -> String? {
-        guard let button, let macs = store.reading?.macs, let image = button.image else { return nil }
-        let x = p.x - (button.bounds.width - image.size.width) / 2, y = p.y - (button.bounds.height - image.size.height) / 2
-        return Self.key(at: NSPoint(x: x / NSImage.barScale, y: (button.isFlipped ? image.size.height - y : y) / NSImage.barScale),
-                        in: Self.tiles(macs, servers: servers))
-    }
 
     /// The land servers' tile, always there so the item keeps its width; the public build has none.
     private var servers: Tile? {
@@ -148,7 +139,7 @@ final class MacsItemController {
         var rect = NSRect.zero
     }
 
-    /// The tile's tint for a Mac: its load per core's level, by the same rule as its row's number in the popover.
+    /// The tile's tint for a Mac: its load per core's level, by the same rule as its row's in the popover.
     nonisolated static func tint(_ m: MacsReading.Mac) -> Int {
         m.reachable ? MacsItem.loadLevel(m.per_core) : 0
     }
@@ -171,16 +162,6 @@ final class MacsItemController {
         return out
     }
 
-    /// The tile at a point, in design points from the item's bottom left. Half the gap beside a tile is part of it, and so
-    /// is the menu bar above the top row and below the bottom one, up to the screen's edge. Nil in an empty place.
-    nonisolated static func key(at p: NSPoint, in tiles: [Tile]) -> String? {
-        let middle = 1 + tileH / 2
-        return tiles.first { t in
-            p.x >= t.rect.minX - spacing / 2 && p.x < t.rect.maxX + spacing / 2
-                && (t.rect.height == tileH || (t.rect.midY > middle) == (p.y >= middle))
-        }?.key
-    }
-
     nonisolated static func width(_ tiles: [Tile]) -> CGFloat { tiles.map(\.rect.maxX).max() ?? mainW }
 
     static func image(_ r: MacsReading?, servers: Tile? = nil) -> NSImage {
@@ -192,14 +173,13 @@ final class MacsItemController {
         }
         return NSImage.bar(NSSize(width: width(tiles), height: height)) { _ in
             if tiles.isEmpty {
-                fill(NSRect(x: 0, y: 1, width: mainW, height: tileH), NSColor.labelColor.withAlphaComponent(0.09), 3)
+                fill(NSRect(x: 0, y: 1, width: mainW, height: tileH), NSColor.labelColor.withAlphaComponent(MacsItem.tilePlain), 3)
                 return true
             }
             for (i, t) in tiles.enumerated() {
                 let off = t.load == nil, radius: CGFloat = i == 0 ? 3 : 2.2
                 let back: NSColor = off ? NSColor.tileOff
-                    : t.tint == 2 ? NSColor.barRed.withAlphaComponent(0.34)
-                    : t.tint == 1 ? NSColor.barAmber.withAlphaComponent(0.30) : NSColor.labelColor.withAlphaComponent(0.09)
+                    : MacsItem.tileTint(t.tint).map { $0.color.withAlphaComponent($0.alpha) } ?? NSColor.labelColor.withAlphaComponent(MacsItem.tilePlain)
                 fill(t.rect, back, radius)
                 if t.stopped {
                     NSColor.barRed.setStroke()

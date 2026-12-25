@@ -27,6 +27,7 @@ import os
 import re
 import time
 
+# Claude only: until what he types to Codex counts in the productivity numbers.
 TRANSCRIPTS = os.path.expanduser("~/.claude/projects/*/*.jsonl")
 # Each transcript's replies, how far it was read and the scan's state there (collect).
 CACHE = os.path.expanduser("~/.local/state/fleet/replies-scan.json")

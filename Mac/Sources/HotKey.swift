@@ -10,14 +10,19 @@ private let log = Logger(subsystem: "Fleet", category: "hotkey")
 /// ⌘⌃; Macs' and ⌘⌃' Battery's.
 @MainActor
 final class HotKey {
-    private var ref: EventHotKeyRef?
-    private var handler: EventHandlerRef?
+    // Only `deinit` reads these off the main actor, when nothing else can.
+    private nonisolated(unsafe) var ref: EventHotKeyRef?
+    private nonisolated(unsafe) var handler: EventHandlerRef?
     private let action: () -> Void
     private let id: UInt32
+    private let keyCode: Int
+    private let modifiers: Int
     private static var nextID: UInt32 = 1
 
     init(keyCode: Int, modifiers: Int, action: @escaping () -> Void) {
         self.action = action
+        self.keyCode = keyCode
+        self.modifiers = modifiers
         id = Self.nextID
         Self.nextID += 1
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -36,15 +41,51 @@ final class HotKey {
             }
             return noErr
         }, 1, &spec, me, &handler)
-        let id = EventHotKeyID(signature: OSType(0x5154_4153), id: self.id) // "QTAS"
-        let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref)
-        log.notice("hot key \(self.id) key \(keyCode) registered: \(status)")
-        Self.keys.insert(Key(code: UInt16(keyCode), flags: Self.flags(modifiers)))
+        Self.all.removeAll { $0.key == nil }
+        Self.all.append(Weak(key: self))
+        if !Self.isSuspended { register() }
         Self.swallowWhileActive()
     }
 
-    private struct Key: Hashable { var code: UInt16; var flags: UInt }
-    private static var keys: Set<Key> = []
+    /// The handler holds this unretained, so it can't outlive it.
+    deinit {
+        if let ref { UnregisterEventHotKey(ref) }
+        if let handler { RemoveEventHandler(handler) }
+    }
+
+    private func register() {
+        guard ref == nil else { return }
+        let id = EventHotKeyID(signature: OSType(0x5154_4153), id: self.id) // "QTAS"
+        let status = RegisterEventHotKey(UInt32(keyCode), UInt32(modifiers), id, GetApplicationEventTarget(), 0, &ref)
+        if status != noErr { ref = nil }
+        log.notice("hot key \(self.id) key \(self.keyCode) registered: \(status)")
+    }
+
+    private struct Weak { weak var key: HotKey? }
+    private static var all: [Weak] = []
+    private(set) static var isSuspended = false
+    /// Whether macOS has this one now.
+    var isRegistered: Bool { ref != nil }
+
+    /// Turns every one of Fleet's shortcuts off, and lets their keys through to its windows, until `resume`.
+    static func suspend() {
+        isSuspended = true
+        for key in all.compactMap(\.key) {
+            if let ref = key.ref { UnregisterEventHotKey(ref) }
+            key.ref = nil
+        }
+    }
+
+    static func resume() {
+        isSuspended = false
+        for key in all.compactMap(\.key) { key.register() }
+    }
+
+    /// Whether one of Fleet's shortcuts has these keys now, so its action has already run.
+    static func takes(code: UInt16, flags: UInt) -> Bool {
+        all.compactMap(\.key).contains { $0.isRegistered && $0.keyCode == Int(code) && Self.flags($0.modifiers) == flags }
+    }
+
     private static var monitor: Any?
 
     private static func flags(_ carbon: Int) -> UInt {
@@ -63,8 +104,8 @@ final class HotKey {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let f = event.modifierFlags.intersection([.command, .control, .option, .shift]).rawValue
-            if event.modifierFlags.contains(.control) { log.notice("keyDown \(event.keyCode) flags \(f) reached Fleet") }
-            return keys.contains(Key(code: event.keyCode, flags: f)) ? nil : event
+            if !isSuspended, event.modifierFlags.contains(.control) { log.notice("keyDown \(event.keyCode) flags \(f) reached Fleet") }
+            return takes(code: event.keyCode, flags: f) ? nil : event
         }
     }
 }

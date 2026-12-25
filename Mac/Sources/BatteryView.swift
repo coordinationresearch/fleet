@@ -97,9 +97,17 @@ struct BatteryView: View {
             }
             if store.saver?.mode == "out" {
                 let low = store.saver?.low_power
-                OutBanner(saver: store.saver, ending: store.saverRunning != nil, failed: store.powerFailed,
-                          power: store.canSetLowPower && low != nil ? { Task { await store.setLowPower(low != true) } } : nil) {
-                    Task { await store.endCheckIn() }
+                OutBanner(saver: store.saver, ending: store.saverRunning != nil, failed: store.saverTrouble,
+                          power: store.canSetLowPower && low != nil ? {
+                              Task {
+                                  guard let macs else { await store.setLowPower(low != true); return }
+                                  await macs.withLowPower(low != true) { await store.setLowPower(low != true) }
+                              }
+                          } : nil) {
+                    Task {
+                        guard let macs else { await store.endCheckIn(); return }
+                        await macs.withOut(false) { await store.endCheckIn() }
+                    }
                 }
                 .disabled(!controlsOn)
             }
@@ -414,7 +422,13 @@ struct BatteryView: View {
                 fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
                     if let power {
                         HStack(spacing: 8) {
-                            PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { mode in Task { await macs.setPowerMode(mac, mode, source: power.source) } }
+                            PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { mode in
+                                Task {
+                                    // The Out banner says Low Power Mode too, so it changes with the picker.
+                                    let press = store.expectLow(mode == "low")
+                                    store.settleLow(press, ran: await macs.setPowerMode(mac, mode, source: power.source))
+                                }
+                            }
                                 .disabled(!controlsOn)
                         }
                     }
@@ -637,12 +651,13 @@ struct OutBanner: View {
     }
 
     private func pill(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        // Not `.disabled` while a press runs: that fades both labels until saver answers, and the press reads as slow.
+        Button { if !ending { action() } } label: {
             Text(label).font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
                 .padding(.horizontal, 9).padding(.vertical, 3)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Theme.ink.opacity(0.12)))
         }
-        .buttonStyle(.plain).disabled(ending)
+        .buttonStyle(.plain)
     }
 }
 

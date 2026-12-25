@@ -138,7 +138,7 @@ struct MacsView: View {
             MachineHeader().padding(.bottom, 1)
             ForEach(m.macs, id: \.key) { macRow($0, m) }
         }
-        .padding(.horizontal, -4)
+        .padding(.horizontal, -6)
     }
 
     private func hero(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
@@ -166,19 +166,19 @@ struct MacsView: View {
         let shown = quiet?.entry ?? mac
         let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
         let stops = stopLines(mac, off: off)
-        return MachineRow(symbol: mac.symbol ?? "desktopcomputer", color: hostColor(mac), name: mac.name,
+        return MachineRow(symbol: mac.symbol ?? "desktopcomputer", name: mac.name,
                           perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
-                          dim: off, picked: on) {
+                          stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on) {
             if off {
                 // A quiet Mac: how long since it answered, which its icons can't say.
                 if let ts = quiet?.ts {
-                    HStack(spacing: 2) { Image(systemName: "clock"); Text(Self.since(ts)) }.foregroundStyle(.secondary)
+                    HStack(spacing: 2) { Image(systemName: "clock"); Text(Self.since(ts)) }
                 } else {
-                    Text("no reading").foregroundStyle(.secondary)
+                    Text("no reading")
                 }
-                if !stops.isEmpty { StatusIcons(icons: [StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)]) }
+                if screenFails(mac) { StatusIcons(icons: [Self.screenIcon]) }
             } else {
-                StatusIcons(icons: Self.icons(mac, stops: stops))
+                StatusIcons(icons: Self.icons(mac, screenFails: screenFails(mac)))
             }
         }
         .machineRow(picked: on)
@@ -187,13 +187,20 @@ struct MacsView: View {
     }
 
     /// A Mac's status icons: why it takes no more builds or its room, a stale reading's clock, the builds waiting there,
-    /// and a red octagon when something stops work. The row's hover has each in words.
-    static func icons(_ mac: MacsReading.Mac, stops: [String]) -> [StatusIcon] {
+    /// and a failed screen check, which the menu bar tile doesn't outline. The row's hover has each in words (user,
+    /// 2026-12-19: icons, "you can hover over it to see the details").
+    static func icons(_ mac: MacsReading.Mac, screenFails: Bool) -> [StatusIcon] {
         var out = mac.builds?.icons ?? [StatusIcon(symbol: "questionmark.circle")]
         if mac.stale_s != nil { out.append(StatusIcon(symbol: "clock")) }
-        if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)", tone: .warn)) }
-        if !stops.isEmpty { out.append(StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)) }
+        if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)")) }
+        if screenFails { out.append(screenIcon) }
         return out
+    }
+
+    static let screenIcon = StatusIcon(symbol: "display.trianglebadge.exclamationmark", stays: true)
+
+    private func screenFails(_ mac: MacsReading.Mac) -> Bool {
+        false
     }
 
     /// The row's hover: its numbers, then in words what each icon shows, then what stops work there; a quiet Mac's says
@@ -448,7 +455,7 @@ struct MacsView: View {
                     Spacer(minLength: 0)
                 }
             } else if let f = mac.fans, f.installed == true, host != nil {
-                let mode = f.mode ?? (f.pinned == true ? "pinned" : "auto")
+                let mode = store.shownFans(mac) ?? f.picked
                 label("Fans") {
                     Picker("", selection: Binding(get: { mode }, set: { new in
                         Task { await store.setFans(mac, new) }
@@ -503,8 +510,8 @@ struct MacsView: View {
     }
 
     private func controlsFold(_ mac: MacsReading.Mac, now: Date) -> some View {
-        let fans = mac.fans.flatMap { f in f.installed == true ? "fans " + fanWord(f.mode ?? (f.pinned == true ? "pinned" : "auto")) : nil }
-        let power = PowerMode.of(mac)?.current.map { PowerMode.word($0).lowercased() + " power" }
+        let fans = mac.fans.flatMap { f in f.installed == true ? "fans " + fanWord(store.shownFans(mac) ?? f.picked) : nil }
+        let power = PowerMode.of(mac).flatMap { store.shownPower(mac.key, $0) }.map { PowerMode.word($0).lowercased() + " power" }
         let sims = (mac.sims ?? []).count
         var parts = [fans, power, sims > 0 ? "\(sims) sim\(sims == 1 ? "" : "s")" : nil]
         var opens = false
@@ -1537,7 +1544,8 @@ struct TrendChart: View {
                     }
                 }
             }
-            .font(.caption2).lineLimit(1) }
+            // A count's top tick is often a line's own peak, so its label needs room under the legend.
+            .font(.caption2).lineLimit(1).padding(.bottom, unit == .count ? 5 : 0) }
             Chart {
                 ForEach(pts.filter { lines[$0.line].fill && lines[$0.line].heat == nil }) { p in
                     AreaMark(x: .value("t", p.t), y: .value("v", p.v / div), series: .value("s", "\(p.line)/\(p.run)"))

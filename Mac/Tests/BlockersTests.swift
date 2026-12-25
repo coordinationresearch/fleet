@@ -129,6 +129,8 @@ final class BlockersTests: XCTestCase {
         XCTAssertEqual(systems.map(\.time), ["20h 58m", "10h 30m", "7h 0m", "0m"])
         XCTAssertEqual(compute.map(\.name), ["Build waits"])
         XCTAssertEqual(compute.reduce(0) { $0 + $1.hours }, try XCTUnwrap(r.total(\.queued, over: .d7)), accuracy: 0.001)
+        XCTAssertEqual(r.longestCause(over: .d7), systems[0].hours, "Compute's one cause is short beside Systems' longest, never a full bar")
+        XCTAssertEqual(r.longestCause(over: .h2), 0)
         XCTAssertNil(r.causes("Compute", over: .d90), "8 days have no 90d bars")
         XCTAssertNil(r.causes("Compute", over: .h2), "no slots")
         // Hours and slots follow their own rows, less the ones before the stage log.
@@ -149,7 +151,7 @@ final class BlockersTests: XCTestCase {
         let rows = try XCTUnwrap(mixed.causes("Systems", over: .d7))
         XCTAssertEqual(rows.map(\.name), ["Land queue", BlockersReading.Cause.unknown], "unknown last, and no zero claimed beside it")
         XCTAssertEqual(rows.map(\.hours), [3, 4])
-        XCTAssertEqual(rows.reduce(0) { $0 + $1.share }, 1, accuracy: 1e-9)
+        XCTAssertEqual(mixed.longestCause(over: .d7), 4, "an unexplained bar is on the same scale")
         var unread = reading((4...10).map { held($0, systems: 1, known) })
         XCTAssertEqual(unread.causes("Systems", over: .d7)?.map(\.hours), [7, 0, 0, 0])
         // A reading from before the load cap moved: its hours stay in Compute, unexplained, never dropped.
@@ -168,6 +170,9 @@ final class BlockersTests: XCTestCase {
         XCTAssertEqual(times(reading(row(0)), "Compute"), ["0m"])
         XCTAssertEqual(reading(row(2), missing: missing + ["land sessions"]).unread("Systems"), ["land sessions"] + missing)
         XCTAssertEqual(times(reading(row(2), missing: missing), "Systems"), ["up to 14h 0m", "up to 7h 0m", "0m", "0m"])
+        let partial = (4...10).map { held($0, systems: 6, compute: 100, ["build": 100, "loadcap": 3, "failures": 2, "dialogs": 1]) }
+        XCTAssertEqual(reading(partial, missing: missing).longestCause(over: .d7), 14, "a bound has no bar, so it never flattens the others")
+        XCTAssertEqual(reading(partial).longestCause(over: .d7), 700)
         // An unread land queue leaves only its own hours short.
         for unread in ["Atlas land queue", "land sessions"] {
             let r = reading(row(2), missing: [unread])

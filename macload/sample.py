@@ -25,7 +25,7 @@ waiting on macmon. Since 2026-11-29 a laptop's record also has lid_closed, on_ba
 whole system's draw) and, where Adrafinil runs, held (its hold count) and awake_helper, about 0.1 s more, so
 --closed can say what a closed-lid hour costs. Day files are kept forever (user, 2026-11-24), about 110 MB a
 year. On the worker, each
-tick also applies the fan mode set from its menu (collect.apply_fans): follow load moves the fans between
+tick also applies the fan mode set from its menu (collect.tick_fans): follow load moves the fans between
 max, two lower steps and automatic by a 0.3 s macmon temperature sample and macOS's thermal state, and
 pinned forces max again if anything released them. The reading then records fan_mode, fans_up,
 fans_level (percent of max while follow holds the fans) and cpu_temp.
@@ -511,7 +511,7 @@ def main(argv):
     try:  # the worker menu's fan mode: follow load, pinned at max, or automatic
         import collect
         kw = {"temp": rec["cpu_temp"]} if rec.get("cpu_temp") is not None else {}
-        msg, info = collect.apply_fans(rec["per_core"], **kw)
+        msg, info = collect.tick_fans(rec["per_core"], **kw)
         if info:
             rec["fan_mode"] = info["mode"]
             rec["fans_up"] = info.get("up")

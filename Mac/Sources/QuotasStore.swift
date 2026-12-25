@@ -15,8 +15,13 @@ final class QuotasStore {
     /// Claude's spend each day from every Mac's transcripts, which the app hands in: CodexBar reads only this Mac's,
     /// and on 2026-12-14 the 30-day Spend said less than half the transcripts' total. A day takes the larger.
     private(set) var fleetClaude: [String: Double] = [:]
-    /// CodexBar's own days and history, before `fleetClaude`: `days` and `spendHistory` are always these merged with
-    /// it afresh, so a lower transcript reading replaces a higher one, and the spend cache keeps CodexBar's figures.
+    /// Codex's spend each day from every Mac and login, which the app hands in too: CodexBar reads one Mac's `~/.codex`.
+    private(set) var fleetCodex: [String: Double] = [:]
+    /// What the ledger read of the days it doesn't hold whole, and why a day in either is less than it cost.
+    private var fleetCodexLeast: [String: Double] = [:]
+    private var fleetCodexShort: [String: String] = [:]
+    /// CodexBar's own days and history, before `fleetClaude` and `fleetCodex`: `days` and `spendHistory` are always these merged with
+    /// them afresh, so a lower transcript reading replaces a higher one, and the spend cache keeps CodexBar's figures.
     private var codexbarDays: [Day] = []
     private var codexbarHistory: [Day] = []
     /// Sessions started per hour for the last 7 days: [day][hour].
@@ -170,7 +175,7 @@ final class QuotasStore {
         guard sub.balance != nil, let day = history.balanceSpent(sub, since: now.addingTimeInterval(-86_400)),
               let week = history.balanceSpent(sub, since: now.addingTimeInterval(-Sub.week)) else { return sub }
         let money = sub.kind == .devin
-        func fmt(_ v: Double) -> String { money ? Format.money(v) : Format.count(v) }
+        func fmt(_ v: Double) -> String { money ? Format.money(v) : Format.short(v) }
         var s = sub
         if sub.balance == 0, week.spent == 0 {
             s.extras.removeAll { $0 == sub.emptyBalanceLine }
@@ -392,8 +397,9 @@ final class QuotasStore {
     }
 
     private func remerge(now: Date = .now) {
-        days = Self.overlay(Self.window(codexbarDays, now: now), fleetClaude)
-        spendHistory = Self.overlay(codexbarHistory, fleetClaude, adding: true)
+        days = Self.overlay(Self.overlay(Self.window(codexbarDays, now: now), fleetClaude), codex: fleetCodex, least: fleetCodexLeast, short: fleetCodexShort)
+        spendHistory = Self.overlay(Self.overlay(codexbarHistory, fleetClaude, adding: true), codex: fleetCodex, least: fleetCodexLeast,
+                                    short: fleetCodexShort, adding: true)
     }
 
     /// The 30 calendar days ending today, each CodexBar's row or an empty one, so a cache a day old still ends on today
@@ -411,10 +417,14 @@ final class QuotasStore {
         }.map { byDate[$0] ?? Day(date: $0) }
     }
 
-    /// Takes every Mac's Claude spend a day, keyed yyyy-MM-dd, for each day it's higher than CodexBar's.
-    func useFleetSpend(_ byDay: [String: Double]) {
-        guard byDay != fleetClaude else { return }
+    /// Takes every Mac's spend a day, keyed yyyy-MM-dd: Claude's for each day it's higher than CodexBar's, and Codex's
+    /// for each day in `codex`. `least` holds a day read in part, and `short` why a day in either is less than it cost.
+    func useFleetSpend(_ byDay: [String: Double], codex: [String: Double] = [:], least: [String: Double] = [:], short: [String: String] = [:]) {
+        guard byDay != fleetClaude || codex != fleetCodex || least != fleetCodexLeast || short != fleetCodexShort else { return }
         fleetClaude = byDay
+        fleetCodex = codex
+        fleetCodexLeast = least
+        fleetCodexShort = short
         remerge()
         version += 1
     }
@@ -432,6 +442,25 @@ final class QuotasStore {
         let have = Set(days.map(\.date))
         out += fleet.filter { !have.contains($0.key) }.map { var d = Day(date: $0.key); d.claude = $0.value; return d }
         return out.sorted { $0.date < $1.date }
+    }
+
+    /// The days with Codex's spend from `fleet`: exactly its number, a zero included. A day only `least` has takes the
+    /// larger of the two, since neither holds all of it, and a day neither knows keeps its own. With `adding`, a row for
+    /// each day only the ledger has Codex on, oldest first.
+    nonisolated static func overlay(_ days: [Day], codex fleet: [String: Double], least: [String: Double] = [:], short: [String: String] = [:],
+                                    adding: Bool = false) -> [Day] {
+        guard !fleet.isEmpty || !least.isEmpty else { return days }
+        let out = days.map { d in
+            var d = d
+            if let f = fleet[d.date] ?? least[d.date].map({ max($0, d.codex) }) { (d.codex, d.codexShort) = (f, short[d.date]) }
+            return d
+        }
+        guard adding else { return out }
+        let have = Set(days.map(\.date))
+        let added = least.merging(fleet, uniquingKeysWith: { _, whole in whole })
+            .filter { ($0.value > 0 || short[$0.key] != nil) && !have.contains($0.key) }
+            .map { Day(date: $0.key, codex: $0.value, codexShort: short[$0.key]) }
+        return (out + added).sorted { $0.date < $1.date }
     }
 
     /// Every day's spend, oldest first: the last 30 days' read, with the archive's 30-day readings before it and
@@ -494,10 +523,11 @@ extension QuotasStore {
 
     /// What reads and writes on this Mac (the timer, the samples behind the curves, cswap's log, the other Macs'
     /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws. `fleetClaude`
-    /// is already in the days the state carries. `devLedger` is your private money and never leaves this Mac.
+    /// and `fleetCodex` are already in the days the state carries. `devLedger` is your private money and never leaves this Mac.
     static let localOnly: Set<String> = {
         var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "farReadings", "version",
-                                  "fleetClaude", "codexbarDays", "codexbarHistory"]
+                                  "fleetClaude", "fleetCodex", "fleetCodexLeast", "fleetCodexShort",
+                                  "codexbarDays", "codexbarHistory"]
         return names
     }()
 
@@ -520,6 +550,9 @@ extension QuotasStore {
         codexbarDays = s.days
         codexbarHistory = s.spendHistory
         fleetClaude = [:]
+        fleetCodex = [:]
+        fleetCodexLeast = [:]
+        fleetCodexShort = [:]
         days = s.days
         spendHistory = s.spendHistory
         updatedAt = s.updatedAt

@@ -9,14 +9,14 @@ struct Band: Equatable, Sendable, Codable {
         var reset: Date
         /// Points left on this account.
         var left: Double
-        /// Points left on it and on every account resetting before it.
+        /// Points left on it and on every account resetting before it, and the weeks free resets gave back that end by then.
         var cumulative: Double
         var hours: Double
         /// Points the forecast spends by this reset.
         var forecast: Double
         /// The account's weekly reset, when `reset` is an unused free reset lapsing before it (Offer.deadline).
         var week: Date?
-        /// Hours until the week comes back whether or not anyone uses the free reset.
+        /// Hours until the account's own weekly reset.
         var refill: Double { hours + (week?.timeIntervalSince(reset) ?? 0) / 3600 }
         /// Points an hour, from now to this reset, that spend everything due by then.
         var needed: Double { cumulative / hours }
@@ -26,28 +26,47 @@ struct Band: Equatable, Sendable, Codable {
 
     /// Soonest first.
     var deadlines: [Deadline]
+    /// The weeks unused free resets give back, each due at its account's weekly reset. Nil in a feed from an older build.
+    var returned: [Deadline]? = nil
+    /// Everything with an end: the accounts' points now, and the weeks given back.
+    private var due: [Deadline] { deadlines + (returned ?? []) }
+    /// The deadline that needs the fastest pace, so it sets the floor.
+    var binding: Deadline? { due.filter { $0.hours >= Self.soonest }.max { $0.needed < $1.needed } }
+    /// The deadlines to list, soonest first: each account's, and a week given back only when it sets the floor.
+    var rows: [Deadline] {
+        let own = deadlines.filter { $0.hours >= Self.soonest }
+        guard let binding, !own.contains(binding) else { return own }
+        return (own + [binding]).sorted { $0.hours < $1.hours }
+    }
     /// The steady pace that wastes nothing this week: the most any deadline needs.
     var floor: Double
     /// The steady pace that just reaches the leanest reset with nothing left.
     var ceiling: Double
-    /// The fastest pace right now: up to a fifth over the floor while that can't run dry, since a floor set by a reset
-    /// hours away ends there and the pace drops after it. Only for a rate of the last few hours: held all week it runs dry.
+    /// The fastest pace right now that can't run dry before the floor's reset and still leaves every later leg its own
+    /// pace. A floor set by a reset hours away ends there and the pace drops after it, so it stops a fifth over the floor,
+    /// except while free resets are unused: the points they give back are there to spend before they end. Only for a rate
+    /// of the last few hours: held all week it runs dry.
     var ceilingNow: Double {
         let legs = legs, counted = deadlines.filter { $0.refill >= Self.soonest }
         guard let leg = legs.first else { return ceiling }
-        // The most until the floor's reset that still leaves every later leg its own pace.
-        let there = Self.there(deadlines)
+        let there = Self.there(deadlines), returns = resets
         let brief = counted.map { d in
             let later = legs.dropFirst().reduce(0) { $0 + $1.needed * max(0, min(d.refill, $1.hours) - ($1.hours - $1.lasts)) }
             return (there(d) - later) / min(d.refill, leg.hours)
         }.min() ?? 0
-        return max(ceiling, min(brief, floor * 1.2))
+        let most = returns.map(\.hours).max().map { (deadlines.reduce(0) { $0 + $1.left } + 100 * Double(returns.count)) / $0 }
+        return max(ceiling, min(brief, most ?? floor * 1.2))
     }
-    /// Before each weekly reset the fleet can spend what's left now plus every week that came back earlier. A free reset
-    /// isn't counted: it gives points back only if someone presses it.
+    /// The accounts with an unused free reset. Each is counted as used once the account runs out, or by its end.
+    var resets: [Deadline] { Self.resets(deadlines) }
+    private static func resets(_ deadlines: [Deadline]) -> [Deadline] {
+        deadlines.filter { $0.week != nil && $0.hours >= soonest }
+    }
+    /// Before each weekly reset the fleet can spend what's left now, a week for each unused free reset, and every week
+    /// that came back earlier.
     private static func there(_ deadlines: [Deadline]) -> (Deadline) -> Double {
-        let total = deadlines.reduce(0) { $0 + $1.left }
-        return { d in total + 100 * Double(deadlines.filter { $0.refill < d.refill }.count) }
+        let total = deadlines.reduce(0) { $0 + $1.left } + 100 * Double(resets(deadlines).count)
+        return { d in total + 100 * Double(deadlines.filter { $0.refill < d.refill - same }.count) }
     }
     /// Points an hour the forecast spends over the next 15 hours.
     var forecast15: Double
@@ -64,21 +83,23 @@ struct Band: Equatable, Sendable, Codable {
     }
     /// The least that wastes nothing, leg by leg, each slower than the one before. The first is the floor, which can
     /// be twice the next leg's when a reset is hours away, so the floor alone reads as the week's when it isn't.
-    var legs: [Leg] { Self.legs(deadlines) }
+    /// A week a free reset gives back is due at the account's weekly reset.
+    var legs: [Leg] { Self.legs(due) }
 
-    private static func legs(_ deadlines: [Deadline]) -> [Leg] {
+    private static func legs(_ due: [Deadline]) -> [Leg] {
         var out: [Leg] = [], spent = 0.0, at = 0.0
         while true {
-            let ahead = deadlines.filter { $0.hours >= soonest && $0.hours > at && $0.cumulative > spent }
-            let pace = { (d: Deadline) in (d.cumulative - spent) / (d.hours - at) }
-            guard let d = ahead.max(by: { pace($0) < pace($1) }) else { return out }
-            out.append(Leg(needed: pace(d), hours: d.hours, lasts: d.hours - at))
+            let ahead = due.filter { $0.hours >= soonest && $0.hours > at && $0.cumulative > spent }
+            guard let d = ahead.max(by: { ($0.cumulative - spent) / ($0.hours - at) < ($1.cumulative - spent) / ($1.hours - at) }) else { return out }
+            out.append(Leg(needed: (d.cumulative - spent) / (d.hours - at), hours: d.hours, lasts: d.hours - at))
             (spent, at) = (d.cumulative, d.hours)
         }
     }
     /// The deadline the forecast misses by the most points an hour, when any.
-    var shortest: Deadline? {
-        deadlines.filter { $0.short > 0.5 && $0.hours >= Self.soonest }.max { $0.short / $0.hours < $1.short / $1.hours }
+    var shortest: Deadline? { shortest(at: 0) }
+    /// The same, among the deadlines that `perHour` held from now would miss too.
+    func shortest(at perHour: Double) -> Deadline? {
+        due.filter { $0.short > 0.5 && $0.hours >= Self.soonest && $0.needed > perHour }.max { $0.short / $0.hours < $1.short / $1.hours }
     }
     /// Points an hour the forecast falls short by, at the worst deadline.
     var shortRate: Double { shortest.map { $0.short / $0.hours } ?? 0 }
@@ -92,6 +113,8 @@ struct Band: Equatable, Sendable, Codable {
 
     /// Deadlines closer than this aren't counted: a reset minutes away would ask for any pace at all.
     static let soonest = 0.25
+    /// Resets this close, in hours, are the same one: two readings of a reset differ by fractions of a second.
+    private static let same = 0.01
 
     static func from(subs: [Sub], forecast: [Double], now: Date) -> Band {
         let open = subs.compactMap { s -> (Sub, Double)? in
@@ -99,19 +122,38 @@ struct Band: Equatable, Sendable, Codable {
             let h = r.timeIntervalSince(now) / 3600
             return h > 0 ? (s, h) : nil
         }.sorted { $0.1 < $1.1 }
-        var cumulative = 0.0
-        var deadlines: [Deadline] = []
-        for (s, h) in open {
-            cumulative += s.left
-            let spent = points(forecast, hours: h)
-            deadlines.append(Deadline(name: s.label, reset: now.addingTimeInterval(h * 3600), left: s.left, cumulative: cumulative, hours: h, forecast: spent,
-                                      week: s.weekReset.flatMap { $0.timeIntervalSince(now) / 3600 > h ? $0 : nil }))
+        return from(deadlines: open.map { s, h in
+            Deadline(name: s.label, reset: now.addingTimeInterval(h * 3600), left: s.left, cumulative: 0, hours: h, forecast: 0,
+                     week: s.weekReset.flatMap { $0.timeIntervalSince(now) / 3600 > h ? $0 : nil })
+        }, forecast: forecast)
+    }
+
+    /// The band over deadlines sorted soonest first, their `cumulative` and `forecast` filled in here.
+    static func from(deadlines: [Deadline], forecast: [Double]) -> Band {
+        let free = resets(deadlines)
+        /// `d` with everything due by its reset, and what the forecast spends by then.
+        func filled(_ d: Deadline) -> Deadline {
+            var d = d
+            d.cumulative = deadlines.filter { $0.hours <= d.hours + same }.reduce(0) { $0 + $1.left }
+                + 100 * Double(free.filter { $0.refill <= d.hours + same }.count)
+            d.forecast = points(forecast, hours: d.hours)
+            return d
         }
-        let counted = deadlines.filter { $0.hours >= Self.soonest }
-        let floor = counted.map(\.needed).max() ?? 0
+        let returned = free.compactMap { d in
+            d.week.map { filled(Deadline(name: d.name, reset: $0, left: 100, cumulative: 0, hours: d.refill, forecast: 0)) }
+        }
+        // Two resets at one moment still add up row by row, so only the weeks given back are taken from `filled`.
+        var left = 0.0
+        let rows = deadlines.map { d in
+            var row = filled(d)
+            left += d.left
+            row.cumulative = left + 100 * Double(free.filter { $0.refill <= d.hours + same }.count)
+            return row
+        }
+        let floor = legs(rows + returned).first?.needed ?? 0
         let there = there(deadlines)
         let steady = deadlines.filter { $0.refill >= Self.soonest }.map { there($0) / $0.refill }.min() ?? 0
-        return Band(deadlines: deadlines, floor: floor, ceiling: max(steady, floor),
+        return Band(deadlines: rows, returned: returned, floor: floor, ceiling: max(steady, floor),
                     forecast15: points(forecast, hours: horizon) / horizon)
     }
 

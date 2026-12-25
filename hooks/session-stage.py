@@ -37,6 +37,8 @@ Config: ~/.config/fleet/stage.json, or the file STAGE_CONFIG names (load_config)
 forked child calls the ParaDev CLI, so a turn never waits on it. Nested `claude` runs (a Bash tool calling
 `claude -p`) are skipped. State and log: ~/.local/state/session-stage.
 """
+import calendar
+import contextlib
 import datetime
 import fcntl
 import glob
@@ -298,6 +300,7 @@ def nested(pid):
         if len(out) < 2:
             break
         ppid, comm = int(out[0]), os.path.basename(out[1].strip())
+        # Claude only: this asks whether one Claude Code started another.
         if comm == "claude" or comm.startswith("claude"):
             seen += 1
             env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)],
@@ -1125,6 +1128,10 @@ LEFT_OPEN = re.compile(r"\bstill open\s*[:—–]\s*(?:[-•]\s*)?(?!(?:nothing|
                        r"\bhaven'?t (?:yet )?fixed\b|\bi (?:have not|didn'?t|did not) (?:yet )?fix(?:ed)?\b|"
                        r"\bnot fixed yet\b|\bleft (?:it|both|them) alone\b(?! (?:as|like) (?:you )?(?:asked|requested|said)| on purpose)",
                        re.I)
+# "I checked the running jobs and left them alone": work that goes on is no defect. Only right after it is named, since
+# "I checked the running jobs and found that the header overlaps, but left it alone" is one.
+AT_WORK = re.compile(r"\b(?:running|live|queued) (?:jobs?|builds?|tests?|runs?|sessions?|process(?:es)?)"
+                     r"(?:,? (?:and|so|but))?(?: i(?:'ve| have)?)?\s+$", re.I)
 # Where it went, named after the defect: a PR's number ("Merged PR #412. Still open: …") files nothing.
 FILED = re.compile(r"\.scratch/\S|\bissues/\S|\b(?:ran|used|via|with|through)\s+`?gh issue create\b|/issues/\d+|(?<![\w&#])(?<!pr )(?<!pull request )#\d+\b|"
                    r"\bissue #?\d+\b|"
@@ -1167,7 +1174,8 @@ def unfiled_problem(ws_id, text, transcript=None):
     """Why a Done can't stand on a defect it left open, as ending_problem's (problem, why), else None."""
     said = said_since_prompt(transcript) if transcript and os.path.exists(transcript) else []
     words = re.sub(r"```.*?```", " ", "\n".join(said + [text or ""]), flags=re.S).replace("*", "")
-    found = list(LEFT_OPEN.finditer(words))
+    found = [m for m in LEFT_OPEN.finditer(words)
+             if not (m.group(0).lower().startswith("left ") and AT_WORK.search(words, 0, m.start()))]
     if not found or FILED.search(words, found[-1].start()):
         return None
     m = found[-1]
@@ -1369,10 +1377,19 @@ def checkin_reason(ws_id, known, line, transcript, now):
     return None
 
 
+def waker_words():
+    """What wakes this agent by a time it names."""
+    return "a background command or Monitor that wakes you by then"
+
+
+def waker_name():
+    return "waker"
+
+
 def checkin_ask(why, now_text):
     return (f"Check-in: {why}, and he's at his desk now. Post a short check-in in four lines: what "
             "shipped, what's left, the new ETA, and anything you need from him. While any work still runs, end this "
-            "turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`), with your waker "
+            f"turn on `Peek until H:MM:` (or `Peek until H:MM, done ~H:MM:`), with your {waker_name()} "
             "running, and keep working after it: the check-in only reports and never pauses the work. If you need an "
             "answer from him, end on `Quick:` or `Grill:` instead, since a Peek line never shows him a question. End on "
             "`Review:` only when nothing is left to do, since he closes a workspace from Review. Until he replies, "
@@ -1386,8 +1403,8 @@ def held_ask(where, now_text):
     return (f"He hasn't answered your check-in yet, so the sidebar keeps this workspace in {where}, and "
             "your last line has to tell him what to look at. End the turn again with a last line that starts "
             "`Review:` and says what's new and where things stand now, or what's ready for him; never point to an "
-            "earlier message. Use `Peek until H:MM:` with your waker while any work runs, and `Review:` once nothing "
-            f"is left. After his reply, go back to `Running until H:MM:`. It is {now_text} now. Don't redo any work. "
+            f"earlier message. Use `Peek until H:MM:` with your {waker_name()} while any work runs, and `Review:` once "
+            f"nothing is left. After his reply, go back to `Running until H:MM:`. It is {now_text} now. Don't redo any work. "
             "(session-stage hook)")
 
 
@@ -1560,6 +1577,18 @@ NOT_UI = re.compile(r"(/|^)(tests?|Tests|UITests|__tests__|docs|\.pages|\.scratc
 VERIFY = re.compile(r"\bverify\b", re.I)
 
 
+# A heredoc's body is a file or a program's input, not commands, unless a shell reads it: a test written with
+# `cat > x.py <<'PY'` that quotes the publish command publishes nothing.
+HEREDOC = re.compile(r"^(.*)(?<!<)<<-?[ \t]*(['\"]?)(\w+)\2(.*)\n((?:.*\n)*?)[ \t]*\3[ \t]*$", re.M)
+SHELL_READS = re.compile(r"(?:^|[\s/;&|(])(?:sh|bash|zsh|ssh)(?=\s|$)")
+
+
+def commands_only(command):
+    """A Bash command without the bodies of its heredocs that no shell runs."""
+    return HEREDOC.sub(lambda m: m.group(0) if SHELL_READS.search(m.group(1)) else m.group(1) + m.group(4), command) \
+        if "<<" in command else command
+
+
 def verify_due(transcript):
     """The newest UI file edit (time, path) in the session or its subagents with no Verify page
     published after it, or None."""
@@ -1594,16 +1623,16 @@ def verify_scan(transcript):
                 if not isinstance(part, dict) or part.get("type") != "tool_use":
                     continue
                 args = part.get("input") or {}
+                command = commands_only(str(args.get("command") or ""))
                 if part.get("name") in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
                     fp = str(args.get("file_path") or "")
                     if UI_FILE.search(fp) and not NOT_UI.search(fp):
                         edits.append((ts, fp))
-                elif part.get("name") == "Bash" and PAGE.search(str(args.get("command") or "")):
-                    target = publish_target(str(args.get("command")), cwd)
+                elif part.get("name") == "Bash" and PAGE.search(command):
+                    target = publish_target(command, cwd)
                     if target:
                         published.add(target)
-                    asked.append((ts, part.get("id"), str(args.get("command")), target,
-                                  verify_page(str(args.get("command")), cwd)))
+                    asked.append((ts, part.get("id"), str(args.get("command")), target, verify_page(command, cwd)))
     for ts, use, command, target, verify in asked:
         if verify and ts > page:
             page, where = ts, target
@@ -1725,7 +1754,7 @@ def shown_pages(transcript, since, artifacts=True):
                         if part.get("type") != "tool_use" or (stamp_of(entry.get("timestamp")) or 0) < since:
                             continue
                         args = part.get("input") or {}
-                        command = str(args.get("command") or "")
+                        command = commands_only(str(args.get("command") or ""))
                         # A Plan page shows progress, not the options a visual question asks about.
                         if (part.get("name") == "Bash" and PAGE.search(command) and not PLAN_PAGE.search(command)) or \
                                 (artifacts and part.get("name") == "Artifact" and args.get("action", "publish") == "publish"):
@@ -1869,7 +1898,7 @@ def waker_running(transcript):
     tasks = running_tasks(transcript)
     if tasks is None:
         return True  # Nothing to judge by: let the stop stand.
-    return any(name in ("Monitor", "ScheduleWakeup") or (name == "Bash" and TIMER.search(command))
+    return any(name in ("Monitor", "ScheduleWakeup", "Wake") or (name == "Bash" and TIMER.search(command))
                for name, command in tasks)
 
 
@@ -1890,7 +1919,8 @@ def idle_timers(transcript):
     """The task ids of the clock-only timers still running when nothing else the session started is (no other
     background command, subagent, Monitor or ScheduleWakeup), else []. [] too when the transcript can't be read."""
     tasks = running_tasks(transcript, ids=True) or []
-    timers = [task for name, command, task in tasks if name == "Bash" and clock_only(command)]
+    timers = [task for name, command, task in tasks if name == "Bash" and clock_only(command)
+              or name == "Wake" and (not command or clock_only(command))]
     return timers if len(timers) == len(tasks) else []
 
 
@@ -1914,7 +1944,8 @@ def verify_page(command, cwd):
 def publish_target(command, cwd):
     """The folder or file a `pages publish` command published, or None."""
     m = re.search(r"\bpublish\s+(['\"]?)([^\s'\"]+)\1", command)
-    return os.path.normpath(os.path.join(cwd, os.path.expanduser(m.group(2)))) if m else None
+    named = m and re.sub(r"^\$(?:PWD\b|\{PWD\})", lambda _: cwd or ".", m.group(2))
+    return os.path.normpath(os.path.join(cwd, os.path.expanduser(named))) if m else None
 
 
 
@@ -2016,19 +2047,28 @@ def held_done(ws_id, last):
     try:
         with open(taken) as f:
             got = json.load(f)
-        if got["at"] < last or stopped_since(ws_id, got["at"]):
+        if got["at"] < last:
             return None
-        if others_at_work(ws_id, time.time()):
+        if others_at_work(ws_id, time.time()):  # Before the next check: one dropped while they work is held all over again.
             try:
                 os.link(taken, path)   # back for the next sweep, unless a newer one is there
             except FileExistsError:
                 pass
             return None
-        return got
+        return None if stopped_since(ws_id, got["at"]) else got
     except (OSError, ValueError, KeyError, TypeError):
         return None
     finally:
         os.remove(taken)
+
+
+def held_since(ws_id):
+    """When the Done still held here was said, else 0: no turn up to then was missed."""
+    try:
+        with open(os.path.join(STATE, ws_id + ".held")) as f:
+            return float(json.load(f)["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
 
 
 SAFE_ID = re.compile(r"[\w-]{1,80}")
@@ -2307,9 +2347,22 @@ def write_off(ws_id, since):
         save_names(ws_id, st)
 
 
-def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, look=False, put_up=True):
-    """Files the event. put_up: whether a `page` event's publish put a page up, which the state file keeps as `page`."""
-    given = ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up
+def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, look=False, put_up=True, rollout=None):
+    """Files the event (file_event), and always frees the workspace's lock. An error keeps the frames it passed through,
+    and any lock left open in them, until the garbage collector runs: on 2026-12-24 the CLI failed after the lock was
+    taken, main()'s retry waited on its own process's lock for good, and 111 later hooks of one workspace behind it."""
+    locks = []
+    try:
+        return file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up, rollout)
+    finally:
+        for lock in locks:
+            lock.close()
+
+
+def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up, rollout):
+    """apply()'s work. locks: the lock it takes goes here, for apply() to free. put_up: whether a `page` event's publish
+    put a page up, which the state file keeps as `page`."""
+    given = ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up, rollout
     blocked = os.path.exists(os.path.join(STATE, ws_id + ".blocked"))
     mine = kind == "submit" and owners(prompt)
     chap = False
@@ -2392,6 +2445,7 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
     if ws and stage_now(ws, load_names(ws_id).get("icon")) != target.lower():
         time.sleep(MOVE_DELAY)  # A newer event that lands meanwhile wins below.
     lock = open(os.path.join(STATE, ws_id + ".lock"), "a+")
+    locks.append(lock)
     fcntl.flock(lock, fcntl.LOCK_EX)
     if not new_page and load_names(ws_id).get("page_at") != known.get("page_at"):
         lock.close()  # A page was filed since this read the state: judge the event again with that page.
@@ -2503,7 +2557,9 @@ def apply(ws_id, kind, line, stamp, prompt="", transcript=None, swept=False, loo
         st.pop("run_line", None)
     elif kind == "stop" and line != st.get("run_line"):
         st["run_line"], st["run_at"] = line, now
-    if transcript:
+    if rollout:  # Codex's: `transcript` is then a copy of it, and the key of that name stays Claude's.
+        st["rollout"] = rollout
+    elif transcript:
         st["transcript"] = transcript
     if mine:
         st["replies"] = st.get("replies", 0) + 1
@@ -2703,6 +2759,8 @@ def usage_row(event, now):
 
 
 
+
+
 def main():
     kind = sys.argv[1] if len(sys.argv) > 1 else ""
     if kind == "sweep":
@@ -2829,8 +2887,8 @@ def main():
                 else "Review and names your next check, so it files as Peek")
             reason = (f"Your last line says {meant}, but {problem}. It is {now} now. End the turn "
                       f"again with the last line `{says} until H:MM:` naming when the work should "
-                      "be done, within the next few hours, with a background command or Monitor that wakes "
-                      "you by then. Don't redo any work. (session-stage hook)")
+                      f"be done, within the next few hours, with {waker_words()}. "
+                      "Don't redo any work. (session-stage hook)")
             if not problem and line == stands and stage_of(stands) in RUNS and event.get("transcript_path"):
                 try:
                     alarm = waker_running(event["transcript_path"])
@@ -2957,14 +3015,17 @@ def main():
             if timers and asked != key and not nested(parent):
                 with open(mark, "w") as f:
                     f.write(key)
+                stop = "Stop it with TaskStop"
+                loop = ("replace it with one loop that ends "
+                        "when that happens or at the deadline: `end=$(( $(date +%s) + <seconds> )); until [ $(date +%s) "
+                        "-ge $end ]; do <test> && break; sleep 30; done`")
                 print(json.dumps({"decision": "block", "reason": (
                     f"Your last line says {stage_of(stands).split()[-1]}, but {len(timers)} clock "
                     f"timer{'s' if len(timers) > 1 else ''} still run{'' if len(timers) > 1 else 's'} and nothing "
                     "else you started is running, so it would only wake you to re-read this session and end on the "
-                    "same line. Stop it with TaskStop: his reply wakes you. If you're waiting on something outside "
-                    "this session (a PR, a cloud lane, another session's land), replace it with one loop that ends "
-                    "when that happens or at the deadline: `end=$(( $(date +%s) + <seconds> )); until [ $(date +%s) "
-                    "-ge $end ]; do <test> && break; sleep 30; done`, and end on `Running until H:MM:`. It is "
+                    f"same line. {stop}: his reply wakes you. If you're waiting on something outside "
+                    f"this session (a PR, a cloud lane, another session's land), {loop}, and end on "
+                    "`Running until H:MM:`. It is "
                     f"{time.strftime('%-I:%M %p')} now. Don't redo any work. (session-stage hook)" + also)}))
                 log(f"{ws_id[:8]} stop sent back: idle timer under {stage_of(stands)} | {stands[:80]}")
                 return
@@ -2991,6 +3052,7 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
     if nested(parent):
         log(f"{ws_id[:8]} {kind} skipped: a nested claude")
         return
+    rollout = None
     if kind == "failed" and usage_failure(event, stamp):
         line = USAGE_LIMIT  # Before the notice: a usage limit isn't an ask, so it must not alert High.
     # A loaded Mac can stall the ParaDev CLI for minutes, and a lost update leaves the wrong
@@ -3003,7 +3065,7 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
                 open_page(ws_id, event.get("tool_response"))
                 opened_page = True
             folder = apply(ws_id, kind, line, stamp, event.get("prompt") or "", event.get("transcript_path"), look=look,
-                           put_up=put_up)
+                           put_up=put_up, rollout=rollout)
             break
         except Exception as e:  # A hook must never break the session.
             log(f"{ws_id[:8]} {kind} error: {e}")
@@ -3018,7 +3080,7 @@ def claude_cwds():
     Claude retitles that to its version ("2.1.333")."""
     out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=30).stdout
     rows = [(p, c.strip()) for p, _, c in (l.strip().partition(" ") for l in out.splitlines())]
-    pids = [p for p, c in rows if os.path.basename(c) == "claude"]
+    pids = [p for p, c in rows if os.path.basename(c) == "claude"]  # Claude only: Codex's are added apart.
     if not pids:
         return []
     out = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", ",".join(pids), "-Fn"],
@@ -3081,8 +3143,8 @@ def dead(st, ws, cwds, now):
         return False
     if claude_in(ws, cwds):
         return False
-    t = st.get("transcript")
-    return not (t and os.path.exists(t) and now - os.path.getmtime(t) < DEAD_AFTER)
+    return not any(t and os.path.exists(t) and now - os.path.getmtime(t) < DEAD_AFTER
+                   for t in (st.get("transcript"), st.get("rollout")))
 
 
 MISSED_AFTER = 10 * 60  # Past the stop child's last retry (RETRY_WAITS and MOVE_DELAY).
@@ -3097,40 +3159,64 @@ def stamp_of(ts):
 
 
 def missed_stop(path, since, now):
-    """(when, reply) for a turn that ended after the last event this hook applied, or None.
+    """(when, reply) for a turn whose reply was written after `since`, when this workspace last filed a turn, or None.
+    A reply is written before its Stop hook starts, and a filed stop is stamped inside the hook, so its reply is never
+    the newer one, however long the hook ran. A page filed meanwhile says nothing about the turn.
     On 2026-12-09 a Stop and your reply before it both ran this hook and left no trace,
     and a page published 15 seconds before the stop filed the workspace in Running, where it
-    sat a day on a Review line. The turn's end is the transcript's turn_duration record; a
-    prompt after it means a new turn is running."""
+    sat a day on a Review line. The turn's end is the transcript's turn_duration record, or its
+    stop_hook_summary when nothing came after: about a third of turns get no turn_duration, and on
+    2026-12-24 such a Grill, whose hook was killed at its time limit, sat in Running for almost six
+    hours. A prompt after the end means a new turn is running."""
     if not path or not os.path.exists(path):
         return None
     with open(path, "rb") as f:
         f.seek(0, 2)
         f.seek(max(0, f.tell() - 1_000_000))
         lines = f.read().decode(errors="ignore").splitlines()
-    end = None
+    end, went_on = None, False
     for raw in reversed(lines):
         try:
             o = json.loads(raw)
         except ValueError:
             continue
         kind = o.get("type")
+        ran = kind == "system" and o.get("subtype") == "stop_hook_summary"
         if end is None:
-            # Only turn_duration: a stop this hook sends back writes a stop_hook_summary too.
-            if kind == "system" and o.get("subtype") == "turn_duration":
+            # A stop this hook sends back writes a stop_hook_summary too, with the reason in hookErrors and the turn's
+            # next rows after it. A hook that only failed is in hookErrors as well, listed in failedHookErrorIndexes.
+            failed = o.get("failedHookErrorIndexes") or []
+            if ran and not went_on and all(i in failed for i in range(len(o.get("hookErrors") or []))) or \
+                    kind == "system" and o.get("subtype") == "turn_duration":
                 end = stamp_of(o.get("timestamp"))
-                if end is None or end <= since + 5 or now - end < MISSED_AFTER:
+                if end is None or now - end < MISSED_AFTER:
                     return None
             elif kind == "user" and not o.get("isMeta") and not o.get("isCompactSummary") \
                     and isinstance((o.get("message") or {}).get("content"), str):
                 return None  # A prompt after the last turn's end: a turn is running.
+            elif kind == "assistant" or kind == "user" and not o.get("isCompactSummary"):
+                went_on = True
+        if end is None:
             continue
         if kind == "assistant":
             content = (o.get("message") or {}).get("content") or []
             text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
             if text.strip():
-                return end, text
+                return (end, text) if (stamp_of(o.get("timestamp")) or end) > since else None
     return None
+
+
+def words_of(st):
+    """How apply takes the transcript of the session that wrote last here, for an event the sweep files."""
+    return {"transcript": st.get("transcript")}
+
+
+def missed_in(st, since, now):
+    """(when, reply, how apply takes its transcript) of the newest turn missed_stop finds in the workspace's sessions, or
+    None."""
+    sources = [{"transcript": st.get("transcript")}]
+    found = [(missed_stop(source["transcript"], since, now), source) for source in sources]
+    return max(((*got, source) for got, source in found if got), key=lambda f: f[0], default=None)
 
 
 def redraw(ws_id, ws):
@@ -3297,19 +3383,21 @@ def sweep():
             try:
                 latest = os.path.join(STATE, ws_id + ".latest")
                 last = float(open(latest).read() or 0) if os.path.exists(latest) else 0
-                kept = held_done(ws_id, last)
+                # When a turn was last filed. A page moves .latest and not this, and .latest moves before the save.
+                said = st.get("said_at") or last
+                kept = held_done(ws_id, said)
                 if kept:
                     log(f"{ws_id[:8]} held Done: nothing else works here now | {kept['line'][:80]}")
-                    apply(ws_id, "stop", kept["line"], max(kept["at"], last), transcript=st.get("transcript"), look=kept["look"])
+                    apply(ws_id, "stop", kept["line"], max(kept["at"], last), look=kept["look"], **words_of(st))
                     continue
-                missed = missed_stop(st.get("transcript"), last, time.time())
+                missed = missed_in(st, max(said, held_since(ws_id)), time.time())
                 if missed:
-                    when, text = missed
+                    when, text, source = missed
                     line = last_line({}, text)
                     log(f"{ws_id[:8]} missed stop: applying the turn that ended at "
                         f"{time.strftime('%H:%M', time.localtime(when))} | {line[:80]}")
-                    filed = apply(ws_id, "stop", line, when, transcript=st.get("transcript"),
-                                  look=bool(UNVERIFIED.search(text or "")))
+                    # Never older than a page filed since, which apply would take for a newer event.
+                    filed = apply(ws_id, "stop", line, max(when, last), look=bool(UNVERIFIED.search(text or "")), **source)
                     # A Standby filed asleep waits on no one, and one apply skipped belongs to a newer event; filed
                     # anywhere else (refused, held in Review, behind a dialog), it waits like any other stop.
                     # So does a Done held for another session (RUN).

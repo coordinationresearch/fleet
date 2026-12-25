@@ -2,14 +2,14 @@ import Charts
 import SwiftUI
 
 /// The Quotas popover's card for spend over the window picked in the burn row (TimeRange.picks, 2h to 90d):
-/// API-price dollars per bucket on every Mac (per day from CodexBar's spend past 7 days), colored against the dashed line the subs sustain (the tallest
-/// bar labeled with how many times the line it reaches), and the
-/// window's pace: cswap's measured points an hour against what the subs sustain, the Burn row's number for the
+/// API-price dollars per bucket on every Mac (per day from QuotasStore's spend history past 7 days), Claude's part colored against
+/// the dashed line its subs sustain (its tallest labeled with how many times the line it reaches) with Codex's stacked on
+/// it, and the window's pace: cswap's measured points an hour against what the subs sustain, the Burn row's number for the
 /// same window. Until 2026-12-08 the pace was the dollars times the last 24 hours' points per dollar, which read
 /// 2.2× beside a 1.3× tile, since points per dollar swings hour to hour. The runway card follows the same pick.
 /// Three stats lead it, chosen by the pick: a shorter window beside the picked one, then Fable's part, or for 30d and
-/// 90d the quota that went unused. For those two the popover hands in `daily`, the stacked chart
-/// by day that was the Spend by day section.
+/// 90d the quota that went unused. Codex's part is a fourth where it
+/// spent any. For those two the popover hands in `daily`, the stacked chart by day that was the Spend by day section.
 struct LiveSpend: View {
     /// Nil, or a ledger not read yet, still draws a 30d or 90d pick from `daily`, which reads the spend history alone.
     var live: LiveStore?
@@ -34,22 +34,29 @@ struct LiveSpend: View {
             let range = TimeRange(rawValue: minutes) ?? .d30
             let shown = Array(days.suffix(range.days))
             Card(title: "Spend · last \(range.label)", key: "Spend", summary: {
-                MiniBars(values: MiniBars.binned(shown.map(\.total)), color: Theme.amber)
-                Text("\(Self.dollars(shown.reduce(0) { $0 + $1.total })) last \(shown.count)d").foregroundStyle(.secondary).monospacedDigit()
+                MiniBars(values: MiniBars.binned(shown.map(\.total)), color: Self.tint(claude: shown.map(\.claude)))
+                Text("\(Self.dollars(shown.reduce(0) { $0 + $1.total }))\(Day.short(shown) ? "+" : "") last \(shown.count)d").foregroundStyle(.secondary).monospacedDigit()
             }) { daily }
         }
     }
 
     private func card(_ l: LiveSeries, pace: LivePace?) -> some View {
         let range = TimeRange(rawValue: minutes) ?? .d1
-        // Past 7 days the live ledger runs out, so the bars are days from CodexBar's spend, Claude's part.
+        // Past 7 days the live ledger runs out, so the bars are days from the spend history.
         let daily = minutes > TimeRange.d7.minutes
         let size = daily ? 1440 : LiveSeries.bucketMinutes[minutes] ?? 60
         let shown = daily ? Array(days.suffix(range.days)) : []
-        // Claude and Codex both, as the daily chart's stats count them.
-        let buckets = daily ? shown.map(\.total) : l.usdBuckets[minutes] ?? []
+        // Claude and Codex both, as the daily chart's stats count them. Codex's part is left out of a window some Mac hasn't
+        // read whole, and the sums say "+".
+        let codex = daily ? nil : l.codex
+        let codexUSD: Double? = codex?.dollars(minutes: minutes)
+        let claudeBuckets: [Double] = daily ? shown.map(\.claude) : l.usdBuckets[minutes] ?? []
+        let codexBuckets: [Double] = codexUSD == nil ? [] : codex?.buckets[minutes] ?? []
+        let buckets: [Double] = daily ? shown.map(\.total) : claudeBuckets.indices.map { claudeBuckets[$0] + (codexBuckets[safe: $0] ?? 0) }
         let n = buckets.count
-        let total = daily ? buckets.reduce(0, +) : l.usdMinutes[minutes] ?? buckets.reduce(0, +)
+        let more: String = daily ? (Day.short(shown) ? "+" : "") : Self.more(codex, minutes)
+        let claude: Double = l.usdMinutes[minutes] ?? claudeBuckets.reduce(0, +)
+        let total: Double = daily ? buckets.reduce(0, +) : claude + (codexUSD ?? 0)
         // Over the days there are, so 36 days of spend under a 90-day pick isn't read as a slow quarter.
         let spanMinutes = daily ? Double(max(1, n) * 1440) : Double(minutes)
         let measured = burn.flatMap { $0.covers(minutes) ? $0 : nil }
@@ -60,7 +67,7 @@ struct LiveSpend: View {
             return QuotasView.color(c.zone(m.perHour[minutes] ?? 0))
         }
         let line = pace?.sustainable(minutes: Double(size))
-        let peak = buckets.indices.max { buckets[$0] < buckets[$1] }
+        let peak = claudeBuckets.indices.max { claudeBuckets[$0] < claudeBuckets[$1] }
         // Headroom over the tallest bar for its "+130%" label.
         let y = YScale(peak: max((buckets.max() ?? 0) * 1.2, line ?? 0), floor: 0.01, whole: false)
         let span = n * size, gap = Double(size) * 0.12
@@ -72,17 +79,21 @@ struct LiveSpend: View {
         let fableBuckets: [Double] = fable == nil ? [] : l.fableBuckets[minutes] ?? []
         // The next shorter pick beside the picked one, each as dollars an hour so the two compare.
         let shorter: Int? = Self.shorter[minutes]
-        let shorterUSD: Double? = shorter.flatMap { l.usdMinutes[$0] }
+        let shorterUSD: Double? = shorter.flatMap { m in l.usdMinutes[m].map { $0 + (codex?.dollars(minutes: m) ?? 0) } }
+        // Codex shows once it spent any, or when nobody can say; Fable's part of nothing doesn't.
+        let codexStat = codex.flatMap { c in codexUSD == 0 && c.unpriced(minutes: minutes).isEmpty ? nil : Self.codex(c, minutes: minutes, of: total) }
+        let fableShown = claude > 0 || codexStat == nil
         // The header's bars cover the card's whole span, in at most 24.
         let recent = MiniBars.binned(buckets)
         // Colored by Claude's part alone, as the open chart is: the line is what the Claude subs sustain.
-        let claudeRecent = daily ? MiniBars.binned(shown.map(\.claude)) : recent
+        let claudeRecent = MiniBars.binned(claudeBuckets)
+        let tint = Self.tint(claude: claudeBuckets)
         let paceText = ratio.map { Text(Format.vsPace($0)).fontWeight(.semibold).foregroundStyle(paceColor($0)) }
         return Card(title: "Spend · last \(range.label)", key: "Spend", summary: {
-            MiniBars(values: recent, color: Theme.amber,
-                     colors: recent.count == buckets.count ? line.map { l in claudeRecent.map { Self.barColor($0 / max(l, 0.01)) } } : nil)
+            MiniBars(values: recent, color: tint,
+                     colors: recent.count == buckets.count ? line.map { l in claudeRecent.map { $0 > 0 ? Self.barColor($0 / max(l, 0.01)) : Theme.codex } } : nil)
             // No pace read yet: the span's dollars, so the closed header still says something.
-            paceText ?? Text("\(Self.dollars(total)) \(spanLabel)").foregroundStyle(.secondary).monospacedDigit()
+            paceText ?? Text("\(Self.dollars(total))\(more) \(spanLabel)").foregroundStyle(.secondary).monospacedDigit()
         }, note: {
             // Open, the chart and its line below say the dollars; only the pace ratio adds to them.
             if let paceText { paceText }
@@ -93,18 +104,22 @@ struct LiveSpend: View {
                 // In thousands past $1k, as the daily stats are: five digits don't read at a glance.
                 HStack(alignment: .top) {
                     if let shorter, let label = TimeRange(rawValue: shorter)?.label {
-                        Stat(label: "Last \(label)", value: shorterUSD.map(Format.money) ?? "–",
+                        Stat(label: "Last \(label)", value: shorterUSD.map { Format.money($0) + Self.more(codex, shorter) } ?? "–",
                              sub: shorterUSD.map { "\(Self.dollars($0 * 60 / Double(shorter)))/h" } ?? "no reading yet")
                     }
-                    Stat(label: daily ? "\(n) days" : "Last \(range.label)", value: Format.money(total), sub: rateLabel)
-                    if !daily {
+                    Stat(label: daily ? "\(n) days" : "Last \(range.label)", value: Format.money(total) + more, sub: rateLabel)
+                    if !daily, fableShown {
                         // In the bars' indigo, so it keys them too.
                         Stat(label: "Fable", value: fable.map(Format.money) ?? "–",
                              sub: fable.map { "\(Int((100 * $0 / max(total, 0.01)).rounded()))% of spend" } ?? "not split on every Mac",
                              color: Theme.fable)
                     }
+                    // In the teal of its part of the bars.
+                    if let codexStat {
+                        Stat(label: "Codex", value: codexStat.value, sub: codexStat.sub, color: Theme.codex).tip(codexStat.tip)
+                    }
                 }
-                bars(buckets, fableBuckets: fableBuckets, line: line, peak: peak, y: y, span: span, size: size, gap: gap, n: n, l: l)
+                bars(claudeBuckets, codex: codexBuckets, fableBuckets: fableBuckets, line: line, peak: peak, y: y, span: span, size: size, gap: gap, n: n, l: l)
             }
         }
     }
@@ -113,7 +128,36 @@ struct LiveSpend: View {
     static let shorter: [Int: Int] = [TimeRange.h2.minutes: TimeRange.m30.minutes, TimeRange.d1.minutes: TimeRange.h2.minutes,
                                       TimeRange.d7.minutes: TimeRange.d1.minutes]
 
-    private func bars(_ buckets: [Double], fableBuckets: [Double], line: Double?, peak: Int?, y: YScale, span: Int, size: Int, gap: Double, n: Int, l: LiveSeries) -> some View {
+    /// The Codex stat of a window: its dollars and their part of `total`, or "–" with why nobody can say. The names of
+    /// the models with no price, and what a Mac couldn't read, are its tooltip.
+    static func codex(_ c: CodexSpend, minutes: Int, of total: Double) -> (value: String, sub: String, tip: String) {
+        let name = { (host: String) in
+            let known = SessionBand.mac(host)
+            return known == SessionBand.other.label ? host : known
+        }
+        let unpriced = c.unpriced(minutes: minutes)
+        guard let usd = c.dollars(minutes: minutes) else {
+            let why = c.errors.sorted { $0.key < $1.key }.map { "\(name($0.key)): \($0.value)" }.joined(separator: "\n")
+            let sub = c.unread.isEmpty ? "read \(FlowReading.duration(c.coveredHours * 60)) back" : "not read on \(c.unread.map(name).sorted().joined(separator: ", "))"
+            return ("–", sub, why)
+        }
+        guard unpriced.isEmpty else {
+            return (usd > 0 ? Format.money(usd) + "+" : "–", unpriced.count == 1 ? "1 model unpriced" : "\(unpriced.count) models unpriced",
+                    unpriced.joined(separator: ", "))
+        }
+        return (Format.money(usd), "\(Int((100 * usd / max(total, 0.01)).rounded()))% of spend", "")
+    }
+
+    /// "+" after a sum that leaves some of Codex's dollars out: a Mac hasn't read them all, or a model has no price.
+    static func more(_ c: CodexSpend?, _ minutes: Int) -> String {
+        guard let c else { return "" }
+        return c.dollars(minutes: minutes) == nil || !c.unpriced(minutes: minutes).isEmpty ? "+" : ""
+    }
+
+    /// The closed header's bars: amber, or Codex's teal where Claude spent nothing.
+    static func tint(claude: [Double]) -> Color { claude.contains { $0 > 0 } ? Theme.amber : Theme.codex }
+
+    private func bars(_ buckets: [Double], codex: [Double], fableBuckets: [Double], line: Double?, peak: Int?, y: YScale, span: Int, size: Int, gap: Double, n: Int, l: LiveSeries) -> some View {
             Chart {
                 ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
                     // A span on x with one y value draws a floating pill at that value; bars need yStart at 0.
@@ -122,11 +166,24 @@ struct LiveSpend: View {
                                   yStart: .value("dollars", 0.0), yEnd: .value("dollars", v))
                         .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amber)
                         .cornerRadius(2)
+                }
+                // Codex's dollars on top of Claude's. The line is what the Claude subs sustain, so they don't color against it.
+                ForEach(Array(codex.enumerated()), id: \.offset) { i, v in
+                    if v > 0 {
+                        RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
+                                      xEnd: .value("minute", Double((i - n + 1) * size) - gap),
+                                      yStart: .value("dollars", buckets[safe: i] ?? 0), yEnd: .value("dollars", (buckets[safe: i] ?? 0) + v))
+                            .foregroundStyle(Theme.codex)
+                            .cornerRadius(2)
+                    }
+                }
+                // How far Claude's tallest bar goes over the line, above the whole bar.
+                if let peak, let line, buckets[peak] / max(line, 0.01) >= 1.1 {
+                    PointMark(x: .value("minute", (Double(peak - n) + 0.5) * Double(size)), y: .value("dollars", buckets[peak] + (codex[safe: peak] ?? 0)))
+                        .symbolSize(0)
                         .annotation(position: .top, spacing: 1) {
-                            if i == peak, let line, v / max(line, 0.01) >= 1.1 {
-                                Text(Format.vsTarget(v / max(line, 0.01)))
-                                    .font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Theme.red)
-                            }
+                            Text(Format.vsTarget(buckets[peak] / max(line, 0.01)))
+                                .font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Theme.red)
                         }
                 }
                 // Fable's dollars as the bottom of each bar, in indigo.
@@ -181,7 +238,9 @@ struct LiveSpend: View {
         return Color(nsColor: PlatformColor.warning.blended(withFraction: f, of: .alertRed) ?? .alertRed)
     }
 
+    /// "$0.55", "$61.6", "$616", "$5k".
     static func dollars(_ v: Double) -> String {
-        v == 0 ? "$0" : v >= 100 ? String(format: "$%.0f", v) : v >= 10 ? String(format: "$%.1f", v) : String(format: "$%.2f", v)
+        if let k = Format.thousands(v) { return "$" + k }
+        return v == 0 ? "$0" : v >= 100 ? String(format: "$%.0f", v) : v >= 10 ? String(format: "$%.1f", v) : String(format: "$%.2f", v)
     }
 }

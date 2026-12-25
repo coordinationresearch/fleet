@@ -77,7 +77,7 @@
       "hooks": [
         {
           "command": "/usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py stop",
-          "timeout": 10,
+          "timeout": 30,
           "type": "command"
         }
       ]

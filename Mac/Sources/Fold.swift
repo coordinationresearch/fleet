@@ -112,6 +112,10 @@ struct Fold<Content: View>: View {
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             }
                         }
+                        #if os(iOS)
+                        // The button's press animation otherwise leaves the old summary over the open fold.
+                        .transition(.identity)
+                        #endif
                     } else if !note.isEmpty {
                         Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }

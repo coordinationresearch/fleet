@@ -127,7 +127,7 @@ enum Parse {
             sub.extras.append("\(n) full reset\(n == 1 ? "" : "s")" + (exp.map { " · expires \(Format.day($0))" } ?? ""))
         }
         if let remaining = p.credits?.remaining ?? u.providerCost?.balance, remaining > 0 {
-            sub.extras.append("\(Format.count(remaining)) credits")
+            sub.extras.append("\(Format.short(remaining)) credits")
             sub.balance = remaining
         }
         if let cost = u.providerCost, cost.currencyCode == "USD", let amount = cost.used, amount > 0 {
@@ -150,6 +150,7 @@ enum Parse {
         for report in try JSONDecoder().decode([CostReport].self, from: data) {
             for d in report.daily ?? [] {
                 var v = out[d.date] ?? (0, 0)
+                // Claude only: Codex's cost is this line's other branch.
                 if report.provider == "claude" { v.claude += d.totalCost ?? 0 } else if report.provider == "codex" { v.codex += d.totalCost ?? 0 }
                 out[d.date] = v
             }
@@ -209,9 +210,23 @@ enum Format {
         let p = percentOver(ratio)
         return p == 0 ? "on pace" : signed(p) + (p > 0 ? " over pace" : " under pace")
     }
-    static func money(_ v: Double) -> String {
-        v >= 1000 ? String(format: "$%.1fk", v / 1000) : String(format: "$%.0f", v)
+    /// How every reading writes a number from 1,000 up: "1.5k", "14.8k", "40k", "398k", "1.2M". One decimal under 100 of
+    /// a unit, none when it's zero. Nil under 1,000, where each reading picks its own decimals.
+    static func thousands(_ v: Double) -> String? {
+        let a = abs(v)
+        guard a.isFinite, a >= 999.5 else { return nil }
+        // Each cutoff is where the smaller unit would round up to 1000.
+        let (unit, name) = a < 999_500 ? (1e3, "k") : a < 999_500_000 ? (1e6, "M") : (1e9, "B")
+        let n = v / unit
+        let text = String(format: abs(n) < 99.95 ? "%.1f" : "%.0f", n)
+        return (text.hasSuffix(".0") ? String(text.dropLast(2)) : text) + name
     }
+    /// "842", "5.1k": a whole count, half rounded up (`%.0f` alone would write 0.5 as 0), or `thousands`.
+    static func short(_ v: Double) -> String { thousands(v) ?? String(format: "%.0f", v.rounded()) }
+    static func short(_ n: Int) -> String { short(Double(n)) }
+    /// "$616", "$14.8k", "$40k".
+    static func money(_ v: Double) -> String { "$" + short(v) }
+    /// "17,785": every digit, for a hover that backs up a short number.
     static func count(_ v: Double) -> String { Int(v.rounded()).formatted() }
 
     static func time(_ d: Date) -> String {

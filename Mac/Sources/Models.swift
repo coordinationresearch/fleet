@@ -111,7 +111,14 @@ struct Day: Identifiable, Equatable, Sendable, Codable {
     var date: String           // yyyy-MM-dd, local
     var claude: Double = 0
     var codex: Double = 0
+    /// Why `codex` is less than that day's Codex cost: models with no price, or threads the ledger didn't read. Nil when
+    /// nothing is known to be left out.
+    var codexShort: String? = nil
     var total: Double { claude + codex }
+
+    /// "$60", "$60+" when some of Codex is left out, "–" when that leaves nothing.
+    static func money(_ usd: Double, short: Bool) -> String { short && usd <= 0 ? "–" : Format.money(usd) + (short ? "+" : "") }
+    static func short(_ days: some Sequence<Day>) -> Bool { days.contains { $0.codexShort != nil } }
 }
 
 /// The Claude subs taken together. With n subs the target is n full weekly

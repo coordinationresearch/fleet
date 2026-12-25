@@ -126,6 +126,7 @@ HEARTBEAT = 15.0
 # Mac whose hosts.json list took those commands read 1.1 per core with every slot free.
 GIVE_BACK_AFTER = 5 * 60.0
 GIVE_BACK_EVERY = 60.0  # seconds between the worker's reads of the other Macs once GIVE_BACK_AFTER has passed
+RESENDS = 2  # the most times a run whose send failed before it started is placed again; after that it runs here
 GIVE_BACKS = 2  # the most times one run goes back to its sender; after that it waits where it was sent
 GIVE_BACK = 6  # the worker's exit when it gives a run back, before its started line (stream raises GaveBack)
 # One line per run this Mac's heavy placed (log_placement): where it ran, its project, whether it was a cloud lane
@@ -178,12 +179,18 @@ class GaveBack(OffloadError):
     Every other caller of offload treats it as any offload that never started."""
 
 
+class NotStarted(OffloadError):
+    """The other Mac took the run and ended before the command began: main() places it again without that Mac."""
+
+
 class GivingBack(Exception):
     """The other Mac's side: the wait for a slot ends, for the reason given, and serve_run exits GIVE_BACK."""
 
 
 # ---------------------------------------------------------------- arguments
 
+# On 2026-12-24 165 runs in a day waited 40 minutes on average behind --here, plain tests and typechecks among them.
+PIN_HINT = "--here holds it on this Mac; if nothing in it needs this Mac, stop it and run it without --here."
 USAGE = "usage: heavy [--here | --there] [--] <command...>"
 
 
@@ -1026,6 +1033,7 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
     if stuck:
         out(f"this can't move to another Mac, so it runs on {mac_name(snap['here'])}.")
     waited = False
+    could_move = None  # for a run pinned by its caller: whether it could move without --here, asked once it has to wait
     while True:
         if holding and clock() - started >= hostload.DAILY_WAIT:
             holding, expired = False, True
@@ -1046,6 +1054,9 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
         if not waited and not holding and not (getattr(slots, "saving", None) and announce):
             why = getattr(slots, "why", None)
             out(f"{why}; waiting." if why else f"all {slots.count} of {mac_name(snap['here'])}'s slots are held; waiting.")
+            could_move = mode == "here" and announce and movable is not None and movable()
+            if could_move:
+                out(PIN_HINT)
         waited = True
         WAIT.begin(wait_where(slots, holding, snap))
         sleep(POLL)
@@ -1080,7 +1091,8 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             refused_now = refused_part(snap) if can_move else ""
             waiting_for = "another Mac" if getattr(slots, "saving", None) else "a worker" if holding else "a slot"
             parts = [f"still waiting for {waiting_for} after {int(last - started)} s"] + ([why] if why else []) + \
-                ([loads(snap)] if can_move else []) + ([refused_now] if refused_now else [])
+                ([loads(snap)] if can_move else []) + ([refused_now] if refused_now else []) + \
+                ([PIN_HINT.rstrip(".")] if could_move else [])
             out("; ".join(parts) + ".")
 
 
@@ -1803,6 +1815,35 @@ def folder_in(cwd, top):
     return "." if rel.startswith("..") else rel
 
 
+def start_index(top, path, env):
+    """Fills the index at path with HEAD for snapshot_commit's add, over a copy of the worktree's own index: read-tree
+    keeps the copy's file times where its entry is HEAD's, so git hashes only the files changed since. Without them it
+    hashes every file, which on 2026-12-24 took over git()'s 2 minutes in Notes's 18,000 files on a busy Atlas. What
+    is staged never counts, so a force-added ignored file stays here. HEAD alone when the worktree's index can't be read
+    or marks an entry skip-worktree or assume-unchanged, since add would keep that entry over the file, and when a
+    .gitattributes differs from HEAD's, since it can change what an untouched file is stored as."""
+    # --git-path index answers GIT_INDEX_FILE when it's set, which is the copy itself.
+    plain = {k: v for k, v in env.items() if k != "GIT_INDEX_FILE"}
+    try:
+        with open(git(top, "rev-parse", "--path-format=absolute", "--git-path", "index", env=plain), "rb") as own, \
+                open(path, "wb") as copy:
+            # Its own time, read from the same open file: git rereads a file changed since the index was written.
+            wrote = os.fstat(own.fileno()).st_mtime_ns
+            shutil.copyfileobj(own, copy)
+        os.utime(path, ns=(wrote, wrote))
+        git(top, "read-tree", "--reset", "HEAD", env=env)
+        listed = subprocess.run(["git", "-C", top, "ls-files", "-v", "-z"], capture_output=True, env=env, timeout=120,
+                                stdin=subprocess.DEVNULL)
+        if listed.returncode == 0 and all(entry.startswith(b"H ") for entry in listed.stdout.split(b"\0") if entry) \
+                and not git(top, "ls-files", "-m", "-o", "--", ":(glob)**/.gitattributes", env=env):
+            return
+    except (OffloadError, OSError):
+        pass
+    if os.path.exists(path):
+        os.remove(path)
+    git(top, "read-tree", "HEAD", env=env)
+
+
 def snapshot_commit(top, message="heavy snapshot"):
     """A commit of the worktree as it is, uncommitted and untracked-not-ignored files included, made
     through a temporary index so the real index, HEAD, and stash stay as they were.
@@ -1810,9 +1851,12 @@ def snapshot_commit(top, message="heavy snapshot"):
     with tempfile.TemporaryDirectory(prefix="heavy-index-") as folder:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(IDENTITY, GIT_INDEX_FILE=os.path.join(folder, "index"))
+        # A file whose size and mtime were put back after an edit still shows by its change time, whatever the repo sets.
+        env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.trustctime", GIT_CONFIG_VALUE_0="true",
+                   GIT_CONFIG_KEY_1="core.checkStat", GIT_CONFIG_VALUE_1="default")
         head = git(top, "rev-parse", "--verify", "-q", "HEAD", env=env, check=False)
         if head:
-            git(top, "read-tree", "HEAD", env=env)
+            start_index(top, env["GIT_INDEX_FILE"], env)
         git(top, "add", "-A", env=env)
         tree = git(top, "write-tree", env=env)
         parents = ["-p", head] if head else []
@@ -2059,7 +2103,7 @@ def stream(argv, first, name, mirror):
     if not scan.started:
         if code == GIVE_BACK:
             raise GaveBack(f"{name} gave it back before it started")
-        raise OffloadError(f"{name} didn't start the command (exit {code})")
+        raise NotStarted(f"{name} didn't start the command (exit {code})")
     if code == LOST:
         say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
             f"{duration(time.monotonic() - started)}.")
@@ -2607,8 +2651,10 @@ def main(argv):
         config = info.get("config")
         return bool(config)
     try:
-        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on, movable=movable,
-                             express=express)
+        # A pin the run needs (an offload, a land's own suite, a command that only runs here, a UI run) gets no hint.
+        needs_pin = mode == "here" and (offloaded or reason or hostload.LAND[0] or drives_ui(command))
+        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on,
+                             movable=None if needs_pin else movable, express=express)
     except KeyboardInterrupt:
         return 130
     if where == "refused":
@@ -2618,6 +2664,7 @@ def main(argv):
     if where == "here":
         return run_here(command, found, slots, here_mac)
     gave_back = []  # the Macs that gave this run back before it started there (GIVE_BACK), in order
+    left_out, resends = [], 0  # the Macs that never started it, and the times it was placed again after a failed send
     while True:
         # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
         targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]
@@ -2647,15 +2694,24 @@ def main(argv):
                 if mode == "there":
                     say(f"couldn't run it on {mac_name(target)}: {error}.")
                     continue
+                # A slow disk here or a Mac that dropped the run says nothing about the others. Until 2026-12-24 one such
+                # failure kept the run here for good, and two waited over an hour on Atlas while ForgeB had room.
+                if isinstance(error, (NotStarted, subprocess.TimeoutExpired)) and resends < RESENDS:
+                    resends += 1
+                    if isinstance(error, NotStarted):
+                        left_out.append(target)
+                    say(f"couldn't send it to {mac_name(target)} ({error}), so it's placed again "
+                        f"(try {resends} of {RESENDS}).")
+                    break
                 say(f"couldn't run it on {mac_name(target)} ({error}), so it runs here instead.")
                 PLACED["why"] = "offload failed"
                 return run_here_after_wait()
         else:
             say("no other Mac could take it; --there exits 3.")
             return 3
-        # Placed again as at first, every Mac that gave it back left out: --there too, since the caller asked for
-        # another Mac, not that one.
-        skip = tuple(gave_back)
+        # Placed again as at first, every Mac that gave it back or never started it left out: --there too, since the
+        # caller asked for another Mac, not that one.
+        skip = tuple(gave_back + left_out)
         try:
             where, found = place(mode, lambda use_cache=True: hostload.snapshot(use_cache, skip=skip), slots,
                                  give_up=saver_on, movable=movable, express=express)
@@ -2667,7 +2723,7 @@ def main(argv):
             return run_express(command, express, slots, here_mac)
         if where == "here":
             return run_here(command, found, slots, here_mac)
-        if found.get("other") is None or found["other"] in gave_back:
+        if found.get("other") is None or found["other"] in skip:
             say("no other Mac could take it" + ("; --there exits 3." if mode == "there" else ", so it runs here."))
             if mode == "there":
                 return 3

@@ -536,11 +536,12 @@ struct PaceSection: View {
             VStack(alignment: .leading, spacing: 8) {
                 meter.frame(height: 32)
                 if let later { Text(later) }
+                if let free { Text(free).lineLimit(2) }
                 deadlines
-                if let d = band.shortest {
-                    Text(d.week == nil ? "The forecast leaves \(Int(d.short.rounded())) pts to expire by \(d.name)'s reset \(Format.when(d.reset))."
-                         : "The forecast leaves \(Int(d.short.rounded())) pts unspent when \(d.name)'s free reset ends \(Format.when(d.reset)).")
-                        .foregroundStyle(Theme.amber).lineLimit(2)
+                if let d = band.shortest(at: now) ?? (now < band.floor ? band.shortest : nil) {
+                    Text("The forecast leaves \(leaves(d)).").foregroundStyle(Theme.amber).lineLimit(2)
+                } else if let d = band.shortest {
+                    Text("\(rate(now))/h spends everything in time. The usual pace leaves \(leaves(d)).").lineLimit(2)
                 }
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
@@ -558,25 +559,38 @@ struct PaceSection: View {
         }.joined(separator: ", then ") + "."
     }
 
+    /// What the ceiling counts on while free resets are unused.
+    private var free: String? {
+        let resets = band.resets
+        guard let last = resets.last else { return nil }
+        let count = resets.count == 1 ? "the free reset is" : "all \(resets.count) free resets are"
+        return "Up to \(rate(band.ceilingNow))/h won't run dry if \(count) used by \(Format.when(last.reset))."
+    }
+
+    private func leaves(_ d: Band.Deadline) -> String {
+        "\(Format.short(d.short)) pts " + (d.week == nil ? "to expire by \(d.name)'s reset \(Format.when(d.reset))"
+                                            : "unspent when \(d.name)'s free reset ends \(Format.when(d.reset))")
+    }
+
     /// One row per reset, soonest first: points due by then (this account and every one before it), the pace
-    /// that spends them, and whether the forecast does. The row that sets the floor is bold.
+    /// that spends them, and whether the forecast does, or the pace of the last few hours. The row that sets the floor is bold.
     private var deadlines: some View {
-        let rows = band.deadlines.filter { $0.hours >= Band.soonest }
-        let binding = rows.max { $0.needed < $1.needed }
+        let rows = band.rows, binding = band.binding
         return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
             GridRow {
                 Text("Resets"); Text("When"); Text("Due").gridColumnAlignment(.trailing); Text("Needs").gridColumnAlignment(.trailing); Text("Forecast")
             }
             .font(.caption).foregroundStyle(.secondary)
-            ForEach(rows, id: \.name) { d in
-                let bold = d.name == binding?.name
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, d in
+                let bold = d == binding, back = band.returned?.contains(d) == true
                 GridRow {
                     Text(d.name).foregroundStyle(.primary).lineLimit(1)
-                    Text(Format.when(d.reset) + (d.week == nil ? "" : " · free reset ends")).lineLimit(1)
-                    Text("\(Int(d.cumulative.rounded())) pts")
+                    Text(Format.when(d.reset) + (back ? " · after free reset" : d.week == nil ? "" : " · free reset ends")).lineLimit(1)
+                    Text("\(Format.short(d.cumulative)) pts")
                     Text("\(rate(d.needed))/h").foregroundStyle(bold ? .primary : .secondary)
-                    Text(d.short > 0.5 ? "short \(Int(d.short.rounded()))" : "covers it")
-                        .foregroundStyle(d.short > 0.5 ? Theme.amber : Theme.green)
+                    let short = d.short > 0.5 && now < d.needed
+                    Text(short ? "short \(Format.short(d.short))" : d.short > 0.5 ? "at this pace" : "covers it")
+                        .foregroundStyle(short ? Theme.amber : Theme.green)
                 }
                 .fontWeight(bold ? .semibold : .regular)
             }
@@ -674,7 +688,7 @@ struct AdviceLine: View {
     /// The subs line's parts in the order a narrow line keeps them.
     private var parts: [Text] {
         var out = [Text("\(have) subs")]
-        if let lastDay { out.append(Text("\(Int(lastDay.rounded())) pts last 24h")) }
+        if let lastDay { out.append(Text("\(Format.short(lastDay)) pts last 24h")) }
         if !weeks.isEmpty {
             out.append(Text("past \(weeks.count) weeks needed ") +
                        Text(weeks.map { String(format: "%.1f", $0.subs) }.joined(separator: "  ")).fontWeight(.semibold).foregroundStyle(.primary))

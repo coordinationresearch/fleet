@@ -235,7 +235,7 @@ struct InsightsSections: View, Equatable {
         let projected = todayProjected.flatMap { p in days.last.flatMap { $0.date == todayKey && p > $0.claude ? p : nil } }
         let sel = days.first { $0.date == day } ?? days.last
         let usesClaude: Bool = days.contains { $0.claude > 0 }
-        let usesCodex: Bool = days.contains { $0.codex > 0 }
+        let usesCodex: Bool = days.contains { $0.codex > 0 || $0.codexShort != nil }
         let rate = store.dollarsPerPoint
         // Unused points as API-price dollars, at each provider's own rate over the last 14 days.
         func wasted(_ key: String) -> Double {
@@ -256,7 +256,7 @@ struct InsightsSections: View, Equatable {
         func stat(_ k: Int) -> some View {
             let span = days.suffix(k)
             let total = span.reduce(0) { $0 + $1.total }
-            return Stat(label: "\(span.count) days", value: Format.money(total), sub: "\(Format.money(total / Double(max(1, span.count))))/day")
+            return Stat(label: "\(span.count) days", value: Day.money(total, short: Day.short(span)), sub: "\(Format.money(total / Double(max(1, span.count))))/day")
         }
         // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
         let unusedMoney: Double = covered.reduce(0.0) { $0 + wasted($1.date) }
@@ -268,7 +268,7 @@ struct InsightsSections: View, Equatable {
                 if since == nil {
                     Stat(label: "Unused", value: "–", sub: "no weekly history yet")
                 } else {
-                    Stat(label: "Unused \(covered.count) days", value: Format.money(unusedMoney), sub: "\(Int(coveredPoints.rounded())) pts at resets")
+                    Stat(label: "Unused \(covered.count) days", value: Format.money(unusedMoney), sub: "\(Format.short(coveredPoints)) pts at resets")
                 }
             }
             Chart {
@@ -331,7 +331,10 @@ struct InsightsSections: View, Equatable {
                     Text(dayLabel(sel.date)).fontWeight(.semibold)
                     // A service with no spend over the days shown isn't in use, so it isn't named.
                     if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude") }
-                    if usesCodex { Legend(color: Theme.codex, text: "\(Format.money(sel.codex)) Codex") }
+                    if usesCodex {
+                        Legend(color: Theme.codex, text: "\(Day.money(sel.codex, short: sel.codexShort != nil)) Codex")
+                            .tip(sel.codexShort ?? "")
+                    }
                     // Shown on every day while the days shown had any, so the grey always has its name beside it.
                     if unusedPoints >= 0.5 {
                         let u = store.unused[sel.date] ?? UnusedDay()

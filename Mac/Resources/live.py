@@ -2,15 +2,25 @@
 """Fleet's live reading of this Mac's agents and spend, minute by minute.
 
 Prints one JSON object: for each of the last 120 minutes, how many Claude Code
-sessions wrote to their transcript in that minute or the one before (top-level
-terminal sessions, headless `claude -p` and Agent SDK runs, subagents, and Codex
-sessions apart), and the API-equivalent dollars of every Claude reply that
-finished in it. It reads only what transcripts gained since its last run,
-keeping offsets and 73 hours of per-minute spend in
-~/.local/state/fleet/live-state-v2.json. Fleet runs it every 30 seconds here and,
-piped over SSH, on the other Macs, so it is standard library only and runs on
-the worker's /usr/bin/python3 (3.9).
+and Codex sessions wrote to their transcript in that minute or the one before
+(`top` and `codex`: the ones somebody types in; `headless`: `claude -p`, Agent SDK
+and `codex exec` runs; `sub`: both's subagents), and the API-equivalent dollars of
+every reply that finished in it: `usd` is Claude's alone and `codex_usd` Codex's.
+It reads only what transcripts gained since its last run, keeping offsets and a
+week of per-minute spend in ~/.local/state/fleet/live-state-v2.json. Fleet runs it
+every 30 seconds here and, piped over SSH, on the other Macs, so it is standard
+library only and runs on the worker's /usr/bin/python3 (3.9).
+
+Codex's rollouts are read through rollout.py: the file beside this one, or its
+source in base64 in `--rollout=`, which Fleet passes since a script sent over SSH
+has no file beside it. The first read of a week of them is about 7 GB, so a run
+stops reading them after CODEX_SECONDS and the next goes on, newest first;
+`codex_covered_min` says how far back Codex's dollars are whole. `codex_unsorted` counts
+the rollouts of the minutes printed that aren't in any count, `codex_error` says what
+couldn't be read, and ~/.local/state/fleet/codex-unread.jsonl keeps each one.
+Usage: live.py [ledger name] [--rollout=<base64>]
 """
+import base64
 import calendar
 import glob
 import json
@@ -21,12 +31,17 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 HOME = os.path.expanduser("~")
 # Fleet Dev passes a name of its own, so it never moves the installed Fleet's offsets.
 # The file name carries the state's version: an older Fleet (Ember's runs one) reads these Macs
 # with the old script and its own file, and the two never reset each other's offsets.
-STATE = os.path.join(HOME, ".local/state/fleet/live-state-v2%s.json" % ("-" + sys.argv[1] if len(sys.argv) > 1 else ""))
+NAME = next((a for a in sys.argv[1:] if not a.startswith("--rollout=")), "")
+STATE = os.path.join(HOME, ".local/state/fleet/live-state-v2%s.json" % ("-" + NAME if NAME else ""))
+UNREAD = os.path.join(HOME, ".local/state/fleet/codex-unread.jsonl")  # a line for each rollout that didn't read, and why
+NEW_KIND, NEW_COUNT = "a thread of a new kind", "a token count of a new shape"
+CODEX_SECONDS = 8     # how long a run reads rollouts before it leaves the rest to the next one
 WINDOW = 120          # minutes printed
 ACTIVE = 2            # a session counts as active for this many minutes after it writes
 FIRST = 3 * 60        # minutes read back from a transcript Fleet has never seen
@@ -53,10 +68,14 @@ FABLE = ("claude-fable", "claude-mythos")
 # rate, so the baseline's turns of them count at today's: the user, 2026-12-22, "y"); a turn over 272k input tokens
 # costs more, so a long turn's figure reads low. An unpriced model's cost is unknown (codex_cost gives None), never zero.
 CODEX_PRICES = {"gpt-6.2-sol": (2.00, 0.10, 10.00), "gpt-6.3-astra": (8.00, 0.40, 40.00),
-                "gpt-6.2-astra": (8.00, 0.40, 40.00), "gpt-6-astra": (10.00, 1.00, 50.00)}
+                "gpt-6.2-astra": (8.00, 0.40, 40.00), "gpt-6-astra": (10.00, 1.00, 50.00),
+                # Older ones, for the ledger's past days: the same page, read 2026-12-24.
+                "gpt-6.1-sol": (2.00, 0.10, 10.00), "gpt-6-sol": (2.00, 0.20, 10.00), "gpt-6.1-terra": (1.00, 0.05, 5.00),
+                "gpt-6-luna": (0.10, 0.01, 0.50), "gpt-5.6-sol": (5.00, 0.50, 30.00), "gpt-5.6-terra": (2.00, 0.20, 12.00),
+                "gpt-5.6-luna": (0.20, 0.02, 1.20)}
 
 TS = re.compile(rb'"timestamp":"(\d{4}-\d\d-\d\dT\d\d:\d\d)')
-ENTRY = re.compile(rb'"(?:entrypoint|originator)":"([^"]+)"')
+ENTRY = re.compile(rb'"entrypoint":"([^"]+)"')
 # A headless run that only reads a cloud session's log for `npm run cloud -- result` or the cloud board, as starts.py
 # tells it apart: its spend counts, but it isn't a session at work.
 LOG_READ = re.compile(rb'"(?:content|text)":"(?:Use|Call) (?:the )?RemoteTrigger[^"]{0,40}get_run_log')
@@ -137,15 +156,168 @@ def seek_to(f, size, since):
 
 def transcripts(now_min):
     since = (now_min - KEEP_SPEND) * 60
+    # Claude only: read_codex() reads Codex's.
     claude = os.path.join(HOME, ".claude/projects")
     for path in glob.glob(os.path.join(claude, "*", "*.jsonl")):
         yield path, "top", since
     for path in glob.glob(os.path.join(claude, "*", "*", "subagents", "*.jsonl")):
         yield path, "sub", since
-    for d in (0, 1):
-        day = time.strftime("%Y/%m/%d", time.localtime((now_min - d * 1440) * 60))
-        for path in glob.glob(os.path.join(HOME, ".codex/sessions", day, "*.jsonl")):
-            yield path, "codex", since
+
+
+def rollout_reader():
+    """rollout.py, from `--rollout=` or beside this file, or None when there is neither."""
+    sent = next((a[10:] for a in sys.argv[1:] if a.startswith("--rollout=")), None)
+    if sent:
+        module = types.ModuleType("rollout")
+        exec(compile(base64.b64decode(sent), "rollout.py", "exec"), module.__dict__)
+        return module
+    try:
+        import rollout
+    except ImportError:
+        return None
+    return rollout
+
+
+def unread(path, why):
+    """Logs a rollout that didn't read, once for each reason."""
+    line = {"at": int(time.time()), "file": os.path.basename(path), "why": why}
+    try:
+        os.makedirs(os.path.dirname(UNREAD), exist_ok=True)
+        with open(UNREAD, "a") as f:
+            f.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+
+
+def gained(reader, path, off, carry, now_min):
+    """What a rollout gained since byte `off`: (the byte it ends at, its carry, the minutes of the last FIRST it wrote in,
+    {minute: dollars}, {a model with no price: {minute: tokens}}). ValueError when no row ends at `off`."""
+    end, carry, minutes, dollars, tokens = off, dict(carry or {}), set(), {}, {}
+    for row, end in reader.since(path, off, ("turn_context", "token_count", "task_started")):
+        stamp = row.get("timestamp")
+        m = minute(stamp[:16].encode()) if isinstance(stamp, str) else now_min
+        if m >= now_min - FIRST:
+            minutes.add(m)
+        if row["type"] == "passed":
+            continue
+        if row["type"] == "unreadable":
+            carry["odd"] = 1
+        for t in reader.tokens([row], carry):
+            if m < now_min - KEEP_SPEND:
+                continue
+            c = codex_cost(t["model"], t["input"], t["cached"], t["output"])
+            into = dollars if c is not None else tokens.setdefault(t["model"] or "unnamed", {})
+            into[str(m)] = into.get(str(m), 0) + (t["input"] + t["output"] if c is None else c)
+    return end, carry, minutes, dollars, tokens
+
+
+def add(into, more):
+    """Adds {minute: number} into another."""
+    for m, n in more.items():
+        into[m] = into.get(m, 0) + n
+
+
+def read_codex(state, now_min, new_id, seconds=CODEX_SECONDS):
+    """Reads what Codex's rollouts gained into state["codex"], and returns ({minute: {kind: ids}} of the sessions that
+    wrote, how many that wrote in the last WINDOW minutes are in no count, what couldn't be read or None). Raises when no
+    rollout can be read at all. state["codex"] holds:
+      files     {a rollout's home and name, the same once it's packed or archived: {"id", "whose", "off", "carry", "mtime",
+                "read" and "inode" (its mtime and inode at the last read), "usd" and "unpriced" (its own part of the two
+                below)}, with "odd" (when a token count of a new shape was last read), "logged" (its kind is new and in the
+                log) and "failed" ([why, when]) for one whose dollars aren't whole}
+      usd       {minute: dollars}, and `unpriced` {model: {minute: tokens}} for a model CODEX_PRICES lacks: the files' sums
+      since     the first minute from which every rollout's dollars are in `usd`"""
+    reader = rollout_reader()
+    if reader is None:
+        raise LookupError("rollout.py is missing")
+    floor = now_min - KEEP_SPEND
+    kept = state.get("codex")
+    if not kept or kept["prices"] != repr(CODEX_PRICES):
+        # The first read, or new prices: every rollout is read again, under the id it had.
+        old = (kept or {}).get("files", {})
+        kept = {"prices": repr(CODEX_PRICES), "files": {p: {"id": r["id"]} for p, r in old.items() if "id" in r}}
+    files = kept["files"]
+    act, until, behind, late = {}, time.time() + seconds, 0, set()
+    for path in reversed(reader.rollouts(since=floor * 60, archived=True)):
+        key = re.sub(r"/(sessions/\d+/\d+/\d+|archived_sessions)/(?=[^/]+$)", "/", path)
+        key = key[:-4] if key.endswith(".zst") else key
+        try:
+            st = os.stat(path if os.path.exists(path) else path + ".zst")
+        except OSError:  # Moved since the listing, maybe with new calls in it: the next run finds it.
+            behind = time.time()
+            late.add(key)
+            continue
+        if not st.st_size and not files.get(key, {}).get("off"):
+            continue  # Its run hasn't written a row, or ended before it did: there's no session in it.
+        rec = files.setdefault(key, {})
+        rec["mtime"] = st.st_mtime
+        off = rec.get("off") or 0
+        if off and rec.get("read") == st.st_mtime:
+            continue  # Nothing new, and packing one keeps its time.
+        if rec.get("inode") != st.st_ino:
+            off = 0  # Another file, as a packed copy is: its count starts over.
+        if time.time() > until:
+            behind = max(behind, st.st_mtime)
+            late.add(key)
+            continue
+        if "id" not in rec:
+            rec["id"] = new_id()
+        try:
+            if rec.get("whose", "unknown") == "unknown":
+                rec["whose"] = reader.thread(path)["whose"]
+                if rec["whose"] == "unknown" and time.time() - st.st_mtime < 60:
+                    continue  # Its first row may still be on its way.
+            try:
+                end, carry, minutes, dollars, tokens = gained(reader, path, off, rec.get("carry") if off else None, now_min)
+            except ValueError:
+                if not off:
+                    raise
+                # No row ends where the last read did, so this isn't the file it was: its count starts over.
+                off = 0
+                end, carry, minutes, dollars, tokens = gained(reader, path, 0, None, now_min)
+        except Exception as e:  # One that doesn't read must not lose the others, or Claude's reading. It's tried again.
+            why = "%s: %s" % (type(e).__name__, getattr(e, "strerror", None) or e)
+            if why != (rec.get("failed") or [None])[0]:
+                unread(path, why)
+            rec["failed"] = [why, st.st_mtime]
+            continue
+        rec.pop("failed", None)
+        if not off:
+            for gone in ("usd", "unpriced", "odd"):
+                rec.pop(gone, None)
+        if rec["whose"] == "unknown" and "logged" not in rec:
+            unread(path, NEW_KIND)
+            rec["logged"] = 1
+        if carry.pop("odd", 0):
+            if "odd" not in rec:
+                unread(path, NEW_COUNT)
+            rec["odd"] = st.st_mtime
+        rec.update(off=end, carry=carry, read=st.st_mtime, inode=st.st_ino)
+        kind = dict(home="codex", exec="headless", subagent="sub").get(rec["whose"])
+        for m in minutes if kind else ():
+            act.setdefault(m, {}).setdefault(kind, []).append(rec["id"])
+        rec["usd"] = {m: v for m, v in (rec.get("usd") or {}).items() if int(m) >= floor}
+        add(rec["usd"], dollars)
+        for model, by in tokens.items():
+            add(rec.setdefault("unpriced", {}).setdefault(model, {}), by)
+    files = {p: r for p, r in files.items() if r.get("mtime", 0) >= floor * 60}
+    usd, unpriced = {}, {}
+    for r in files.values():
+        add(usd, r.get("usd") or {})
+        for model, by in (r.get("unpriced") or {}).items():
+            add(unpriced.setdefault(model, {}), by)
+    unpriced = {model: {m: n for m, n in by.items() if int(m) >= floor} for model, by in unpriced.items()}
+    wrong = {r["failed"][0] for r in files.values() if "failed" in r}
+    wrong |= {NEW_COUNT for r in files.values() if "odd" in r}
+    wrong |= {NEW_KIND for r in files.values() if r.get("whose") == "unknown" and "failed" not in r}
+    unsorted = sum(p in late or "failed" in r or r.get("whose") == "unknown" for p, r in files.items()
+                   if r["mtime"] > (now_min - WINDOW) * 60)
+    # A rollout holds nothing written after its modified time, so every minute past the newest unread one is whole.
+    behind = max([behind] + [r["failed"][1] for r in files.values() if "failed" in r] + [r.get("odd", 0) for r in files.values()])
+    state["codex"] = {"prices": kept["prices"], "files": files, "usd": {m: v for m, v in usd.items() if int(m) >= floor},
+                      "unpriced": {model: by for model, by in unpriced.items() if by},
+                      "since": max(floor, int(behind // 60) + 1)}
+    return act, unsorted, "; ".join(sorted(wrong)) or None
 
 
 def backfill_fable(now_min):
@@ -153,9 +325,7 @@ def backfill_fable(now_min):
     one pass over the transcripts written since, reading only the replies Fable wrote."""
     since = now_min - 1440
     fable, seen = {}, set()
-    for path, kind, _ in transcripts(now_min):
-        if kind == "codex":
-            continue
+    for path, _, _ in transcripts(now_min):
         try:
             if os.stat(path).st_mtime < since * 60:
                 continue
@@ -200,6 +370,15 @@ def local_host_name():
     return name or socket.gethostname().split(".")[0]
 
 
+def windows(by, now_min):
+    """({window: total}, {window: [each bucket's total, oldest first]}) of {minute: dollars}, for each window in BUCKETS.
+    The last bucket ends with the minute in progress."""
+    total = {str(w): round(sum(v for m, v in by.items() if m > now_min - w), 2) for w in BUCKETS}
+    buckets = {str(w): [round(sum(by.get(m, 0.0) for m in range(now_min - (n - b) * size + 1, now_min - (n - b - 1) * size + 1)), 4)
+                        for b in range(n)] for w, (size, n) in BUCKETS.items()}
+    return total, buckets
+
+
 def main():
     now_min = int(time.time()) // 60
     try:
@@ -209,9 +388,17 @@ def main():
         state = {}
     # The state keeps dollars, not tokens: a new price table starts it afresh, so the days it holds are priced again.
     if state.get("prices") != repr(PRICES):
-        state = {}
+        # Codex's part has prices of its own, so it stays, with the minutes its sessions wrote in.
+        state = {k: state[k] for k in ("codex", "act", "next_id") if "codex" in state and k in state}
+        mine = {r.get("id") for r in state.get("codex", {}).get("files", {}).values()}
+        state["act"] = {m: {k: [i for i in ids if i in mine] for k, ids in row.items()} for m, row in state.get("act", {}).items()}
     files = state.get("files", {})
     act = {int(k): v for k, v in state.get("act", {}).items()}
+    if "codex" not in state:
+        # Until 2026-12-24 Codex's rollouts were in `files`, filed by who started them, and with no dollars.
+        gone = {r["id"] for r in files.values() if r["kind"] == "codex"}
+        files = {p: r for p, r in files.items() if r["kind"] != "codex"}
+        act = {m: {k: [i for i in ids if i not in gone] for k, ids in row.items()} for m, row in act.items()}
     usd = {int(k): v for k, v in state.get("usd", {}).items()}
     fable = {int(k): v for k, v in state.get("fable", {}).items()}
     seen = state.get("seen", {})
@@ -262,7 +449,7 @@ def main():
             e = ENTRY.search(data, 0, end)
             if e:
                 v = e.group(1)
-                rec["head"] = v.startswith(b"sdk-") or v == b"codex_exec"
+                rec["head"] = v.startswith(b"sdk-")
                 if rec["head"] and LOG_READ.search(data, 0, end):
                     rec["read"] = True
         # A file under a minute old may not have reached its entrypoint yet; read it again next run.
@@ -279,13 +466,13 @@ def main():
             if m < floor:
                 continue
             k = rec["kind"]
-            if k in ("top", "codex") and rec.get("head"):
+            if k == "top" and rec.get("head"):
                 k = "headless"
             if m >= act_floor and not rec.get("read"):
                 ids = act.setdefault(m, {}).setdefault(k, [])
                 if fid not in ids:
                     ids.append(fid)
-            if k != "codex" and b'"usage"' in line and b'"type":"assistant"' in line:
+            if b'"usage"' in line and b'"type":"assistant"' in line:
                 try:
                     d = json.loads(line)
                 except ValueError:
@@ -300,6 +487,21 @@ def main():
                 if (msg.get("model") or "").startswith(FABLE):
                     fable[m] = fable.get(m, 0.0) + c
 
+    def new_id():
+        nonlocal next_id
+        next_id += 1
+        return next_id - 1
+
+    try:
+        wrote, unsorted, codex_error = read_codex(state, now_min, new_id)
+        codex = state["codex"]
+    except Exception as e:  # Codex's reading is unknown then; Claude's stands.
+        wrote, codex, codex_error = {}, None, "%s: %s" % (type(e).__name__, e)
+    for m, row in wrote.items():
+        for k, ids in row.items():
+            was = act.setdefault(m, {}).setdefault(k, [])
+            was.extend(i for i in ids if i not in was)
+
     keep = now_min - WINDOW - ACTIVE - 5
     act = {m: v for m, v in act.items() if m >= keep}
     usd = {m: v for m, v in usd.items() if m >= now_min - KEEP_SPEND}
@@ -311,7 +513,7 @@ def main():
     fable_covered = state.get("fable_since", floor)
     state = {"files": files, "act": act, "usd": usd, "fable": fable, "seen": seen, "last_run": now_min,
              "next_id": next_id, "prices": repr(PRICES), "since": max(covered, now_min - KEEP_SPEND),
-             "fable_since": max(fable_covered, now_min - KEEP_SPEND)}
+             "fable_since": max(fable_covered, now_min - KEEP_SPEND), **({"codex": state["codex"]} if "codex" in state else {})}
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
     with open(tmp, "w") as f:
@@ -329,18 +531,21 @@ def main():
             row.append(len(ids))
         out[k] = row
     out["usd"] = [round(usd.get(m, 0.0), 4) for m in range(now_min - WINDOW + 1, now_min + 1)]
-    out["usd_min"] = {str(w): round(sum(v for m, v in usd.items() if m > now_min - w), 2) for w in BUCKETS}
-    # Each window's buckets, oldest first; the last ends with the minute in progress.
-    out["usd_buckets_min"] = {str(h): [round(sum(usd.get(m, 0.0) for m in range(now_min - (n - b) * size + 1,
-                                                                              now_min - (n - b - 1) * size + 1)), 4)
-                                   for b in range(n)]
-                          for h, (size, n) in BUCKETS.items()}
+    out["usd_min"], out["usd_buckets_min"] = windows(usd, now_min)
     # Fable's part of the same dollars, the same way.
-    out["fable_min"] = {str(w): round(sum(v for m, v in fable.items() if m > now_min - w), 2) for w in BUCKETS}
-    out["fable_buckets_min"] = {str(h): [round(sum(fable.get(m, 0.0) for m in range(now_min - (n - b) * size + 1,
-                                                                                now_min - (n - b - 1) * size + 1)), 4)
-                                     for b in range(n)]
-                                for h, (size, n) in BUCKETS.items()}
+    out["fable_min"], out["fable_buckets_min"] = windows(fable, now_min)
+    # Codex's dollars, apart from Claude's. They're left out when no rollout could be read: unknown, not zero.
+    if codex:
+        spent = {int(m): v for m, v in codex["usd"].items()}
+        out["codex_usd"] = [round(spent.get(m, 0.0), 4) for m in range(now_min - WINDOW + 1, now_min + 1)]
+        out["codex_usd_min"], out["codex_usd_buckets_min"] = windows(spent, now_min)
+        out["codex_covered_min"] = max(0, now_min - codex["since"])
+        out["codex_unsorted"] = unsorted
+        # The models CODEX_PRICES lacks that each window's turns ran on: their dollars aren't in the sums.
+        out["codex_unpriced_min"] = {str(w): sorted(model for model, by in codex["unpriced"].items()
+                                                    if any(int(m) > now_min - w for m in by)) for w in BUCKETS}
+    if codex_error:
+        out["codex_error"] = codex_error
     out["covered_min"] = now_min - state["since"]
     out["fable_covered_min"] = now_min - state["fable_since"]
     json.dump(out, sys.stdout)

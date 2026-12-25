@@ -1,16 +1,18 @@
 import SwiftUI
 
-/// One machine in the Macs popover's list, whoever owns it: its name, load per core, CPU in use beside memory in use,
-/// and status icons at the right, each in the same column on every row.
+/// One machine in the Macs popover's list, whoever owns it: its name, load per core in the menu bar tile's colors, CPU
+/// in use over memory in use, and status icons at the right, each in the same column on every row. Since 2026-12-24 the bars are stacked for larger names, and every icon is gray (option A of
+/// a mock); the row's hover has the words.
 struct MachineRow<Status: View>: View {
     var symbol: String
-    var symbolSize: CGFloat = 10
-    var color: Color = .secondary
+    var symbolSize: CGFloat = 12
     var name: String
-    /// Load per core, nil when it's unknown. From 2 it's amber and from 4 red, as the popover's headline.
+    /// Load per core, nil when it's unknown.
     var perCore: Double?
-    /// The bars, left to right, each 0 to 100 or nil when unknown: CPU and memory for a Mac.
+    /// The bars, top to bottom, each 0 to 100 or nil when unknown: CPU and memory for a Mac.
     var bars: [UseBar.Fill] = []
+    /// Something stops work there: the load gets the menu bar tile's red outline.
+    var stopped = false
     /// A last reading from a machine that no longer answers: grey numbers over empty bars.
     var dim = false
     var picked = false
@@ -18,53 +20,65 @@ struct MachineRow<Status: View>: View {
     @Environment(\.popoverWiden) private var widen
 
     var body: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: symbolSize)).foregroundStyle(color.opacity(dim ? 0.4 : 1)).frame(width: 15 * widen)
-                Text(name).font(.caption).fontWeight(picked ? .semibold : .regular).foregroundStyle(dim ? .secondary : .primary).lineLimit(1)
+        HStack(spacing: Self.gap) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol).font(.system(size: symbolSize * widen)).foregroundStyle(dim ? .tertiary : .secondary).frame(width: 18 * widen)
+                Text(name).font(.system(size: 13 * widen, weight: picked ? .semibold : .regular)).foregroundStyle(dim ? .secondary : .primary).lineLimit(1)
             }
             .frame(width: Self.nameW * widen, alignment: .leading)
-            Text(perCore.map(MacsItem.loadText) ?? "–").font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
-                .foregroundStyle(dim || perCore == nil ? .secondary : Header.ink(Self.loadLevel(perCore)))
-                .frame(width: Self.loadW * widen, alignment: .trailing)
-            HStack(spacing: Self.barGap) {
-                ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b, height: 10) }
+            LoadTile(perCore: perCore, stopped: stopped, dim: dim)
+            VStack(spacing: 3) {
+                ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b, height: 6) }
             }
             // A fixed column, so every row's bars line up under the header; icons that don't fit fold up (StatusIcons).
-            HStack(spacing: 5) { status }
-                .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1)
+            HStack(spacing: 6) { status }
+                .font(.system(size: 12 * widen, weight: .medium)).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
                 .frame(width: Self.statusW * widen, alignment: .trailing)
         }
     }
 
     static func loadLevel(_ perCore: Double?) -> Int { MacsItem.loadLevel(perCore) }
 
-    static var nameW: CGFloat { 96 }
-    static var loadW: CGFloat { 26 }
-    static var statusW: CGFloat { 92 }
-    static var barGap: CGFloat { 6 }
+    static var nameW: CGFloat { 114 }
+    static var statusW: CGFloat { 88 }
+    static var gap: CGFloat { 10 }
 }
 
-/// One icon in a row's status column, with a count beside it when it has one: grey for why a Mac takes no more builds,
-/// green for its room, amber for builds waiting, red for what stops work. The row's hover says each in words.
-struct StatusIcon: Hashable {
-    enum Tone { case idle, good, warn, bad }
-    var symbol: String
-    var count: String? = nil
-    var tone: Tone = .idle
+/// A row's load per core as the menu bar draws it: a plain number on a tile tinted amber from 2 and red from 4, outlined
+/// in red while something stops work there, grey for a machine that doesn't answer.
+struct LoadTile: View {
+    var perCore: Double?
+    var stopped = false
+    var dim = false
+    @Environment(\.popoverWiden) private var widen
 
-    var color: Color {
-        switch tone {
-        case .idle: .secondary
-        case .good: Theme.green
-        case .warn: Theme.amber
-        case .bad: Theme.red
-        }
+    static let width: CGFloat = 34
+
+    var body: some View {
+        let off = dim || perCore == nil, shape = RoundedRectangle(cornerRadius: 4)
+        Text(perCore.map(MacsItem.loadText) ?? "–").font(.system(size: 13 * widen, weight: .bold).width(.condensed)).monospacedDigit().lineLimit(1)
+            .foregroundStyle(off ? .secondary : .primary)
+            .frame(width: Self.width * widen, height: 20 * widen)
+            .background(off ? Color(nsColor: .tileOff) : Self.fill(MacsItem.loadLevel(perCore)), in: shape)
+            .overlay { if stopped { shape.strokeBorder(Color(nsColor: .barRed), lineWidth: 1) } }
+    }
+
+    private static func fill(_ level: Int) -> Color {
+        MacsItem.tileTint(level).map { Color(nsColor: $0.color).opacity($0.alpha) } ?? .primary.opacity(MacsItem.tilePlain)
     }
 }
 
+/// One icon in a row's status column, with a count beside it when it has one, all in one gray. The row's hover says each in words.
+struct StatusIcon: Hashable {
+    var symbol: String
+    var count: String? = nil
+    /// Shows on its own even when the others fold.
+    var stays = false
+}
+
 /// Hidden from VoiceOver: the row reads its hover text instead (`rowLabel`). When they don't fit the status column, the
-/// grey reasons fold into the first one with a count of the rest (`+2`), so the amber and red ones always show.
+/// reasons with no count fold into the first one with a count of the rest (`+2`), and when that is still too wide they go,
+/// so the counts always show and nothing reaches the bars.
 struct StatusIcons: View {
     var icons: [StatusIcon]
 
@@ -72,19 +86,23 @@ struct StatusIcons: View {
         ViewThatFits(in: .horizontal) {
             row(icons)
             row(Self.folded(icons))
+            row(Self.kept(icons))
         }
     }
 
     static func folded(_ icons: [StatusIcon]) -> [StatusIcon] {
-        let grey = icons.filter { $0.tone == .idle && $0.count == nil }
-        guard grey.count > 1 else { return icons }
-        var first = grey[0]
-        first.count = "+\(grey.count - 1)"
-        return [first] + icons.filter { !($0.tone == .idle && $0.count == nil) }
+        let reasons = icons.filter { $0.count == nil && !$0.stays }
+        guard reasons.count > 1 else { return icons }
+        var first = reasons[0]
+        first.count = "+\(reasons.count - 1)"
+        return [first] + kept(icons)
     }
 
+    /// The icons that never fold: those with a count, and a failed screen check.
+    static func kept(_ icons: [StatusIcon]) -> [StatusIcon] { icons.filter { $0.count != nil || $0.stays } }
+
     private func row(_ icons: [StatusIcon]) -> some View {
-        HStack(spacing: 5) { cells(icons) }.fixedSize()
+        HStack(spacing: 6) { cells(icons) }.fixedSize()
     }
 
     @ViewBuilder
@@ -94,7 +112,6 @@ struct StatusIcons: View {
                 Image(systemName: i.symbol)
                 if let c = i.count { Text(c) }
             }
-            .foregroundStyle(i.color)
             .accessibilityHidden(true)
         }
     }
@@ -107,22 +124,19 @@ extension View {
     }
 }
 
-/// The list's column names over its first row: load, CPU and memory, lined up with MachineRow's columns.
+/// The list's column names over its first row, lined up with MachineRow's columns.
 struct MachineHeader: View {
     @Environment(\.popoverWiden) private var widen
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: MachineRow<EmptyView>.gap) {
             Color.clear.frame(width: MachineRow<EmptyView>.nameW * widen, height: 1)
-            Text("load").frame(width: MachineRow<EmptyView>.loadW * widen, alignment: .trailing)
-            HStack(spacing: MachineRow<EmptyView>.barGap) {
-                Text("CPU").frame(maxWidth: .infinity, alignment: .leading)
-                Text("memory").frame(maxWidth: .infinity, alignment: .leading)
-            }
+            Text("load").frame(width: LoadTile.width * widen)
+            Text("CPU over memory").frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: MachineRow<EmptyView>.statusW * widen, height: 1)
         }
-        .font(.system(size: 9)).foregroundStyle(.tertiary)
-        .padding(.horizontal, 4)
+        .font(.system(size: 10 * widen)).foregroundStyle(.tertiary)
+        .padding(.horizontal, 6)
         .accessibilityHidden(true)
     }
 }
@@ -131,7 +145,7 @@ extension View {
     /// A list row's padding, its tint while picked, and the whole row as its click target.
     func machineRow(picked: Bool = false) -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4).padding(.vertical, 4)
+            .padding(.horizontal, 6).padding(.vertical, 4)
             .background(picked ? Color.primary.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
     }

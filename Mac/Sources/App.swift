@@ -148,44 +148,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
     }
 
-    @objc private func toggleBattery() {
+    @objc private func toggleBattery(_ sender: Any? = nil) {
         guard let button = batteryItem?.button else { return }
-        toggle(batteryPopover, from: button) { [battery] in battery.popoverOpened() }
+        toggle(batteryPopover, from: button, clicked: sender != nil) { [battery] in battery.popoverOpened() }
     }
 
-    @objc private func toggleMacs() {
+    @objc private func toggleMacs(_ sender: Any? = nil) {
         guard let button = macsItem?.button else { return }
-        // The popover opens on this Mac wherever the click lands; while it's open, a click on
-        // another machine's tile switches to that one.
-        // A press dragged off the item has no release here, so only a release ends one; the shortcut always toggles.
-        let picked = pressPicked && NSApp.currentEvent?.type == .leftMouseUp
-        pressPicked = false
-        if picked || pickClicked() { return }
-        toggle(macsPopover, from: button) { [macs] in macs.popoverOpened() }
+        // The popover opens on this Mac wherever the click lands; its rows pick another.
+        toggle(macsPopover, from: button, clicked: sender != nil) { [macs] in macs.popoverOpened() }
     }
 
-    /// Whether the press under way already switched machines, so its release doesn't close the popover.
-    private var pressPicked = false
-
-    /// Switches the open Macs popover to the machine whose tile was clicked. False when there's none, or it's showing.
-    private func pickClicked() -> Bool {
-        guard open === macsPopover, let key = macsItem?.clickedKey else { return false }
-        if macs.shows(key) { return false }
-        macs.selected = key
-        Task { await macs.refreshSelected() }
-        return true
-    }
-
-    /// On macOS 27 a press on the item closes its transient popover and the button's action never runs (docs/facts.md),
-    /// so a press on another machine's tile switches to it here and keeps the popover open.
-    func popoverShouldClose(_ popover: NSPopover) -> Bool {
-        pressPicked = popover === macsPopover && NSApp.currentEvent?.type == .leftMouseDown && pickClicked()
-        return !pressPicked
-    }
-
-    @objc private func togglePipeline() {
+    @objc private func togglePipeline(_ sender: Any? = nil) {
         guard let button = pipelineItem?.button else { return }
-        toggle(pipelinePopover, from: button) { [pipeline] in
+        toggle(pipelinePopover, from: button, clicked: sender != nil) { [pipeline] in
             if (pipeline.updatedAt.map { Date.now.timeIntervalSince($0) } ?? .infinity) > 60 { Task { await pipeline.refresh() } }
             Task { await pipeline.readSessions(ifOlderThan: 120) }
         }
@@ -198,9 +174,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for p in [popover, pipelinePopover, macsPopover, batteryPopover] where p.isShown { p.close() }
     }
 
-    @objc private func togglePopover() {
+    @objc private func togglePopover(_ sender: Any? = nil) {
         guard let button = statusItem?.button else { return }
-        toggle(popover, from: button) { [store] in store.refreshIfStale() }
+        toggle(popover, from: button, clicked: sender != nil) { [store] in store.refreshIfStale() }
     }
 
     /// The popover open now, not counting one animating closed, which still reports isShown.
@@ -208,12 +184,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The app that was in front before a popover opened, to hand focus back when it closes.
     private var previous: NSRunningApplication?
 
+    /// The popover that closed last, and the uptime when it began to.
+    private var closed: (popover: NSPopover, at: TimeInterval)?
+
+    /// Whether a click's action belongs to the press that closed the popover: it runs within half a second of the close.
+    nonisolated static func sameClick(closed: TimeInterval, now: TimeInterval) -> Bool { now - closed < 0.5 }
+
     /// Opens one popover, or closes it with its animation if it's the one open.
     /// Switching closes the others at once, without animating, so a shortcut can
-    /// go straight from one to another.
-    private func toggle(_ target: NSPopover, from button: NSStatusBarButton, beforeShow: () -> Void) {
+    /// go straight from one to another. `clicked` is the menu bar item's own action, not a shortcut.
+    private func toggle(_ target: NSPopover, from button: NSStatusBarButton, clicked: Bool = false, beforeShow: () -> Void) {
         if open === target {
             target.performClose(nil)
+            return
+        }
+        // The press can close the transient popover itself and still run this action, which would open it again.
+        // Only the item's own action counts, never a shortcut. Fleet's own clock decides: asked for the time of the last
+        // press, macOS made a click that should open the popover look like the one that closed it (docs/facts.md).
+        if clicked, let closed, closed.popover === target,
+           Self.sameClick(closed: closed.at, now: ProcessInfo.processInfo.systemUptime) {
             return
         }
         for p in [popover, pipelinePopover, macsPopover, batteryPopover] where p.isShown {
@@ -237,8 +226,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func popoverWillClose(_ notification: Notification) {
-        pressPicked = false
-        if let p = notification.object as? NSPopover, p === open { open = nil }
+        if let p = notification.object as? NSPopover {
+            closed = (p, ProcessInfo.processInfo.systemUptime)
+            if p === open { open = nil }
+        }
         if (notification.object as? NSPopover) === batteryPopover { battery.popoverClosed() }
         if (notification.object as? NSPopover) === macsPopover { macs.popoverClosed() }
     }

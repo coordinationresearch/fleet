@@ -182,6 +182,10 @@ extension PlatformColor {
     /// The menu bar's failures and stops, as a fill or a tint.
     static let barRed = PlatformColor.systemRed
     static let neutral = PlatformColor.systemGray
+    #if os(macOS)
+    /// A title bar's switch while it's on, as macOS's own are.
+    static let switchedOn = PlatformColor.controlAccentColor
+    #endif
     static let onFill = PlatformColor.white
     /// A batch landing, on the queue's Q.
     static let landing = PlatformColor.systemBlue

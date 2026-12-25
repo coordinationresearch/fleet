@@ -173,6 +173,24 @@ class Placing(unittest.TestCase):
         self.assertEqual(clock.sleeps[-1], 2.0)
         self.assertTrue(any("waiting" in line for line in said))
 
+    def pinned(self, movable, slots, announce=True):
+        clock, said = Clock(), []
+        heavy.place("here", lambda _c: snap("here"), slots, sleep=clock.sleep, clock=clock, jitter=lambda: 0.0,
+                    out=said.append, announce=announce, movable=movable)
+        return said
+
+    def test_a_pinned_run_that_waits_is_told_it_could_move(self):
+        said = self.pinned(lambda: True, FakeSlots(free_after=30))
+        self.assertEqual(said.count(heavy.PIN_HINT), 1)
+        self.assertIn("without --here", [line for line in said if line.startswith("still waiting")][-1])
+
+    def test_no_hint_for_a_pin_that_starts_at_once_or_that_the_run_needs(self):
+        self.assertNotIn(heavy.PIN_HINT, self.pinned(lambda: self.fail("asked before a wait"), FakeSlots()))
+        for movable in (None, lambda: False):
+            self.assertFalse(any("without --here" in line for line in self.pinned(movable, FakeSlots(free_after=30))))
+        said = self.pinned(lambda: True, FakeSlots(free_after=30), announce=False)
+        self.assertFalse(any("without --here" in line for line in said))
+
     def test_waiting_line_every_minute(self):
         _, _, said, _, _ = run_place("auto", [snap("busy")], FakeSlots(free_after=30))
         waits = [line for line in said if line.startswith("still waiting")]
@@ -2051,6 +2069,111 @@ class Snapshot(unittest.TestCase):
         time.sleep(1.1)
         second, _ = heavy.snapshot_commit(self.repo, "m")
         self.assertEqual(first, second)
+
+    def tree(self):
+        return git(self.repo, "rev-parse", f"{heavy.snapshot_commit(self.repo)[0]}^{{tree}}")
+
+    def test_only_changed_files_are_hashed(self):
+        ran, real = [], heavy.git
+
+        def spy(top, *args, **kw):
+            if args[0] == "add":
+                ran.append(real(top, "diff-files", "--name-only", env=kw["env"]).splitlines())
+            return real(top, *args, **kw)
+        self.write("a.txt", "changed\n")
+        with mock.patch.object(heavy, "git", spy):
+            heavy.snapshot_commit(self.repo)
+        self.assertEqual(ran, [["a.txt"]], "with no file times in the index, diff-files names every file")
+
+    def test_the_index_it_starts_from_never_changes_what_is_sent(self):
+        def from_head(top, path, env):
+            heavy.git(top, "read-tree", "HEAD", env=env)
+
+        def same(why):
+            sent = self.tree()
+            with mock.patch.object(heavy, "start_index", from_head):
+                self.assertEqual(sent, self.tree(), why)
+            return sent
+        self.write("a.txt", "staged\n")
+        git(self.repo, "add", "a.txt")
+        self.write("a.txt", "later\n")
+        self.assertEqual(git(self.repo, "show", f"{same('staged, then changed')}:a.txt"), "later")
+        for flag in ("--assume-unchanged", "--skip-worktree"):
+            git(self.repo, "update-index", flag, "a.txt")
+            self.write("a.txt", f"hidden by {flag}\n")
+            self.assertEqual(git(self.repo, "show", f"{same(flag)}:a.txt"), f"hidden by {flag}")
+            git(self.repo, "update-index", flag.replace("--", "--no-"), "a.txt")
+        git(self.repo, "rm", "-qf", "--cached", "a.txt")
+        self.assertEqual(git(self.repo, "show", f"{same('untracked again')}:a.txt"), "hidden by --skip-worktree")
+        # Found in review: a staged ignored file, removal or mode went with it.
+        self.write(".env.local", "SECRET=1\n")
+        git(self.repo, "add", "-f", ".env.local")
+        self.assertNotIn(".env.local", git(self.repo, "ls-tree", "-r", "--name-only", same("a staged ignored file")))
+        git(self.repo, "config", "core.fileMode", "false")
+        git(self.repo, "update-index", "--chmod=+x", "gone.txt")
+        self.assertIn("100644", git(self.repo, "ls-tree", same("a staged mode"), "gone.txt"))
+        git(self.repo, "rm", "-qf", "--cached", "gone.txt")
+        self.write(".gitignore", "ignored/\n.env.local\ngone.txt\n")
+        self.assertIn("gone.txt", git(self.repo, "ls-tree", "-r", "--name-only", same("a tracked file now ignored")))
+
+    def test_a_merge_in_progress_sends_the_files_as_they_are(self):
+        git(self.repo, "checkout", "-qb", "side")
+        self.write("a.txt", "side\n")
+        git(self.repo, "commit", "-qam", "side")
+        git(self.repo, "checkout", "-q", "main")
+        self.write("a.txt", "main\n")
+        git(self.repo, "commit", "-qam", "main")
+        subprocess.run(["git", "-C", self.repo, "merge", "side"], capture_output=True)
+        self.assertIn("a.txt", git(self.repo, "ls-files", "-u"))
+        self.write("a.txt", "resolved\n")
+        self.assertEqual(git(self.repo, "show", f"{self.tree()}:a.txt"), "resolved")
+
+    def test_a_file_changed_as_the_index_was_written_is_sent(self):
+        # Same size and time as its entry, which git trusts only when the index is newer than the file.
+        path, index = os.path.join(self.repo, "a.txt"), os.path.join(self.repo, ".git", "index")
+        self.write("a.txt", "AAA\n")
+        when = 1_700_000_000_000_000_000
+        os.utime(path, ns=(when, when))
+        git(self.repo, "-c", "core.trustctime=false", "add", "a.txt")
+        git(self.repo, "config", "core.trustctime", "false")
+        with open(path, "r+") as f:  # in place, so the inode stays
+            f.write("BBB\n")
+        os.utime(path, ns=(when, when))
+        os.utime(index, ns=(when, when))
+        self.assertEqual(git(self.repo, "show", f"{self.tree()}:a.txt"), "BBB")
+
+    def test_an_edit_that_puts_its_time_back_is_sent(self):
+        # Codex.
+        path = os.path.join(self.repo, "a.txt")
+        when = 1_700_000_000_000_000_000
+        os.utime(path, ns=(when, when))
+        for key, value in (("core.trustctime", "false"), ("core.checkStat", "minimal")):
+            git(self.repo, "config", key, value)
+        git(self.repo, "add", "a.txt")
+        time.sleep(1.1)
+        with open(path, "r+") as f:
+            f.write("two\n")
+        os.utime(path, ns=(when, when))
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "", "git itself misses it here")
+        self.assertEqual(git(self.repo, "show", f"{self.tree()}:a.txt"), "two")
+
+    def test_a_changed_gitattributes_is_applied_to_files_left_alone(self):
+        # Codex.
+        with open(os.path.join(self.repo, "crlf.txt"), "wb") as f:
+            f.write(b"one\r\n")
+        self.write("sub/.gitattributes", "*.x -text\n")
+        git(self.repo, "-c", "core.autocrlf=false", "add", "-A")
+        git(self.repo, "commit", "-qm", "crlf")
+        size = lambda: git(self.repo, "cat-file", "-s", f"{self.tree()}:crlf.txt")  # noqa: E731
+        self.assertEqual(size(), "5")
+        self.write(".gitattributes", "*.txt text\n")
+        self.assertEqual(size(), "4", "a new one")
+        git(self.repo, "add", ".gitattributes")
+        self.assertEqual(size(), "4", "a staged one")
+
+    def test_with_no_index_to_copy_it_starts_from_head(self):
+        os.remove(os.path.join(self.repo, ".git", "index"))
+        self.assertEqual(self.tree(), git(self.repo, "rev-parse", "HEAD^{tree}"))
 
     def test_a_clean_tree_is_unchanged(self):
         commit, changed = heavy.snapshot_commit(self.repo)
@@ -4516,7 +4639,7 @@ class GiveBack(unittest.TestCase):
 
     # ---- the sender's side
 
-    def sender(self, argv, give_back_from=("Server", "Spare", "Third"), env=None, repo_info=None):
+    def sender(self, argv, give_back_from=("Server", "Spare", "Third"), env=None, repo_info=None, fails=()):
         """main() on Laptop with offload faked: each Mac in give_back_from gives the run back when offered.
         (exit, [(target, offer)], [skip of each snapshot], stderr)."""
         import contextlib
@@ -4541,6 +4664,8 @@ class GiveBack(unittest.TestCase):
 
         def offload(info, there, command):
             sent.append((there, info.get("give_back")))
+            if len(sent) <= len(fails) and fails[len(sent) - 1]:
+                raise fails[len(sent) - 1]
             if info.get("give_back") and there in give_back_from:
                 raise heavy.GaveBack(f"{there} gave it back before it started")
             return 0
@@ -4565,6 +4690,44 @@ class GiveBack(unittest.TestCase):
         self.assertIn("Server gave it back before it started", said)
         self.assertIn("placed again without Server (move 1 of 2)", said)
         self.assertEqual(heavy.PLACED.get("gave_back"), [heavy.hostload.mac_label("Server")])
+
+    def test_only_a_pin_the_run_could_drop_gets_the_hint(self):
+        asked = []
+
+        def place(mode, snap, slots, movable=None, **kw):
+            asked.append(movable is not None)
+            return "here", 1
+        real, info = heavy.main, {"cwd": ".", "config": {"name": "x"}}
+        for argv, env, hint in ((["--here", "--", "npm", "run", "typecheck"], {}, True),
+                                (["--here", "--", "npm", "run", "typecheck"], {heavy.LAND_MARK: "1"}, False),
+                                (["--here", "--", "npm", "run", "typecheck"], {"MAC_LOAD_OFFLOADED": "1"}, False)):
+            asked.clear()
+            with mock.patch.object(heavy.hostload, "this_mac", return_value="Laptop"), \
+                    mock.patch.object(heavy, "place", place), mock.patch.object(heavy, "repo_info", lambda cwd: info), \
+                    mock.patch.object(heavy, "run_here", lambda *a: 0), mock.patch.dict(os.environ, env):
+                real(argv)
+            heavy.hostload.LAND[0] = False
+            self.assertEqual(asked, [hint], (argv, env))
+
+    def test_a_send_that_timed_out_here_is_placed_again_on_any_mac(self):
+        # 2026-12-24: `git add -A` passed 2 minutes on a busy Atlas, and the run then waited there for over an hour.
+        slow = subprocess.TimeoutExpired(["git", "add", "-A"], 120)
+        code, sent, skips, said = self.sender(["--", "npm", "run", "mac:build"], give_back_from=(), fails=(slow,))
+        self.assertEqual((code, [t for t, _ in sent], self.ran), (0, ["Server", "Server"], []))
+        self.assertEqual(skips, [(), ()], "the slow disk is this Mac's, so no other Mac is left out")
+        self.assertIn("so it's placed again (try 1 of 2)", said)
+
+    def test_a_mac_that_never_started_it_is_left_out(self):
+        lost = heavy.NotStarted("Server didn't start the command (exit 255)")
+        code, sent, skips, _ = self.sender(["--", "npm", "run", "mac:build"], give_back_from=(), fails=(lost,))
+        self.assertEqual((code, [t for t, _ in sent], self.ran), (0, ["Server", "Spare"], []))
+        self.assertEqual(skips, [(), ("Server",)])
+
+    def test_a_send_that_keeps_failing_runs_here(self):
+        slow = subprocess.TimeoutExpired(["git", "add", "-A"], 120)
+        code, sent, _, said = self.sender(["--", "npm", "run", "mac:build"], give_back_from=(), fails=(slow,) * 9)
+        self.assertEqual((code, len(sent), self.ran), (0, heavy.RESENDS + 1, [["npm", "run", "mac:build"]]))
+        self.assertIn("so it runs here instead", said)
 
     def test_there_runs_are_placed_again_without_the_worker_too(self):
         code, sent, skips, _ = self.sender(["--there", "--", "npm", "run", "mac:build"], give_back_from=("Server",))

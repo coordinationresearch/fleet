@@ -91,6 +91,8 @@ struct SessionsPanel: View {
     var hours: SessionHours?
     var days: SessionDays?
     var starts: [SessionStart]
+    /// What `hours`, `days` and `starts` leave out of Codex's sessions.
+    var codexStarts: CodexStarts? = nil
 
     @AppStorage("pipelineRange") private var rangeMinutes = TimeRange.h2.minutes
     @AppStorage("pipelineSessionsAll") private var all = true
@@ -105,6 +107,7 @@ struct SessionsPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             chart
+            if let missed { Text(missed.text).font(.caption).foregroundStyle(.secondary).tip(missed.why) }
             // The legend and the switches share one line; a legend too wide for it (By Mac's 30d counts) takes its own,
             // the switches under it at the right. The range is the picked tile above.
             ViewThatFits(in: .horizontal) {
@@ -126,6 +129,24 @@ struct SessionsPanel: View {
             try? await Task.sleep(for: .seconds(2))
             hover = LiveSeries.minutes - 10
         }
+    }
+
+    private var missed: (text: String, why: String)? { Self.missed(minutes: range.minutes, live: live?.codex, starts: codexStarts) }
+
+    /// What the chart of a range leaves out of its Codex counts, and why: nil when it has them all. 12h and 24h draw the
+    /// archive, which doesn't say.
+    static func missed(minutes: Int, live: CodexSpend?, starts: CodexStarts?) -> (text: String, why: String)? {
+        if minutes <= LiveSeries.minutes { return live.flatMap { missed(CodexStarts(unread: $0.unread, unsorted: $0.unsorted, errors: $0.errors)) } }
+        return minutes > TimeRange.d1.minutes ? starts.flatMap { missed($0) } : nil
+    }
+
+    private static func missed(_ c: CodexStarts) -> (text: String, why: String)? {
+        let name = { (host: String) in Host.this(SessionBand.macs, names: [host])?.name ?? host }
+        var text: [String] = []
+        if !c.unread.isEmpty { text.append("Codex not read on \(c.unread.map(name).sorted().joined(separator: ", "))") }
+        if c.unsorted > 0 { text.append("\(c.unsorted) Codex session\(c.unsorted == 1 ? "" : "s") not counted") }
+        guard !text.isEmpty else { return nil }
+        return (text.joined(separator: " · "), c.errors.sorted { $0.key < $1.key }.map { "\(name($0.key)): \($0.value)" }.joined(separator: "\n"))
     }
 
     private var legendText: some View { legend.font(.caption).foregroundStyle(.secondary).monospacedDigit() }
@@ -216,7 +237,7 @@ struct SessionsPanel: View {
                 PointMark(x: .value("time", xs[i].addingTimeInterval(step / 2)), y: .value("agents", clip.top))
                     .opacity(0)
                     .annotation(position: .top, spacing: 0) {
-                        Text("\(Int(totals[i]))").font(.system(size: 9, weight: .semibold)).monospacedDigit()
+                        Text(Format.short(totals[i])).font(.system(size: 9, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
             }
@@ -229,7 +250,9 @@ struct SessionsPanel: View {
         .chartXScale(domain: domain)
         .chartXAxis { AxisMarks(values: axis) { v in AxisGridLine(); CenteredDateLabel.mark(v, format) } }
         .chartYScale(domain: clip.scale.domain)
-        .chartYAxis { AxisMarks(position: .leading, values: clip.scale.ticks) }
+        .chartYAxis { AxisMarks(position: .leading, values: clip.scale.ticks) { v in
+            AxisGridLine(); AxisTick(); AxisValueLabel { Text(Format.short(v.as(Double.self) ?? 0)) }
+        } }
         .chartLegend(.hidden)
         .chartOverlay { proxy in hoverLayer(proxy) { d in
             guard let first = xs.first else { return nil }
@@ -334,14 +357,16 @@ struct SessionsPanel: View {
             ForEach(labels, id: \.self) { j in
                 PointMark(x: .value("day", xs[j], unit: .day), y: .value("started", clip.top)).opacity(0)
                     .annotation(position: .top, spacing: 0) {
-                        Text("\(Int(totals[j]))").font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        Text(Format.short(totals[j])).font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
                     }
             }
         }
         .chartForegroundStyleScale(domain: scale.map(\.label), range: scale.map(\.color))
         .chartXAxis { AxisMarks(values: axis) { v in CenteredDateLabel.mark(v, .dateTime.month(.abbreviated).day()) } }
         .chartYScale(domain: clip.scale.domain)
-        .chartYAxis { AxisMarks(position: .leading, values: clip.scale.ticks) }
+        .chartYAxis { AxisMarks(position: .leading, values: clip.scale.ticks) { v in
+            AxisGridLine(); AxisTick(); AxisValueLabel { Text(Format.short(v.as(Double.self) ?? 0)) }
+        } }
         .chartLegend(.hidden)
         .chartOverlay { proxy in hoverLayer(proxy) { date in
             let i = cal.dateComponents([.day], from: xs.first ?? .now, to: cal.startOfDay(for: date)).day ?? -1
@@ -398,7 +423,7 @@ struct SessionsPanel: View {
         }
     }
 
-    static func count(_ n: Int) -> String { n >= 1000 ? String(format: "%.1fk", Double(n) / 1000) : "\(n)" }
+    static func count(_ n: Int) -> String { Format.short(n) }
 
     private func dot(_ text: String, _ color: Color) -> some View {
         HStack(spacing: 4) {
@@ -452,7 +477,7 @@ struct LiveMinuteDetail: View {
     private func row(_ label: String, _ n: Int, _ color: Color) -> some View {
         GridRow {
             HStack(spacing: 5) { Circle().fill(color).frame(width: 7, height: 7); Text(label) }
-            Text("\(n)").monospacedDigit().fontWeight(.semibold)
+            Text(Format.short(n)).monospacedDigit().fontWeight(.semibold)
         }
     }
 }

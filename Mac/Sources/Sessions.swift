@@ -63,6 +63,14 @@ struct SessionStart: Equatable, Sendable, Codable {
     }
 }
 
+/// What the starts leave out of Codex's sessions: the Macs whose Codex wasn't read, by name, the sessions in no count
+/// on the others together, and what each Mac couldn't read.
+struct CodexStarts: Equatable, Sendable, Codable {
+    var unread: [String] = []
+    var unsorted = 0
+    var errors: [String: String] = [:]
+}
+
 /// One Mac's `starts.py` output: a start hour, kind, short session id and size per session.
 struct SessionReading: Decodable, Sendable {
     var host: String
@@ -70,6 +78,9 @@ struct SessionReading: Decodable, Sendable {
     var kind: [Int]
     var id: [String]
     var kb: [Int]
+    /// Codex's sessions that are in no count, nil when none of them could be read, and what didn't read.
+    var codex_unsorted: Int? = nil
+    var codex_error: String? = nil
 
     static var script: String? { Bundle.main.path(forResource: "starts", ofType: "py") }
 
@@ -91,14 +102,27 @@ struct SessionReading: Decodable, Sendable {
         return order.compactMap { best[$0]?.start }
     }
 
-    /// Every Mac's starts, and the hosts.json names of the Macs that answered; nil when none did.
-    static func read(since: Date) async -> (starts: [SessionStart], macs: [String])? {
+    /// What the readings of `hosts` leave out of Codex's sessions. A Mac that gave none is unread too.
+    static func missed(_ readings: [SessionReading], hosts: [Host]) -> CodexStarts {
+        var out = CodexStarts(unread: Host.silent(hosts, answered: readings.map(\.host)))
+        for r in readings {
+            let mac = Host.this(hosts, names: [r.host])?.name ?? r.host
+            out.errors[mac] = r.codex_error
+            if let n = r.codex_unsorted { out.unsorted += n } else { out.unread.append(mac) }
+        }
+        return out
+    }
+
+    /// Every Mac's starts, the hosts.json names of the Macs that answered, and what's left out of Codex's; nil when
+    /// none answered.
+    static func read(since: Date) async -> (starts: [SessionStart], macs: [String], codex: CodexStarts)? {
         guard let script else { return nil }
-        let readings = await Readers.onEveryMac(script, args: [String(Int(since.timeIntervalSince1970))])
+        let readings = await Readers.onEveryMac(script, args: [String(Int(since.timeIntervalSince1970))] + LiveStore.rollout)
             .compactMap { try? JSONDecoder().decode(SessionReading.self, from: $0) }
         guard !readings.isEmpty else { return nil }
         let hosts = Host.all()
-        return (SessionStart.canonical(merge(readings, hosts: hosts)), readings.map { Host.this(hosts, names: [$0.host])?.name ?? $0.host })
+        return (SessionStart.canonical(merge(readings, hosts: hosts)), readings.map { Host.this(hosts, names: [$0.host])?.name ?? $0.host },
+                missed(readings, hosts: hosts))
     }
 }
 

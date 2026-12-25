@@ -99,6 +99,12 @@ struct Host: Equatable, Sendable {
         return nil
     }
 
+    /// The names of the `hosts` that none of `answered`, the hostnames a reading came from, belongs to.
+    static func silent(_ hosts: [Host], answered: [String]) -> [String] {
+        let heard = Set(answered.compactMap { this(hosts, names: [$0])?.key })
+        return hosts.filter { !heard.contains($0.key) }.map(\.name)
+    }
+
     /// Every Mac but this one.
     static func others(_ hosts: [Host], hostname: String? = nil) -> [Host] {
         let here = this(hosts, names: hostname.map { [$0] } ?? localNames)

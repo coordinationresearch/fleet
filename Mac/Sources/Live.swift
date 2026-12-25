@@ -3,7 +3,7 @@ import Observation
 
 /// One Mac's reading from the bundled `live.py`: per minute over the last 120, how many
 /// transcripts were written to in that minute or the one before, by kind, and the API-price
-/// dollars of the Claude replies that finished in it.
+/// dollars of the replies that finished in it, Claude's and Codex's apart.
 struct LiveReading: Decodable, Equatable, Sendable {
     var host: String
     var now: Double
@@ -23,6 +23,17 @@ struct LiveReading: Decodable, Equatable, Sendable {
     var fable_min: [String: Double]? = nil
     var fable_buckets_min: [String: [Double]]? = nil
     var fable_covered_min: Int? = nil
+    /// Codex's dollars, cut as Claude's `usd`, `usd_min` and `usd_buckets_min` are. Nil when no rollout could be read.
+    var codex_usd: [Double]? = nil
+    var codex_usd_min: [String: Double]? = nil
+    var codex_usd_buckets_min: [String: [Double]]? = nil
+    /// The minutes back over which every rollout is read.
+    var codex_covered_min: Int? = nil
+    /// The models of each window with no price: their dollars are in no sum.
+    var codex_unpriced_min: [String: [String]]? = nil
+    /// Rollouts written in the minutes shown that are in no count, and what couldn't be read.
+    var codex_unsorted: Int? = nil
+    var codex_error: String? = nil
     /// This Mac's default model in ~/.claude/settings.json, which live.py puts back on Opus when a `/model` pick moved it.
     var default_model: DefaultModel? = nil
 
@@ -71,6 +82,9 @@ struct LiveSeries: Equatable, Sendable, Codable {
     /// Macs whose default model is off Opus and live.py couldn't put it back, or whose settings.json didn't read.
     /// Optional so a phone app older than this field still decodes the feed.
     var modelDrift: [ModelDrift]? = nil
+
+    /// Codex's dollars; `usd`, `usdMinutes` and `usdBuckets` are Claude's alone. Optional so an older feed still decodes.
+    var codex: CodexSpend? = nil
 
     struct ModelDrift: Equatable, Sendable, Codable {
         var host: String
@@ -152,13 +166,16 @@ struct LiveSeries: Equatable, Sendable, Codable {
         return (soFar, soFar + perHour * left)
     }
 
-    static func merge(_ readings: [LiveReading], cloud: [(at: Date, n: Int)]) -> LiveSeries? {
+    /// `silent` are the Macs that gave no reading: Codex's dollars are unknown without them.
+    static func merge(_ readings: [LiveReading], cloud: [(at: Date, n: Int)], silent: [String] = []) -> LiveSeries? {
         guard let ref = readings.max(by: { $0.now < $1.now }) else { return nil }
         let n = minutes
         var sessions = Array(repeating: 0, count: n), subagents = sessions, headless = sessions, usd = Array(repeating: 0.0, count: n)
         var hours: [Int: Double] = [:]
         var buckets: [Int: [Double]] = [:]
         var fableHours: [Int: Double] = [:], fableBuckets: [Int: [Double]] = [:]
+        var codex = CodexSpend(usd: usd, coveredHours: Double(readings.map { $0.codex_covered_min ?? 0 }.min() ?? 0) / 60)
+        if !silent.isEmpty { (codex.coveredHours, codex.unread) = (0, silent) }
         var macs: [MacNow] = []
         var perMac: [MacRow] = []
         for r in readings {
@@ -180,7 +197,9 @@ struct LiveSeries: Equatable, Sendable, Codable {
                 row.sessions[j] = s
                 row.spawned[j] = p
                 if r.usd.indices.contains(i) { usd[j] += r.usd[i] }
+                if let v = r.codex_usd?[safe: i] { codex.usd[j] += v }
             }
+            codex.add(r)
             perMac.append(row)
             for (k, v) in r.usd_min { if let m = Int(k) { hours[m, default: 0] += v } }
             for (k, row) in r.usd_buckets_min ?? [:] {
@@ -213,7 +232,52 @@ struct LiveSeries: Equatable, Sendable, Codable {
                           usdBuckets: buckets, macs: macs.sorted { $0.host < $1.host },
                           perMac: perMac.sorted { $0.host < $1.host },
                           fableMinutes: fableHours, fableBuckets: fableBuckets,
-                          fableCoveredHours: fableCovered.map { Double($0) / 60 }, modelDrift: drift.sorted { $0.host < $1.host })
+                          fableCoveredHours: fableCovered.map { Double($0) / 60 }, modelDrift: drift.sorted { $0.host < $1.host }, codex: codex)
+    }
+}
+
+/// Codex's dollars at API prices, summed over the Macs. A sum is known only when every Mac has read every rollout of its
+/// window: a Mac that couldn't, gave no reading, or is still reading makes it unknown, never less.
+struct CodexSpend: Equatable, Sendable, Codable {
+    /// Dollars a minute, lined up with LiveSeries.usd.
+    var usd: [Double]
+    /// Dollars over each window and in its buckets, keyed by its minutes.
+    var minutes: [Int: Double] = [:]
+    var buckets: [Int: [Double]] = [:]
+    /// Hours back over which every Mac has read every rollout; 0 when one read none.
+    var coveredHours: Double
+    /// The models of each window with no price.
+    var unpriced: [Int: [String]] = [:]
+    /// The Macs that read no rollout, by hostname, and those that gave no reading, by name.
+    var unread: [String] = []
+    /// Sessions of the last two hours in no count, on every Mac together.
+    var unsorted = 0
+    /// What each Mac couldn't read, by hostname.
+    var errors: [String: String] = [:]
+
+    /// The dollars over a window, or nil when a Mac hasn't read all of it.
+    func dollars(minutes m: Int) -> Double? { coveredHours * 60 >= Double(m) ? minutes[m] ?? 0 : nil }
+
+    /// Whether the minute `i` of `usd` is whole on every Mac.
+    func covers(_ i: Int) -> Bool { coveredHours * 60 >= Double(usd.count - i) }
+
+    /// The models with no price a window's sums leave out.
+    func unpriced(minutes m: Int) -> [String] { unpriced[m] ?? [] }
+
+    /// Adds one Mac's windows; the minutes are added as the series lines them up.
+    fileprivate mutating func add(_ r: LiveReading) {
+        errors[r.host] = r.codex_error
+        guard let sums = r.codex_usd_min else { return unread.append(r.host) }
+        unsorted += r.codex_unsorted ?? 0
+        for (k, v) in sums { if let m = Int(k) { minutes[m, default: 0] += v } }
+        for (k, row) in r.codex_usd_buckets_min ?? [:] {
+            guard let m = Int(k) else { continue }
+            let sum = buckets[m] ?? Array(repeating: 0, count: row.count)
+            buckets[m] = sum.indices.map { sum[$0] + (row[safe: $0] ?? 0) }
+        }
+        for (k, models) in r.codex_unpriced_min ?? [:] {
+            if let m = Int(k), !models.isEmpty { unpriced[m] = Set(unpriced[m] ?? []).union(models).sorted() }
+        }
     }
 }
 
@@ -264,6 +328,10 @@ final class LiveStore {
 
     static let archive = Archive.history.appendingPathComponent("live")
     static var script: String? { Bundle.main.path(forResource: "live", ofType: "py") }
+    /// rollout.py, which reads Codex's rollouts, as an argument for live.py and starts.py: sent over SSH, a script has no
+    /// file beside it to import. Base64 needs no quotes. Without it Codex reads as unknown.
+    nonisolated static let rollout: [String] = Bundle.main.url(forResource: "rollout", withExtension: "py")
+        .flatMap { try? Data(contentsOf: $0) }.map { ["--rollout=" + $0.base64EncodedString()] } ?? []
 
     func start() {
         archived = Archive.records ? Self.lastArchived() : nil
@@ -307,9 +375,10 @@ final class LiveStore {
         // Each Fleet keeps its own offsets on every Mac, so the daily Mac's, a worker's and Fleet Dev's never take each other's lines.
         let name = Archive.live ? [] : [Archive.installed ? "peer" : "dev"]
         // live.py reads a week back after its prices change: 43 s on a loaded Mac. Cut off, it would start over.
-        let readings = await Readers.onEveryMac(script, args: name, timeout: 180)
+        let readings = await Readers.onEveryMac(script, args: name + Self.rollout, timeout: 180)
             .compactMap { try? JSONDecoder().decode(LiveReading.self, from: $0) }
-        guard let s = LiveSeries.merge(readings, cloud: cloud) else { return }
+        let silent = Host.silent(Host.all(), answered: readings.map(\.host))
+        guard let s = LiveSeries.merge(readings, cloud: cloud, silent: silent) else { return }
         readAt = .now
         let p = LivePace.from(series: s, steps: burn.read(now: .now), subs: subs(), now: .now)
         rolling {
@@ -326,8 +395,9 @@ final class LiveStore {
     }
 
     /// One line per finished minute: the minute, sessions, subagents, headless runs, the two together as
-    /// spawned (all lines before 2026-11-26 have only that), cloud, dollars, the Macs read, and each Mac's
-    /// sessions and spawned runs by hosts.json name (since 2026-11-30, for the chart's By Mac).
+    /// spawned (all lines before 2026-11-26 have only that), cloud, Claude's dollars, the Macs read, each Mac's
+    /// sessions and spawned runs by hosts.json name (since 2026-11-30, for the chart's By Mac), and Codex's dollars
+    /// (`codex_usd`, since 2026-12-24), left out of a minute some Mac hadn't read.
     private func archive(_ s: LiveSeries) {
         let iso = ISO8601DateFormatter()
         // The last two minutes are still filling in (a session counts for two minutes after it writes).
@@ -339,10 +409,11 @@ final class LiveStore {
                 let k = SessionBand.mac(m.host), was = macs[k] ?? [0, 0]
                 macs[k] = [was[0] + m.sessions[i], was[1] + m.spawned[i]]
             }
-            let line: [String: Any] = ["t": iso.string(from: t), "sessions": s.sessions[i], "spawned": s.subagents[i] + s.headless[i],
+            var line: [String: Any] = ["t": iso.string(from: t), "sessions": s.sessions[i], "spawned": s.subagents[i] + s.headless[i],
                                        "subagents": s.subagents[i], "headless": s.headless[i],
                                        "cloud": s.cloud[i], "usd": (s.usd[i] * 10000).rounded() / 10000, "hosts": s.hosts,
                                        "macs": macs]
+            if let c = s.codex, c.covers(i) { line["codex_usd"] = (c.usd[i] * 10000).rounded() / 10000 }
             guard let data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]) else { continue }
             Archive.append(data, to: Archive.dayFile(in: Self.archive, at: t))
             archived = t

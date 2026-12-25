@@ -172,7 +172,6 @@ class Lid(unittest.TestCase):
 
 class Reading(unittest.TestCase):
     def test_reading_has_every_field_and_is_quick(self):
-        import time
         with tempfile.TemporaryDirectory() as d, mock.patch.object(sample, "TICKS", os.path.join(d, "t.json")), \
                 mock.patch.object(sample, "RATES", os.path.join(d, "r.json")):
             t0, cpu0 = time.time(), sum(os.times()[:4])

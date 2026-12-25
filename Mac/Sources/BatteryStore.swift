@@ -298,7 +298,43 @@ final class BatteryStore {
             if s?.ending != true, p.setsAside(s?.mode, now: .now) { return }
             saverPress = nil
         }
+        if let mode = s?.mode, mode != failedIn, saverTrouble != nil { powerFailed = nil; fansFailed = nil }
+        var s = s
+        if let p = lowPress {
+            if s?.mode == "out", p.setsAside(s?.low_power, now: .now) { s?.low_power = p.value } else { lowPress = nil }
+        }
         if s != saver { saver = s }
+    }
+
+    /// A Low power or Full power press shown in the Out banner before saver reads it.
+    private var lowPress: Pressed<Bool>?
+
+    /// Shows Low Power Mode on or off in the Out banner at once. The press's id for `settleLow`, or nil when there's
+    /// nothing to show: Out is off, or Low Power Mode is unread or already so.
+    func expectLow(_ on: Bool) -> UUID? {
+        guard var s = saver, s.mode == "out", let was = s.low_power, was != on else { return nil }
+        if saverPress == nil, lowPress == nil { saverRead = s }
+        let p = Pressed.replacing(lowPress, with: on, from: was)
+        lowPress = p
+        s.low_power = on
+        saver = s
+        return p.id
+    }
+
+    /// That press ended: one that ran holds until saver reads it or `Pressed.holdFor` passes; one that didn't shows
+    /// saver's last read again. Either way saver reads again.
+    func settleLow(_ id: UUID?, ran: Bool) {
+        defer { refreshSaver() }
+        guard let id, lowPress?.id == id else { return }
+        guard ran else { lowPress = nil; take(saverRead); return }
+        lowPress?.until = .now.addingTimeInterval(Pressed<Bool>.holdFor)
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Pressed<Bool>.holdFor + 0.5))
+            guard let self, self.lowPress?.id == id else { return }
+            self.lowPress = nil
+            self.take(self.saverRead)
+            self.refreshSaver()
+        }
     }
 
     /// The mode-row press shown before saver answers, and saver's last read, which shows again if the press fails.
@@ -309,7 +345,8 @@ final class BatteryStore {
     /// hold now, for a press whose run this store doesn't wait on (Check in, which AwayStore runs).
     func expectSaver(_ mode: String, hold: Bool = false) {
         guard let s = saver, s.mode != mode else { return }
-        if saverPress == nil { saverRead = s }
+        if saverPress == nil, lowPress == nil { saverRead = s }
+        lowPress = nil  // the new mode sets its own Low Power Mode
         saverPress = Pressed(value: mode, from: s.mode)
         saver = SaverState.expecting(mode, from: s)
         if hold { settleSaver(ran: true) }
@@ -338,10 +375,14 @@ final class BatteryStore {
 
     /// The mode row's End check-in and End out: `saver off`, which ends Check-in and Out and sets both power modes
     /// back to High, then a fresh read.
-    func endCheckIn() async { await runSaver("off", .saverOff) }
+    /// Ending Out also sets the fans to follow load. True when it ran.
+    @discardableResult
+    func endCheckIn() async -> Bool { await runSaver("off", .saverOff) }
 
-    /// The mode row's Go out: `saver out`, which turns Out on and sets both power modes to Low, then a fresh read.
-    func goOut() async { await runSaver("out", .saverOut) }
+    /// The mode row's Go out: `saver out`, which turns Out on, sets both power modes to Low and the fans to
+    /// automatic, then a fresh read. True when it ran.
+    @discardableResult
+    func goOut() async -> Bool { await runSaver("out", .saverOut) }
 
     /// Whether the Out banner offers Full power and Low power: only where `saver` runs on this Mac. The phone sets a
     /// power mode through the Macs popover's picker instead.
@@ -352,19 +393,30 @@ final class BatteryStore {
 
     /// The Out banner's Full power and Low power: `saver power high|low`, which leaves Out on, then a fresh read.
     /// A run that didn't exit 0 (a source that may not have changed) leaves `powerFailed` for the banner to say.
-    func setLowPower(_ on: Bool) async {
-        guard case .here = controlRunner, saverReader != nil, saverRunning == nil else { return }
+    /// The banner shows it at once (`expectLow`). True when it ran.
+    @discardableResult
+    func setLowPower(_ on: Bool) async -> Bool {
+        guard case .here = controlRunner, saverReader != nil, saverRunning == nil else { return false }
         saverRunning = "power"
+        let press = expectLow(on)
         let (exe, args) = SaverState.powerCommand(low: on)
         // saver waits up to 10 s for another power change, then two helper calls of up to 30 s each.
         let ok = await Readers.run(exe.path, args, timeout: 80) != nil
-        powerFailed = ok ? nil : (on ? "Low power" : "Full power") + " may not have taken on both power sources: run saver power \(on ? "low" : "high") to see why."
+        powerFailed = ok ? nil : Self.powerTrouble(low: on)
+        failedIn = "out"
         saverRunning = nil
-        refreshSaver()
+        settleLow(press, ran: ok)
+        return ok
     }
 
     /// Why the Out banner's last Full power or Low power didn't finish, until the next press.
     private(set) var powerFailed: String?
+
+    /// Why the last Go out or End out may not have changed the fans, until the next one.
+    private(set) var fansFailed: String?
+
+    /// The mode those two are about: once saver reads another, they go.
+    @ObservationIgnored private var failedIn: String?
 
     /// A mode-row press saver hasn't confirmed yet: the row's buttons wait, so End check-in can't run before the
     /// Check in it would end.
@@ -377,21 +429,46 @@ final class BatteryStore {
     /// ChargeLimit), or another runner.
     @ObservationIgnored var controlRunner: ControlRunner = .here
 
-    private func runSaver(_ verb: String, _ control: Control) async {
-        if case .here = controlRunner, saverReader == nil { return }
-        guard saverRunning == nil else { return }
+    /// Keeps what a Go out or End out (`verb`) left undone for the popover to say, in place of the last one's: a power
+    /// mode that may not have changed (saver's only "unsure"), and the fans.
+    func noteSaver(_ verb: String, _ outcome: ControlOutcome?) {
+        failedIn = verb
+        powerFailed = outcome?.kind == .unsure ? Self.powerTrouble(low: verb == "out") : nil
+        fansFailed = outcome.flatMap { SaverState.fanTrouble($0.line) }
+    }
+
+    private static func powerTrouble(low: Bool) -> String {
+        (low ? "Low power" : "Full power") + " may not have taken on both power sources: run saver power \(low ? "low" : "high") to see why."
+    }
+
+    /// What the last Go out, End out, Low power or Full power left undone, or nil.
+    var saverTrouble: String? {
+        let lines = [powerFailed, fansFailed].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: " ")
+    }
+
+    private func runSaver(_ verb: String, _ control: Control) async -> Bool {
+        if case .here = controlRunner, saverReader == nil { return false }
+        guard saverRunning == nil else { return false }
         saverRunning = verb
         expectSaver(verb)  // saver's verbs off and out are the modes they set
+        noteSaver(verb, nil)
         let ran: Bool
         switch controlRunner {
         case .here:
             let (exe, args) = SaverState.command(verb)
-            ran = await Readers.run(exe.path, args, timeout: 40) != nil
+            // saver waits up to 10 s for another power change and 10 s for another fan change, then sets the fans (their
+            // status, a temperature sample and one worker-fans call of up to 60 s) and calls the power helper twice, up
+            // to 30 s each. No answer counts as not run; the read after it says what's so.
+            let outcome = await Readers.run(exe.path, args, timeout: 180).map { MacsStore.outcome(String(decoding: $0, as: UTF8.self)) }
+            noteSaver(verb, outcome)
+            ran = outcome.map { $0.kind != .refused } ?? false
         case .elsewhere(let run):
             ran = await run(control).kind != .refused
         }
         saverRunning = nil
         settleSaver(ran: ran)
+        return ran
     }
 
     // MARK: charge limit
@@ -668,13 +745,13 @@ extension BatteryStore {
     /// 10 minutes (`live`), where another copy draws `recent`.
     static let localOnly: Set<String> = [
         "weekReadAt", "daysKept", "daysReadAt", "users", "energy", "timer", "topTask", "alerts", "log", "archive", "limits",
-        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "powerFailed", "saverReadAgain", "saverPress", "saverRead", "remote",
+        "limitUnread", "defaults", "saverReader", "awakeReader", "saverReading", "powerObserver", "saverRunning", "powerFailed", "fansFailed", "failedIn", "saverReadAgain", "saverPress", "lowPress", "saverRead", "remote",
         "controlRunner", "live", "liveTimer",
     ]
 
     var state: State {
         State(reading: reading, recent: recent, day: day, week: week, days: days, updatedAt: updatedAt, limit: limit,
-              gauging: gauging, topUp: topUp, saver: saverPress == nil ? saver : saverRead, awake: awake)
+              gauging: gauging, topUp: topUp, saver: saverPress == nil && lowPress == nil ? saver : saverRead, awake: awake)
     }
 
     /// Shows a battery read elsewhere. It reads, writes and alerts nothing.

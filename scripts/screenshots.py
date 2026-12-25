@@ -285,7 +285,9 @@ def pipeline(home):
             "host": mac, "now": NOW, "start": NOW - (n - 1) * 60, "top": top, "headless": [x // 2 for x in top], "sub": sub,
             "codex": [0] * n, "usd": usd, "usd_min": totals, "usd_buckets_min": buckets, "covered_min": 10140,
             "fable_min": {k: round(v * 0.18, 2) for k, v in totals.items()},
-            "fable_buckets_min": {k: [round(x * 0.18, 3) for x in v] for k, v in buckets.items()}, "fable_covered_min": 10140}))
+            "fable_buckets_min": {k: [round(x * 0.18, 3) for x in v] for k, v in buckets.items()}, "fable_covered_min": 10140,
+            "codex_usd": [0] * n, "codex_usd_min": {k: 0 for k in totals}, "codex_usd_buckets_min": {k: [0] * len(v) for k, v in buckets.items()},
+            "codex_covered_min": 10140, "codex_unsorted": 0}))
     # starts.py on each Mac: sessions started by hour over 30 days, by kind (0 yours, 1 headless, 2 subagent).
     for k, (mac, _, _, _, size) in enumerate(MACS):
         at, kind, ids = [], [], []

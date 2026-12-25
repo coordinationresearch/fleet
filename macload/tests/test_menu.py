@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, ROOT)
@@ -345,6 +346,16 @@ class Fans(unittest.TestCase):
         self.assertIn("automatic", collect.action_fans("auto", **self.paths()))
         self.assertEqual(collect.fan_mode(self.mode, self.pin), "auto")
         self.assertIn("bad fan mode", collect.action_fans("loud", **self.paths()))
+
+    def test_a_fan_pick_and_the_minutes_step_never_overlap(self):
+        self.fake(forced=False)
+        paths = self.paths()
+        collect.action_fans("auto", **paths)
+        with collect.fan_lock(0, paths["mode_path"]), mock.patch.object(collect, "FAN_LOCK_WAIT", 0):
+            self.assertIsInstance(collect.action_fans("follow", **paths), collect.Refused)
+            self.assertEqual(collect.fan_mode(paths["mode_path"], paths["pin"]), "auto", "a busy pick writes nothing")
+            self.assertEqual(collect.tick_fans(3.0, temp=90, **paths), (None, None), "that minute does nothing")
+        self.assertEqual(collect.tick_fans(3.0, temp=90, **paths), (None, {"mode": "auto"}))
 
     def test_switching_from_pinned_to_follow_keeps_max_through_the_calm_minutes(self):
         os.makedirs(os.path.dirname(self.pin))

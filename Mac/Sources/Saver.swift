@@ -40,9 +40,18 @@ struct SaverState: Codable, Equatable, Sendable {
         (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "check-in"])
     }
 
-    /// `saver out` and `saver off`, which the mode row's Go out and End out run.
+    /// `saver out` and `saver off`, which the mode row's Go out and End out run. `--outcome` ends
+    /// them with a line that says whether they ran, for `MacsStore.outcome`.
     static func command(_ verb: String, script: URL = script) -> (URL, [String]) {
-        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, verb])
+        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, verb, "--outcome"])
+    }
+
+    /// What to say when `saver out` or `saver off` ended with fans that may not have changed (saver.py's set_fans), or
+    /// nil. Out and the power modes stand either way, so saver's outcome doesn't count it.
+    static func fanTrouble(_ output: String) -> String? {
+        guard output.contains("The fans may not be ") else { return nil }
+        let mode = output.contains("The fans may not be automatic") ? "Automatic" : "Follow load"
+        return "The fans may not have switched to \(mode). Set them in the Macs popover."
     }
 
     /// What a press for `mode` shows before saver answers: the mode, with its reason and the move's outcome left for

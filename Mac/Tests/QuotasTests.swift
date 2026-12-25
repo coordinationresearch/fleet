@@ -139,7 +139,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(sub.pace, 61)
         XCTAssertEqual(sub.extras.count, 2)
         XCTAssertTrue(sub.extras[0].hasPrefix("1 full reset · expires Dec 12"), sub.extras[0])
-        XCTAssertEqual(sub.extras[1], "17,785 credits")
+        XCTAssertEqual(sub.extras[1], "17.8k credits")
     }
 
     func testEachKindOpensItsUsagePage() {
@@ -402,18 +402,63 @@ final class QuotasTests: XCTestCase {
         let band = Band.from(subs: subs, forecast: [1], now: now)
         XCTAssertEqual(band.deadlines.map(\.name).prefix(2), ["Sooner", "Free"])
         XCTAssertEqual(band.deadlines.map { ($0.hours * 10).rounded() / 10 }, [10, 20, 100, 100])
-        XCTAssertEqual(band.floor, 8, accuracy: 0.01)  // 80 by 10h, 160 by 20h, 320 by 100h
+        XCTAssertEqual(band.floor, 8, accuracy: 0.01)  // 80 by 10h, 160 by 20h, 420 by 100h
         XCTAssertEqual(band.deadlines.map { $0.week != nil }, [false, true, false, false])
-        // Only weekly resets refill the ceiling: before the 10h one 32/h, before the three at 100h (320 + 100) / 100 = 4.2,
-        // so the floor is the ceiling. The offer's end refills nothing, since the reset may go unused.
+        // "free" gets a week back by 20h, due at its weekly reset with the rest: 260 over the 80 hours after the floor.
+        XCTAssertEqual(band.legs.last?.needed ?? 0, 3.25, accuracy: 0.01)
+        XCTAssertEqual(band.deadlines.last?.cumulative ?? 0, 420, accuracy: 0.01)
+        // All week (320 + 100 + 100) / 100 = 5.2, so the floor is the ceiling.
         XCTAssertEqual(band.ceiling, 8, accuracy: 0.01)
         let low = [Sub(name: "a", kind: .claude, freeReset: true, weekUsed: 90, weekReset: now.addingTimeInterval(50 * 3600)),
                    Sub(name: "b", kind: .claude, freeReset: false, weekUsed: 80, weekReset: now.addingTimeInterval(100 * 3600))]
         let few = Band.from(subs: low, forecast: [1], now: now)
-        XCTAssertEqual(few.floor, 0.5, accuracy: 0.01)  // 10 by 20h
-        XCTAssertEqual(few.ceiling, 0.6, accuracy: 0.01)  // 30 before a's week comes back at 50h
+        XCTAssertEqual(few.floor, 2.2, accuracy: 0.01)  // a's 10 and the week it gets back, by 50h
+        XCTAssertEqual(few.ceiling, 2.3, accuracy: 0.01)  // (30 + 100 + 100) by 100h, under 130 by 50h
+        XCTAssertEqual(few.ceilingNow, 2.6, accuracy: 0.01)  // 130 by 50h, with no cap at a fifth over the floor
         // Once the offer ends the weekly reset is the deadline again.
         XCTAssertEqual(Band.from(subs: [sub("free", resetIn: 100, free: true)], forecast: [1], now: end).deadlines.first?.hours ?? 0, 80, accuracy: 0.01)
+    }
+
+    func testUnusedFreeResetsRaiseTheCeilingAndTheLaterPace() {
+        // Made up: six accounts with 300 points and an unused free reset, 15 hours before the offer ends, at 50/h.
+        let end = Offer.freeReset.end, now = end.addingTimeInterval(-15 * 3600)
+        func fleet(free: Bool) -> [Sub] {
+            let used = 100 - 300.0 / 6
+            let ending: [Sub] = (0..<6).map { i in
+                Sub(name: "f\(i)", kind: .claude, freeReset: free, weekUsed: used, weekReset: now.addingTimeInterval(Double(40 + 12 * i) * 3600))
+            }
+            let later: [Sub] = (0..<3).map { i in
+                Sub(name: "w\(i)", kind: .claude, weekUsed: 5, weekReset: now.addingTimeInterval(Double(150 + 3 * i) * 3600))
+            }
+            return ending + later
+        }
+        let band = Band.from(subs: fleet(free: true), forecast: [6], now: now)
+        XCTAssertEqual(band.resets.count, 6)
+        XCTAssertEqual(band.floor, 300.0 / 15, accuracy: 0.01)
+        XCTAssertEqual(band.zoneNow(50), .inside)
+        XCTAssertEqual(band.zoneNow(150), .over, "even with every reset used")
+        XCTAssertGreaterThan(band.legs[1].needed, 7, "the weeks given back have to be spent too")
+        // The forecast alone misses the offer's end; 50/h doesn't.
+        XCTAssertNotNil(band.shortest(at: 0))
+        XCTAssertNil(band.shortest(at: 50))
+        // 10 due at the offer's end in 20h and 20 more at 100h are covered at 1 an hour. The week the reset gives back,
+        // due at 50h, isn't: 110 by then, 50 spent.
+        let given = Band.from(deadlines: [
+            Band.Deadline(name: "free", reset: now.addingTimeInterval(20 * 3600), left: 10, cumulative: 0, hours: 20, forecast: 0,
+                          week: now.addingTimeInterval(50 * 3600)),
+            Band.Deadline(name: "late", reset: now.addingTimeInterval(200 * 3600), left: 20, cumulative: 0, hours: 200, forecast: 0),
+        ], forecast: [1])
+        XCTAssertTrue(given.deadlines.allSatisfy { $0.short == 0 })
+        XCTAssertEqual(given.shortest?.reset, now.addingTimeInterval(50 * 3600))
+        XCTAssertEqual(given.shortest?.short ?? 0, 60, accuracy: 0.01)
+        XCTAssertEqual(given.floor, 2.2, accuracy: 0.001)
+        XCTAssertEqual(given.binding?.hours ?? 0, 50, accuracy: 0.001, "the week given back sets the floor, so it's listed")
+        XCTAssertEqual(given.rows.map(\.name), ["free", "free", "late"])
+        XCTAssertEqual(band.rows.count, 9)
+        // Used, they're gone: 50/h runs dry.
+        XCTAssertEqual(Band.from(subs: fleet(free: false), forecast: [6], now: now).zoneNow(50), .over)
+        // In the last quarter hour a free reset counts for nothing, like any deadline that close.
+        XCTAssertEqual(Band.from(subs: fleet(free: true), forecast: [6], now: end.addingTimeInterval(-600)).resets, [])
     }
 
     @MainActor func testPaceMeterLabelsNeverOverlap() {
@@ -1199,6 +1244,26 @@ final class QuotasTests: XCTestCase {
         let m = try JSONDecoder().decode(MacsReading.Mac.self, from: Data(json.utf8))
         XCTAssertNil(m.placements)
         XCTAssertEqual(MemoryAlert.state(m), .clear)
+    }
+
+    /// Codex's sessions that are in no start: on a Mac that couldn't say, on one that didn't answer, and those it named.
+    @MainActor func testStartsSayWhichCodexSessionsTheyLeaveOut() throws {
+        let hosts = ["Alpha", "Beta", "Gamma"].map { Host(key: $0, name: $0, ssh: "-") }
+        let reading = { (host: String, codex: String) in
+            try JSONDecoder().decode(SessionReading.self, from: Data(#"{"host":"\#(host)","at":[],"kind":[],"id":[],"kb":[]\#(codex)}"#.utf8))
+        }
+        let whole = try hosts.map { try reading($0.name, #","codex_unsorted":0"#) }
+        XCTAssertEqual(SessionReading.missed(whole, hosts: hosts), CodexStarts())
+        let part = SessionReading.missed([try reading("Alpha", #","codex_unsorted":2,"codex_error":"a first row that didn't read""#),
+                                          try reading("Beta", #","codex_error":"ImportError: x""#)], hosts: hosts)
+        XCTAssertEqual(part, CodexStarts(unread: ["Gamma", "Beta"], unsorted: 2, errors: ["Alpha": "a first row that didn't read", "Beta": "ImportError: x"]))
+        for range in [TimeRange.d7, .d30, .d90, .d182] {
+            let line = SessionsPanel.missed(minutes: range.minutes, live: nil, starts: part)
+            XCTAssertEqual(line?.text, "Codex not read on Beta, Gamma · 2 Codex sessions not counted")
+            XCTAssertEqual(line?.why, "Alpha: a first row that didn't read\nBeta: ImportError: x")
+            XCTAssertNil(SessionsPanel.missed(minutes: range.minutes, live: nil, starts: CodexStarts()))
+        }
+        XCTAssertNil(SessionsPanel.missed(minutes: TimeRange.d1.minutes, live: nil, starts: part), "that chart draws the archive")
     }
 
     func testSessionsCountOnceAcrossMacsByHourAndDay() throws {

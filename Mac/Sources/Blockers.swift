@@ -73,8 +73,6 @@ struct BlockersReading: Codable, Equatable {
     struct Cause: Identifiable, Equatable {
         var name: String
         var hours: Double
-        /// Of its category's hours, 0 to 1.
-        var share = 0.0
         // An unread build can add time, or take an overlapping hold away from Load cap or Land queue.
         enum Bound { case lower, upper, either }
         var bound: Bound?
@@ -256,14 +254,22 @@ struct BlockersReading: Codable, Equatable {
             // The totals are rounded to 0.01 h and the causes aren't.
             return sum + (rest > 0.0051 ? rest : 0)
         }
-        let explained = rows.reduce(0.0) { $0 + $1.hours }, all = explained + unknown
+        let explained = rows.reduce(0.0) { $0 + $1.hours }
         guard explained > 0 || unknown == 0 else { return nil }
         rows.sort { $0.hours != $1.hours ? $0.hours > $1.hours : $0.name < $1.name }
         if unknown > 0 {
             rows.removeAll { $0.hours == 0 && $0.time != "unknown" }
             rows.append(Cause(name: Cause.unknown, hours: unknown))
         }
-        return rows.map { var c = $0; c.share = all > 0 ? c.hours / all : 0; return c }
+        return rows
+    }
+
+    /// The hours a full bar stands for: the longest cause drawn in either category, so a bar compares with every other. A
+    /// bound has no bar (`CauseRows`), so it never sets the scale.
+    /// As a share of its own category, Compute's one cause always filled its bar and looked longer than a bigger Systems
+    /// one.
+    func longestCause(over range: TimeRange) -> Double {
+        Self.causeGroups.flatMap { causes($0.name, over: range) ?? [] }.filter { $0.bound == nil }.map(\.hours).max() ?? 0
     }
 
     /// Your share of the picked range's session-hours, of every part's hours.
@@ -303,7 +309,7 @@ struct BlockersReading: Codable, Equatable {
 
     /// "1.2k h", "84 h", "3.4 h".
     static func hours(_ h: Double) -> String {
-        h >= 1000 ? String(format: "%.1fk h", h / 1000) : h >= 10 ? "\(Int(h.rounded())) h" : String(format: "%.1f h", h)
+        Format.thousands(h).map { $0 + " h" } ?? (h >= 10 ? "\(Int(h.rounded())) h" : String(format: "%.1f h", h))
     }
 
     static func percent(_ v: Double?) -> String { v.map { "\(Int(($0 * 100).rounded()))%" } ?? "–" }
@@ -489,13 +495,14 @@ struct CauseRows: View {
     @Environment(\.popoverWiden) private var widen
 
     var body: some View {
-        // One grid, so both categories' bars start and end together.
+        // One grid and one scale, so both categories' bars compare.
+        let longest = reading.longestCause(over: range)
         Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 5) {
             ForEach(BlockersReading.causeGroups, id: \.name) { g in
                 let color = BlockersReading.color(g.name)
                 if g.name != BlockersReading.causeGroups.first?.name { Divider() }
                 title(g.name, color)
-                ForEach(reading.causes(g.name, over: range) ?? []) { row($0, color) }
+                ForEach(reading.causes(g.name, over: range) ?? []) { row($0, color, longest) }
             }
         }
         .font(.caption).monospacedDigit()
@@ -512,14 +519,14 @@ struct CauseRows: View {
         }
     }
 
-    private func row(_ c: BlockersReading.Cause, _ color: Color) -> some View {
+    private func row(_ c: BlockersReading.Cause, _ color: Color, _ longest: Double) -> some View {
         GridRow {
             Text(c.name).frame(minWidth: 84 * widen, alignment: .leading).accessibilityHidden(true)
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Theme.track)
                     // A few minutes beside days still shows as a dot.
-                    if c.hours > 0 { Capsule().fill(color).frame(width: max(g.size.height, g.size.width * min(c.share, 1))) }
+                    if c.bound == nil, c.hours > 0 { Capsule().fill(color).frame(width: max(g.size.height, g.size.width * c.hours / longest)) }
                 }
             }
             .frame(height: 5)

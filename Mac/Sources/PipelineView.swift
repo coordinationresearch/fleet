@@ -161,7 +161,7 @@ struct PipelineView: View {
             Fold(name: "Land time", lines: lines, level: f.missing.isEmpty ? 0 : 1, open: isOpen("Land time", false),
                  // Log scale, so one slow stretch doesn't flatten the rest; the newest bar takes the trend's color.
                  accessory: AnyView(MiniBars(values: mini, colors: mini.indices.map { $0 == mini.count - 1 ? tone : .secondary })),
-                 note: "\(n.formatted()) changes", toggle: {
+                 note: "\(Format.short(n)) changes", toggle: {
                      folds.click("Land time", from: isOpen("Land time", false))
                  }) {
                 FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))))
@@ -287,7 +287,7 @@ struct PipelineView: View {
             let rate = total.map { Double($0) / t.hours } ?? 0
             let none = t.range == .d182
             let parts = t.byRepo.map(split) ?? []
-            return RangeTile(range: t.range, value: none ? "–" : total.map { $0 >= 1000 ? String(format: "%.1fk", Double($0) / 1000) : "\($0)" } ?? "…",
+            return RangeTile(range: t.range, value: none ? "–" : total.map { Format.short($0) } ?? "…",
                              fill: peak > 0 ? rate / peak : 0, color: Color.primary.opacity(0.3), parts: parts)
         }, picked: rangeMinutes) { rangeMinutes = $0 }
     }
@@ -335,7 +335,8 @@ struct PipelineView: View {
         return section("Sessions", summary: "reading…", lines: lines, opens: false,
                        accessory: l.map { _ in AnyView(StackedMiniBars(bars: shape)) },
                        note: l.map { "\($0.now.total) agents now · \($0.peak()) peak 1h" } ?? "") {
-            SessionsPanel(live: l, day: store.live.day, hours: store.sessions, days: store.sessionDays, starts: store.starts)
+            SessionsPanel(live: l, day: store.live.day, hours: store.sessions, days: store.sessionDays, starts: store.starts,
+                          codexStarts: store.sessionsCodex)
         }
     }
 
@@ -397,9 +398,9 @@ struct PipelineView: View {
         })
         let total = bars.reduce(0) { $0 + $1.n }
         let spanHours = recent ? (range > .d1 ? 24 : range.hours) : Double(days * 24)
-        let rate = spanHours > 24 * 7 ? "\(Int((Double(total) / spanHours * 24).rounded()))/day" : "\(Int((Double(total) / spanHours).rounded()))/h"
+        let rate = spanHours > 24 * 7 ? "\(Format.short(Double(total) / spanHours * 24))/day" : "\(Format.short(Double(total) / spanHours))/h"
         let top = shown.map { ($0.name, $0.counts.reduce(0, +)) }.max { $0.1 < $1.1 }
-        let lines = Header.lines([Header.num(total.formatted()) + Text(" in \(over)"), Text(rate)]
+        let lines = Header.lines([Header.num(Format.short(total)) + Text(" in \(over)"), Text(rate)]
                                + (stale ? [Text("old").foregroundStyle(Theme.amber)] : [])
                                + (top.map { t in total > 0 ? [Text("\(ProjectName.title(t.0)) \(Int((Double(t.1) / Double(total) * 100).rounded()))%")] : [] } ?? []),
                                keep: stale ? 3 : 1)
@@ -414,7 +415,7 @@ struct PipelineView: View {
                     HStack(spacing: 4) {
                         Circle().fill(colors[i]).frame(width: 7, height: 7)
                         ProjectIcon(project: s.name)
-                        Text(detail == 2 ? ProjectName.title(s.name) : "\(ProjectName.title(s.name)) \(n)" + (detail == 0 && !recent ? "/d" : "")).fixedSize()
+                        Text(detail == 2 ? ProjectName.title(s.name) : "\(ProjectName.title(s.name)) \(Format.short(n))" + (detail == 0 && !recent ? "/d" : "")).fixedSize()
                         if r.merges[s.name]?.stale == true || (days > 1 && h?.missing.contains(s.name) == true) {
                             Text("old").foregroundStyle(Theme.amber).fixedSize()
                         }
@@ -443,7 +444,9 @@ struct PipelineView: View {
                 }
             }
             .chartYScale(domain: y.domain)
-            .chartYAxis { AxisMarks(position: .leading, values: y.ticks) }
+            .chartYAxis { AxisMarks(position: .leading, values: y.ticks) { v in
+                AxisGridLine(); AxisTick(); AxisValueLabel { Text(Format.short(v.as(Double.self) ?? 0)) }
+            } }
             .chartLegend(.hidden)
             .chartXScale(domain: (Double(-count) + 0.4)...0.6)
             .chartOverlay { proxy in
@@ -853,7 +856,7 @@ struct MergeSlotDetail: View {
                             ProjectIcon(project: r.name)
                             Text(ProjectName.title(r.name)).foregroundStyle(.secondary)
                         }
-                        Text("\(r.n)").monospacedDigit().gridColumnAlignment(.trailing)
+                        Text(Format.short(r.n)).monospacedDigit().gridColumnAlignment(.trailing)
                     }
                 }
             }

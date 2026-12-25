@@ -7,6 +7,8 @@ A macOS menu bar app for people who run AI coding agents across one or more Macs
 - **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
 - **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
 
+**Download for Apple silicon:** [Fleet](https://github.com/coordinationresearch/fleet/releases/latest/download/Fleet.dmg), and [ParaFleet](https://github.com/coordinationresearch/paradev/releases/latest/download/ParaFleet-arm64.dmg), a ParaDev build whose [sidebar](#stage-hook-see-what-each-session-waits-on) sorts your sessions by what they wait on. See both at [fleet.coordination.inc](https://fleet.coordination.inc).
+
 <img src="docs/images/fleet.jpg" alt="Fleet's four menu bar items with their popovers open: Pipeline (merges per hour, sessions working and the workspaces waiting on you), Macs (four Macs' load and each section's numbers), Quotas (pace, runway and spend by day) and Battery (power, charge, power mode and energy use)">
 
 The numbers in this picture are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws it again.
@@ -41,7 +43,7 @@ For Quotas and Battery alone, download Fleet from [Releases](https://github.com/
 
 The build is signed ad hoc. To sign with your own team, set `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY` in `Mac/project.yml`.
 
-To see your sessions by stage inside ParaDev, add [Paradev Fleet](https://github.com/coordinationresearch/paradev), a ParaDev build with a sidebar for Fleet's stages. It installs beside the official app. The stage hook below fills the sidebar.
+To see your sessions by stage inside ParaDev, add [ParaFleet](https://github.com/coordinationresearch/paradev), a ParaDev build with a sidebar for Fleet's stages. It installs beside the official app. The stage hook below fills the sidebar.
 
 ## heavy: run builds where there's room
 
@@ -72,16 +74,15 @@ A Claude Code hook for [ParaDev](https://github.com/ParadevAI/Paradev) that file
 | `Done:` | ✅ closable |
 | `Later:` | ✋ a park the agent proposes; only you park a workspace in 💤 Later |
 
-```
-✋ Quick
-   🔧 Fix login  ⏳ 40m
-🏃 Running
-   🚀 Build wave  🟢 12m · done ~3:30
-```
+This is the sidebar in [ParaFleet](https://github.com/coordinationresearch/paradev), a ParaDev build made for these stages. The hook works in the official app too, without the Priority and Recent lists, the counts on closed projects, or the four-session grid.
+
+<img src="https://raw.githubusercontent.com/coordinationresearch/paradev/fleet/docs/images/paradev-fleet.png" width="320" alt="The sidebar: two marked sessions under Priority, two under Recent, then each project's sessions in folders by stage, such as Quick, Grill, Review, Done and Running. Closed projects show a count for each stage.">
+
+The projects and sessions in this picture are made up.
 
 A turn that ends without an opening, or breaks a rule, goes back to the agent once with the reason: a Quick over two sentences, a Done that still asks something, a Running time with no timer behind it, a Grill outside the format, UI changes with no Verify page, a question about looks with no mock, a long run with no check-in. Each rule can be switched off. Dialogs and failed turns file as Quick, a page the agent publishes files as Review, and Claude Haiku renames a workspace when its work moves to something else.
 
-It needs ParaDev and Claude Code. The workspaces file into stage folders for the projects you name, and every other workspace gets the stage icon before its name. [coordinationresearch/paradev](https://github.com/coordinationresearch/paradev) is a ParaDev build with a sidebar made for these stages: folders in a fixed order, counts per stage, and a four-session grid.
+It needs ParaDev and Claude Code. The workspaces file into stage folders for the projects you name, and every other workspace gets the stage icon before its name.
 
 1. Run `hooks/install.sh`. It copies the hook to `~/.claude/hooks/fleet/`, adds its entries to `~/.claude/settings.json` (your own entries stay), and starts a launch agent that sweeps the stages every 2 minutes. `hooks/install.sh --uninstall` takes all three out again.
 2. Paste `hooks/ending-a-turn.md` into `~/.claude/CLAUDE.md`, so agents know the openings and rules.

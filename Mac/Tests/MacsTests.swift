@@ -6,6 +6,13 @@ import XCTest
 /// The Macs item and popover over S2's `menu.py json` (Fixtures/macs.json, a live run on 2026-11-23).
 @MainActor
 final class MacsTests: XCTestCase {
+    func testAPopoverThePressClosedStaysClosed() {
+        // The press closed it at 100, and the release's action 0.3 seconds later must not open it again.
+        XCTAssertTrue(AppDelegate.sameClick(closed: 100, now: 100.3))
+        // The next click opens it.
+        XCTAssertFalse(AppDelegate.sameClick(closed: 100, now: 100.6))
+    }
+
     func testLoadHistorySummaryAveragesEachRange() throws {
         let now = Date(timeIntervalSince1970: 1_000_000)
         // An hour at 20% busy, then the last 30 minutes at 80%.
@@ -287,7 +294,7 @@ final class MacsTests: XCTestCase {
     /// A row's icons say what its old words did, and its hover says them in words.
     func testRowIconsAndHover() throws {
         typealias B = MacsReading.Builds
-        XCTAssertEqual(B(waiting: 0, room: 2, full: []).icons, [StatusIcon(symbol: "plus.circle", count: "2", tone: .good)])
+        XCTAssertEqual(B(waiting: 0, room: 2, full: []).icons, [StatusIcon(symbol: "plus.circle", count: "2")])
         XCTAssertEqual(B(waiting: 0, room: 0, full: ["load", "memory", "heat"]).icons.map(\.symbol),
                        ["gauge.with.dots.needle.67percent", "memorychip", "thermometer.high"])
         XCTAssertEqual(B(waiting: nil, room: nil, full: nil).icons.map(\.symbol), ["questionmark.circle"])
@@ -295,18 +302,24 @@ final class MacsTests: XCTestCase {
         var m = try JSONDecoder().decode(MacsReading.Mac.self,
                                          from: Data(#"{"key": "M", "name": "Atlas", "status": "calm", "level": 0, "per_core": 4}"#.utf8))
         m.builds = B(waiting: 16, room: 0, full: ["load", "memory", "heat"])
-        let icons = MacsView.icons(m, stops: ["Disk stops builds"])
-        XCTAssertEqual(icons.suffix(2), [StatusIcon(symbol: "hourglass", count: "16", tone: .warn),
-                                         StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)])
+        let icons = MacsView.icons(m, screenFails: true)
+        XCTAssertEqual(icons.suffix(2), [StatusIcon(symbol: "hourglass", count: "16"), MacsView.screenIcon])
+        XCTAssertFalse(MacsView.icons(m, screenFails: false).contains(MacsView.screenIcon), "a health failure outlines the load, with no icon of its own")
         XCTAssertEqual(MacsView.rowTip(m, use: (88, 84), quiet: nil, stops: ["Disk stops builds"]),
                        "Atlas: 4.0 per core, 88% CPU, 84% memory\nFull on load and memory, hot\n16 builds waiting\nDisk stops builds")
         XCTAssertEqual(MacsView.rowTip(m, use: (nil, 84), quiet: nil, stops: []).components(separatedBy: "\n").first,
                        "Atlas: 4.0 per core, CPU unknown, 84% memory")
         XCTAssertFalse(MacsView.rowTip(m, use: (1e20, .infinity), quiet: nil, stops: []).isEmpty, "a reading far out of range reads, not traps")
-        // Too many to fit: the grey reasons fold into one with a count, and the amber and red ones stay.
+        // Too many to fit: the reasons fold into one with a count, and the counts and the screen check stay.
         XCTAssertEqual(StatusIcons.folded(icons), [StatusIcon(symbol: "gauge.with.dots.needle.67percent", count: "+2"),
-                                                   StatusIcon(symbol: "hourglass", count: "16", tone: .warn),
-                                                   StatusIcon(symbol: "exclamationmark.octagon.fill", tone: .bad)])
+                                                   StatusIcon(symbol: "hourglass", count: "16"), MacsView.screenIcon])
+        // Every limit, a long count, a stale reading and a failed screen check at once stay inside the column, off the bars.
+        m.builds = B(waiting: 188, room: 0, full: ["load", "memory", "heat", "adapter", "saver"])
+        m.stale_s = 40
+        let kept = StatusIcons.kept(MacsView.icons(m, screenFails: true))
+        XCTAssertEqual(kept, [StatusIcon(symbol: "hourglass", count: "188"), MacsView.screenIcon])
+        let widest = NSHostingView(rootView: HStack(spacing: 6) { StatusIcons(icons: kept) }.font(.system(size: 12, weight: .medium)).monospacedDigit())
+        XCTAssertLessThanOrEqual(widest.fittingSize.width, MachineRow<EmptyView>.statusW)
         m.status = "unreachable"
         XCTAssertEqual(MacsView.rowTip(m, use: (nil, nil), quiet: nil, stops: []), "Atlas hasn't answered yet")
     }
