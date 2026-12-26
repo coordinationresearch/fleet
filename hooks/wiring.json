@@ -43,7 +43,7 @@
     {
       "hooks": [
         {
-          "command": "in=$(cat); case \"$in\" in *\"pages publish\"*) printf '%s' \"$in\" | /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py page;; esac",
+          "command": "in=$(cat); case \"$in\" in *\"pages publish\"*|*\"page publish\"*) printf '%s' \"$in\" | /usr/bin/python3 ~/.claude/hooks/fleet/session-stage.py page;; esac",
           "type": "command"
         }
       ],

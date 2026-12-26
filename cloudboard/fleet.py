@@ -81,8 +81,10 @@ def pipeline_projects(path=None):
 
 def source(p):
     """What a project's kept days counted: how it lands and its repo (the GitHub origin, else the clone's real path), so
-    merges.py and flow.py ask again for the days of a project that now reads another."""
-    return f'{p["lands"]}:{slug(p["path"]) or os.path.realpath(p["path"])}'
+    merges.py and flow.py ask again for the days of a project that now reads another. None when git didn't say what the
+    origin is, which is no sign that it changed."""
+    url = origin(p["path"])
+    return None if url is None else f'{p["lands"]}:{github(url) or os.path.realpath(p["path"])}'
 
 
 def pr_projects(projects=None):
@@ -160,11 +162,24 @@ MINE = """query($q: String!, $after: String) {
 }"""
 
 
-def slug(path):
-    """A checkout's GitHub origin as lowercase owner/name, or None."""
-    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", sh("git", "-C", str(path), "remote", "get-url", "origin",
-                                                                       timeout=10))
+def origin(path):
+    """A checkout's origin URL, "" when it has none (git exits 2), or None when git failed or didn't answer."""
+    try:
+        r = subprocess.run(["git", "-C", str(path), "remote", "get-url", "origin"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: r.stdout.strip(), 2: ""}.get(r.returncode)
+
+
+def github(url):
+    """A GitHub URL's lowercase owner/name, or None."""
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?/?$", url)
     return m.group(1).lower() if m else None
+
+
+def slug(path):
+    """A checkout's GitHub origin as lowercase owner/name, or None when it has none or git didn't say."""
+    return github(origin(path) or "")
 
 
 def github_lands(start, end=None):

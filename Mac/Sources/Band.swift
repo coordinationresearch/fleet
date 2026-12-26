@@ -30,14 +30,6 @@ struct Band: Equatable, Sendable, Codable {
     var returned: [Deadline]? = nil
     /// Everything with an end: the accounts' points now, and the weeks given back.
     private var due: [Deadline] { deadlines + (returned ?? []) }
-    /// The deadline that needs the fastest pace, so it sets the floor.
-    var binding: Deadline? { due.filter { $0.hours >= Self.soonest }.max { $0.needed < $1.needed } }
-    /// The deadlines to list, soonest first: each account's, and a week given back only when it sets the floor.
-    var rows: [Deadline] {
-        let own = deadlines.filter { $0.hours >= Self.soonest }
-        guard let binding, !own.contains(binding) else { return own }
-        return (own + [binding]).sorted { $0.hours < $1.hours }
-    }
     /// The steady pace that wastes nothing this week: the most any deadline needs.
     var floor: Double
     /// The steady pace that just reaches the leanest reset with nothing left.
@@ -95,15 +87,41 @@ struct Band: Equatable, Sendable, Codable {
             (spent, at) = (d.cumulative, d.hours)
         }
     }
-    /// The deadline the forecast misses by the most points an hour, when any.
-    var shortest: Deadline? { shortest(at: 0) }
-    /// The same, among the deadlines that `perHour` held from now would miss too.
-    func shortest(at perHour: Double) -> Deadline? {
-        due.filter { $0.short > 0.5 && $0.hours >= Self.soonest && $0.needed > perHour }.max { $0.short / $0.hours < $1.short / $1.hours }
+    /// The top of the band in each leg, then after the last one. The first is `ceilingNow`. Each later one is the fastest
+    /// pace that still reaches every reset, and each account's next one a week on, after the tops before it were spent, so
+    /// no path inside the band runs dry.
+    var tops: [Double] {
+        let refills = deadlines.map(\.refill), week = Sub.week / 3600
+        let total = deadlines.reduce(0) { $0 + $1.left } + 100 * Double(resets.count)
+        // Each coming reset, and what can be spent before it: what's there now and every week that came back earlier.
+        let counted = (refills + refills.map { $0 + week }).filter { $0 >= Self.soonest }.map { at in
+            (at: at, there: total + 100 * Double((refills + refills.map { $0 + week }).filter { $0 < at - Self.same }.count))
+        }
+        var out: [Double] = [], spent = 0.0, at = 0.0
+        for leg in legs + [Leg(needed: 0, hours: .infinity, lasts: .infinity)] {
+            let most = out.last.map { last in
+                counted.filter { $0.at > at + Self.same }.map { ($0.there - spent) / ($0.at - at) }.min() ?? last
+            } ?? ceilingNow
+            out.append(max(leg.needed, most))
+            spent += out[out.count - 1] * leg.lasts
+            at = leg.hours
+        }
+        return out
     }
-    /// Points an hour the forecast falls short by, at the worst deadline.
-    var shortRate: Double { shortest.map { $0.short / $0.hours } ?? 0 }
-
+    /// What `perHour` held from now leaves to expire, spending the soonest deadline first: `now`, by the account the points
+    /// are on, and `later`, of the weeks free resets give back, which no account holds yet. A reset minutes away counts here,
+    /// though not for the floor: it takes this pace first, and what it loses is lost.
+    func expiring(at perHour: Double) -> (now: [String: Double], later: Double) {
+        var spent = 0.0, now: [String: Double] = [:], later = 0.0
+        let all = deadlines.map { ($0, false) } + (returned ?? []).map { ($0, true) }
+        for (d, back) in all.sorted(by: { $0.0.hours < $1.0.hours }) where d.hours > 0 {
+            let take = min(d.left, max(0, perHour * d.hours - spent)), lost = d.left - take
+            spent += take
+            guard lost > 0.5 else { continue }
+            if back { later += lost } else { now[d.name, default: 0] += lost }
+        }
+        return (now, later)
+    }
     enum Zone: Sendable { case under, inside, over }
     func zone(_ perHour: Double) -> Zone { perHour < floor ? .under : perHour > ceiling ? .over : .inside }
     /// The zone of a rate over the last few hours, against ceilingNow.

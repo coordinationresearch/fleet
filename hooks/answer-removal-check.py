@@ -23,7 +23,7 @@ import time
 MESSAGE = (
     "Not run: Claude Code's removal check couldn't read this command the way the shell will, and nobody "
     "answers these dialogs here (hooks/answer-removal-check.py refused it). Send it again in a form the check "
-    "reads: `rm` full literal paths, no zsh `${(f)...}` loops (use `while read f; do ...; done < list` or "
+    "reads: `rm` full literal paths, no zsh parameter flags such as `${(f)...}` anywhere (use `while read f; do ...; done < list` or "
     "`xargs`), `cd <dir>` as its own call before an `rm`, and a script file instead of a long inline one. If it "
     "must run exactly as written, don't retry it: ask in your reply."
 )

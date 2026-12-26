@@ -85,7 +85,6 @@ class FailedRead(unittest.TestCase):
                 mock.patch.object(merges, "DAYS", days), \
                 mock.patch.object(merges, "datetime", clock(now or NOON)), \
                 mock.patch.object(merges, "pr_projects", lambda *_: [{"name": "orchard", "path": "/orchard", "lands": "prs"}]), \
-                mock.patch.object(merges, "slug", lambda _: "someone/orchard"), \
                 mock.patch.object(merges, "source", lambda _: source), \
                 mock.patch.object(merges, "day_hours", hours), mock.patch.object(merges, "github_lands", prs), \
                 mock.patch.object(merges, "other", other), redirect_stdout(out):
@@ -165,6 +164,73 @@ class FailedRead(unittest.TestCase):
             self.run_main(cache, self.good_hours, self.good_prs)
             reading, *_ = self.run_main(cache, self.failed, self.good_prs, source="prs:someone/elsewhere")
             self.assertEqual(sum(reading["repos"]["orchard"]), 0)
+
+    def test_a_source_git_doesnt_say_keeps_every_day(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "merge-days.json"
+            before, prs, _ = self.run_main(cache, self.good_hours, self.good_prs)
+            after, kept, _ = self.run_main(cache, self.failed, self.failed, source=None)
+            self.assertEqual((after["repos"]["orchard"], kept), (before["repos"]["orchard"], prs))
+            # What they counted stays too, so a change is still seen once git answers.
+            reading, kept, _ = self.run_main(cache, self.failed, self.failed, source="prs:someone/elsewhere")
+            self.assertEqual((sum(reading["repos"]["orchard"]), kept), (0, []))
+
+    def test_a_cache_from_before_sources_waits_for_git(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "merge-days.json"
+            before, *_ = self.run_main(cache, self.good_hours, self.good_prs)
+            kept = json.loads(cache.read_text())
+            del kept[merges.SKIP], kept[merges.SOURCES]
+            cache.write_text(json.dumps(kept))
+            after, *_ = self.run_main(cache, self.failed, self.failed, source=None)
+            self.assertEqual(after["repos"]["orchard"], before["repos"]["orchard"])
+            self.assertNotIn(merges.SOURCES, json.loads(cache.read_text()))
+
+    def test_one_default_git_cant_say_leaves_the_others_compared(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "merge-days.json"
+            self.run_main(cache, self.good_hours, self.good_prs)
+            kept = json.loads(cache.read_text())
+            del kept[merges.SKIP], kept[merges.SOURCES]
+            kept["skiff"] = dict(kept["orchard"])
+            cache.write_text(json.dumps(kept))
+            asked = iter(["prs:someone/elsewhere", "prs:someone/skiff"])  # now, then what the defaults say
+            defaults = {"orchard": "prs:someone/orchard", "skiff": None}
+            projects = [{"name": n, "path": "/" + n, "lands": "prs"} for n in defaults]
+            with mock.patch.object(merges, "GH", True), mock.patch.object(merges, "CACHE", cache), \
+                    mock.patch.object(merges, "DAYS", 3), mock.patch.object(merges, "datetime", clock(NOON)), \
+                    mock.patch.object(merges, "pr_projects", lambda given=None: projects), \
+                    mock.patch.object(merges, "source", lambda p: next(asked, None) or defaults[p["name"]]), \
+                    mock.patch.object(merges, "day_hours", self.failed), mock.patch.object(merges, "github_lands", self.failed), \
+                    mock.patch.object(merges, "other", lambda *_: ({"tidepool": [0] * 72}, True)), redirect_stdout(io.StringIO()):
+                merges.main()
+            after = json.loads(cache.read_text())
+            self.assertNotIn("orchard", after)
+            self.assertEqual(after["skiff"], kept["skiff"])
+
+    def test_an_old_cache_waits_until_git_can_say_what_it_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d) / "merge-days.json"
+            self.run_main(cache, self.good_hours, self.good_prs)
+            kept = json.loads(cache.read_text())
+            del kept[merges.SKIP], kept[merges.SOURCES]
+            cache.write_text(json.dumps(kept))
+            now, default = [{"name": "orchard", "path": "/new", "lands": "prs"}], [{"name": "orchard", "path": "/old", "lands": "prs"}]
+
+            def run(said):
+                with mock.patch.object(merges, "GH", True), mock.patch.object(merges, "CACHE", cache), \
+                        mock.patch.object(merges, "DAYS", 3), mock.patch.object(merges, "datetime", clock(NOON)), \
+                        mock.patch.object(merges, "pr_projects", lambda given=None: now if given is None else default), \
+                        mock.patch.object(merges, "source", lambda p: said[p["path"]]), \
+                        mock.patch.object(merges, "day_hours", self.failed), mock.patch.object(merges, "github_lands", self.failed), \
+                        mock.patch.object(merges, "other", lambda *_: ({"tidepool": [0] * 72}, True)), redirect_stdout(io.StringIO()):
+                    merges.main()
+                return json.loads(cache.read_text())
+            for _ in range(2):  # the old clone can't be read, so nothing says the days are the new one's
+                self.assertEqual(run({"/new": "prs:someone/elsewhere", "/old": None}), kept)
+            after = run({"/new": "prs:someone/elsewhere", "/old": "prs:someone/orchard"})
+            self.assertFalse({"orchard", merges.PRS} & set(after))
+            self.assertEqual((after[merges.SOURCES], after[merges.SKIP]), ({"orchard": "prs:someone/elsewhere"}, ["someone/elsewhere"]))
 
     def test_a_pr_kept_by_two_days_counts_once(self):
         with tempfile.TemporaryDirectory() as d:

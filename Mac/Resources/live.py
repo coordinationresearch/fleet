@@ -22,6 +22,8 @@ Usage: live.py [ledger name] [--rollout=<base64>]
 """
 import base64
 import calendar
+import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -41,6 +43,7 @@ NAME = next((a for a in sys.argv[1:] if not a.startswith("--rollout=")), "")
 STATE = os.path.join(HOME, ".local/state/fleet/live-state-v2%s.json" % ("-" + NAME if NAME else ""))
 UNREAD = os.path.join(HOME, ".local/state/fleet/codex-unread.jsonl")  # a line for each rollout that didn't read, and why
 NEW_KIND, NEW_COUNT = "a thread of a new kind", "a token count of a new shape"
+TURN_SECONDS = 60     # how long a run waits for the one before it, then reads without saving
 CODEX_SECONDS = 8     # how long a run reads rollouts before it leaves the rest to the next one
 WINDOW = 120          # minutes printed
 ACTIVE = 2            # a session counts as active for this many minutes after it writes
@@ -379,7 +382,48 @@ def windows(by, now_min):
     return total, buckets
 
 
+@contextlib.contextmanager
+def turn():
+    """This run's turn at STATE: True while it holds the lock, False when it waited TURN_SECONDS for a run that hangs. Without
+    a turn it prints its reading and saves nothing, so the hung one can't later put an older state over a newer. Every
+    other Mac's Fleet runs this here at once under one name ("peer"). Side by side they cut each other's JSON short, and
+    the next run, finding no state, read the whole week again: 28 s of CPU and 2 GB in place of 1 s and 50 MB
+    (2026-12-25)."""
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    until = time.monotonic() + TURN_SECONDS
+    with open(STATE + ".lock", "w") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mine = True
+                break
+            except BlockingIOError:
+                mine = False
+                if time.monotonic() >= until:
+                    break
+                time.sleep(0.1)
+        yield mine
+
+
+def save(state):
+    """Writes STATE whole, through a file of this run's own: a Mac on an older Fleet takes no turn and writes STATE.tmp."""
+    text = json.dumps(state)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(STATE) + ".", suffix=".tmp", dir=os.path.dirname(STATE))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, STATE)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
 def main():
+    with turn() as mine:
+        read(mine)
+
+
+def read(saves):
     now_min = int(time.time()) // 60
     try:
         with open(STATE) as f:
@@ -514,11 +558,8 @@ def main():
     state = {"files": files, "act": act, "usd": usd, "fable": fable, "seen": seen, "last_run": now_min,
              "next_id": next_id, "prices": repr(PRICES), "since": max(covered, now_min - KEEP_SPEND),
              "fable_since": max(fable_covered, now_min - KEEP_SPEND), **({"codex": state["codex"]} if "codex" in state else {})}
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, STATE)
+    if saves:
+        save(state)
 
     out = {"host": local_host_name(), "now": now_min * 60,
            "start": (now_min - WINDOW + 1) * 60}

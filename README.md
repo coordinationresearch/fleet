@@ -140,7 +140,7 @@ diskguard/install.sh --enable     # turn it on: it runs every 30 minutes
 diskguard/install.sh --uninstall  # turn it off
 ```
 
-- **Always:** it removes subagent worktrees (`<repo>/.claude/worktrees/agent-*`) that nothing has touched for 24 hours, or 2 hours under 20 GiB free. It first saves uncommitted work as a commit: `git show refs/disk-guard/<name>` in that repo. A worktree it can't save in full stays. It also clears tsx's temp cache past 50,000 files.
+- **Always:** it removes subagent worktrees (`<repo>/.claude/worktrees/agent-*`) that nothing has touched for 24 hours, or 2 hours under 50 GiB free. Worktrees with other names there, and linked worktrees in `~/Library/Caches` untouched for 3 days, go only once their commits are on `main`, `master` or a pushed branch. It first saves uncommitted work as a commit: `git show refs/disk-guard/<name>` in that repo. Files git ignores aren't saved: once a worktree's commits are on `main` or `master`, they are deleted with it, `.env.local` and logs included. Before that, an ignored file that isn't build output keeps the worktree. It also clears tsx's temp cache past 50,000 files.
 - **Under 50 GiB free:** it empties package manager and developer caches (Homebrew, npm, pip, uv, pnpm, bun and others listed in `disk-guard.py`), and removes temp folders and Xcode DerivedData untouched for 3 days, simulators whose runtime is gone, old iOS device support, and build output such as `node_modules` in idle Claude Code worktrees.
 
 It looks for repos in `~/Developer`, `~/Projects`, `~/Repos`, `~/Code`, `~/src`, `~/dev` and `~/.paradev/worktrees`. To change that or the 50 GiB line, write `~/.config/fleet/disk-guard.json`:

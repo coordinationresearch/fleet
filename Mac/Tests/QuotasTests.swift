@@ -359,8 +359,6 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(band.next?.name, "A")
         // At 1 an hour, a gets 10 of its 20 by its reset and the pair 20 of 80 by b's.
         XCTAssertEqual(band.deadlines.map(\.short), [10, 60])
-        XCTAssertEqual(band.shortest?.name, "B")
-        XCTAssertEqual(band.shortRate, 3, accuracy: 0.001)
         XCTAssertEqual(band.zone(3), .under)
         XCTAssertEqual(band.zone(5), .inside)
         XCTAssertEqual(band.zone(9), .over)
@@ -438,9 +436,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(band.zoneNow(50), .inside)
         XCTAssertEqual(band.zoneNow(150), .over, "even with every reset used")
         XCTAssertGreaterThan(band.legs[1].needed, 7, "the weeks given back have to be spent too")
-        // The forecast alone misses the offer's end; 50/h doesn't.
-        XCTAssertNotNil(band.shortest(at: 0))
-        XCTAssertNil(band.shortest(at: 50))
+        XCTAssertEqual(band.expiring(at: 50).now, [:])
         // 10 due at the offer's end in 20h and 20 more at 100h are covered at 1 an hour. The week the reset gives back,
         // due at 50h, isn't: 110 by then, 50 spent.
         let given = Band.from(deadlines: [
@@ -449,35 +445,95 @@ final class QuotasTests: XCTestCase {
             Band.Deadline(name: "late", reset: now.addingTimeInterval(200 * 3600), left: 20, cumulative: 0, hours: 200, forecast: 0),
         ], forecast: [1])
         XCTAssertTrue(given.deadlines.allSatisfy { $0.short == 0 })
-        XCTAssertEqual(given.shortest?.reset, now.addingTimeInterval(50 * 3600))
-        XCTAssertEqual(given.shortest?.short ?? 0, 60, accuracy: 0.01)
+        XCTAssertEqual(given.expiring(at: 1).now, [:], "the 10 it holds now are spent in time")
+        XCTAssertEqual(given.expiring(at: 1).later, 60, accuracy: 0.01)
         XCTAssertEqual(given.floor, 2.2, accuracy: 0.001)
-        XCTAssertEqual(given.binding?.hours ?? 0, 50, accuracy: 0.001, "the week given back sets the floor, so it's listed")
-        XCTAssertEqual(given.rows.map(\.name), ["free", "free", "late"])
-        XCTAssertEqual(band.rows.count, 9)
         // Used, they're gone: 50/h runs dry.
         XCTAssertEqual(Band.from(subs: fleet(free: false), forecast: [6], now: now).zoneNow(50), .over)
         // In the last quarter hour a free reset counts for nothing, like any deadline that close.
         XCTAssertEqual(Band.from(subs: fleet(free: true), forecast: [6], now: end.addingTimeInterval(-600)).resets, [])
     }
 
-    @MainActor func testPaceMeterLabelsNeverOverlap() {
-        let l: [CGFloat] = [36, 22, 44, 22, 40], width: CGFloat = 396
-        for floor in stride(from: CGFloat(0), through: width, by: 6) {
-            for ceiling in stride(from: floor, through: width, by: 6) {
-                let c = PaceSection.centers(floor: floor, ceiling: ceiling, width: width, labels: l)
-                XCTAssertTrue(c[1] != nil && c[2] != nil && c[3] != nil, "\(floor) \(ceiling)")
-                var end: CGFloat = -0.01
-                for (at, w) in zip(c, l) {
-                    guard let at else { continue }
-                    XCTAssertGreaterThanOrEqual(at - w / 2, end - 0.01, "\(floor) \(ceiling)")
-                    end = at + w / 2
+    func testExpiringPutsEachPointOnItsAccount() {
+        // 20 due in 10h and 60 in 20h. At 1 an hour a loses 10, and b, with the next 10 hours, loses 50.
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 80, weekReset: now.addingTimeInterval(10 * 3600)),
+                    Sub(name: "b", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(20 * 3600))]
+        let band = Band.from(subs: subs, forecast: [1], now: now)
+        XCTAssertEqual(band.expiring(at: 1).now, ["A": 10, "B": 50])
+        XCTAssertEqual(band.expiring(at: 0).now, ["A": 20, "B": 60])
+        XCTAssertEqual(band.expiring(at: band.floor).now, [:], "the floor wastes nothing")
+    }
+
+    func testNoPathInsideTheBandRunsDry() {
+        // 100 points due in 2 hours, then only the 100 that come back until an empty account resets at 22 hours.
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 0, weekReset: now.addingTimeInterval(2 * 3600)),
+                    Sub(name: "b", kind: .claude, weekUsed: 100, weekReset: now.addingTimeInterval(22 * 3600))]
+        let band = Band.from(subs: subs, forecast: [1], now: now)
+        XCTAssertEqual(band.tops[0], 50, accuracy: 0.01)
+        XCTAssertEqual(band.tops[1], 200.0 / 168, accuracy: 0.01, "the 200 that come back last until a's second reset, 168 hours on")
+        // Along the tops, what's spent by each reset is never more than there was.
+        let many = Band.from(subs: [(72.0, 2.0), (30, 50), (10, 90), (60, 140)].enumerated().map { i, v in
+            Sub(name: "s\(i)", kind: .claude, weekUsed: v.0, weekReset: now.addingTimeInterval(v.1 * 3600))
+        }, forecast: [1], now: now)
+        XCTAssertEqual(many.tops.count, many.legs.count + 1)
+        let left = many.deadlines.reduce(0) { $0 + $1.left }
+        for (i, d) in many.deadlines.enumerated() {
+            var spent = 0.0, at = 0.0
+            for (leg, top) in zip(many.legs, many.tops) { spent += top * max(0, min(leg.hours, d.hours) - at); at = leg.hours }
+            XCTAssertLessThanOrEqual(spent, left + 100 * Double(i) + 0.01, d.name)
+        }
+        for (leg, top) in zip(many.legs, many.tops) { XCTAssertGreaterThanOrEqual(top, leg.needed - 0.001) }
+        XCTAssertEqual(Band.from(subs: [], forecast: [1], now: now).tops.count, 1)
+        // After the last reset there's a week to go on the 100 it brought.
+        let one = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 0, weekReset: now.addingTimeInterval(2 * 3600))], forecast: [1], now: now)
+        XCTAssertEqual(one.tops[1], 100.0 / 168, accuracy: 0.01)
+    }
+
+    @MainActor func testPaceChartSaysItsStepsAndHoursAloud() {
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 0, weekReset: now.addingTimeInterval(2 * 3600)),
+                    Sub(name: "b", kind: .claude, weekUsed: 100, weekReset: now.addingTimeInterval(22 * 3600))]
+        let band = Band.from(subs: subs, forecast: [1], now: now)
+        XCTAssertEqual(PaceChart.spoken(band: band, past: [nil, 12, 3]),
+                       "Points an hour that waste nothing and don't run dry: 50.0 to 50.0 for 2h, then 0.0 to 1.2. The last 3 hours peaked at 12.0; the last hour was 3.0. Hours unread: 1.")
+        // One step past the day drawn is the only one said.
+        let far = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(60 * 3600))], forecast: [1], now: now)
+        XCTAssertEqual(PaceChart.spoken(band: far, past: [nil]), "Points an hour that waste nothing and don't run dry: 1.0 to 1.0.")
+    }
+
+    @MainActor func testPaceChartHours() {
+        let steps = [(0.5, 3.0), (0.9, 1), (1.5, 2), (23.5, 5), (24.5, 9)].map { Burn.Step(at: now.addingTimeInterval(-$0.0 * 3600), points: $0.1) }
+        let past = PaceChart.past(steps, now: now)
+        XCTAssertEqual(past.count, 24)
+        XCTAssertEqual([past[23], past[22], past[21], past[0]], [4, 2, 0, 5])
+        // Hours before the log starts, and since its reads began failing, are unknown and not zero.
+        let cut = PaceChart.past(steps, now: now, since: now.addingTimeInterval(-22 * 3600), dark: now.addingTimeInterval(-2 * 3600))
+        XCTAssertEqual(cut.map { $0 == nil }, [true, true] + Array(repeating: false, count: 20) + [true, true])
+    }
+
+    @MainActor func testPaceChartLabelsKeepClearOfThePaceLine() {
+        for from in stride(from: CGFloat(0), through: 90, by: 3) {
+            for to in stride(from: from, through: 98, by: 3) {
+                for clear in stride(from: CGFloat(0), through: 98, by: 2) {
+                    guard let at = PaceChart.label(from: from, to: to, clear: clear) else { continue }
+                    XCTAssertGreaterThanOrEqual(at - 6, from - 0.01); XCTAssertLessThanOrEqual(at + 6, to + 0.01)
+                    if clear > from, clear < to { XCTAssertGreaterThanOrEqual(abs(at - clear), 7.99, "\(from) \(to) \(clear)") }
                 }
-                XCTAssertLessThanOrEqual(end, width + 0.01, "\(floor) \(ceiling)")
             }
         }
-        // With room, each number sits under its own edge of the band.
-        XCTAssertEqual(PaceSection.centers(floor: 140, ceiling: 300, width: width, labels: l), [70, 140, 220, 300, 348])
+        XCTAssertEqual(PaceChart.label(from: 0, to: 40, clear: 80), 20)
+        XCTAssertNil(PaceChart.label(from: 0, to: 11, clear: 80))
+    }
+
+
+    @MainActor func testAnAccountsRateIsUnknownWhileReadsFail() {
+        var sub = Sub(name: "a", kind: .claude, weekUsed: 10)
+        XCTAssertNil(RecentUse.rate(sub, unread: true))
+        sub.used2h = 4
+        XCTAssertNil(RecentUse.rate(sub, unread: false))
+        XCTAssertEqual(RecentUse.rate(sub, unread: true), "?/h")
+        sub.rateNow = 9
+        XCTAssertEqual(RecentUse.rate(sub, unread: false), "9/h")
+        XCTAssertEqual(RecentUse.rate(sub, unread: true), "?/h")
     }
 
     func testBandSkipsResetsMinutesAwayAndDeadLogins() {
@@ -488,7 +544,12 @@ final class QuotasTests: XCTestCase {
         let band = Band.from(subs: subs, forecast: [10], now: now)
         // a's 10 minutes away doesn't set the floor; its points count toward b's deadline: 60 over 30h.
         XCTAssertEqual(band.floor, 2, accuracy: 0.001)
-        XCTAssertNil(band.shortest)
+        // It still takes this pace first, and loses what 10 minutes can't spend.
+        XCTAssertEqual(band.expiring(at: 10).now["A"] ?? 0, 10 - 10.0 / 6, accuracy: 0.01)
+        let soon = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 80, weekReset: now.addingTimeInterval(600)),
+                                    Sub(name: "b", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(3600))], forecast: [1], now: now)
+        XCTAssertEqual(soon.expiring(at: 60).now["A"] ?? 0, 10, accuracy: 0.01)
+        XCTAssertEqual(soon.expiring(at: 60).now["B"] ?? 0, 10, accuracy: 0.01, "10 of the hour's 60 went to a")
     }
 
     func testBandForecastRepeatsTheSameHoursOfPastWeeks() {
@@ -659,9 +720,11 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(steps.map(\.points), [6, 2, 3])
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm"
         let at = f.date(from: "2026-11-23 10:00")!
-        // Each account's last hour, for the in-use rings: a's 9:00 rise is an hour old at 10:00.
-        XCTAssertEqual(state.lastHour(now: at), ["b@x.com": 5])
-        XCTAssertEqual(state.lastHour(now: f.date(from: "2026-11-23 09:30")!), ["a@x.com": 6, "b@x.com": 2])
+        // Each account's use lately, for its row: a's 9:00 rise is an hour old at 10:00.
+        XCTAssertEqual(state.used(minutes: 60, now: at), ["b@x.com": 5])
+        XCTAssertEqual(state.used(minutes: 120, now: at), ["a@x.com": 6, "b@x.com": 5])
+        XCTAssertEqual(state.used(minutes: Burn.current, now: at), ["b@x.com": 3])
+        XCTAssertEqual(state.used(minutes: 60, now: f.date(from: "2026-11-23 09:30")!), ["a@x.com": 6, "b@x.com": 2])
         let burn = Burn.from(steps, subs: 7, now: at)
         XCTAssertNil(burn.perHour[30])               // 30m is no longer a window
         XCTAssertEqual(burn.perHour[120], 11.0 / 2)

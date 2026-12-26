@@ -7,6 +7,8 @@ import Foundation
 struct Burn: Equatable, Sendable, Codable {
     /// The windows the burn row shows, in minutes.
     static let windows = TimeRange.picks.map(\.minutes)
+    /// The window an account row's current rate covers, in minutes.
+    static let current = 20
     /// The window Pace band reads, whichever is picked: its floor is what the next hours need, and spend-down holds the
     /// same 4 hours against it. A month's average beside that floor can read as far short when the last hours aren't.
     static let recent = 240
@@ -82,12 +84,12 @@ struct Burn: Equatable, Sendable, Codable {
         var lastFail: Date?
         /// When each stretch of failed reads began, once three accounts failed in it.
         var outages: [Date] = []
-        /// Each account's steps over the two hours before its last rise, for the sub rows' in-use marks.
+        /// Each account's steps over the two hours before its last rise, for the account rows' numbers.
         var recent: [String: [Step]] = [:]
 
-        /// Points each account used in the hour before `now`, for the accounts that used any.
-        func lastHour(now: Date) -> [String: Double] {
-            let since = now.addingTimeInterval(-3600)
+        /// Points each account used in the last `minutes`, two hours at most, for the accounts that used any.
+        func used(minutes: Int, now: Date) -> [String: Double] {
+            let since = now.addingTimeInterval(-Double(minutes) * 60)
             return recent.compactMapValues { steps in
                 let points = steps.reduce(0) { $0 + ($1.at > since && $1.at <= now ? $1.points : 0) }
                 return points > 0 ? points : nil
@@ -343,8 +345,8 @@ final class BurnLog {
     /// When cswap's usage reads started failing for every account, while they still fail.
     func dark(now: Date) -> Date? { state.dark(now: now) }
 
-    /// Points each account, by email, used in the last hour, as of the last `read`.
-    func lastHour(now: Date) -> [String: Double] { state.lastHour(now: now) }
+    /// Points each account, by email, used in the last `minutes`, as of the last `read`.
+    func used(minutes: Int, now: Date) -> [String: Double] { state.used(minutes: minutes, now: now) }
 
     func read(now: Date) -> [Burn.Step] {
         let merge = series.map { FileManager.default.fileExists(atPath: $0.path) } ?? false

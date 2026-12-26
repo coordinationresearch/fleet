@@ -8,9 +8,13 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var name: String
     var kind: Kind
     var active = false
-    /// Weekly points used in the last hour, from cswap's log; nil when none. Sessions keep the account they
+    /// Whether this Mac's next new sessions start here (NewSessions); nil while that's unknown.
+    var takesNew: Bool?
+    /// Weekly points used in the last 2 hours, from cswap's log; nil when none. Sessions keep the account they
     /// started on after cswap switches, and cloud lanes and `cswap run` pick their own, so several burn at once.
-    var lastHour: Double?
+    var used2h: Double?
+    /// Points an hour over the last 20 minutes. cswap reads whole percents, so it moves in steps of 3. Nil when none.
+    var rateNow: Double?
     /// Whether an offer's free weekly reset is still unused here, nil when none is on (Offer).
     var freeReset: Bool?
     /// Percent of the weekly limit used, 0...100.

@@ -26,7 +26,7 @@ os.environ["PATH"] = f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin
 HOME = Path.home()
 # fleet.py is bundled beside this file.
 import fleet  # noqa: E402
-from fleet import DEFAULT_PROJECTS, checkouts, github_lands, pr_projects, project_lands, slug, source  # noqa: E402
+from fleet import DEFAULT_PROJECTS, checkouts, github_lands, pr_projects, project_lands, source  # noqa: E402
 
 # Without gh no PR day is asked for or kept, so one is asked for once gh is there. A deployed fleet.py from before it
 # checked for gh has it.
@@ -113,6 +113,14 @@ def other(first, prs, unread=()):
     return out, ok
 
 
+def left_out(projects, sources):
+    """The repos Other's searches leave out: each "prs" project's, from its fleet.source. None when git didn't say one."""
+    if None in sources.values():
+        return None
+    repos = [(p["path"], sources[p["name"]].split(":", 1)[1]) for p in projects]
+    return sorted(path if repo == os.path.realpath(path) else repo for path, repo in repos)
+
+
 def main():
     now = datetime.now().astimezone()
     days = midnights(now)
@@ -125,22 +133,35 @@ def main():
     # Kept days stand only while what they counted does: Other's while its searches leave out the same repos (a
     # project moved into or out of a bar of its own changes them), and each project's while it reads the same repo.
     # A cache from before these were kept was the defaults', the only projects there were. The cache is written whole
-    # at the end, so a run that stops partway keeps the old days and the old lists together.
-    skip = sorted(slug(path) or path for _, path in repos_prs)
+    # at the end, so a run that stops partway keeps the old days and the old lists together. A repo git didn't say
+    # (a None source) hasn't changed: its days and what they counted stay for the next run to compare.
     sources = {p["name"]: source(p) for p in projects}
+    # A default git couldn't say in such a cache stays unsaid in it, so each run asks again until one can compare.
+    rows = lambda name: name in cache or name in cache.get(LAST, {})
+    defaults = pr_projects([dict(p) for p in DEFAULT_PROJECTS]) if cache else []
+    if SKIP in cache:
+        defaults = [p for p in defaults if rows(p["name"]) and p["name"] not in cache.get(SOURCES, {})]
+    before = {p["name"]: source(p) for p in defaults}
     # Without gh no "prs" project is read, which says nothing about what the kept days counted: they stay.
     if GH:
-        defaults = pr_projects([dict(p) for p in DEFAULT_PROJECTS]) if SKIP not in cache else []
         last = cache.get(LAST, {})
-        if cache.get(SKIP, sorted(slug(p["path"]) or p["path"] for p in defaults)) != skip:
+        was, was_skip = {**before, **cache.get(SOURCES, {})}, cache.get(SKIP, left_out(defaults, before))
+        skip = left_out(projects, sources)
+        skip = was_skip if skip is None else skip
+        if was_skip is not None and was_skip != skip:
             cache.pop(PRS, None)
             last.pop(PRS, None)
-        was = cache.get(SOURCES, {p["name"]: source(p) for p in defaults})
+        sources = {name: was.get(name) if s is None else s for name, s in sources.items() if s is not None or name in was}
+        unsaid = {name for name, s in was.items() if s is None and rows(name)}
         for name in {*cache, *last}:
-            if not name.startswith("_") and name != PRS and was.get(name) != sources.get(name):
+            if not name.startswith("_") and name != PRS and name not in unsaid and was.get(name) != sources.get(name):
                 cache.pop(name, None)
                 last.pop(name, None)
-        cache[SKIP], cache[SOURCES] = skip, sources
+        sources = {name: s for name, s in sources.items() if s is not None and name not in unsaid}
+        if sources:
+            cache[SOURCES] = sources
+        if skip is not None and (was_skip is not None or not rows(PRS)):
+            cache[SKIP] = skip
     jobs = [(name, repo, s, e) for name, repo in repos_prs for s, e in days
             if s.strftime("%Y-%m-%d") not in cache.get(name, {})]
     pr_days = [(s, e) for s, e in days if s.strftime("%Y-%m-%d") not in cache.get(PRS, {})] if GH else []

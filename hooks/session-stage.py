@@ -193,6 +193,7 @@ CLAUDE = os.path.expanduser("~/.local/bin/claude")
 CHECK_EVERY = 2  # user replies between rename checks.
 RETRY_WAITS = (0, 30, 90, 240)  # Seconds before each try of a failed update.
 HOLD = 2 * 3600  # A name stays at least this long before another rename.
+NAME_MAX = 18  # A name's longest, its emoji included and the stage, mark and clock left out: the title policy's limit.
 SETTLE = 600  # Name changes this soon after the hook first sees a workspace are the title policy's.
 # Words that announce a new focus. Length isn't one: dictated replies run long.
 SHIFT = re.compile(r"\b(actually|instead|switch(ing)? (to|gears)|mov(e|ing) on|unrelated|"
@@ -220,8 +221,8 @@ NOTICES = (
 )
 # 12- or 24-hour: agents write "Running until 2:10" and "Running until 17:47".
 CLOCK = re.compile(r"\b(2[0-3]|[01]?\d):([0-5]\d)\b")
-# A `pages publish --help` publishes nothing.
-PAGE = re.compile(r"\b(superset|paradev)\b[^|;&\n]*\bpages\s+publish\b(?![^|;&\n]*\s(--help|-h)\b)")
+# `page publish` is the CLI's own alias. A `pages publish --help` publishes nothing.
+PAGE = re.compile(r"\b(superset|paradev)\b[^|;&\n]*\bpages?\s+publish\b(?![^|;&\n]*\s(--help|-h)\b)")
 # A Plan page shows progress, not the options a visual question asks about.
 PLAN_PAGE = re.compile(r"(?!)")
 _HM = r"(?:2[0-3]|[01]?\d):[0-5]\d"
@@ -470,9 +471,14 @@ def haiku(prompt):
     if not RENAME:  # Off in the config: no name, no emoji, no repair, and no `claude -p` on the user's quota.
         return ""
     env = {k: v for k, v in os.environ.items() if not k.startswith("SUPERSET_")}
-    out = subprocess.run([CLAUDE, "-p", "--model", "haiku", "--no-session-persistence",
-                          "--tools", "", "--strict-mcp-config", "--setting-sources", "", prompt],
-                         capture_output=True, text=True, timeout=60, env=env, cwd="/tmp")
+    try:
+        out = subprocess.run([CLAUDE, "-p", "--model", "haiku", "--no-session-persistence",
+                              "--tools", "", "--strict-mcp-config", "--setting-sources", "", prompt],
+                             capture_output=True, text=True, timeout=60, env=env, cwd="/tmp")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if out.returncode:  # "Not logged in · Please run /login" comes on stdout.
+        return ""
     return out.stdout.strip().splitlines()[-1].strip() if out.stdout.strip() else ""
 
 
@@ -556,6 +562,57 @@ def add_emoji(base, first):
     e = e.split()[0] if e else ""
     ok = has_emoji(e) and len(e) <= 4 and not e.startswith(("💬", "📝", *MARKS.values()))
     return f"{e} {base}" if ok else base
+
+
+def typed(ws, last_set, base, first):
+    """Whether a long name that replaced last_set soon after the workspace was made is one the user typed. The title
+    policy writes none that long, so where it runs, or once its failure label stood, only the prompt's own opening
+    comes from ParaDev. Without the policy (the rented Mac) ParaDev writes long titles itself, so it can't tell there."""
+    return (len(base) > NAME_MAX and bool(first) and not prompt_title(ws, base, first)
+            and (placeholder(last_set) or os.path.exists(policy_path())))
+
+
+FILLER = set("a an and at by for from in into is it its of on or our please so that the their this to we with".split())
+
+
+def own_emoji(name):
+    """The emoji a name starts with, on its own before a space, or ""; "🚀Launch pad" has none."""
+    head = name.partition(" ")[0]
+    return head if has_emoji(name) and " " in name and not re.search(r"\w", head) else ""
+
+
+def clipped(name):
+    """name cut to its first telling words, whole ones, that fit NAME_MAX with its emoji. A plain name leaves room for
+    the emoji it gets later. Needs no model, so a long name never stays because Haiku didn't answer."""
+    head = own_emoji(name)
+    rest = name[len(head):]
+    room = NAME_MAX - (len(head) + 1 if head else 3)
+    words = [w for w in rest.split() if w.lower() not in FILLER] or rest.split()
+    kept = ""
+    for w in words:
+        longer = f"{kept} {w}".strip()
+        if len(longer.rstrip(",:;.-")) > room:
+            break
+        kept = longer
+    kept = kept.rstrip(",:;.-") or words[0][:room]
+    return f"{head} {kept}".strip()
+
+
+def shortened(name, first):
+    """(a name of NAME_MAX characters at most that says what the long one does, whether it was only cut). A name's own
+    emoji stays, since he finds workspaces by it."""
+    prompt = (
+        f"Shorten a coding workspace's name for a narrow sidebar: \"{name}\". The session began with: "
+        f"{first[:600]!r}\n\nKeep the name's own most telling words: one emoji that fits, a space, and a short noun "
+        f"phrase, {NAME_MAX} characters at most including the emoji and aiming for 10 to 14, like \"⚡ Scroll perf\" or "
+        "\"🔐 iOS login bug\". Never use 💬, 📝, 🚨 or ⭐, the product name, or umbrella words like update, fixes, "
+        "issues, UI or stuff. Reply with only the name.")
+    n = retry_name(prompt, haiku(prompt))
+    if n and own_emoji(name):
+        n = f"{own_emoji(name)} {topic(n)}"
+    if n and has_emoji(n) and len(n) <= NAME_MAX and n.lower() != "keep" and not n.startswith(tuple(MARKS.values())):
+        return n, False
+    return clipped(name), True
 
 
 def renamed(base, first, last, manual, history, before=""):
@@ -963,6 +1020,21 @@ FIX_PICKED = re.compile(r"\bi'?d (?:make the |go with the )?fix\b|\bi would (?:m
 CONDITION = re.compile(r"\b(once|after|when|until|unless|if|but|later|tomorrow)\b", re.I)
 
 
+# The reasons the send-back below accepts for keeping the Quick. On 2026-12-25 one session gave them four times and was
+# sent back each time.
+KEEP_QUICK = re.compile(r"\bchanges? (?:what|(?:\w+ ){1,4}?)\s*you(?:['’]ll)? see\b|"
+                        r"\bfix(?:es)? (?:(?:to|must|have to|has to) )?waits? for your (?:go|yes)\b", re.I)
+DENIED = re.compile(r"n['’]t\b|\b(?:not|no|nothing|never|none)\b", re.I)
+
+
+def keeps_quick(text):
+    """True when the reply says the fix changes something he sees, or waits on his go."""
+    for m in KEEP_QUICK.finditer(text or ""):
+        if not DENIED.search(re.split(r"[.?!:,;\n]", text[:m.start()])[-1] + m.group(0)):
+            return True
+    return False
+
+
 def fix_picked(text):
     """True when the reply recommends making the fix, with no condition on it in the same sentence, before or after."""
     text = text or ""
@@ -1099,7 +1171,7 @@ def ending_problem(line, text):
         steps = "commands, pasting output, or a slash command"
         return ("his step", f"your Quick hands the user a step you can run yourself: {steps}. Do it, then "
                 "end the turn again. Ask him only after it failed, and say what failed.")
-    if stage == QUICK and FIX_OR_LEAVE.search(low) and fix_picked(text):
+    if stage == QUICK and FIX_OR_LEAVE.search(low) and fix_picked(text) and not keeps_quick(text):
         return ("fix offered", "your Quick asks whether to make a fix your own reply recommends. The Quick bullet in "
                 "~/.claude/CLAUDE.md says a Quick never asks to fix what his question found broken, or to make a "
                 "reversible fix with a way back: make the fix, then report it. Make it now, then end the turn again "
@@ -1804,7 +1876,9 @@ TIMER = re.compile(r"date \+%s|^\s*sleep\s+\d")
 BG_ID = re.compile(r"background with ID: (\w+)|moved to the background \(ID: (\w+)\)")
 BASH_BG = re.compile(r"\s*Command (?:running in background with ID: (\w+)|[^\n]*?moved to the background \(ID: (\w+)\))")
 AGENT_BG = re.compile(r"Async agent launched successfully\.[^\n]*\nagentId: (\w+)")
-ENDED = re.compile(r"<task-id>(\w+)</task-id>.*?<status>(?:completed|failed|killed|stopped)</status>")
+# One notice can name several tasks, as after a killed session: reading only the first kept a dead land "running" for a
+# day and sent two Reviews back. Each id looks ahead to its own notice's status.
+ENDED = re.compile(r"<task-id>(\w+)</task-id>(?=(?:(?!</task-notification>).)*?<status>(?:completed|failed|killed|stopped)</status>)")
 
 
 
@@ -2481,14 +2555,15 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         # replacing its failure label isn't one to hold either.
         if now - st["seen_at"] < SETTLE or placeholder(st["last_set"]):
             log(f"{ws_id[:8]} named: {st['last_set']} -> {base}")
+            if transcript and os.path.exists(transcript) and typed(ws, st["last_set"], base, owner_prompts(transcript)[0]):
+                st.update(manual=True, renamed_at=now)
         else:  # He renamed it by hand.
             st.update(manual=True, replies=0, shift=False, renamed_at=now)
             log(f"{ws_id[:8]} renamed by hand: {st['last_set']} -> {base}")
         if not has_emoji(base) and transcript:
             first = owner_prompts(transcript)[0]
-            # An emoji makes a name look chosen, so the raw prompt gets none and the repair below replaces it. Any
-            # other long name may be one he just typed: SETTLE hides a rename by hand, and the emoji keeps it.
-            if cron or st.get("manual") or not prompt_title(ws, base, first):
+            # An emoji makes a name look chosen, so ParaDev's own long title gets none and the repair below replaces it.
+            if cron or st.get("manual") or not long_own(ws, base):
                 base = add_emoji(base, first)
     # The title policy's failure label, or a name nobody chose: try for a real name, at most every 10 minutes.
     if transcript and now - st.get("repair_at", 0) > 600 and os.path.exists(transcript) and (
@@ -2508,6 +2583,21 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         if first and not prompt_title(ws, base, first):
             st["emoji_at"] = time.time()
             base = add_emoji(base, first)
+    # No name runs past the limit, whoever gave it: ParaDev, a script, an automation or an agent. Only one he typed himself stays.
+    # A name it could only cut, since Haiku didn't answer, is shortened again from the long one 10 minutes later.
+    was = st.get("clipped") or {}
+    again = bool(was) and topic(was["to"]) == topic(base) and now - was.get("at", 0) > 600
+    if RENAME and (len(base) > NAME_MAX or again) and not st.get("manual") and ws.get("type") != "main":
+        first = owner_prompts(transcript)[0] if transcript and os.path.exists(transcript) else ""
+        long = base
+        if again:  # With the emoji it may have been given since.
+            long = was["from"] if own_emoji(was["from"]) else f"{own_emoji(base)} {was['from']}".strip()
+        base, cut = shortened(long, first)
+        if cut:
+            st["clipped"] = {"from": long, "to": base, "at": time.time()}
+        else:
+            st.pop("clipped", None)
+        log(f"{ws_id[:8]} shortened: {long} -> {base}{' (cut)' if cut else ''}")
     st["automation"], st["answered"] = cron, answered
     st["page"] = page or False
     if kind == "page":
@@ -2645,7 +2735,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     log(f"{ws_id[:8]} {kind} -> {folder} | {name} | {'changed' if args else 'same'} | {line[:80]}")
     if first_run:
         try:
-            supersede(ws_id, base)
+            supersede(ws_id, read_base)  # The automation's own name, before the limit shortened it.
         except Exception as e:
             log(f"{ws_id[:8]} supersede error: {e}")
     return folder  # Missed-stop recovery reads it; the early returns, which file nothing, give None.
@@ -2702,6 +2792,50 @@ def supersede(ws_id, name):
             log(f"{old[:8]} archived: superseded by {ws_id[:8]} | {spaces[old]['name']}")
 
 
+
+
+def between_turns(path, now):
+    """Whether the transcript's last turn finished and nothing has started since: its newest turn row is the end's own
+    (turn_duration, or a stop_hook_summary that sent nothing back). A queue-operation row says nothing: a queued prompt
+    that runs writes a user row, and one he takes back never does. A row stamped after `now`, when the failure came, is a
+    later turn's, unless it's an error: a failure's own row can follow it."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - 1_000_000))
+            rows = f.read().splitlines()
+    except (OSError, TypeError):
+        return False
+    for raw in reversed(rows):
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("isSidechain"):
+            continue
+        kind, sub = o.get("type"), o.get("subtype")
+        if kind == "system" and sub == "turn_duration":
+            return True
+        if kind == "system" and sub == "stop_hook_summary":
+            failed = o.get("failedHookErrorIndexes") or []  # A hook that only failed is in hookErrors as well.
+            return all(i in failed for i in range(len(o.get("hookErrors") or [])))
+        if kind in ("user", "assistant", "attachment") or kind == "system" and sub == "api_error":
+            if (stamp_of(o.get("timestamp")) or 0) > now and not (o.get("isApiErrorMessage") or sub == "api_error"):
+                continue
+            return False
+    return False
+
+
+def idle_failure(event, now):
+    """Whether this failure belongs to no turn: the session had finished and sat idle. A failed turn writes a row of its
+    own, sometimes after the hook starts, so the rows get USAGE_ROW_WAIT seconds to appear. On 2026-12-25 a session
+    whose Review was 54 minutes old got a StopFailure with no row, moved to Quick, and got the hook's ⭐ 15 minutes
+    later with nothing waiting. Of 236 failures logged since 12-15, 9 were this kind."""
+    started = time.monotonic()
+    while between_turns(event.get("transcript_path"), now):
+        if time.monotonic() - started >= USAGE_ROW_WAIT:
+            return True
+        time.sleep(0.25)
+    return False
 
 
 def usage_failure(event, now):
@@ -3053,6 +3187,9 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
         log(f"{ws_id[:8]} {kind} skipped: a nested claude")
         return
     rollout = None
+    if kind == "failed" and AGENT != "codex" and idle_failure(event, stamp):  # Claude only: reads Claude's transcript rows.
+        log(f"{ws_id[:8]} failed skipped: its turn had already finished ({event.get('error')})")
+        return
     if kind == "failed" and usage_failure(event, stamp):
         line = USAGE_LIMIT  # Before the notice: a usage limit isn't an ask, so it must not alert High.
     # A loaded Mac can stall the ParaDev CLI for minutes, and a lost update leaves the wrong

@@ -55,8 +55,31 @@ def same(a, b):
 
 
 
-def write_atomic(path, data, mode=None):
-    """Writes data to path through a temp file of its own, with mode, or the old file's mode, or 0644."""
+def backup(path, data=None):
+    """Copies path, or the bytes already read from it, to <path>.bak-<stamp>-pre-fleet with its own mode, so a 0600
+    config stays private. A second backup in the same second gets a number rather than replacing the first."""
+    if not os.path.exists(path):
+        return
+    if data is None:
+        with open(path, "rb") as src:
+            data = src.read()
+    mode = os.stat(path).st_mode & 0o777
+    base = "%s.bak-%s-pre-fleet" % (path, time.strftime("%Y%m%d%H%M%S"))
+    for n in range(100):
+        dest = base if n == 0 else "%s-%d" % (base, n)
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(dest, mode)
+        return
+
+
+def write_atomic(path, data, mode=None, still=None):
+    """Writes data to path through a temp file of its own, with mode, or the old file's mode, or 0644. `still` is asked
+    right before the temp file takes path's place: when it says no, path stays as it is and this returns False."""
     if mode is None:
         mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".fleet-tmp")
@@ -64,7 +87,11 @@ def write_atomic(path, data, mode=None):
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         os.chmod(tmp, mode)
+        if still and not still():
+            os.unlink(tmp)
+            return False
         os.replace(tmp, path)
+        return True
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -103,22 +130,25 @@ def wire_claude(argv, tries=3):
     # The backup and the new file keep the old one's mode: settings.json can hold keys under "env". A temp file of its
     # own, so two runs at once never write through the same one.
     mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else None
-    bak = "%s.bak-%s-pre-fleet" % (path, time.strftime("%Y%m%d%H%M"))
-    if mode is not None and not os.path.exists(bak):  # a second run in the same minute keeps the first one's backup
-        with open(path) as src, open(bak, "w") as out:
-            os.chmod(bak, mode)
-            out.write(src.read())
     settings["hooks"] = new
     if not new and "--uninstall" in argv:
         settings.pop("hooks")  # The install added the key; nothing else is left under it.
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    # A save that landed since the first read (Claude Code's /config, the user's editor) is read in and kept: start over.
-    if read_raw(path) != raw:
+
+    def again():
+        """A save that landed since the first read (Claude Code's /config, the user's editor) is read in and kept."""
         if tries > 1:
             return wire_claude(argv, tries - 1)
         print("settings.json hooks: kept changing while this ran; left as it is")
         return 1
-    write_atomic(path, (json.dumps(settings, indent=2) + "\n").encode(), mode)
+    if read_raw(path) != raw:
+        return again()
+    if raw is not None:
+        backup(path, raw)
+    # Asked again with the new file already written: Claude Code takes no lock, so this only shortens the gap in which a
+    # save would be replaced.
+    if not write_atomic(path, (json.dumps(settings, indent=2) + "\n").encode(), mode, lambda: read_raw(path) == raw):
+        return again()
     print("settings.json hooks: %s" % ("unwired" if "--uninstall" in argv else "rewired"))
     return 0
 

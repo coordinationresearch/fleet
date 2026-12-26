@@ -967,7 +967,7 @@ class Worktrees(Base):
     def test_a_main_checkout_under_a_cache_root_is_never_a_cache_worktree(self):
         # Land review 2: git lists the main checkout first.
         self.patch(CACHE_WORKTREE_ROOTS=[os.path.dirname(os.path.realpath(self.repo))])
-        listed = [os.path.realpath(p) for _, p in dg.cache_worktrees([self.repo])]
+        listed = [os.path.realpath(p) for _, p, _ in dg.cache_worktrees([self.repo])]
         self.assertNotIn(os.path.realpath(self.repo), listed)
 
     def test_a_cache_worktree_on_main_goes_after_three_days(self):
@@ -1018,9 +1018,55 @@ class Worktrees(Base):
         self.g("worktree", "add", "-q", "--detach", lookalike)
         wt = self.cache_wt("c1fix-wt")
         self.patch(REPO_GLOBS=[self.repo, self.repo, os.path.join(self.d, "*")])  # one repo, named three ways
-        self.assertEqual(dg.cache_worktrees([self.repo, self.repo]), [(self.repo, wt)])
+        self.assertEqual(dg.cache_worktrees([self.repo, self.repo]), [(self.repo, wt, dg.CACHE_WORKTREE_HOURS)])
         self.assertEqual(self.prune(), 1)
         self.assertTrue(os.path.isdir(elsewhere) and os.path.isdir(lookalike))
+
+    def land_wt(self, rel, *extra):
+        """A linked worktree in a temp folder of this test's own, where the land queue makes its gates' checkouts."""
+        tmp = self.dir("T")
+        self.cache_wt("unused-wt")
+        self.g("worktree", "remove", "--force", os.path.join(self.d, "Library", "Caches", "unused-wt"))
+        self.patch(user_temp=lambda: tmp)
+        wt = os.path.join(tmp, *rel.split("/"))
+        self.g("worktree", "add", "-q", *(extra or ("--detach",)), wt)
+        return wt
+
+    def test_a_land_checkout_in_temp_goes_after_a_day_with_its_edits_kept(self):
+        # Forge on 2026-12-25: 45 of them, up to 72 GB, one or two a PR.
+        wts = [self.land_wt(f"notes-land-{gate}-tree/12/0123456789abcdef") for gate in ("cause", "notes")]
+        for wt in wts:
+            for rel, text in (("a.txt", "the PR's test\n"), ("node_modules/x.js", "x")):
+                self.file(*os.path.relpath(os.path.join(wt, rel), self.d).split("/"), text=text)
+        now = time.time()
+        self.patch(last_touched=lambda p, deep=True: now - 23 * 3600)
+        self.assertEqual(self.prune(), 0)
+        self.patch(last_touched=lambda p, deep=True: now - 25 * 3600)
+        self.assertEqual(self.prune(), 2)
+        self.assertFalse(any(os.path.lexists(wt) for wt in wts))
+        self.assertNotIn("notes-land", self.g("worktree", "list"))
+        self.assertEqual({self.g("show", f"{sha}:a.txt") for sha in self.refs().values()}, {"the PR's test\n"})
+
+    def test_a_land_checkout_in_use_or_with_commits_nowhere_else_stays(self):
+        wt = self.land_wt("notes-land-cause-tree/7/0123456789abcdef")
+        self.open = [os.path.join(wt, "a.txt")]
+        self.assertEqual(self.prune(), 0)
+        self.open = ["/nothing"]
+        self.file(*os.path.relpath(os.path.join(wt, "work.txt"), self.d).split("/"))
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_only_the_land_gates_checkouts_in_temp_are_added(self):
+        for rel in ("notes-land-tree/0123456789abcdef", "notes-land-cause-tree/0123456789abcdef",
+                    "notes-land-cause-tree/7/mine", "notes-land-cause-tree/x7/0123456789abcdef",
+                    "sub/notes-land-cause-tree/7/0123456789abcdef", "my-wt"):
+            self.land_wt(rel)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
+        self.land_wt("notes-land-notes-tree/7/0123456789abcdef")
+        self.patch(user_temp=lambda: None)  # the system didn't say where temp is
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
 
     def test_age_and_open_files(self):
         self.patch(last_touched=lambda p, deep=True: time.time())

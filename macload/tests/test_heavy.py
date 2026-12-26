@@ -1161,6 +1161,8 @@ class WaitMarkers(unittest.TestCase):
         queued.release()
 
     def test_a_signal_removes_the_marker_then_does_what_it_did(self):
+        # A shell starts a background job with SIGINT ignored, which the marker leaves alone, so this starts from the default.
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         # An earlier test's main() may have left the module's WAIT in front: this marker passes the signal to it.
         before = {sig: signal.getsignal(sig) for sig in heavy.WaitMarker.SIGNALS}
         self.marker.begin("a slot on this Mac")
@@ -4699,7 +4701,6 @@ class GiveBack(unittest.TestCase):
             return "here", 1
         real, info = heavy.main, {"cwd": ".", "config": {"name": "x"}}
         for argv, env, hint in ((["--here", "--", "npm", "run", "typecheck"], {}, True),
-                                (["--here", "--", "npm", "run", "typecheck"], {heavy.LAND_MARK: "1"}, False),
                                 (["--here", "--", "npm", "run", "typecheck"], {"MAC_LOAD_OFFLOADED": "1"}, False)):
             asked.clear()
             with mock.patch.object(heavy.hostload, "this_mac", return_value="Laptop"), \

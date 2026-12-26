@@ -739,12 +739,18 @@ def worktree_folders(repo):
 # 40 of it on a main line or pushed), and nothing removed them.
 CACHE_WORKTREE_ROOTS = ["~/Library/Caches"]
 CACHE_WORKTREE_HOURS = 72  # untouched this long, at any free space
+# The land queue checks a PR out under the temp folder for its cause and notes gates, <gate>-tree/<PR>/<16 hex>, and never
+# removes it; a later land of that PR makes it again. Forge on 2026-12-25 held 45, up to 72 GB.
+LAND_WORKTREE = re.compile(r"/notes-land-(?:cause|notes)-tree/\d+/[0-9a-f]{16}")
+LAND_WORKTREE_HOURS = 24
 
 
 def cache_worktrees(repos):
-    """[(repo, path)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
-    CACHE_WORKTREE_ROOTS, each once."""
+    """[(repo, path, hours)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
+    CACHE_WORKTREE_ROOTS, or are the land queue's checkouts in the temp folder, each once, with the hours untouched after
+    which it may go."""
     roots = [os.path.realpath(os.path.expanduser(r)) for r in CACHE_WORKTREE_ROOTS]
+    tmp = user_temp()
     out, seen = [], set()
     for repo in repos:
         try:
@@ -760,9 +766,14 @@ def cache_worktrees(repos):
                 continue
             path = fields[0][len("worktree "):]
             real = os.path.realpath(path)
-            if real not in seen and any(real.startswith(root + "/") for root in roots):
+            if real in seen:
+                continue
+            if tmp and real.startswith(tmp + "/") and LAND_WORKTREE.fullmatch(real[len(tmp):]):
                 seen.add(real)
-                out.append((repo, path))
+                out.append((repo, path, LAND_WORKTREE_HOURS))
+            elif any(real.startswith(root + "/") for root in roots):
+                seen.add(real)
+                out.append((repo, path, CACHE_WORKTREE_HOURS))
     return out
 
 
@@ -825,8 +836,8 @@ def prune_agent_worktrees(stale_hours):
                 if os.path.realpath(wt_root) not in seen:
                     seen.add(os.path.realpath(wt_root))
                     candidates += [(repo, e.path, e.name, stale_hours, False) for e in found]
-    candidates += [(repo, path, os.path.basename(path), CACHE_WORKTREE_HOURS, True)
-                   for repo, path in cache_worktrees(repos.values())]
+    candidates += [(repo, path, os.path.basename(path), hours, True)
+                   for repo, path, hours in cache_worktrees(repos.values())]
     k = int(time.time() // 1800) % len(candidates) if candidates else 0
     visited = set()
     for repo, path, name, hours, cached in candidates[k:] + candidates[:k]:

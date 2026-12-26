@@ -221,19 +221,26 @@ def counts(name, what):
     """Keep `name`'s days only while they counted `what`: Other's the repos its search left out, a project's its
     fleet.source. When that changed, its kept days go before the new value is saved, so a run that stops partway asks
     again for the days it missed. A folder from before the value was kept counted the defaults' value (DEFAULTS), the
-    only projects there were."""
+    only projects there were. None on either side means git didn't say, so the days stay and the next run compares:
+    a deleted branch's start time can't be read again."""
     folder = ARCHIVE / name
     path = folder / "counts.json"
     try:
         was = json.loads(path.read_text())
     except (OSError, ValueError):
-        was = DEFAULTS.get(name)
-    if was == what:
+        was = DEFAULTS.get(name, "")
+    if what is None or was == what and path.exists():
         return
     try:
-        for f in folder.glob("*.json"):
-            if f.name != path.name:
-                f.unlink()
+        if was == what:  # saved now, while the default's own clone can still say it
+            folder.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(what))
+            return
+        kept = [f for f in folder.glob("*.json") if f.name != path.name]
+        if was is None and kept:
+            return
+        for f in kept:
+            f.unlink()
         folder.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(what))
     except OSError:
@@ -263,10 +270,11 @@ GITHUB, MAINS, LABELED = repos()
 
 def defaults():
     """What the defaults' kept days counted, by name, as counts() saves it: each project's fleet.source and Other's
-    left-out repos. Read only for a folder without its counts.json."""
+    left-out repos, None for one git didn't say. Read only for a folder without its counts.json."""
     projects = [dict(p) for p in DEFAULT_PROJECTS]
     out = {p["name"]: source(p) for p in projects}
-    out[OTHER] = sorted(s.split(":", 1)[1] for p in projects if p["lands"] == "prs" for s in [source(p)])
+    prs = [out[p["name"]] for p in projects if p["lands"] == "prs"]
+    out[OTHER] = None if None in prs else sorted(s.split(":", 1)[1] for s in prs)
     return out
 
 

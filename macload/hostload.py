@@ -345,7 +345,8 @@ def ui_macs():
 
 def runs_ui_checks(mac):
     """Whether agents' UI checks and captures run on mac: the "ui" Mac, or one marked "ui_checks", which takes the
-    checks without that Mac's other jobs (away's pinned sessions, Check-in, relogin's Safari). Added 2026-12-23: of
+    checks without that Mac's other jobs (away's pinned sessions, Check-in); relogin's Safari uses one only while the
+    "ui" Mac's screen is locked. Added 2026-12-23: of
     40 checks Forge sent to Atlas, 36 ran on Forge after all, most after waiting 20 minutes for Atlas."""
     facts = MACS.get(mac) or {}
     return bool(facts.get("ui") or facts.get("ui_checks"))
@@ -1691,6 +1692,15 @@ def takes_project(facts, project_id):
     """Whether the Mac with this hosts.json entry takes a session of this ParaDev project: a rented Mac only one in
     RENTED_PROJECTS, and never one whose project isn't known; any other Mac takes them all."""
     return (facts or {}).get("rented") is not True or project_id in RENTED_PROJECTS
+
+
+def starts_project(facts, project_id):
+    """Whether a fresh session of this project may be sent to the Mac with this hosts.json entry: one it takes and that
+    its "starts_elsewhere" doesn't list. That holds a project whose work keeps needing another Mac (docs/adr/macs-and-load.md,
+    2026-12-25). A session already there still lands as before, and naming the Mac with "@" in the launcher still starts
+    one there."""
+    elsewhere = (facts or {}).get("starts_elsewhere")
+    return takes_project(facts, project_id) and project_id not in (elsewhere if isinstance(elsewhere, list) else [])
 
 
 def takes_sessions(facts, spare=False, rented=False):

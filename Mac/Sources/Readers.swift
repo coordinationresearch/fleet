@@ -500,12 +500,73 @@ enum Archive {
         return Data(#"{"at":"\#(f.string(from: now))","#.utf8) + body.dropFirst()
     }
 
-    /// Gzips every day file in `dir` before today's; the big archives (Macs, Pipeline) shrink about tenfold.
+    /// Gzips every day file in `dir` before today's; the big archives (Macs, Pipeline) shrink about tenfold. A day that
+    /// already has its .gz came twice, by a flight west after midnight: its new lines are added to that file.
     static func compressPastDays(in dir: URL, now: Date) async {
         let today = dayName(now) + ".jsonl"
-        let names = ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
-            .filter { $0.hasSuffix(".jsonl") && $0 < today }.sorted()
-        for n in names { _ = await Readers.run("/usr/bin/gzip", ["-f", dir.appendingPathComponent(n).path], timeout: 300) }
+        let names = Set(((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [])
+            // One that a run which stopped partway had moved aside (`mergeRepeatedDay`) counts by its own name.
+            .map { $0.hasPrefix(".") && $0.hasSuffix(aside) ? String($0.dropFirst().dropLast(aside.count)) : $0 }
+            .filter { $0.hasSuffix(".jsonl") && !$0.hasPrefix(".") && $0 < today }).sorted()
+        for n in names {
+            let plain = dir.appendingPathComponent(n)
+            if [plain.path + ".gz", asidePath(plain)].contains(where: FileManager.default.fileExists(atPath:)) {
+                await mergeRepeatedDay(plain)
+            } else {
+                _ = await Readers.run("/usr/bin/gzip", ["-f", plain.path], timeout: 300)
+            }
+        }
+    }
+
+    private static let aside = ".merging"
+    private static func asidePath(_ plain: URL) -> String {
+        plain.deletingLastPathComponent().appendingPathComponent(".\(plain.lastPathComponent)\(aside)").path
+    }
+
+    /// Adds a plain day file's lines to the .gz beside it, each line once, since a run that stopped before the last step
+    /// left both. The plain file is moved aside before it's read, so an append meanwhile sees its name gone and writes
+    /// again to a new one (`append`), which the next day adds. Any step that fails puts it back for the next day's try.
+    /// The .gz is replaced only by one with every line that could be read from it: a gzip that was killed leaves it cut
+    /// short, and then the plain file, which it removes last, has the rest. It holds the folder's lock to the end, which
+    /// historyfill.py takes before it replaces a .gz, so neither writes over what the other just added.
+    private static func mergeRepeatedDay(_ plain: URL) async {
+        let fm = FileManager.default, moved = asidePath(plain)
+        let packed = URL(fileURLWithPath: plain.path + ".gz")
+        let merged = plain.deletingLastPathComponent().appendingPathComponent(".\(plain.lastPathComponent).merge")
+        let mergedPacked = URL(fileURLWithPath: merged.path + ".gz"), was = URL(fileURLWithPath: merged.path + ".was.gz")
+        func clear() { for file in [merged, mergedPacked, was] { try? fm.removeItem(at: file) } }
+        let lock = open(plain.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
+        guard lock >= 0 else { return }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX) == 0 else { return }
+        clear()
+        if !fm.fileExists(atPath: moved) { guard rename(plain.path, moved) == 0 else { return } }
+        defer {
+            clear()
+            if fm.fileExists(atPath: moved) { renamex_np(moved, plain.path, UInt32(RENAME_EXCL)) }
+        }
+        guard let added = try? Data(contentsOf: URL(fileURLWithPath: moved)) else { return }
+        var kept = Data()
+        if fm.fileExists(atPath: packed.path) {
+            // Judged from a copy, so a disk that won't read the .gz now is never taken for one that's cut short.
+            guard let raw = try? Data(contentsOf: packed), (try? raw.write(to: was)) != nil,
+                  let verdict = await Readers.run("/bin/sh", ["-c", #"/usr/bin/gzip -t "$1" 2>/dev/null; echo $?"#, "sh", was.path], timeout: 300)
+            else { return }
+            let whole = verdict == Data("0\n".utf8)
+            // The first newline is the echo's, since a command that prints nothing reads as one that failed.
+            guard let read = await Readers.run("/bin/sh", ["-c", #"echo; /usr/bin/gzip -dc "$1" 2>/dev/null"# + (whole ? "" : "; exit 0"), "sh", was.path], timeout: 300),
+                  let end = read.lastIndex(of: 10) else { return }
+            kept = whole ? read : Data(read[...end])
+        }
+        var seen = Set<Data>(), body = Data()
+        for line in kept.split(separator: 10) + added.split(separator: 10) where seen.insert(line).inserted {
+            body += line + Data("\n".utf8)
+        }
+        guard (try? body.write(to: merged)) != nil else { return }
+        _ = await Readers.run("/usr/bin/gzip", ["-f", merged.path], timeout: 300)
+        // gzip removes what it packed only once the .gz is whole.
+        guard !fm.fileExists(atPath: merged.path), rename(mergedPacked.path, packed.path) == 0 else { return }
+        try? fm.removeItem(atPath: moved)
     }
 }
 

@@ -50,6 +50,8 @@ enum Theme {
     /// Fable: its part of Spend's bars and each Claude account's Fable limit.
     static let fable = Color(nsColor: .systemIndigo)
     static let claude = Color(nsColor: .systemBlue)
+    /// An account's use in the last 2 hours: yellow, which stands out between the bar's red and green.
+    static let used2h = Color(nsColor: .cloudYellow)
     /// Codex, and wired memory beside the app's blue: teal, since Fleet draws no purple.
     static let codex = Color(nsColor: .systemTeal)
     /// Quota that expired unused on Spend by day: light grey that reads on the dark popover.
@@ -118,6 +120,8 @@ struct HeroLine<Trailing: View>: View {
 /// pace tick, an optional thin session bar above, and the Fable limit's thin indigo bar below.
 struct UsageBar: View {
     var sub: Sub
+    /// Points left that expire at the Pace band's pace, drawn at the end of what's left.
+    var expiring = 0.0
     var body: some View {
         VStack(spacing: 3) {
             if let s = sub.sessionUsed {
@@ -143,8 +147,19 @@ struct UsageBar: View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.green)
+                if expiring > 0 {
+                    let w = g.size.width * min(expiring, 100 - used) / 100
+                    Rectangle().fill(Theme.amber).frame(width: w).offset(x: g.size.width - w)
+                }
                 Capsule().fill(Theme.red).frame(width: g.size.width * min(max(used, 0), 100) / 100)
+                // What the last 2 hours used, at the end of what's used.
+                // Nothing on a week just reset: that use was the last week's.
+                if let recent = sub.used2h, used > 0 {
+                    let w = max(2, g.size.width * min(recent, used) / 100)
+                    Rectangle().fill(Theme.used2h).frame(width: w).offset(x: max(0, g.size.width * min(used, 100) / 100 - w))
+                }
             }
+            .clipShape(Capsule())
         }
         .frame(height: height)
     }

@@ -2633,7 +2633,9 @@ def main(argv):
     express = express_for(command, mode, serve, offloaded, slots, here_mac)
     if express is not None and express.take():
         return run_express(command, express, slots, here_mac)
-    snapshot = hostload.snapshot if mode == "auto" else local_snapshot
+    # --there reads every Mac too, or forced_target has none to rank: until 2026-12-25 it read only this one, and all
+    # 195 of Atlas's --there runs in 6 hours went to the daily Mac first, 70 of them for 5 minutes or more.
+    snapshot = local_snapshot if mode == "here" else hostload.snapshot
     saver_on = None
 
     def run_here_after_wait():
@@ -2653,7 +2655,8 @@ def main(argv):
     try:
         # A pin the run needs (an offload, a land's own suite, a command that only runs here, a UI run) gets no hint.
         needs_pin = mode == "here" and (offloaded or reason or hostload.LAND[0] or drives_ui(command))
-        where, found = place(mode, snapshot, slots, announce=announce, give_up=saver_on,
+        give_up = saver_on
+        where, found = place(mode, snapshot, slots, announce=announce, give_up=give_up,
                              movable=None if needs_pin else movable, express=express)
     except KeyboardInterrupt:
         return 130

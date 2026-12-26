@@ -148,6 +148,22 @@ class PipelineProjects(unittest.TestCase):
         self.assertEqual(fleet.checkouts(listed, projects),
                          [{"name": "tidepool", "path": tide, "main": True}, {"name": "skiff", "path": "/code/skiff"}])
 
+    def test_a_source_is_unknown_only_when_git_didnt_say(self):
+        repo = os.path.join(self.dir.name, "tidepool")
+        p = {"lands": "prs", "path": repo}
+        self.assertIsNone(fleet.source(p), "a clone that isn't there")
+        os.mkdir(repo)
+        git(repo, "init", "-q")
+        path = "prs:" + os.path.realpath(repo)
+        self.assertEqual(fleet.source(p), path, "no origin")
+        git(repo, "remote", "add", "origin", "other-mac:code/tidepool")
+        self.assertEqual(fleet.source(p), path, "an origin that isn't GitHub")
+        git(repo, "remote", "set-url", "origin", "git@github.com:Someone/Tidepool.git")
+        self.assertEqual(fleet.source(p), "prs:someone/tidepool")
+        with mock.patch.object(fleet.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)):
+            self.assertIsNone(fleet.source(p))
+            self.assertIsNone(fleet.slug(repo))
+
     def test_reserved_names_and_paths_are_not_projects(self):
         bad = {n: {"main_clone": "~/o", "lands": "prs"} for n in ("Other", "Other PRs", "../elsewhere", "a/b", ".hidden")}
         got = fleet.pipeline_projects(self.write({**bad, **FIXTURE}))

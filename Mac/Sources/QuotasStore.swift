@@ -280,11 +280,14 @@ final class QuotasStore {
     func settle(now: Date) {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
         let steps = burnLog.read(now: now)
-        let lastHour = burnLog.lastHour(now: now)
+        let used2h = burnLog.used(minutes: 120, now: now), lately = burnLog.used(minutes: Burn.current, now: now)
+        let starts = NewSessions.defaultLogin
         let freeResets = freeResets(claude, now: now)
         let listed: Set<String> = []
         claude = claude.map { var s = $0
-            s.lastHour = s.email.flatMap { lastHour[$0] }
+            s.takesNew = starts.takes(s)
+            s.used2h = s.email.flatMap { used2h[$0] }
+            s.rateNow = s.email.flatMap { lately[$0] }.map { $0 * 60 / Double(Burn.current) }
             s.freeReset = freeResets[s.id] ?? s.email.flatMap { listed.contains($0) ? true : nil }
             return s
         }
@@ -445,20 +448,25 @@ final class QuotasStore {
     }
 
     /// The days with Codex's spend from `fleet`: exactly its number, a zero included. A day only `least` has takes the
-    /// larger of the two, since neither holds all of it, and a day neither knows keeps its own. One that ended is marked
-    /// even with no reason in `short`: it was today's total so far when the ledger was last read. With `adding`, a row
-    /// for each day only the ledger has Codex on, oldest first.
+    /// larger of the two, since neither holds all of it. A day neither knows keeps its own, this Mac's alone, marked once
+    /// the ledger has begun. One that ended is marked even with no reason in `short`: it was today's total so far when the
+    /// ledger was last read. With `adding`, a row for each day only the ledger has Codex on, oldest first.
     nonisolated static func overlay(_ days: [Day], codex fleet: [String: Double], least: [String: Double] = [:], short: [String: String] = [:],
                                     adding: Bool = false, now: Date = .now) -> [Day] {
         guard !fleet.isEmpty || !least.isEmpty else { return days }
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         let today = f.string(from: now)
+        let first = Set(fleet.keys).union(least.keys).min() ?? today
         let short = least.keys.filter { fleet[$0] == nil && $0 < today }
             .reduce(into: short) { $0[$1] = $0[$1] ?? "not read whole" }
         let out = days.map { d in
             var d = d
-            if let f = fleet[d.date] ?? least[d.date].map({ max($0, d.codex) }) { (d.codex, d.codexShort) = (f, short[d.date]) }
+            if let f = fleet[d.date] ?? least[d.date].map({ max($0, d.codex) }) {
+                (d.codex, d.codexShort) = (f, short[d.date])
+            } else if d.date > first, d.date < today {
+                d.codexShort = "only this Mac read"
+            }
             return d
         }
         guard adding else { return out }

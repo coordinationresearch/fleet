@@ -119,6 +119,35 @@ class Repos(unittest.TestCase):
             flow.counts("tidepool", "main:/code/tidepool")
             self.assertIsNone(flow.load("tidepool", "2026-12-01"))
 
+    def test_kept_days_stay_when_git_doesnt_say_what_they_counted(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(flow, "ARCHIVE", flow.Path(d)), \
+                mock.patch.object(flow, "DEFAULTS", {"orchard": "prs:someone/orchard", "skiff": None}):
+            saved = flow.Path(d) / "orchard" / "counts.json"
+            flow.keep("orchard", "2026-12-01", [{"landed": 1, "started": 0}])
+            flow.counts("orchard", None)
+            self.assertIsNotNone(flow.load("orchard", "2026-12-01"), "a failed lookup now")
+            self.assertFalse(saved.exists())
+            flow.counts("orchard", "prs:someone/orchard")
+            self.assertIsNotNone(flow.load("orchard", "2026-12-01"))
+            self.assertEqual(json.loads(saved.read_text()), "prs:someone/orchard", "saved, though the default may not be read again")
+            flow.counts("orchard", "prs:someone/grove")
+            self.assertIsNone(flow.load("orchard", "2026-12-01"), "a rename still asks again")
+            self.assertEqual(json.loads(saved.read_text()), "prs:someone/grove")
+            # The default's lookup failed: the days stay and nothing is saved, so the next run compares.
+            flow.keep("skiff", "2026-12-01", [{"landed": 2}])
+            flow.counts("skiff", "prs:someone/skiff")
+            self.assertIsNotNone(flow.load("skiff", "2026-12-01"))
+            self.assertFalse((flow.Path(d) / "skiff" / "counts.json").exists())
+
+    def test_others_default_is_unknown_when_one_of_its_repos_is(self):
+        projects = [{"name": "orchard", "lands": "prs", "path": "/orchard"}, {"name": "skiff", "lands": "prs", "path": "/skiff"}]
+        said = {"/orchard": "prs:someone/orchard", "/skiff": None}
+        with mock.patch.object(flow, "DEFAULT_PROJECTS", projects), mock.patch.object(flow, "source", lambda p: said[p["path"]]):
+            self.assertEqual(flow.defaults(), {"orchard": "prs:someone/orchard", "skiff": None, "Other": None})
+            said["/skiff"] = "prs:someone/skiff"
+            self.assertEqual(flow.defaults()["Other"], ["someone/orchard", "someone/skiff"])
+
 
 if __name__ == "__main__":
     unittest.main()

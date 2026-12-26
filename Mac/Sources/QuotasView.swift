@@ -84,7 +84,8 @@ struct QuotasView: View {
             // Pace between spend now and the runway.
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
             if let band = store.band, let rate = store.recentRate {
-                PaceSection(band: band, now: rate.perHour, window: rate.minutes).padding(.horizontal, 10)
+                let past = PaceChart.past(store.burnSteps, now: store.burn?.now ?? .now, since: store.burn?.since, dark: store.burn?.dark)
+                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past).padding(.horizontal, 10)
             }
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
             if !store.claude.isEmpty {
@@ -325,13 +326,20 @@ struct QuotasView: View {
     private func section(_ title: String, _ subs: [Sub], openAI: Bool = false) -> some View {
         let key = String(title.prefix { $0 != " " }), open = isOpen(key)
         let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
+        let columns = widths, unread = self.unread
+        // The band counts Claude only, and a Codex account can share a Claude one's name.
+        let lost = store.band.flatMap { b in key == "Claude" ? store.recentRate.map { b.expiring(at: $0.perHour).now } : nil } ?? [:]
         return VStack(alignment: .leading, spacing: 0) {
             Button { folds.click(key, from: open) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     SectionTitle(title)
                     FoldChevron(open: open)
                     Spacer(minLength: 8)
-                    // Open, the rows show each account, so the header shows nothing more.
+                    // Open, the rows show each account, so the header shows only what their colors mean.
+                    if open, key == "Claude" {
+                        RecentUse.Key(starts: subs.contains { $0.takesNew == true }, used: columns.used > 0,
+                                      expires: subs.contains { lost[$0.label] != nil })
+                    }
                     if !open {
                         let dead = subs.contains { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
                         if key == "Claude" || key == "Other" {
@@ -373,7 +381,7 @@ struct QuotasView: View {
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, open ? SectionTitle.below - 4 : 2)
             if open { VStack(alignment: .leading, spacing: 0) { ForEach(subs) { sub in
-                SubRow(sub: sub, selected: sub.id == selected, widths: widths) {
+                SubRow(sub: sub, selected: sub.id == selected, widths: key == "Claude" ? columns : columns.plain, expiring: lost[sub.label] ?? 0, unread: unread) {
                     #if os(iOS)
                     // The tap that ends the long press opening its curve opens nothing.
                     if shown == sub.id { return }
@@ -388,7 +396,7 @@ struct QuotasView: View {
                         get: { shown == sub.id },
                         set: { if !$0 && shown == sub.id { hovered = nil; expanded = nil } }
                     ), arrowEdge: .leading) {
-                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [])
+                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [], expiring: lost[sub.label] ?? 0)
                             .frame(width: 340 * widen).padding(8)
                     }
             }
@@ -398,6 +406,9 @@ struct QuotasView: View {
     }
 
 
+    /// Whether cswap's reads failed for most of the window an account's current rate covers.
+    private var unread: Bool { store.burn?.darkens(Burn.current) ?? false }
+
     /// Name and trailing columns sized to the widest entry in the Claude and Other folds, so the bars take the rest.
     /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
     /// sub's text, and shared columns took that from every Claude bar.
@@ -406,10 +417,14 @@ struct QuotasView: View {
         let trail = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .semibold)
         func w(_ s: String, _ f: PlatformFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: f]).width) }
         let extraName: [CGFloat] = [], extraTrail: [CGFloat] = []
+        let small = PlatformFont.monospacedDigitSystemFont(ofSize: PlatformFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
+        let used = store.all.compactMap { $0.used2h.map { w(RecentUse.points($0), small) } }
+        let rates = store.all.compactMap { RecentUse.rate($0, unread: unread).map { w($0, small) } }
         return SubRow.Widths(
-            name: ((store.all.map { w($0.label, name) + ($0.active || $0.lastHour != nil ? 10 : 0) } + extraName).max() ?? 80) + 4,
+            name: ((store.all.map { w($0.label, name) } + extraName).max() ?? 80) + 4,
             // Measured a refresh ahead too: "2h" turning into "90m" is wider, and the columns are sized once per refresh.
-            trailing: ((store.all.flatMap { s in [0, 360].map { w(SubRow.trailingText(s, now: .now.addingTimeInterval($0)), trail) } } + extraTrail).max() ?? 90) + 2)
+            trailing: ((store.all.flatMap { s in [0, 360].map { w(SubRow.trailingText(s, now: .now.addingTimeInterval($0)), trail) } } + extraTrail).max() ?? 90) + 2,
+            used: used.max().map { $0 + 4 } ?? 0, rate: rates.max().map { $0 + 7 } ?? 0)
     }
 
 
@@ -507,15 +522,17 @@ struct BurnRow: View {
 }
 
 /// The Pace section.
-/// One meter in points an hour: amber under the floor, where points expire; the band hatched green, which wastes
-/// nothing and doesn't run dry; red over the ceiling; the marker is the last 4 hours, whatever window is picked (Burn.recent). Under
-/// it, each reset as a deadline.
+/// Closed, one small meter: the last 4 hours, whatever window is picked (Burn.recent), against the band. Open, the last day's hours
+/// run into the band (PaceChart), since a rate alone didn't say whether it was right; the accounts' rows show what expires, which was
+/// a table of every reset here until 2026-12-25 (user: "do we really need to have all those individual account things").
 struct PaceSection: View {
     var band: Band
     /// Points an hour lately.
     var now: Double
     /// Over how long, in minutes: Burn.recent, or longer while cswap's reads fail.
     var window: Int
+    /// The last day's hours, oldest first (PaceChart.past).
+    var past: [Double?]
 
     private func rate(_ v: Double) -> String { String(format: "%.1f", v) }
 
@@ -528,121 +545,42 @@ struct PaceSection: View {
         let need = band.legs.first.flatMap { leg in
             band.zoneNow(now) == .over ? nil : Text("needs ") + Text(rate(leg.needed)).fontWeight(.semibold) + Text(" for \(Format.span(hours: leg.lasts))")
         }
-        // Open, the big meter replaces the small one and has the floor, but not the rate, so that stays.
+        // Open, the chart has the band's numbers but not the rate, so that stays.
         Card(title: "Pace band", opens: false, summary: {
             MiniMeter(value: now, floor: band.floor, ceiling: band.ceilingNow)
             (lately + (need ?? zone)).foregroundStyle(.secondary).monospacedDigit()
         }, note: { (lately + zone).foregroundStyle(.secondary).monospacedDigit() }) {
             VStack(alignment: .leading, spacing: 8) {
-                meter.frame(height: 32)
-                if let later { Text(later) }
+                PaceChart(band: band, now: now, window: Double(window) / 60, past: past, color: color)
+                if let expires { Text(expires) }
                 if let free { Text(free).lineLimit(2) }
-                deadlines
-                if let d = band.shortest(at: now) ?? (now < band.floor ? band.shortest : nil) {
-                    Text("The forecast leaves \(leaves(d)).").foregroundStyle(Theme.amber).lineLimit(2)
-                } else if let d = band.shortest {
-                    Text("\(rate(now))/h spends everything in time. The usual pace leaves \(leaves(d)).").lineLimit(2)
-                }
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
         }
     }
 
-    /// The paces after the floor's: "Needs 12/h for 2h, then 8/h for 3h, then 4/h."
-    private var later: String? {
-        let legs = band.legs
-        guard legs.count > 1 else { return nil }
-        // The third stands for the rest, each slower than it.
-        let shown = legs.prefix(3)
-        return "Needs " + shown.enumerated().map { i, leg in
-            "\(rate(leg.needed))/h" + (i < shown.count - 1 ? " for \(Format.span(hours: leg.lasts))" : "")
-        }.joined(separator: ", then ") + "."
+    /// What this pace loses, which the accounts' rows show in amber.
+    private var expires: String? {
+        let lost = band.expiring(at: now), here = lost.now.values.reduce(0, +)
+        let later = lost.later > 0.5 ? "\(Format.short(lost.later)) of the points free resets give back" : nil
+        guard here > 0.5 else { return later.map { "At this pace \($0) expire." } }
+        return "At this pace \(Format.short(here)) pts expire: amber on the accounts below." + (later.map { " So do \($0)." } ?? "")
     }
 
     /// What the ceiling counts on while free resets are unused.
     private var free: String? {
         let resets = band.resets
         guard let last = resets.last else { return nil }
-        let count = resets.count == 1 ? "the free reset is" : "all \(resets.count) free resets are"
-        return "Up to \(rate(band.ceilingNow))/h won't run dry if \(count) used by \(Format.when(last.reset))."
+        let count = resets.count == 1 ? "the free reset being" : "all \(resets.count) free resets being"
+        return "The top of the green counts on \(count) used by \(Format.when(last.reset))."
     }
 
-    private func leaves(_ d: Band.Deadline) -> String {
-        "\(Format.short(d.short)) pts " + (d.week == nil ? "to expire by \(d.name)'s reset \(Format.when(d.reset))"
-                                            : "unspent when \(d.name)'s free reset ends \(Format.when(d.reset))")
-    }
-
-    /// One row per reset, soonest first: points due by then (this account and every one before it), the pace
-    /// that spends them, and whether the forecast does, or the pace of the last few hours. The row that sets the floor is bold.
-    private var deadlines: some View {
-        let rows = band.rows, binding = band.binding
-        return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-            GridRow {
-                Text("Resets"); Text("When"); Text("Due").gridColumnAlignment(.trailing); Text("Needs").gridColumnAlignment(.trailing); Text("Forecast")
-            }
-            .font(.caption).foregroundStyle(.secondary)
-            ForEach(Array(rows.enumerated()), id: \.offset) { _, d in
-                let bold = d == binding, back = band.returned?.contains(d) == true
-                GridRow {
-                    Text(d.name).foregroundStyle(.primary).lineLimit(1)
-                    Text(Format.when(d.reset) + (back ? " · after free reset" : d.week == nil ? "" : " · free reset ends")).lineLimit(1)
-                    Text("\(Format.short(d.cumulative)) pts")
-                    Text("\(rate(d.needed))/h").foregroundStyle(bold ? .primary : .secondary)
-                    let short = d.short > 0.5 && now < d.needed
-                    Text(short ? "short \(Format.short(d.short))" : d.short > 0.5 ? "at this pace" : "covers it")
-                        .foregroundStyle(short ? Theme.amber : Theme.green)
-                }
-                .fontWeight(bold ? .semibold : .regular)
-            }
-        }
-        .font(.caption)
-    }
-
-
-    private var meter: some View {
-        let top = max(band.ceilingNow * 1.25, now * 1.1, 1)
-        return Canvas { ctx, size in
-            let w = size.width, x = { (v: Double) in w * min(v, top) / top }
-            let y: CGFloat = 3, h: CGFloat = 10
-            // Rounded ends, as the other bars are drawn; the marker and labels stay unclipped.
-            let bar = Path(roundedRect: CGRect(x: 0, y: y, width: w, height: h), cornerRadius: h / 2)
-            ctx.drawLayer { ctx in
-                ctx.clip(to: bar)
-                ctx.fill(Path(CGRect(x: 0, y: y, width: x(band.floor), height: h)), with: .color(Theme.amber.opacity(0.35)))
-                ctx.fill(Path(CGRect(x: x(band.ceilingNow), y: y, width: w - x(band.ceilingNow), height: h)), with: .color(Theme.red.opacity(0.35)))
-                let zone = CGRect(x: x(band.floor), y: y, width: x(band.ceilingNow) - x(band.floor), height: h)
-                ctx.fill(Path(zone), with: .color(Theme.green.opacity(0.18)))
-                var hatch = Path(), hx = zone.minX - h
-                while hx < zone.maxX { hatch.move(to: CGPoint(x: hx, y: zone.maxY)); hatch.addLine(to: CGPoint(x: hx + h, y: zone.minY)); hx += 4 }
-                ctx.clip(to: Path(zone))
-                ctx.stroke(hatch, with: .color(Theme.green.opacity(0.9)), lineWidth: 1.2)
-            }
-            ctx.fill(Path(roundedRect: CGRect(x: x(now) - 1.5, y: 0, width: 3, height: 16), cornerRadius: 1.5), with: .color(.primary))
-            let labels = [("expires", Color.secondary), (rate(band.floor), .secondary), ("no waste", Theme.green), (rate(band.ceilingNow), .secondary), ("runs dry", .secondary)]
-                .map { ctx.resolve(Text($0.0).font(.caption2).foregroundStyle($0.1).monospacedDigit()) }
-            let centers = Self.centers(floor: x(band.floor), ceiling: x(band.ceilingNow), width: w, labels: labels.map { $0.measure(in: size).width })
-            for (label, at) in zip(labels, centers) { if let at { ctx.draw(label, at: CGPoint(x: at, y: 26)) } }
-        }
-    }
-
-    /// Where the meter's five labels sit: each under its own part of the bar while they fit. A narrow band pushes its two
-    /// numbers out to either side of "no waste", and a word left without room is dropped whole.
-    static func centers(floor: CGFloat, ceiling: CGFloat, width: CGFloat, labels l: [CGFloat], gap: CGFloat = 5) -> [CGFloat?] {
-        let left = l[1] / 2 + gap + l[2] / 2, right = l[2] / 2 + gap + l[3] / 2
-        var mid = (floor + ceiling) / 2
-        var low = max(l[1] / 2, min(floor, mid - left)), high = min(width - l[3] / 2, max(ceiling, mid + right))
-        // Against an end of the bar, what's beside it moves in too.
-        if mid < low + left { mid = low + left; high = max(high, mid + right) }
-        if mid > high - right { mid = high - right; low = min(low, mid - left) }
-        let before = min(floor / 2, low - l[1] / 2 - gap - l[0] / 2), after = max((ceiling + width) / 2, high + l[3] / 2 + gap + l[4] / 2)
-        return [before >= l[0] / 2 ? before : nil, low, mid, high, after + l[4] / 2 <= width ? after : nil]
-    }
 
     private var color: Color {
         switch band.zoneNow(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
     }
     private var word: String {
-        switch band.zoneNow(now) { case .under: "under the floor"; case .inside: "in the band"; case .over: "over the ceiling" }
+        switch band.zoneNow(now) { case .under: "\(rate(band.floor - now))/h too slow"; case .inside: "on pace"; case .over: "\(rate(now - band.ceilingNow))/h too fast" }
     }
 }
 
@@ -698,10 +636,19 @@ struct AdviceLine: View {
 }
 
 struct SubRow: View {
-    struct Widths { var name: CGFloat; var trailing: CGFloat }
+    /// `used` and `rate` are RecentUse's two columns, 0 while no account has either.
+    struct Widths {
+        var name: CGFloat, trailing: CGFloat, used: CGFloat = 0, rate: CGFloat = 0
+        /// One name column as wide as the three, for a fold with no recent use to show, so its bars start in line.
+        var plain: Widths { Widths(name: name + used + rate, trailing: trailing) }
+    }
     var sub: Sub
     var selected: Bool
     var widths: Widths
+    /// Points that expire at the Pace band's pace.
+    var expiring = 0.0
+    /// cswap's reads are failing (RecentUse).
+    var unread = false
     /// Selects the row and opens its usage page. It sits on the row's parts, not around the whole row: a
     /// tap gesture around the Log in buttons took their clicks, so only a button's left edge worked.
     var onTap: () -> Void = {}
@@ -709,14 +656,13 @@ struct SubRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 10) {
-                ServiceIcon(sub.kind, tint: sub.needsLogin || !sub.loginExpiredOn.isEmpty ? Theme.amber : .secondary)
+                ServiceIcon(sub.kind, tint: sub.needsLogin ? Theme.amber : sub.takesNew == true ? Theme.claude : sub.loginExpiredOn.isEmpty ? .secondary : Theme.amber)
                     .tip(sub.needsLogin ? "Login expired" : sub.loginExpiredOn.isEmpty ? "" : "Login expired on " + sub.loginExpiredOn.joined(separator: ", "))
-                HStack(spacing: 4) {
-                    Text(sub.label).fontWeight(.medium).lineLimit(1)
-                    InUseMark(sub: sub)
+                HStack(spacing: 0) {
+                    Text(sub.label).fontWeight(.medium).lineLimit(1).frame(width: widths.name, alignment: .leading)
+                    if widths.used > 0 { RecentUse(sub: sub, widths: widths, unread: unread) }
                 }
-                .frame(width: widths.name, alignment: .leading)
-                UsageBar(sub: sub)
+                UsageBar(sub: sub, expiring: expiring)
                 // At least the column's width, never cut: a countdown that outgrows it between refreshes takes the room from its bar.
                 EachMinute { trailing.lineLimit(1).fixedSize() }.frame(minWidth: widths.trailing, alignment: .trailing)
             }
@@ -805,27 +751,51 @@ struct AccountBars: View {
     }
 }
 
-/// Beside a Claude sub's name: a solid dot on the account cswap gives new sessions, and a ring on any other
-/// account whose weekly use rose in the last hour. The hover gives the hour's points.
-struct InUseMark: View {
+/// An account's recent use beside its name: the points it used in the last 2 hours, the color of their part of the bar,
+/// and its rate over the last 20 minutes. They replaced a dot on cswap's default login and a ring on an account used in
+/// the last hour.
+struct RecentUse: View {
     var sub: Sub
+    var widths: SubRow.Widths
+    /// cswap's reads are failing, so the rate isn't known.
+    var unread = false
     var body: some View {
-        if sub.active || sub.lastHour != nil {
-            Group {
-                if sub.active { Circle().fill(Theme.claude) } else { Circle().strokeBorder(Theme.claude, lineWidth: 1.5) }
+        HStack(spacing: 0) {
+            Text(sub.used2h.map(Self.points) ?? "").foregroundStyle(Theme.used2h).frame(width: widths.used, alignment: .trailing)
+            Text(Self.rate(sub, unread: unread) ?? "").foregroundStyle(.primary).frame(width: widths.rate, alignment: .trailing)
+        }
+        .font(.caption).monospacedDigit().lineLimit(1)
+    }
+
+    /// What the rows' colors mean, one word or two each. A narrow header drops the last whole.
+    struct Key: View {
+        var starts: Bool, used: Bool, expires: Bool
+        var body: some View {
+            let all = [starts ? Text("new sessions").foregroundStyle(Theme.claude) : nil,
+                       used ? Text("used 2h").foregroundStyle(Theme.used2h) : nil,
+                       used ? Text("now").foregroundStyle(.primary) : nil,
+                       expires ? Text("expires").foregroundStyle(Theme.amber) : nil].compactMap { $0 }
+            ViewThatFits(in: .horizontal) {
+                ForEach(Array(Header.lines(all, keep: 1).enumerated()), id: \.offset) { _, line in line.fixedSize() }
             }
-            .frame(width: 6, height: 6)
-            .tip(sub.lastHour.map { "+\(Self.points($0)) pts last hour" } ?? "")
+            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
     }
 
     static func points(_ p: Double) -> String { p < 10 && p.rounded() != p ? String(format: "%.1f", p) : "\(Int(p.rounded()))" }
+    /// Nil for an account with no use lately. One used within 2 hours whose last 20 minutes went unread says so.
+    static func rate(_ sub: Sub, unread: Bool) -> String? {
+        if unread { return sub.used2h == nil ? nil : "?/h" }
+        return sub.rateNow.map { points($0) + "/h" }
+    }
 }
 
 /// A sub's weekly curve against the even-pace line, and what it means.
 struct SubDetail: View {
     var sub: Sub
     var curve: [UsagePoint]
+    /// Points that expire at the Pace band's pace.
+    var expiring = 0.0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -884,6 +854,7 @@ struct SubDetail: View {
                 out.append(d > 0 ? "\(d) pts ahead of pace · resets \(Format.when(reset))" : "\(-d) pts under pace · resets \(Format.when(reset))")
             }
         }
+        if expiring > 0.5 { out.append("\(Format.short(expiring)) pts expire at the last 4 hours' pace") }
         if sub.needsLogin {
             out.append("Login expired, so cswap can't read this account. Log in fixes it: about 10 seconds in the browser.")
         } else if sub.unstarted {
