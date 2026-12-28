@@ -26,6 +26,10 @@ struct InsightsSections: View, Equatable {
     var part: Part = .runway
     /// The window whose rate the runway projects, picked in the burn row and kept across launches.
     @AppStorage("runwayMinutes") private var rateMinutes = TimeRange.d1.minutes
+    #if !os(macOS)
+    @State private var historyShown = false
+    #endif
+    @Environment(\.runwayBack) private var runwayBack
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.part == b.part && a.extra == b.extra && a.day == b.day && a.version == b.version
@@ -41,6 +45,14 @@ struct InsightsSections: View, Equatable {
 
     private var now: Date { store.updatedAt ?? .now }
 
+    private func openHistory() {
+        #if os(macOS)
+        QuotasHistoryWindow.shared.show(store)
+        #else
+        historyShown = true
+        #endif
+    }
+
     // MARK: runway
 
     private var runway: some View {
@@ -51,20 +63,22 @@ struct InsightsSections: View, Equatable {
         let base = Runway.project(subs: fleet.subs, rates: rates, extraSubs: 0, now: now)
         let plus = Runway.project(subs: fleet.subs, rates: rates, extraSubs: extra, now: now)
         let needs = Runway.extraNeeded(subs: fleet.subs, rates: rates, now: now)
-        let past = store.pastLeft.filter { $0.hour >= -Self.pastHours }
-        // A new segment wherever the samples skip an hour, so a gap stays open.
-        let segment = Self.segments(past)
         // Each past hour's pace, colored as the burn tiles are; without cswap's log, plain blue.
         let pace = store.burnSteps.isEmpty ? [:] : Runway.pace(steps: store.burnSteps, subs: fleet.subs.count, now: now)
-        let pieces = Self.pieces(past, segment: segment)
         let weakest = base.weakest(extraNeeded: needs)
-        let resets = resetHours(fleet)
         // Left at each hour if the fleet ran at the floor: where the projection sits above it at a reset, points expire.
         let floorLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.floor], extraSubs: 0, now: now) }
         // Left at each hour at the ceiling, the menu bar's 1×: it reaches 0 at the leanest reset.
         let ceilingLine = store.band.map { Runway.project(subs: fleet.subs, rates: [$0.ceiling], extraSubs: 0, now: now) }
-        let lines = [past, base.points, extra > 0 ? plus.points : [], floorLine?.points ?? [], ceilingLine?.points ?? []]
-        let top = Self.top(peak: lines.joined().map(\.left).max() ?? 0, full: Double(max(1, fleet.subs.count + extra) * 100))
+        let events = store.hourly?.events ?? []
+        let lines = RunwayLines(
+            now: now, subs: fleet.subs.count, extra: extra,
+            past: RunwayLines.past(week: store.pastLeft, pace: pace, subs: fleet.subs.count, history: store.hourly, now: now),
+            base: base.points, plus: extra > 0 ? plus.points : [], floor: floorLine?.points ?? [], ceiling: ceilingLine?.points ?? [],
+            needs: needs, weakest: weakest,
+            resets: events.filter { $0.kind == .weekly }.map { $0.at.timeIntervalSince(now) / 3600 } + resetHours(fleet),
+            free: RunwayLines.marks(events.filter { $0.kind == .free }.map(\.at), apart: 14, now: now),
+            line: runwayLine(base, plus, needs: needs, weakest: weakest))
         let picker = Menu("\(fleet.subs.count) + \(extra) subs") {
             ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
         }
@@ -75,81 +89,10 @@ struct InsightsSections: View, Equatable {
         }
         // The picker is a control, so it stays open or closed.
         return Card(title: "Runway at the last \(window)'s rate", key: "Runway", summary: { picker }, note: { picker }) {
-            Chart {
-                // Each empty hour is shaded by how many extra subs would fill it: light for +1, dark for more than +5.
-                ForEach(needs.keys.sorted(), id: \.self) { h in
-                    // With extra subs picked, the hours they still leave empty turn the dashed line's blue.
-                    let short = extra > 0 && needs[h]! > extra
-                    RectangleMark(xStart: .value("h", h), xEnd: .value("h", h + 1))
-                        .foregroundStyle(short ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(needs[h]!)))
-                        .cornerRadius(2)
-                }
-                // The past, one short piece per hour, each in its hour's pace color.
-                ForEach(pieces, id: \.from.hour) { piece in
-                    let color = pace[piece.from.hour].map { BurnRow.heat($0) } ?? Theme.claude
-                    ForEach([piece.from, piece.to], id: \.hour) { p in
-                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "past\(piece.from.hour)"))
-                            .foregroundStyle(color).lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
-                    }
-                }
-                RuleMark(x: .value("now", 0)).foregroundStyle(Color.secondary.opacity(0.7))
-                // Each sub's reset as a short tick on the baseline, so only day lines cross the chart.
-                ForEach(resets, id: \.self) { h in
-                    RuleMark(x: .value("reset", h), yStart: .value("left", 0), yEnd: .value("left", top * 0.12))
-                        .foregroundStyle(Color.secondary.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.5))
-                }
-                if extra > 0 {
-                    ForEach(plus.points, id: \.hour) { p in
-                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "plus"))
-                            .foregroundStyle(Theme.session).lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                    }
-                }
-                if let floorLine {
-                    ForEach(floorLine.points, id: \.hour) { p in
-                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "floor"))
-                            .foregroundStyle(Theme.amber.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
-                    }
-                }
-                if let ceilingLine {
-                    ForEach(ceilingLine.points, id: \.hour) { p in
-                        LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "ceiling"))
-                            .foregroundStyle(Theme.red.opacity(0.8)).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
-                    }
-                }
-                ForEach(base.points, id: \.hour) { p in
-                    LineMark(x: .value("h", p.hour), y: .value("left", p.left), series: .value("s", "base"))
-                        .foregroundStyle(Color.primary).lineStyle(StrokeStyle(lineWidth: 2))
-                }
-                if let w = weakest, let p = base.points.first(where: { $0.hour == w }) {
-                    PointMark(x: .value("h", Double(w) + 0.5), y: .value("left", p.left))
-                        .symbolSize(40).foregroundStyle(Color.primary)
-                }
-            }
-            .chartXScale(domain: -Self.pastHours...Runway.hours)
-            .chartYScale(domain: 0...top)
-            .chartXAxis {
-                // A grid line every day; a label every other day, one on now, so ten days fit the width.
-                AxisMarks(values: Array(stride(from: -Self.pastHours, through: Runway.hours, by: 24))) { _ in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5)).foregroundStyle(Color.secondary.opacity(0.25))
-                }
-                AxisMarks(values: Array(stride(from: -Self.pastHours + 24, through: Runway.hours - 24, by: 48))) { v in
-                    AxisValueLabel {
-                        if let h = v.as(Int.self) { Text(h == 0 ? "now" : Format.weekday(now.addingTimeInterval(Double(h) * 3600))) }
-                    }
-                }
-            }
-            // Labeled as percent of the fleet's week, the header's "left this week": 100% is every current sub full.
-            .chartYAxis {
-                let full = Double(max(1, fleet.subs.count) * 100)
-                let pct = top / full * 100
-                AxisMarks(position: .leading, values: YScale(peak: pct).ticks.filter { $0 <= pct }.map { $0 * full / 100 }) { v in
-                    AxisGridLine()
-                    AxisTick()
-                    AxisValueLabel { if let p = v.as(Double.self) { Text("\(Int((p / full * 100).rounded()))%") } }
-                }
-            }
-            .frame(height: 110)
-            Text(runwayLine(base, plus, needs: needs, weakest: weakest)).font(.callout)
+            RunwayChart(lines: lines, back: runwayBack, openHistory: store.hourly == nil ? nil : { openHistory() })
+                #if !os(macOS)
+                .sheet(isPresented: $historyShown) { QuotasHistoryPage(store: store) }
+                #endif
             HStack(spacing: 6) {
                 Legend(colors: [BurnRow.heat(0.7), BurnRow.heat(1), BurnRow.heat(1.3)], text: "Pace")
                 HStack(spacing: 4) {
@@ -177,23 +120,6 @@ struct InsightsSections: View, Equatable {
     /// The y-axis top: the highest line plus a little headroom, never above every sub full.
     static func top(peak: Double, full: Double) -> Double { min(full, max(peak * 1.08, 100)) }
 
-    /// Each past hour's segment number, starting a new one after every skipped hour.
-    private static func segments(_ points: [Runway.Point]) -> [Int: Int] {
-        var out: [Int: Int] = [:]
-        var n = 0
-        for (i, p) in points.enumerated() {
-            if i > 0, p.hour - points[i - 1].hour > 1 { n += 1 }
-            out[p.hour] = n
-        }
-        return out
-    }
-
-    /// Neighboring past points as one-hour pieces, none across a gap.
-    struct Piece { var from: Runway.Point; var to: Runway.Point }
-    private static func pieces(_ points: [Runway.Point], segment: [Int: Int]) -> [Piece] {
-        zip(points, points.dropFirst()).compactMap { a, b in segment[a.hour] == segment[b.hour] ? Piece(from: a, to: b) : nil }
-    }
-
     /// Hours of the next week still empty with `extra` subs added, and their share of it.
     private static func emptyText(_ needs: [Int: Int], extra: Int) -> String {
         let h = needs.values.filter { $0 > extra }.count
@@ -201,7 +127,7 @@ struct InsightsSections: View, Equatable {
     }
 
     /// Red opacity for an empty hour that `k` extra subs would fill, from clearly visible at +1 to near solid past +5.
-    private static func shade(_ k: Int) -> Double { [0.30, 0.42, 0.54, 0.66, 0.78, 0.90][min(max(k, 1), 6) - 1] }
+    static func shade(_ k: Int) -> Double { [0.30, 0.42, 0.54, 0.66, 0.78, 0.90][min(max(k, 1), 6) - 1] }
 
     private func runwayLine(_ base: Runway, _ plus: Runway, needs: [Int: Int], weakest: Int?) -> AttributedString {
         var s: String
@@ -419,6 +345,8 @@ struct Card<Summary: View, Note: View, Content: View>: View {
 extension EnvironmentValues {
     /// Every card starts open, as a fold's `expandAll` does: for snapshots and the phone's demo screenshots.
     @Entry var cardsOpen = false
+    /// Hours the Runway starts scrolled back, for a snapshot of it.
+    @Entry var runwayBack = 0.0
 }
 
 extension Card where Note == EmptyView {

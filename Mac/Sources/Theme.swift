@@ -123,7 +123,7 @@ struct HeroLine<Trailing: View>: View {
 /// pace tick, an optional thin session bar above, and the Fable limit's thin indigo bar below.
 struct UsageBar: View {
     var sub: Sub
-    /// Points left that expire at the Pace band's pace, drawn at the end of what's left.
+    /// Points left that expire at the last 24 hours' pace, drawn at the end of what's left.
     var expiring = 0.0
     var body: some View {
         VStack(spacing: 3) {

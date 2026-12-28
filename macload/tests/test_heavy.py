@@ -2056,6 +2056,35 @@ class Groups(unittest.TestCase):
         runner.wait(timeout=10)
         self.assertTrue(gone(mark))
 
+    def test_a_command_past_the_limit_is_stopped_with_its_group(self):
+        mark = f"sleep 33{os.getpid() % 1000:03d}"  # it ignores TERM, so only the KILL ends it
+        self.addCleanup(lambda: subprocess.run(["pkill", "-9", "-f", mark], capture_output=True))
+        with mock.patch.object(heavy, "RUN_LIMIT_GRACE", 0.2), mock.patch.object(heavy, "say") as said:
+            code = heavy.run_child(["sh", "-c", f"(trap '' TERM; exec {mark}) & wait"], limit=0.5)
+        self.assertEqual(code, heavy.TIMED_OUT)
+        self.assertTrue(gone(mark, within=2.0))
+        self.assertIn("counts as hung", said.call_args[0][0])
+
+    def test_a_worker_gets_the_grace_after_its_shell_has_exited(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        saved = os.path.join(folder, "saved")
+        worker = f"trap 'sleep 0.5; touch {q(saved)}; exit' TERM; while :; do sleep 0.05; done"
+        with mock.patch.object(heavy, "RUN_LIMIT_GRACE", 5.0), mock.patch.object(heavy, "say"):
+            code = heavy.run_child(["sh", "-c", f"sh -c {q(worker)} & trap 'exit 0' TERM; wait"], limit=0.5)
+        self.assertEqual(code, heavy.TIMED_OUT)
+        self.assertTrue(os.path.exists(saved), "the worker finished its cleanup before any KILL")
+
+    def test_a_command_under_the_limit_keeps_its_exit_code(self):
+        self.assertEqual(heavy.run_child(["sh", "-c", "exit 7"], limit=30), 7)
+
+    def test_the_limit_passes_the_longest_run_that_passed_and_skips_land_jobs(self):
+        self.assertGreater(heavy.RUN_LIMIT, 173 * 60)
+        with mock.patch.object(heavy.hostload, "LAND", [False]):
+            self.assertEqual(heavy.run_limit(), heavy.RUN_LIMIT)
+        with mock.patch.object(heavy.hostload, "LAND", [True]):
+            self.assertIsNone(heavy.run_limit())
+
     def test_a_child_adopted_after_the_link_dropped_is_killed(self):
         read, write = os.pipe()
         watch = heavy.Watch(fd=read, silence=60, grace=0.1)

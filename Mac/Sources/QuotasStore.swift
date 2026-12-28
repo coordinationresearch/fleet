@@ -75,6 +75,10 @@ final class QuotasStore {
     private(set) var pastBand: [Band.Edges?]?
     /// Points left across today's Claude subs at each hour of the last week, from Fleet's own samples.
     private(set) var pastLeft: [Runway.Point] = []
+    /// Every hour of the limits Fleet has kept, which the Runway scrolls back through and the history window draws.
+    /// Worked out off the main thread after each refresh. Views watch it directly, so it moves no `version`.
+    private(set) var hourly: QuotasHistory?
+    private var hourlyWork: Task<Void, Never>?
     /// Each sub's weekly curve, worked out once per refresh instead of on every redraw.
     private(set) var curves: [String: [UsagePoint]] = [:]
     /// Counts refreshes, so views can skip redrawing when nothing new arrived.
@@ -87,6 +91,13 @@ final class QuotasStore {
     var pickedRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: pickedMinutes) }
     /// Pace band's rate (Burn.recent), or the picked window's from a Mac whose feed has no such window yet.
     var recentRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: Burn.recent) ?? pickedRate }
+    /// What each account loses if the week goes on as the last 24 hours did, at each hour's offer cost. A whole day, since
+    /// the last 4 hours held for a week turned the bars orange every quiet night and cleared them by day.
+    /// Nil while it's unknown.
+    var expiring: (now: [String: Double], later: Double)? {
+        guard let band, let burn, burn.paceUnread == nil, let day = burn.rate(picked: TimeRange.d1.minutes) else { return nil }
+        return band.expiring(spending: Offer.spread(day.perHour, now: burn.now))
+    }
     /// What Pace band draws. After 12 hours unread there's no rate left, and the section stays to say it's unread.
     var paceRate: (minutes: Int, perHour: Double)? { recentRate ?? (burn?.paceUnread == nil ? nil : (Burn.recent, 0)) }
 
@@ -349,9 +360,25 @@ final class QuotasStore {
         let since = Calendar.current.date(byAdding: .day, value: -13, to: Calendar.current.startOfDay(for: now))!
         // Claude's at a point's usual cost, so a day inside an offer weighs the work it did.
         pointsUsed14d = (Offer.pieces(from: since, to: now).reduce(0) { $0 + Unused.used(claudeParts, from: $1.start, to: $1.end) / $1.cost }, Unused.used(codexWindows, from: since, to: now))
+        rebuildHourly(now: now)
         // Last, after everything the charts read: they redraw only when this moves. Bumped before `fleet` it let
         // SwiftUI draw the runway once for no subs and keep that until the next refresh, 5 minutes on.
         version += 1
+    }
+
+    /// Redraws the history from every reading kept: about 5,000 readings of 20 accounts, which is no work for the main thread.
+    private func rebuildHourly(now: Date) {
+        let own = history.readings(since: .distantPast), fill = history.filled, balances = history.codexBalances
+        let names = Dictionary(others.filter { $0.kind == .codex }.map { ($0.id, $0.label) }, uniquingKeysWith: { a, _ in a })
+        let api: [String: Double]? = nil
+        hourlyWork?.cancel()
+        hourlyWork = Task { [weak self] in
+            let built = await Task.detached(priority: .utility) {
+                QuotasHistory.build(own, fill: fill, balances: balances, codexNames: names, api: api, now: now)
+            }.value
+            guard !Task.isCancelled, let self, built != self.hourly else { return }
+            self.hourly = built
+        }
     }
 
 
@@ -560,6 +587,8 @@ extension QuotasStore {
         var pastBand: [Band.Edges?]? = nil
         var pastLeft: [Runway.Point]
         var curves: [String: [UsagePoint]]
+        /// Nil in a feed from before 2026-12-28.
+        var hourly: QuotasHistory? = nil
     }
 
     /// `expected` and `pointsUsed14d`, which the store keeps as tuples.
@@ -570,7 +599,7 @@ extension QuotasStore {
     /// logins, the alerts), a read in progress, and `version`, which each copy counts for its own redraws. `fleetClaude`
     /// and `fleetCodex` are already in the days the state carries. `devLedger` is your private money and never leaves this Mac.
     static let localOnly: Set<String> = {
-        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "farReadings", "version",
+        var names: Set<String> = ["refreshing", "spendLoading", "history", "timer", "alerts", "burnLog", "remote", "remoteReadAt", "farReadings", "version", "hourlyWork", "fillTried",
                                   "fleetClaude", "fleetCodex", "fleetCodexLeast", "fleetCodexShort",
                                   "codexbarDays", "codexbarHistory"]
         return names
@@ -581,7 +610,7 @@ extension QuotasStore {
               spendUpdatedAt: spendUpdatedAt, spendFailed: spendFailed, problem: problem,
               expected: Bars(claude: expected.claude, others: expected.others), fleet: fleet, weeks: weeks, weeksSince: weeksSince, unused: unused,
               pointsUsed14d: Points(claude: pointsUsed14d.claude, codex: pointsUsed14d.codex), burn: burn, burnSteps: burnSteps,
-              band: band, pastBand: pastBand, pastLeft: pastLeft, curves: curves)
+              band: band, pastBand: pastBand, pastLeft: pastLeft, curves: curves, hourly: hourly)
     }
 
     /// Shows a reading taken elsewhere. It reads, records and alerts nothing. `version` moves when anything changed, so
@@ -617,6 +646,9 @@ extension QuotasStore {
         pastBand = s.pastBand
         pastLeft = s.pastLeft
         curves = s.curves
+        // A build of this Mac's own must not land over the reading it was handed.
+        hourlyWork?.cancel()
+        if hourly != s.hourly { hourly = s.hourly }
         version += 1
     }
 

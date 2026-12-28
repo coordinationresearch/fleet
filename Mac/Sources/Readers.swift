@@ -203,12 +203,20 @@ final class HistoryStore {
     private var lines: [Line] = []
     /// The Claude subs `lines` were last filed under, each with its reset's 10 minutes of the week, or -1 with none.
     private var filed: [String: Int] = [:]
+    /// Other Macs' lines from while this one slept, kept in a cache and read only for `QuotasHistory`: everything else
+    /// here answers from this Mac's own readings.
+    private var fill: [Line] = []
+    private var fillURL: URL?
 
     convenience init() {
         // Kept forever with your other usage archives, not in Application Support.
         try? FileManager.default.createDirectory(at: Archive.aiUsage, withIntermediateDirectories: true)
         let url = Archive.aiUsage.appendingPathComponent("quotas-history.jsonl")
         self.init(url: url, codexbar: { Readers.codexbarSeries($0) })
+        guard !Archive.testing else { return }
+        let cache = Readers.home.appendingPathComponent("Library/Caches/fleet/quotas-history-fill.jsonl")
+        fillURL = cache
+        fill = (try? String(contentsOf: cache, encoding: .utf8)).map(Self.parse) ?? []
     }
 
     init(url: URL, codexbar: @escaping (Sub.Kind) -> [[Need.Sample]]) {
@@ -227,6 +235,38 @@ final class HistoryStore {
         parse(text).filter { $0.at >= since }.map { ($0.at, $0.used, $0.resets ?? [:]) }
     }
 
+
+    /// The readings that fall in `gaps`, each gap's from the one Mac that read most in it: two Macs' readings are minutes
+    /// out of order, and one read after the other's could look like a fall.
+    nonisolated static func filling(_ gaps: [DateInterval], from far: [String: [Reading]]) -> [Reading] {
+        gaps.flatMap { gap in
+            far.sorted { $0.key < $1.key }.map { $0.value.filter { $0.at > gap.start && $0.at < gap.end } }
+                .max { $0.count < $1.count } ?? []
+        }
+    }
+
+    /// Keeps other Macs' readings for `QuotasHistory`, each once.
+    func keep(fill readings: [Reading]) {
+        let have = Set(fill.map(\.at))
+        let new = readings.filter { !have.contains($0.at) }.map { Line(at: $0.at, used: $0.used, resets: $0.resets, balances: nil) }
+        guard !new.isEmpty else { return }
+        fill += new
+        filed = [:]
+        guard let fillURL else { return }
+        try? FileManager.default.createDirectory(at: fillURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        for line in new { if let data = try? enc.encode(line) { Archive.append(data, to: fillURL) } }
+    }
+
+    /// The other Macs' readings kept for this one's gaps, under the names its accounts have now.
+    var filled: [Reading] { fill.map { ($0.at, $0.used, $0.resets ?? [:]) } }
+
+    /// Codex's credit balance at each reading that had one.
+    var codexBalances: [QuotasHistory.Balance] {
+        lines.compactMap { l in
+            l.balances?.filter { $0.key.hasPrefix("codex:") }.min { $0.key < $1.key }.map { QuotasHistory.Balance(at: l.at, left: $0.value) }
+        }
+    }
 
     /// What a sub's balance fell by since `since`, top-ups left out, and when its
     /// readings start, so a window the history doesn't cover yet can say so.
@@ -276,7 +316,7 @@ final class HistoryStore {
             let at = (l.resets ?? [:]).filter { $0.key.hasPrefix("claude:") }.map { (id: $0.key, at: Self.inWeek($0.value)) }
             for a in at { for b in at where a.id != b.id && Self.near(a.at, b.at) { together.insert(a.id + "|" + b.id) } }
         }
-        for i in lines.indices {
+        func file(_ lines: inout [Line]) { for i in lines.indices {
             guard let resets = lines[i].resets else { continue }
             var names: [String: String] = [:]
             for (id, reset) in resets where id.hasPrefix("claude:") {
@@ -288,7 +328,9 @@ final class HistoryStore {
             guard !names.isEmpty, Set(names.values).count == names.count else { continue }
             lines[i].used = Self.renamed(lines[i].used, names, resets)
             lines[i].resets = Self.renamed(resets, names, resets)
-        }
+        } }
+        file(&lines)
+        file(&fill)
     }
 
     /// `values` with the keys in `names` changed. A value already under a new name that doesn't move itself was
@@ -303,10 +345,10 @@ final class HistoryStore {
     }
 
     /// Seconds into the week a reset falls at.
-    private static func inWeek(_ reset: Date) -> Double { reset.timeIntervalSince1970.truncatingRemainder(dividingBy: Sub.week) }
+    nonisolated static func inWeek(_ reset: Date) -> Double { reset.timeIntervalSince1970.truncatingRemainder(dividingBy: Sub.week) }
 
     /// Whether two times in the week are one reset's, readings of which differ by up to a minute.
-    private static func near(_ a: Double, _ b: Double) -> Bool {
+    nonisolated static func near(_ a: Double, _ b: Double) -> Bool {
         let d = abs(a - b)
         return min(d, Sub.week - d) < 300
     }

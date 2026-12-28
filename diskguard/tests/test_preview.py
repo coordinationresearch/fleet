@@ -39,6 +39,7 @@ class Preview(unittest.TestCase):
         self.write(os.path.join(self.wt, "node_modules", "pkg", "f"), "x")
         self.cache = self.write(os.path.join(self.home, ".npm", "_cacache", "f"), "x")
         self.temp = os.path.dirname(self.write(os.path.join(self.home, "T", "old", "f"), "x"))
+        self.scratch = os.path.dirname(self.write(os.path.join(self.home, "claude-tmp", "s", "000000000001", "f"), "x"))
         self.support = [self.write(os.path.join(self.home, "Library/Developer/Xcode/iOS DeviceSupport", n, "f"), "x")
                         for n in ("iPhone1 (1)", "iPhone1 (2)")]
 
@@ -55,14 +56,26 @@ class Preview(unittest.TestCase):
         """main() on a Mac that reads as nearly full, a month from now, with nothing open."""
         dg, out = load(self.home, *argv), io.StringIO()
         later = time.time() + 30 * 86400
+        real_remove, outside = dg._remove, []
+
+        def remove_inside(path, *args, **kwargs):
+            if not os.path.realpath(path).startswith(self.home + os.sep):
+                outside.append(path)
+                return False
+            return real_remove(path, *args, **kwargs)
         fakes = mock.patch.multiple(dg, gib_free=lambda: 1.0, open_paths=lambda: ["/nothing"], mount_points=lambda: {"/"},
                                     user_temp=lambda: os.path.join(self.home, "T"), runtimes_ready=lambda: False,
+                                    claude_tmp_root=lambda: os.path.join(self.home, "claude-tmp"),
+                                    live_claude_sessions=set, installing=lambda: False, _remove=remove_inside,
                                     recently_changed=lambda w, m: False, watchdog=lambda s: None)
         with mock.patch.dict(os.environ, {"HOME": self.home}), fakes, \
                 mock.patch.object(sys, "argv", ["disk-guard.py", *argv]), \
                 mock.patch.object(dg.time, "time", lambda: later), contextlib.redirect_stdout(out):
             dg.main()
-        return [json.loads(l) for l in out.getvalue().splitlines()]
+        events = [json.loads(l) for l in out.getvalue().splitlines()]
+        outside += [e["path"] for e in events if "path" in e and not e["path"].startswith(self.home + os.sep)]
+        self.assertEqual(outside, [], "the test reached real files")
+        return events
 
     def test_a_preview_changes_nothing_and_says_what_would_go(self):
         for argv in ((), ("--dry-run",), ("--delete", "--dry-run")):
@@ -73,12 +86,12 @@ class Preview(unittest.TestCase):
                 self.assertTrue(all(e["dry"] for e in events))
                 told = {e.get("path") for e in events
                         if e["event"] in ("would_delete", "removed_worktree", "pruned_device_support")}
-                for path in (self.wt, self.cache, self.temp, os.path.join(self.wt, "node_modules")):
+                for path in (self.wt, self.cache, self.temp, self.scratch, os.path.join(self.wt, "node_modules")):
                     self.assertIn(path, told)
 
     def test_delete_removes_it_and_keeps_the_work(self):
         self.run_main("--delete")
-        for path in (self.wt, self.cache, self.temp):
+        for path in (self.wt, self.cache, self.temp, self.scratch):
             self.assertFalse(os.path.lexists(path), path)
         self.assertEqual(sum(map(os.path.exists, self.support)), 1)
         kept = subprocess.run(["git", "-C", self.repo, "show", "refs/disk-guard/agent-1:work.txt"],

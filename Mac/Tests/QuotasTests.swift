@@ -479,6 +479,33 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(twins.map { Band.lost($0, in: lost) }, [10, 50])
     }
 
+    @MainActor func testAQuietNightLeavesNoPointsToExpire() {
+        // 70 points due in 100 hours, at 1 an hour over the last day and none over the last 4 hours: the bars turned orange
+        // every night and cleared by day.
+        let store = QuotasStore()
+        var state = store.state
+        state.claude = [Sub(name: "a", kind: .claude, weekUsed: 30, weekReset: now.addingTimeInterval(100 * 3600))]
+        state.band = Band.from(subs: state.claude, forecast: [1], now: now)
+        state.burn = Burn(perHour: [240: 0, 1440: 1], capacity: 1, now: now)
+        store.apply(state)
+        XCTAssertEqual(store.expiring?.now, [:])
+        // A slow day does leave some: 100 hours at 0.5 spend 50 of the 70.
+        state.burn?.perHour[1440] = 0.5
+        store.apply(state)
+        XCTAssertEqual(store.expiring?.now["claude:a"] ?? 0, 20, accuracy: 0.01)
+        // Unknown while cswap's reads fail.
+        state.burn?.dark = now.addingTimeInterval(-3600)
+        store.apply(state)
+        XCTAssertNil(store.expiring)
+    }
+
+    func testWhatExpiresCountsAnOffersEnd() {
+        // 10 hours at 1 a point, then 10 at 2: 30 of the 40 are spent.
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 60, weekReset: now.addingTimeInterval(20 * 3600))]
+        let hourly = Array(repeating: 1.0, count: 10) + Array(repeating: 2.0, count: 10)
+        XCTAssertEqual(Band.from(subs: subs, forecast: [1], now: now).expiring(spending: hourly).now["claude:a"] ?? 0, 10, accuracy: 0.01)
+    }
+
     func testNoPathInsideTheBandRunsDry() {
         // 100 points due in 2 hours, then only the 100 that come back until an empty account resets at 22 hours.
         let subs = [Sub(name: "a", kind: .claude, weekUsed: 0, weekReset: now.addingTimeInterval(2 * 3600)),

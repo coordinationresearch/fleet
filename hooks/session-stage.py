@@ -1049,6 +1049,8 @@ def eta_problem(line, now=None):
 # Grill and Quick are what he reads first, so they stay tight.
 QUICK_MAX = 2  # sentences
 SENTENCE = re.compile(r"(?<=[.?!])[\"')]*\s+(?=[\"'(]?[A-Z0-9])")
+# Words quoted for him to approve ("may I post \"One line. Another line.\"?") count as part of the sentence around them.
+QUOTED = re.compile(r"\"[^\"\n]{1,600}\"|“[^”\n]{1,600}”")
 
 
 def shape_problem(line, text):
@@ -1061,7 +1063,7 @@ def shape_problem(line, text):
                 "above the ➡️ when something does. "
                 "Then end with one "
                 "short line such as `Grill: answer Q1 to Q3, or say yes to take every recommendation.`")
-    if low.startswith("quick") and len(SENTENCE.split(line.strip())) > QUICK_MAX:
+    if low.startswith("quick") and len(SENTENCE.split(QUOTED.sub("it", line.strip()))) > QUICK_MAX:
         return (f"its Quick line runs past {QUICK_MAX} sentences. Keep the Quick line to the one "
                 "question and how to answer it (\"Say yes or no.\"). Move the context, reasons and "
                 "recommendation above it, as short bullets.")
@@ -1351,7 +1353,12 @@ def unfiled_problem(ws_id, text, transcript=None):
 # A yes-or-no Quick proposes its yes, so it needs no separate pick.
 CHOICE = re.compile(r"\bor\b")
 # `Say "good", or tell me which sheet to reprint`: how to answer, not a second option.
-ANSWER_OR = re.compile(r"\b(?:say|reply|answer) [\"“][^\"”]{1,30}[\"”](?:(?! or )[^.?!])*, or tell me (?:what|which|who|when|where|why|how)\b")
+# So is `Say "post", or send your edits`. "Build 178 or higher" is one number. Nine Quicks went back over these on 2026-12-27.
+ANSWER_OR = re.compile(r"\b(?:say|reply|answer) [\"“][^\"”]{1,30}[\"”](?:(?! or )[^.?!])*, or (?:"
+                       r"(?:tell me|say) (?:what|which|who|when|where|why|how)\b|"
+                       r"(?:send|give)(?: me)? (?:your|any) (?:edits?|changes?|corrections?|fixes|wording)\b)|"
+                       r"\b\d[\d.:,]* or (?:higher|lower|later|newer|older|earlier|above|below|more|fewer|less)\b"
+                       r"(?! (?:the|a|an|it|its|that|this|these|those|my|your|our)\b)")  # not "178 or lower the target"
 YES_NO = re.compile(r"\b(yes|no|ok|okay|go|go ahead)\b|\bor not\b")
 RECOMMEND = re.compile(r"recommend|\bmy pick\b|\bi'd\b|\bi would\b|\bi lean\b|\bi suggest\b|\bi'll go with\b|"
                        r"\bgo with\b|\bmy rec\b|\brec:|➡️|\bbetter\b|\bbest\b|\bprefer\b|\bdefault\b", re.I)
@@ -1949,7 +1956,7 @@ def shown_pages(transcript, since, artifacts=True):
                         args = part.get("input") or {}
                         command = commands_only(str(args.get("command") or ""))
                         # A Plan page shows progress, not the options a visual question asks about.
-                        if (part.get("name") == "Bash" and PAGE.search(command) and not PLAN_PAGE.search(command)) or \
+                        if (part.get("name") == "Bash" and PAGE.search(PLAN_PAGE.sub("", command))) or \
                                 (artifacts and part.get("name") == "Artifact" and args.get("action", "publish") == "publish"):
                             title = re.search(r"--title[ =]+(['\"])(.*?)\1", command)
                             published[part.get("id")] = (

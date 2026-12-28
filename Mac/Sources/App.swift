@@ -107,6 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: QuotasView(store: store, live: live).environment(\.folds, folds))
+        QuotasHistoryWindow.shared.beforeShow = { [weak self] in self?.closePopovers() }
         store.start()
         // Created third, so it sits left of the usage item.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))

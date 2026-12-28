@@ -172,11 +172,13 @@ struct Band: Equatable, Sendable, Codable {
     /// What `perHour` held from now leaves to expire, spending the soonest deadline first: `now`, by the account the points
     /// are on (its `Sub.id`, which `lost(_:in:)` looks up), and `later`, of the weeks free resets give back, which no account holds yet. A reset minutes away counts here,
     /// though not for the floor: it takes this pace first, and what it loses is lost.
-    func expiring(at perHour: Double) -> (now: [String: Double], later: Double) {
+    func expiring(at perHour: Double) -> (now: [String: Double], later: Double) { expiring(spending: [perHour]) }
+    /// The same for a pace that changes: `hourly[h]` is spent in the hour starting `h` hours from now.
+    func expiring(spending hourly: [Double]) -> (now: [String: Double], later: Double) {
         var spent = 0.0, now: [String: Double] = [:], later = 0.0
         let all = deadlines.map { ($0, false) } + (returned ?? []).map { ($0, true) }
         for (d, back) in all.sorted(by: { $0.0.hours < $1.0.hours }) where d.hours > 0 {
-            let take = min(d.left, max(0, perHour * d.hours - spent)), lost = d.left - take
+            let take = min(d.left, max(0, Self.points(hourly, hours: d.hours) - spent)), lost = d.left - take
             spent += take
             guard lost > 0.5 else { continue }
             if back { later += lost } else { now[d.account ?? d.name, default: 0] += lost }

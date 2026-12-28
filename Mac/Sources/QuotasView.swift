@@ -88,7 +88,7 @@ struct QuotasView: View {
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
             if let band = store.band, let rate = store.paceRate {
                 let past = PaceChart.past(store.burnSteps, now: store.burn?.now ?? .now, since: store.burn?.since, dark: store.burn?.dark)
-                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past, edges: store.pastBand ?? [], unread: paceUnread).padding(.horizontal, 10)
+                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past, edges: store.pastBand ?? [], unread: paceUnread, lost: store.expiring).padding(.horizontal, 10)
             }
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
             if !store.claude.isEmpty {
@@ -347,7 +347,7 @@ struct QuotasView: View {
         let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
         let columns = widths, unread = self.unread
         // The band counts Claude only, and a Codex account can share a Claude one's name.
-        let lost = store.band.flatMap { b in key == "Claude" && paceUnread == nil ? store.recentRate.map { b.expiring(at: $0.perHour).now } : nil } ?? [:]
+        let lost = key == "Claude" ? store.expiring?.now ?? [:] : [:]
         return VStack(alignment: .leading, spacing: 0) {
             Button { folds.click(key, from: open) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -561,6 +561,8 @@ struct PaceSection: View {
     var edges: [Band.Edges?] = []
     /// Since when cswap's reads fail, once that's long enough that the pace isn't known: it gets no verdict.
     var unread: Date? = nil
+    /// What the last 24 hours' pace leaves to expire (QuotasStore.expiring).
+    var lost: (now: [String: Double], later: Double)? = nil
 
     private func rate(_ v: Double) -> String { String(format: "%.1f", v) }
 
@@ -600,12 +602,13 @@ struct PaceSection: View {
     }
 
 
-    /// What this pace loses, which the accounts' rows show in amber.
+    /// What the last day's pace loses, which the accounts' rows show in amber.
     private var expires: String? {
-        let lost = band.expiring(at: now), here = lost.now.values.reduce(0, +)
+        guard let lost else { return nil }
+        let here = lost.now.values.reduce(0, +)
         let later = lost.later > 0.5 ? "\(Format.short(lost.later)) of the points free resets give back" : nil
-        guard here > 0.5 else { return later.map { "At this pace \($0) expire." } }
-        return "At this pace \(Format.short(here)) pts expire: amber on the accounts below." + (later.map { " So do \($0)." } ?? "")
+        guard here > 0.5 else { return later.map { "At the last 24 hours' pace \($0) expire." } }
+        return "At the last 24 hours' pace \(Format.short(here)) pts expire: amber on the accounts below." + (later.map { " So do \($0)." } ?? "")
     }
 
     /// What the ceiling counts on while free resets are unused.
@@ -727,7 +730,7 @@ struct SubRow: View {
     var sub: Sub
     var selected: Bool
     var widths: Widths
-    /// Points that expire at the Pace band's pace.
+    /// Points that expire at the last 24 hours' pace (QuotasStore.expiring).
     var expiring = 0.0
     /// cswap's reads are failing (RecentUse).
     var unread = false
@@ -875,7 +878,7 @@ struct RecentUse: View {
 struct SubDetail: View {
     var sub: Sub
     var curve: [UsagePoint]
-    /// Points that expire at the Pace band's pace.
+    /// Points that expire at the last 24 hours' pace (QuotasStore.expiring).
     var expiring = 0.0
     /// cswap's reads are failing (RecentUse).
     var unread = false
@@ -898,7 +901,7 @@ struct SubDetail: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if expiring > 0.5 {
                         line(Rectangle().fill(Theme.amber).frame(width: 4, height: 12), Text(Self.unused(expiring)).fontWeight(.semibold).foregroundStyle(Theme.amber)
-                            + Text(" if all accounts together keep the last 4 hours' pace").foregroundStyle(.secondary))
+                            + Text(" if all accounts together keep the last 24 hours' pace").foregroundStyle(.secondary))
                     }
                     if let says {
                         let text = Text(says.0).fontWeight(.semibold) + Text(says.1).foregroundStyle(.secondary)

@@ -274,7 +274,7 @@ def local_reason(command):
     text = as_text(command)
     local = next((name for name in LOCAL_COMMANDS if name in text), None)
     if local:
-        return f"{local} acts on this Mac (its app, Dev copy, iPhone, or suite), so it runs here."
+        return f"{local} acts on this Mac (its app, Dev copy, iPhone, suite, or records), so it runs here."
     ui = drives_ui(text)
     if ui:
         return f"{ui} opens windows or drives this Mac's screen, so it runs here."
@@ -1156,13 +1156,53 @@ def local_snapshot(_cache=True):
 
 # ---------------------------------------------------------------- running a child
 
-def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, stderr=None):
+# A command still running after this many seconds is hung, so heavy stops it and frees its slot, whether or not the
+# session that started it is alive (reap.py stops only a run whose session is gone). Of 99,253 runs on the Macs from
+# November 24 to December 28, 2026, the longest that passed took 173 minutes, and the 5 over 3 hours all failed: one held
+# a slot on Atlas for 9 hours. The clock starts with the command, never its wait. float("inf") turns it off.
+RUN_LIMIT = 3.5 * 3600
+RUN_LIMIT_GRACE = 10.0  # seconds between TERM and KILL for a command stopped at the limit
+TIMED_OUT = 124  # its exit code, timeout(1)'s
+
+
+def run_limit():
+    """The seconds a session's command may run, or None for a land-queue job, which has limits of its own."""
+    return None if hostload.LAND[0] or RUN_LIMIT == float("inf") else RUN_LIMIT
+
+
+def wait_child(child, limit):
+    """child's exit code, or TIMED_OUT once it has run for limit seconds: TERM to its group, then
+    KILL to what is left of it after RUN_LIMIT_GRACE."""
+    try:
+        return child.wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        pass
+    say(f"stopped after {duration(limit)}: no run this long has ever passed, so it counts as hung. "
+        "Find what it waits on, or split it into shorter runs, before you run it again.")
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+        # The whole group gets the grace, not only the command: a shell can exit at once while a worker still cleans up.
+        until = time.monotonic() + RUN_LIMIT_GRACE
+        while time.monotonic() < until:
+            os.killpg(child.pid, 0)  # raises once only the exited command is left (EPERM on macOS)
+            time.sleep(0.05)
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        pass  # nothing left in the group that heavy may signal
+    # Reaped only now, so the group's number can't pass to another process while it's signalled above. However long this
+    # takes, the slot stays held while the command exists, even one heavy may not signal.
+    child.wait()
+    return TIMED_OUT
+
+
+def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, stderr=None, limit=None):
     """Runs argv in a process group of its own to the end, and returns its exit code, 128 + the
     signal when a signal ended it. TERM, HUP, and INT sent to heavy go to the whole group, and once
     the child exits after one, whatever it left in the group gets SIGKILL. A SIGKILLed heavy can't
     pass anything on, so then the group outlives it. When on_start raises, the child runs to its end
     the same way, signals and the group's cleanup included, and the error is raised after, so no
-    caller frees a slot while the command it started, or anything it left, still runs."""
+    caller frees a slot while the command it started, or anything it left, still runs. limit, in
+    seconds, ends a command that runs longer (wait_child)."""
     signalled = []
 
     def forward(signum, _frame):
@@ -1186,7 +1226,7 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
                 failed = error
         if signalled:  # a signal that came before the child existed
             os.killpg(child.pid, signalled[0])
-        code = child.wait()
+        code = wait_child(child, limit)
         if signalled:
             try:
                 os.killpg(child.pid, signal.SIGKILL)
@@ -1208,7 +1248,7 @@ def run_here(command, slot, slots, here_mac):
     done, stopped = threading.Event(), []
     on_start = None
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start)
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit())
     except OSError:
         code = 127
     finally:
@@ -1728,7 +1768,7 @@ def run_express(command, express, slots, here_mac):
         watchers.append(watcher)
     code = 127
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start)
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit())
     except OSError:
         pass
     finally:
@@ -2580,7 +2620,7 @@ def serve_run(serve, command):
         env = offloaded_env(serve)
         try:
             code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                             on_start=watch.adopt)
+                             on_start=watch.adopt, limit=run_limit())
         except FileNotFoundError:
             code = 127
         if watch.lost.is_set():

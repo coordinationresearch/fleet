@@ -166,8 +166,13 @@ struct FlowPanel: View {
     }
 
     /// Every repo's own time for the picked stage, always in view. The stages by repo stay in the hover table.
-    private var repoRows: some View {
+    /// Nothing where the range has no change, so no heading stands over no rows.
+    @ViewBuilder private var repoRows: some View {
         let rows = flow.rows(stage, from: from, now: to)
+        if !rows.isEmpty { grid(rows) }
+    }
+
+    private func grid(_ rows: [FlowReading.RepoRow]) -> some View {
         // Up to a day the last day is the range, or longer than it.
         let day = range > .d1
         return Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 4) {
