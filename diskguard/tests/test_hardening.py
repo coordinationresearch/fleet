@@ -481,6 +481,16 @@ class Caches(Base):
         self.assertAlmostEqual(cut[os.path.join(self.d, "Library/Developer/Xcode/DerivedData/P")], 3 * 86400, delta=5)
         self.assertEqual(len(cut), 2)
 
+    def test_a_shared_temp_folder_is_aged_entry_by_entry(self):
+        tmp = os.path.join(self.d, "tmp")
+        self.file("tmp", "Shared", "run-1", "f")
+        self.file("tmp", "Shared", "run-2", "f")
+        self.file("tmp", "other", "f")
+        self.patch(user_temp=lambda: tmp, TEMP_SHARED=("Shared", "missing"))
+        dg.clear_caches()
+        asked = sorted(os.path.relpath(c.args[0], tmp) for c in dg.remove_old.call_args_list)
+        self.assertEqual(asked, ["Shared/run-1", "Shared/run-2", "other"])  # never the shared folder itself
+
     def test_the_temp_pass_stops_in_time(self):
         for n in "abc":
             self.file("tmp", n)
@@ -498,12 +508,88 @@ class Caches(Base):
         self.assertNotIn(cache, [c.args[0] for c in scan.call_args_list])  # past the deadline, no root is even listed
         self.assertEqual(sorted(os.listdir(cache)), ["a", "b", "c"])
 
+    def test_the_cache_pass_waits_for_an_install(self):
+        cache = self.dir("cache")
+        self.file("cache", "a", "pkg")
+        self.patch(CACHE_PATHS=[cache], runtimes_ready=lambda: False)
+        for args, left in (("9 1 00:01 /x/bun install --frozen-lockfile\n", ["a"]), (None, ["a"]), ("9 1 00:01 bun run dev\n", [])):
+            with mock.patch.object(dg, "process_rows", return_value=args), mock.patch.object(dg, "busy", return_value=False):
+                dg.clear_caches()
+            self.assertEqual(os.listdir(cache), left, args)
+
+    def test_what_counts_as_an_install(self):
+        kinds = {
+            "install": (
+                "bun install", "/a/b/bun i", "npm ci", "npm install lodash", "npm --prefix x install", "npm -w web install",
+                "node /opt/lib/node_modules/npm/bin/npm-cli.js install", "uv pip install x", "uv --directory a sync",
+                "/usr/bin/python3 -m pip install x", "/x/Python /opt/homebrew/bin/pip3.14 install x",
+                "ruby -W1 --disable=gems /opt/Library/Homebrew/brew.rb upgrade", "/bin/bash -p /opt/homebrew/bin/brew upgrade",
+                "pnpm add left-pad", "pnpm -w add x", "node --require ./a.js /opt/homebrew/bin/pnpm install", "yarn",
+                "/a/yarn --frozen-lockfile", "yarn --cwd web --silent", "yarn workspace web add x", "yarn global add x",
+                "node /opt/homebrew/bin/yarn.js", "node .yarn/releases/yarn-4.5.0.cjs install",
+                "node .yarn/releases/yarn-4.5.0.cjs", "node --max-old-space-size=4096 /a/yarn-berry.cjs install",
+                "node /opt/homebrew/bin/corepack yarn install", "bun /a/yarn.js install", "npm --odd x install"),
+            "runner": (
+                "bunx tsc", "npm exec tsx --test a", "npx tsc", "node /a/npx-cli.js tsc", "uvx ruff", "uv run x",
+                "uv tool run x"),
+            None: (
+                "bun run dev", "bun run dev -- --mode install", "bun --watch run dev -- --mode install", "npm run watch",
+                "npm run install", "npm test -- install", "yarn dev", "yarn --cwd web dev", "yarn --version",
+                "yarn workspace web dev", "node /a/yarn.js run dev", "pnpm --filter web dev", "uv pip list",
+                "node server.js install", "bun server.ts --mode install", "node --import ./x.mjs server.js yarn install",
+                "/bin/zsh -c echo install", "/bin/zsh -c python3 -m pip install x", "bash -lc npm ci",
+                "python3 -c x pip install", "claude fix the bun install", "heavy -- npm ci", "vim install.md", "")}
+        for want, lines in kinds.items():
+            for line in lines:
+                self.assertEqual(dg.install_kind(line), want, line)
+
+    def test_a_runner_counts_until_it_has_a_child(self):
+        for rows, want in (("  10 1 00:05 npm exec tsx x\n", True), ("  10 1 00:05 npm exec tsx x\n  11 10 00:01 node x\n", False),
+                           ("  10 1 00:05 npm ci\n  11 10 00:01 node x\n", True)):
+            with mock.patch.object(dg, "process_rows", return_value=rows):
+                self.assertEqual(dg.installing(), want, rows)
+
+    def test_a_day_old_install_no_longer_counts(self):
+        for elapsed, want in (("23:59:59", True), ("01-00:00:01", False)):
+            with mock.patch.object(dg, "process_rows", return_value="  10 1 %s npm ci\n" % elapsed):
+                self.assertEqual(dg.installing(), want)
+
+    def test_the_process_list_reads_and_a_failed_one_counts_as_installing(self):
+        mine = [r.split(None, 3) for r in dg.process_rows().splitlines() if r.split(None, 1)[0] == str(os.getpid())]
+        self.assertEqual(mine[0][1], str(os.getppid()))
+        self.assertIn(":", mine[0][2])
+        with mock.patch.object(dg, "process_rows", return_value=None):
+            self.assertTrue(dg.installing())
+
     def test_a_slow_open_files_check_past_the_deadline_removes_nothing(self):
         cache = self.dir("cache")
         self.file("cache", "a", "pkg")
         self.patch(CACHE_PATHS=[cache], CACHE_SECONDS=0, runtimes_ready=lambda: False)
         clock = iter([0.0, 0.0, 0.0, 5.0, 5.0, 5.0, 5.0, 5.0])
         with mock.patch.object(dg.time, "monotonic", lambda: next(clock, 5.0)), \
+                mock.patch.object(dg, "busy", return_value=False):
+            dg.clear_caches()
+        self.assertEqual(os.listdir(cache), ["a"])
+
+    def test_an_install_that_starts_mid_pass_ends_it(self):
+        cache = self.dir("cache")
+        for n in "ab":
+            self.file("cache", n, "pkg")
+        self.patch(CACHE_PATHS=[cache], runtimes_ready=lambda: False)
+        with mock.patch.object(dg, "process_rows", side_effect=["9 1 00:01 zsh\n", "9 1 00:01 bun install\n"]), \
+                mock.patch.object(dg, "busy", return_value=False):
+            dg.clear_caches()
+        self.assertEqual(len(os.listdir(cache)), 1)
+
+    def test_a_slow_process_listing_past_the_deadline_removes_nothing(self):
+        cache, clock = self.dir("cache"), [0.0]
+        self.file("cache", "a", "pkg")
+        self.patch(CACHE_PATHS=[cache], CACHE_SECONDS=10, runtimes_ready=lambda: False)
+
+        def slow():
+            clock[0] = 60.0
+            return "9 1 00:01 zsh\n"
+        with mock.patch.object(dg.time, "monotonic", lambda: clock[0]), mock.patch.object(dg, "process_rows", slow), \
                 mock.patch.object(dg, "busy", return_value=False):
             dg.clear_caches()
         self.assertEqual(os.listdir(cache), ["a"])
@@ -753,6 +839,96 @@ class Worktrees(Base):
         self.assertFalse(os.path.exists(self.wt))
         self.assertEqual(self.g("show", "refs/disk-guard/agent-x:new.txt"), "new\n")
 
+    def link_modules(self, wt, to):
+        """node_modules in wt as a link git ignores: `node_modules` in .gitignore, since `node_modules/` misses links."""
+        spew(os.path.join(self.repo, ".git", "info", "exclude"), "w", "node_modules\n")
+        os.symlink(to, os.path.join(wt, "node_modules"))
+
+    def test_a_linked_node_modules_does_not_keep_a_worktree(self):
+        # Forge, 2026-12-27: about 30 idle worktrees stayed, "the snapshot doesn't hold node_modules".
+        kept = self.file("shared", "node_modules", "p", "index.js")
+        self.unland()
+        self.link_modules(self.wt, os.path.join(self.d, "shared", "node_modules"))
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(self.wt))
+        self.assertTrue(os.path.exists(kept))
+
+    def test_another_ignored_link_still_keeps_an_unlanded_worktree(self):
+        self.unland()
+        os.symlink("a.txt", os.path.join(self.wt, "notes.log"))
+        self.kept("notes.log")
+
+    def test_a_worktree_another_links_its_packages_to_stays(self):
+        user = self.add("mine")  # not an agent- name, and not landed or pushed: it stays
+        self.put("node_modules/p/index.js")
+        spew(os.path.join(user, "own.txt"), "w", "x")
+        self.g("add", "own.txt", cwd=user)
+        self.g("commit", "-qm", "own", cwd=user)
+        self.link_modules(user, "../agent-x/node_modules")
+        self.kept()
+        self.assertTrue(any("links into it" in (r or "") for r in self.reasons()), self.events)
+        os.unlink(os.path.join(user, "node_modules"))
+        self.assertEqual(self.prune(), 1)
+
+    def test_a_link_through_a_worktrees_own_link_keeps_it_too(self):
+        user = self.add("mine")
+        self.link_modules(self.wt, self.dir("shared", "node_modules"))
+        self.dir("shared", "node_modules", "packages")
+        link = os.path.join(user, "node_modules")
+        for to in ("../agent-x/node_modules", "../agent-x/node_modules/packages"):
+            with self.subTest(to):
+                os.symlink(to, link)
+                self.assertTrue(dg.lent(self.wt))
+                self.assertFalse(dg.lent(user))
+                os.unlink(link)
+        self.assertFalse(dg.lent(self.wt))
+
+    def test_a_link_in_a_deep_package_keeps_it(self):
+        user = self.add("mine")
+        spew(os.path.join(self.dir("r", ".claude", "worktrees", "mine", "apps", "web", "client"), "package.json"), "w", "{}")
+        self.g("add", "-A", cwd=user)
+        os.symlink(os.path.join(self.wt, "node_modules"), os.path.join(user, "apps", "web", "client", "node_modules"))
+        self.assertTrue(dg.lent(self.wt))
+
+    def test_another_checkout_git_cannot_read_keeps_it(self):
+        user, real = self.add("mine"), dg.git
+        self.patch(git=lambda cwd, *a, **k: SimpleNamespace(returncode=1, stdout="", stderr="")
+                   if a[0] == "ls-files" and cwd == user else real(cwd, *a, **k))
+        self.kept("git ls-files failed")
+
+    def test_an_untracked_package_or_another_repos_link_keeps_it(self):
+        user = self.add("mine")
+        far = self.dir("r2")
+        self.dir("r2", ".git")
+        self.patch(REPO_GLOBS=[os.path.join(self.d, "r"), far])
+        for folder in (os.path.join(user, "apps", "prototype"), far):
+            with self.subTest(folder):
+                os.makedirs(folder, exist_ok=True)
+                link = os.path.join(folder, "node_modules")
+                self.assertFalse(dg.lent(self.wt))
+                os.symlink(os.path.join(self.wt, "node_modules"), link)
+                self.assertTrue(dg.lent(self.wt))
+                os.unlink(link)
+
+    def test_a_link_in_another_case_keeps_it(self):
+        user = self.add("mine")
+        if not os.path.exists(self.wt.replace("agent-x", "Agent-X")):
+            self.skipTest("this volume tells case apart")
+        self.link_modules(user, "../Agent-X/node_modules")
+        self.assertTrue(dg.lent(self.wt))
+
+    def test_a_link_made_during_the_snapshot_keeps_it(self):
+        user, real = self.add("mine"), dg.snapshot
+        self.put("node_modules/p/index.js")
+
+        def snapshot(path, name):
+            out = real(path, name)
+            if path == self.wt:
+                self.link_modules(user, "../agent-x/node_modules")
+            return out
+        self.patch(snapshot=snapshot, landed=lambda p: p == self.wt, pushed=lambda p: False)
+        self.kept("links into it")
+
     def test_landed_worktree_with_a_repo_in_an_ignored_folder_stays(self):
         for where in ("secret.local/nested", "node_modules/nested", ".build/nested"):
             with self.subTest(where):
@@ -941,17 +1117,54 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertFalse(os.path.isdir(wt))
 
-    def test_the_cloud_lanes_new_folder_is_swept_for_its_own_names_only(self):
+    def test_the_cloud_lanes_new_folder_is_swept(self):
         self.g("update-ref", "refs/remotes/origin/main", "HEAD")
         shutil.rmtree(self.wt)
         self.g("worktree", "prune")
         self.assertEqual(dg.worktree_folders(self.repo)[0][1], [])
         os.makedirs(os.path.join(self.repo, ".claude", "worktrees", ".kept"))
         self.assertEqual([e.name for e in dg.worktree_folders(self.repo)[0][1]], [])  # a hidden name never counts
-        for name in ("cloud-check-x-abc1234", "mine"):
-            self.g("worktree", "add", "-q", "--detach", os.path.join(self.repo, ".scratch", "worktrees", name))
+        self.g("worktree", "add", "-q", "--detach", os.path.join(self.repo, ".scratch", "worktrees", "cloud-check-x-abc1234"))
         self.assertEqual(self.prune(), 1)
-        self.assertEqual(os.listdir(os.path.join(self.repo, ".scratch", "worktrees")), ["mine"])
+        self.assertEqual(os.listdir(os.path.join(self.repo, ".scratch", "worktrees")), [])
+
+    def own_wt(self, name, *extra):
+        """A session's own linked worktree in .scratch/worktrees, with .claude/worktrees' own one gone."""
+        if os.path.isdir(self.wt):
+            shutil.rmtree(self.wt)
+            self.g("worktree", "prune")
+        wt = os.path.join(self.repo, ".scratch", "worktrees", name)
+        self.g("worktree", "add", "-q", *(extra or ("--detach",)), wt)
+        return wt
+
+    def test_a_sessions_own_scratch_worktree_goes_only_once_its_commits_are_saved(self):
+        # Atlas on 2026-12-26: about 120 of them, 140 GB, that nothing swept. An agent-* name earns no exception.
+        wt = self.own_wt("agent-pool-1", "-b", "mine")
+        self.file("r", ".scratch", "worktrees", "agent-pool-1", "work.txt")
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.assertEqual(self.prune(), 0)
+        self.g("update-ref", "refs/remotes/origin/mine", "mine")
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.isdir(wt))
+
+    def test_a_sessions_own_scratch_worktree_keeps_its_ignored_files_on_a_main_line_too(self):
+        self.g("update-ref", "refs/remotes/origin/main", "HEAD")
+        wt = self.own_wt("pool-1")
+        self.file("r", ".scratch", "worktrees", "pool-1", "notes.local")
+        self.assertEqual(self.prune(), 0)
+        os.remove(os.path.join(wt, "notes.local"))
+        self.assertEqual(self.prune(), 1)
+
+    def test_a_sessions_own_scratch_worktree_stays_a_day_however_low_the_disk(self):
+        self.g("update-ref", "refs/remotes/origin/main", "HEAD")
+        wt = self.own_wt("wt-1")
+        hours = {}
+        real = dg.last_touched
+        self.patch(last_touched=lambda path, deep=True: time.time() - hours["age"] * 3600 if path == wt else real(path, deep=deep))
+        hours["age"] = 23
+        self.assertEqual(dg.prune_agent_worktrees(dg.LOW_STALE_HOURS), 0)
+        self.assertTrue(os.path.isdir(wt))
 
     def cache_wt(self, rel, *extra):
         """A linked worktree in this HOME's ~/Library/Caches, with .claude/worktrees' own one gone."""
@@ -1066,6 +1279,49 @@ class Worktrees(Base):
         self.assertEqual(dg.cache_worktrees([self.repo]), [])
         self.land_wt("notes-land-notes-tree/7/0123456789abcdef")
         self.patch(user_temp=lambda: None)  # the system didn't say where temp is
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
+
+    def scratch_wt(self, rel, *extra):
+        """A linked worktree in a Claude temp folder of this test's own."""
+        self.land_wt("unused-too")
+        self.g("worktree", "remove", "--force", os.path.join(self.d, "T", "unused-too"))
+        root = self.dir("claude-501")
+        self.patch(claude_tmp_root=lambda: root)
+        wt = os.path.join(root, *rel.split("/"))
+        self.g("worktree", "add", "-q", *(extra or ("--detach",)), wt)
+        return wt
+
+    def test_a_scratchpads_worktree_goes_after_a_day_only_once_its_commits_are_safe(self):
+        # Forge on 2026-12-26: 33 of them in two live sessions' scratchpads, at 0.1 GiB free.
+        wt = self.scratch_wt("s/111111111111/scratchpad/wave/text", "-b", "text")
+        self.assertEqual(dg.cache_worktrees([self.repo]), [(self.repo, wt, dg.OWN_WORKTREE_HOURS)])
+        now = time.time()
+        self.patch(last_touched=lambda p, deep=True: now - 23 * 3600)
+        self.assertEqual(self.prune(), 0)
+        self.patch(last_touched=lambda p, deep=True: now - 25 * 3600)
+        self.file(*os.path.relpath(os.path.join(wt, "work.txt"), self.d).split("/"))
+        self.g("add", "work.txt", cwd=wt)
+        self.g("commit", "-qm", "work", cwd=wt)
+        self.assertEqual(self.prune(), 0)  # its commit is nowhere else
+        self.g("update-ref", "refs/remotes/origin/text", "text")
+        self.open = [os.path.join(wt, "a.txt")]
+        self.assertEqual(self.prune(), 0)  # a process has it open
+        self.open = ["/nothing"]
+        self.patch(_listing=[0.0, None, None])  # the early check reuses a listing for a minute
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(wt))
+
+    def test_a_scratchpads_worktree_on_main_keeps_what_git_ignores(self):
+        wt = self.scratch_wt("-Users-me-repo/0b1c2d3e-4f50-4a61-8b72-9c83ad94be05/scratchpad/look")
+        self.file(*os.path.relpath(os.path.join(wt, "out.log"), self.d).split("/"), text="a capture")
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isfile(os.path.join(wt, "out.log")))
+
+    def test_only_worktrees_inside_a_scratchpad_are_added(self):
+        for rel in ("s/111111111111/tasks/wt", "s/222222222222/scratchpad", "scratchpad/wt", "s/333333333333/scratchpads/wt",
+                    "s/scratchpad/wt/x", "s/manual/scratchpad/wt", "-Users-me-repo/notes/scratchpad/wt",
+                    "-Users-me-repo/0b1c2d3e-4f50-4a61-8b72-9c83ad94be05/tasks/scratchpad/wt"):
+            self.scratch_wt(rel)
         self.assertEqual(dg.cache_worktrees([self.repo]), [])
 
     def test_age_and_open_files(self):
@@ -1515,7 +1771,7 @@ class Review2(Base):
         cache = self.dir("cache")
         f = self.file("cache", "store", "pkg")
         g = self.file("cache", "other", "pkg")
-        self.patch(CACHE_PATHS=[cache], user_temp=lambda: None, runtimes_ready=lambda: False)
+        self.patch(CACHE_PATHS=[cache], user_temp=lambda: None, runtimes_ready=lambda: False, installing=lambda: False)
         self.open = [f]
         with mock.patch.object(dg.os.path, "expanduser", lambda p: p.replace("~", self.d)):
             dg.clear_caches()

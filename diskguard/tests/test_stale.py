@@ -10,10 +10,18 @@ spec.loader.exec_module(dg)
 class Stale(unittest.TestCase):
     """Under the floor, worktrees idle LOW_STALE_HOURS go; above it, STALE_HOURS."""
 
+    def setUp(self):
+        # These tests run main() with DRY off. On 2026-12-27 one that lacked a stub for a new step ran that step on
+        # Atlas's real worktrees, so no step finds a repo from here, stubbed or not.
+        p = mock.patch.object(dg, "REPO_GLOBS", [])
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_at(self, free, calls=None):
         seen = []
         quiet = {n: mock.DEFAULT for n in ("apply_settings", "watchdog", "cap_tsx_cache", "clear_caches", "prune_mirrors",
-                                           "prune_device_support", "drop_idle_worktree_builds", "offload",
+                                           "prune_device_support", "drop_idle_worktree_builds",
+                                           "drop_idle_xcode_builds", "offload",
                                            "mirror_generations", "write_status", "log", "thin_snapshots",
                                            "prune_simulators", "exclude_build_output",
                                            "prune_code_sign_clones", "prune_claude_tmp")
@@ -35,6 +43,12 @@ class Stale(unittest.TestCase):
             if "prune_simulators" in m:
                 m["prune_simulators"].return_value = (0, 0)
             m["drop_idle_worktree_builds"].return_value = 0
+            if "drop_idle_xcode_builds" in m:
+                m["drop_idle_xcode_builds"].return_value = 0
+                if calls is not None:
+                    m["drop_idle_xcode_builds"].side_effect = lambda: calls.append("xcode") or 0
+            if calls is not None:
+                m["drop_idle_worktree_builds"].side_effect = lambda: calls.append("builds") or 0
             if "exclude_build_output" in m:  # it walks the real checkouts: 624 s of the gate on 2026-12-22
                 m["exclude_build_output"].return_value = 0
             if "offload" in m:

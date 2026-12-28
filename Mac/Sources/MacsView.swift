@@ -1328,7 +1328,7 @@ struct MacsView: View {
     static func ago(_ secs: Double) -> String {
         let s = Int(secs)
         if s >= 86400 { return "\(s / 86400)d\(s % 86400 / 3600)h" }
-        return s < 60 ? "\(s)s" : s < 3600 ? "\(s / 60)m" : "\(s / 3600)h\(String(format: "%02d", s % 3600 / 60))"
+        return s < 60 ? "\(s)s" : s < 3600 ? "\(s / 60)m" : Format.hours(Double(s / 60))
     }
 
     /// One decimal under 10 W, so a small draw doesn't read as 0.

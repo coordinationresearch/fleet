@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import Quotas
 
@@ -428,7 +429,88 @@ final class BatteryTests: XCTestCase {
         let s = try JSONDecoder().decode(SaverState.self, from: json)
         XCTAssertEqual(OutBanner.detail(s), "On a 140 W charger, so it ends in 3 min.")
         XCTAssertEqual(OutBanner.detail(SaverState(mode: "out", why: "", on_the_move: true)), "Builds and tests go to the worker until you end it.")
+        // 2026-12-26: at full power on a weak charger, builds run here until 30%. A Low power press ends that at once.
+        var burn = SaverState(mode: "out", why: "", on_the_move: true, low_power: false)
+        burn.builds_here = true
+        XCTAssertEqual(OutBanner.detail(burn), "Builds and tests run here until the battery is at 30%.")
+        burn.out_move = .init(state: "done", moved: 3, left: 0)
+        XCTAssertEqual(OutBanner.detail(burn), "3 sessions moved. Builds and tests run here until the battery is at 30%.")
+        // 2026-12-27: its sessions stay too, until he unplugs or the battery is at 30%, and Low power starts them moving.
+        burn.out_move = .init(state: "waiting", held: true)
+        XCTAssertEqual(OutBanner.detail(burn), "Sessions, builds and tests stay here until you unplug or the battery is at 30%.")
+        burn.out_move = .init(state: "waiting", moved: 2, left: 9, held: true)
+        XCTAssertEqual(OutBanner.detail(burn), "2 sessions moved. The other sessions, builds and tests stay here until you unplug or the battery is at 30%.")
+        XCTAssertNil(burn.out_move?.progress, "nothing is moving")
+        burn.out_move?.look = 1
+        burn.builds_here = false  // macOS is throttling it
+        XCTAssertEqual(OutBanner.detail(burn), "1 needs a look. 2 moved. The other sessions stay here until you unplug or the battery is at 30%.")
+        burn.low_power = true
+        XCTAssertEqual(OutBanner.detail(burn), "1 needs a look. 2 moved, 9 still to go. Keep the lid open.")
+        burn.builds_here = true
+        burn.out_move = nil
+        XCTAssertEqual(OutBanner.detail(burn), "Builds and tests go to the worker until you end it.")
         XCTAssertEqual(Alerts.localTime("2026-12-05T07:20:00").map { Calendar.current.component(.hour, from: $0) }, 7)
+    }
+
+    /// Go out moves this Mac's sessions, and the banner says how far it is.
+    @MainActor
+    func testOutBannerSaysHowItsMoveGoes() throws {
+        func detail(_ move: String) throws -> String {
+            OutBanner.detail(try JSONDecoder().decode(SaverState.self, from: Data(#"{"mode":"out","why":"","on_the_move":true,"out_move":\#(move)}"#.utf8)))
+        }
+        func move(_ state: String, _ moved: Int, _ left: String, _ stays: Int, _ total: String, _ reached: String, look: Int = 0) -> String {
+            #"{"state":"\#(state)","moved":\#(moved),"look":\#(look),"left":\#(left),"stays":\#(stays),"total":\#(total),"reached":\#(reached)}"#
+        }
+        XCTAssertEqual(try detail(move("waiting", 0, "null", 0, "null", "null")), "Sessions are about to move. Keep the lid open.")
+        XCTAssertEqual(try detail(move("moving", 4, "null", 0, "12", "null")), "Moving sessions, 4 of 12. Keep the lid open.")
+        XCTAssertEqual(try detail(move("waiting", 0, "null", 0, "null", "false")), "No session moved yet, still trying. Keep the lid open.")
+        XCTAssertEqual(try detail(move("waiting", 3, "null", 0, "null", "false")), "3 sessions moved, the rest still to go. Keep the lid open.")
+        XCTAssertEqual(try detail(move("waiting", 0, "2", 0, "null", "true")), "No session moved yet, 2 still to go. Keep the lid open.")
+        XCTAssertEqual(try detail(move("waiting", 10, "2", 1, "null", "true", look: 1)), "1 needs a look. 10 moved, 2 still to go. Keep the lid open.")
+        XCTAssertEqual(try detail(move("moving", 4, "7", 0, "12", "null", look: 1)), "Moving sessions, 5 of 12. Keep the lid open.")
+        XCTAssertEqual(try detail(move("waiting", 1, "2", 1, "null", "true")), "1 session moved, 2 still to go. Keep the lid open.")
+        XCTAssertEqual(try detail(move("done", 12, "0", 1, "null", "true")), "12 sessions moved, 1 stays here.")
+        // One whose agent may still run here is never counted as moved (the land's second review, 2026-12-27).
+        XCTAssertEqual(try detail(move("done", 11, "0", 1, "null", "true", look: 1)), "1 needs a look before you close the lid. 11 moved, 1 stays.")
+        XCTAssertEqual(try detail(move("done", 0, "0", 0, "null", "true", look: 2)), "2 need a look before you close the lid.")
+        XCTAssertEqual(try detail(#"{"state":"done","moved":3,"left":0,"stays":0,"total":null,"reached":true}"#), "3 sessions moved.")
+        XCTAssertEqual(try detail(move("done", 0, "0", 0, "null", "true")), "Builds and tests go to the worker until you end it.")
+        XCTAssertEqual(try detail("null"), "Builds and tests go to the worker until you end it.")
+        XCTAssertEqual(try detail(move("done", 0, "0", 2, "null", "true")), "No session moved, 2 stay here.")
+        // The bar under it (his rule: data that can be a bar isn't left as text), and none with nothing to count.
+        func progress(_ state: String, _ moved: Int, look: Int? = nil, left: Int? = nil, total: Int? = nil) -> Double? {
+            SaverState.OutMove(state: state, moved: moved, look: look, left: left, total: total).progress
+        }
+        XCTAssertEqual(progress("moving", 2, look: 1, left: 9, total: 12), 0.25)
+        XCTAssertEqual(progress("waiting", 9, left: 3), 0.75)
+        XCTAssertNil(progress("waiting", 3))
+        XCTAssertNil(progress("moving", 0))
+        XCTAssertNil(progress("done", 12, left: 0))
+        let off = SaverState(mode: "off", why: "", on_the_move: true)
+        XCTAssertEqual(SaverState.expecting("out", from: off).out_move?.state, "waiting")
+        XCTAssertNil(SaverState.expecting("off", from: SaverState.expecting("out", from: off)).out_move)
+    }
+
+    /// The user, 2026-12-26: "it's always elipses". Beside both buttons each title fits on one line, and the line
+    /// under them wraps, however long a failed press makes it.
+    @MainActor
+    func testOutBannerNeverCutsItsText() {
+        func height(_ low: Bool, _ failed: String? = nil) -> CGFloat {
+            let banner = OutBanner(saver: SaverState(mode: "out", why: "", on_the_move: true, low_power: low), ending: false,
+                                   failed: failed, power: {}, end: {})
+            let host = NSHostingController(rootView: banner)
+            return host.sizeThatFits(in: NSSize(width: 332, height: 1000)).height  // the popover's 360 less its padding
+        }
+        let calm = height(false)
+        XCTAssertEqual(height(true), calm, accuracy: 0.5)
+        XCTAssertLessThan(calm, 60, "one line each")
+        let power = "Full power may not be set on both battery and charger."
+        let fans = SaverState.fanTrouble("The fans may not be following load")!
+        XCTAssertEqual(height(true, power), calm, accuracy: 0.5, "each trouble fits on one line")
+        XCTAssertEqual(height(true, fans), calm, accuracy: 0.5)
+        let both = height(true, power + "\n" + fans) - calm
+        XCTAssertTrue(both > 5 && both < 20, "two troubles, two lines: \(both) more")
+        XCTAssertGreaterThan(height(false, String(repeating: "Low power may not have taken. ", count: 6)), calm + 20)
     }
 
     /// Codex, slice 7 round 3, finding 8: the lid can close only once the move finished with nothing left here.
@@ -596,6 +678,22 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(state(reading(pct: 78, external: true, charging: true, amps: 2)), .none, "charging up to the limit")
         XCTAssertEqual(state(spike, toppingUp: true), .none, "a top-up")
         XCTAssertEqual(state(reading(pct: 80, amps: -5)), .none, "off the charger")
+        // 2026-12-26: 75% on a 60 W charger said "held at limit" while the battery lost 46 W.
+        func after(_ minutes: Int, batt: Double, ac: Bool = true, slept: Double = 0, _ r: BatteryReading) -> LimitState {
+            let day = (0..<10).reversed().map {
+                BatterySample(t: 1000 - Double($0) * 60 - ($0 > 2 ? slept : 0), pct: 76, draw: 106, batt: $0 < minutes ? batt : 0, ac: ac || $0 > 2)
+            }
+            return LimitState.of(r, limit: 80, toppingUp: false, day: day, now: 1010)
+        }
+        let outrun = reading(pct: 75, external: true, amps: -3.8)
+        XCTAssertEqual(after(10, batt: -46, outrun), .none, "the load has outrun the charger")
+        XCTAssertEqual(after(6, batt: -46, outrun), .none, "six samples a minute apart cover five minutes")
+        XCTAssertEqual(after(5, batt: -46, outrun), .holding(80), "a spike under five minutes")
+        XCTAssertEqual(after(10, batt: -46, slept: 60, outrun), .holding(80), "a sleep between two spikes")
+        XCTAssertEqual(after(10, batt: -7, reading(pct: 80, external: true, amps: -0.6)), .holding(80), "a small steady drain")
+        XCTAssertEqual(after(10, batt: -46, reading(pct: 76, external: true, amps: 0)), .holding(80), "the drain just stopped")
+        XCTAssertEqual(after(10, batt: -46, ac: false, outrun), .holding(80), "plugged in under five minutes ago")
+        XCTAssertEqual(after(10, batt: -46, reading(pct: 81, external: true, amps: -3.8)), .settling(80), "macOS bringing it down")
         XCTAssertEqual(BatteryItem.level(spike, minutes: 20, limit: .holding(80)), 0, "never amber")
         let held = BatteryItemController.image(spike, minutes: 4000, limit: .holding(80))
         XCTAssertEqual(held.size.width, BatteryItemController.icon(pct: 80, height: 22).size.width, "the icon with its limit tick, no wider")

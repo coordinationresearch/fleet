@@ -438,13 +438,13 @@ final class BatteryStore {
     }
 
     private static func powerTrouble(low: Bool) -> String {
-        (low ? "Low power" : "Full power") + " may not have taken on both power sources: run saver power \(low ? "low" : "high") to see why."
+        (low ? "Low power" : "Full power") + " may not be set on both battery and charger."
     }
 
-    /// What the last Go out, End out, Low power or Full power left undone, or nil.
+    /// What the last Go out, End out, Low power or Full power left undone, a line for each, or nil.
     var saverTrouble: String? {
         let lines = [powerFailed, fansFailed].compactMap { $0 }
-        return lines.isEmpty ? nil : lines.joined(separator: " ")
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     private func runSaver(_ verb: String, _ control: Control) async -> Bool {

@@ -1801,8 +1801,56 @@ def powermode_state(tool=POWER_TOOL, run=None, sudoers=POWER_SUDOERS):
     return {"powermode": modes, "power_modes": offered, "power_tool": os.path.exists(tool) and os.path.exists(sudoers)}
 
 
-def action_powermode(mode, source=None, tool=POWER_TOOL, run=None):
-    """The power picker and the Low Power notification action: `sudo -n fleet-powermode MODE [SOURCE]`."""
+# Held through every power-mode change, the picker's here and saver.py's, and handed to the root helper as its stdin.
+# Nothing here can stop that helper once it starts: a timeout kills sudo, and the helper runs on as root. Its stdin then
+# keeps the lock until it ends, so a change that timed out can't land after a newer one (Laptop, 2026-12-26: Automatic
+# timed out at 16:26:19, High ran at 16:26:21, and the charger ended on Automatic).
+POWER_LOCK = os.path.expanduser("~/.local/state/saver/power.lock")
+POWER_LOCK_WAIT = 40  # seconds a pick waits; with the helper's 30 it stays under menu.py act's 90
+
+
+class PowerBusy(Exception):
+    """Another power change held power_lock past its wait."""
+
+
+@contextlib.contextmanager
+def power_lock(path=None, wait=None):
+    """The open file that holds the lock. Raises PowerBusy, before anything changes, past `wait` seconds."""
+    path = path or POWER_LOCK
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    deadline = time.time() + (POWER_LOCK_WAIT if wait is None else wait)
+    with open(path, "a+") as held:
+        while True:
+            try:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise PowerBusy("another power change is running") from None
+                time.sleep(0.1)
+        yield held
+
+
+def pick_path(source, lock=None):
+    return "%s.pick-%s" % (lock or POWER_LOCK, source or "current")
+
+
+def note_pick(source, lock=None):
+    """Records a new pick for `source` before it waits its turn, and returns its mark. A pick whose mark is gone when
+    its turn comes gives way to the newer one."""
+    mark = "%d-%d" % (time.time_ns(), os.getpid())
+    path = pick_path(source, lock)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%s" % (path, mark)
+    with open(tmp, "w") as f:
+        f.write(mark)
+    os.replace(tmp, path)
+    return mark
+
+
+def action_powermode(mode, source=None, tool=POWER_TOOL, run=None, lock=None):
+    """The power picker and the Low Power notification action: `sudo -n fleet-powermode MODE [SOURCE]`, one at a time
+    under power_lock, the newest pick last."""
     if mode not in POWER_MODES:
         return Refused("bad power mode %r" % mode)
     if source is not None and source not in POWER_SOURCES:
@@ -1811,8 +1859,15 @@ def action_powermode(mode, source=None, tool=POWER_TOOL, run=None):
         return Refused("power mode helper not installed; run: sudo " + POWER_INSTALL_CMD)
     cmd = ["/usr/bin/sudo", "-n", tool, mode] + ([source] if source else [])
     try:
-        r = (run or subprocess.run)(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, timeout=30, check=False)
+        mark = note_pick(source, lock)
+        with power_lock(lock) as held:
+            with open(pick_path(source, lock)) as f:
+                if f.read() != mark:
+                    return Refused("a newer power mode pick took this one's place")
+            r = (run or subprocess.run)(cmd, stdin=held, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, timeout=30, check=False)
+    except PowerBusy as error:
+        return Refused("power mode not changed: %s; try again in a moment" % error)
     except subprocess.TimeoutExpired:
         return Unsure("fleet-powermode %s timed out" % mode)
     out = r.stdout.decode(errors="replace").strip()

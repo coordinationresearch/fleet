@@ -159,6 +159,8 @@ struct SessionDays: Equatable, Sendable, Codable {
     /// Today's index; the days after it in this week are left blank.
     var today: Int
     var counts: [SessionKind: [Int]]
+    /// The time zone its days are in, the reading Mac's; nil from before 2026-12-26.
+    var zone: String? = nil
 
     var weeks: Int { (counts[.yours]?.count ?? 0) / 7 }
 
@@ -166,6 +168,33 @@ struct SessionDays: Equatable, Sendable, Codable {
     func sum(_ kinds: [SessionKind]) -> [Int] {
         let n = counts[.yours]?.count ?? 0
         return (0..<n).map { i in kinds.reduce(0) { $0 + (counts[$1]?[i] ?? 0) } }
+    }
+
+    /// The 7-day average of `kinds`' starts a day over the last `shown` days. It counts from the first day with a start
+    /// of any kind: before it nothing was kept, and a day with only other kinds is a real zero.
+    func average(_ kinds: [SessionKind], shown: Int) -> [RollingAverage.Point] {
+        guard today >= 0, let kept = sum(SessionKind.allCases).firstIndex(where: { $0 > 0 }), kept <= today else { return [] }
+        return RollingAverage.points(sum(kinds)[kept...today].map(Double.init), window: RollingAverage.days, shown: shown)
+    }
+
+    /// `kinds`' starts by the end of today (RestOfDay). Starts are kept by the hour, so they're counted by clock hour
+    /// from this reading's own midnights, which on the phone are the Mac's. Nil without 7 kept days before today.
+    /// `read` is when the starts were read: what usually starts since then counts as still to come.
+    func projected(_ kinds: [SessionKind], starts: [SessionStart], read: Date? = nil, now: Date = .now) -> Double? {
+        let back = RollingAverage.days, at = min(now, read ?? now)
+        guard zone != nil, today >= back, let kept = sum(SessionKind.allCases).firstIndex(where: { $0 > 0 }), kept <= today - back else { return nil }
+        let midnights = (today - back...today + 1).map { date($0) }
+        guard at >= midnights[back], now < midnights[back + 1] else { return nil }
+        let cal = calendar, hour = cal.component(.hour, from: at)
+        var hours = Array(repeating: 0.0, count: back * 24 + hour + 1)
+        for s in starts where kinds.contains(s.kind) && s.at >= midnights[0] && s.at <= now {
+            guard let day = midnights.lastIndex(where: { $0 <= s.at }) else { continue }
+            hours[min(day * 24 + cal.component(.hour, from: s.at), hours.count - 1)] += 1
+        }
+        // The feed sends only the last days' starts. A day with fewer than its count would read as a quiet one.
+        let counted = sum(kinds)
+        guard (0..<back).allSatisfy({ d in Int(hours[(d * 24)..<(d * 24 + 24)].reduce(0, +)) == counted[today - back + d] }) else { return nil }
+        return RestOfDay.project(hours: hours, hour: hour, minute: cal.component(.minute, from: at))
     }
 
     /// Starts of `kind` over the last `days` days through today.
@@ -179,7 +208,7 @@ struct SessionDays: Equatable, Sendable, Codable {
         let thisWeek = cal.dateInterval(of: .weekOfYear, for: day)?.start ?? day
         var first = cal.date(byAdding: .weekOfYear, value: 1 - weeks, to: thisWeek)!
         if let earliest = starts.map(\.at).min(), let w = cal.dateInterval(of: .weekOfYear, for: earliest)?.start, w > first { first = w }
-        let index = { (d: Date) in cal.dateComponents([.day], from: first, to: cal.startOfDay(for: d)).day ?? -1 }
+        let index = { (d: Date) in cal.days(from: first, to: d) }
         let count = (index(day) / 7 + 1) * 7
         var counts = Dictionary(uniqueKeysWithValues: SessionKind.allCases.map { ($0, Array(repeating: 0, count: count)) })
         for s in starts {
@@ -187,10 +216,20 @@ struct SessionDays: Equatable, Sendable, Codable {
             guard i >= 0, i < count else { continue }
             counts[s.kind]![i] += 1
         }
-        return SessionDays(first: first, today: index(day), counts: counts)
+        return SessionDays(first: first, today: index(day), counts: counts, zone: cal.timeZone.identifier)
     }
 
-    func date(_ i: Int, calendar cal: Calendar = .current) -> Date { cal.date(byAdding: .day, value: i, to: first)! }
+    /// The calendar its days are in.
+    var calendar: Calendar { .reading(zone) }
+
+    /// Day `i`'s midnight, in the reading's own zone.
+    func date(_ i: Int) -> Date { calendar.day(i, from: first)! }
+
+    /// Day `i`'s date as this device's midnight, for a chart's bar and labels: the Mac's midnight can fall on the evening
+    /// before here.
+    func shown(_ i: Int, here: Calendar = .current) -> Date {
+        here.date(from: calendar.dateComponents([.year, .month, .day], from: date(i))) ?? date(i)
+    }
 }
 
 /// Sessions started in each hour of the last 7 days, of the kinds Yours or All shows. Hovering a cell opens
@@ -274,8 +313,8 @@ struct SessionHeatMap: View {
                 VStack(spacing: 2) {
                     // The month's name over the first week that starts in it; the first column's only when the
                     // next month's name is more than two columns away, so they don't overlap.
-                    let start = d.date(w * 7)
-                    let turns = { (w: Int) in w > 0 && w < d.weeks && cal.component(.month, from: d.date(w * 7)) != cal.component(.month, from: d.date(w * 7 - 7)) }
+                    let start = d.shown(w * 7)
+                    let turns = { (w: Int) in w > 0 && w < d.weeks && cal.component(.month, from: d.shown(w * 7)) != cal.component(.month, from: d.shown(w * 7 - 7)) }
                     let month = w == 0 ? !turns(1) && !turns(2) : turns(w)
                     Color.clear.frame(width: 12, height: 10).overlay(alignment: .leading) {
                         if month {
@@ -302,7 +341,7 @@ struct SessionHeatMap: View {
             }
         }
         .panel(isPresented: Binding(get: { hover != nil }, set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
-            if let i = hover { SessionDayDetail(day: d.date(i), starts: starts, all: all).frame(width: 300 * widen).padding(12) }
+            if let i = hover { SessionDayDetail(day: d.date(i), starts: starts, all: all, calendar: d.calendar).frame(width: 300 * widen).padding(12) }
         }
     }
 }

@@ -309,10 +309,10 @@ enum BatteryMath {
         return "\(m / 60):" + String(format: "%02d", m % 60)
     }
 
-    /// "1h 10m" for 70 minutes, "25m" under an hour.
+    /// "1.1h" for 70 minutes, "25m" under an hour.
     static func words(_ minutes: Double) -> String {
         let m = max(0, Int(minutes.rounded()))
-        return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+        return m >= 60 ? Format.hours(Double(m)) : "\(m)m"
     }
 }
 

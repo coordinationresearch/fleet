@@ -42,6 +42,7 @@ class IdleWorktreeBuilds(unittest.TestCase):
         self.d = os.path.realpath(tempfile.mkdtemp())
         self.saved = (dg.REPO_GLOBS, dg.open_paths, dg.DRY)
         dg.REPO_GLOBS, dg.open_paths, dg.DRY = [self.d], (lambda: ["/nothing"]), False
+        self.free, dg.gib_free = dg.gib_free, lambda: dg.FLOOR_GIB - 1
         self.touched, self.log = dg.last_touched, dg.log
         dg.log = lambda *a, **k: None
         dg.last_touched = lambda p, deep=True: os.stat(p).st_mtime
@@ -49,7 +50,7 @@ class IdleWorktreeBuilds(unittest.TestCase):
     def tearDown(self):
         import shutil
         dg.REPO_GLOBS, dg.open_paths, dg.DRY = self.saved
-        dg.last_touched, dg.log = self.touched, self.log
+        dg.last_touched, dg.log, dg.gib_free = self.touched, self.log, self.free
         shutil.rmtree(self.d)
 
     def worktree(self, name, age_h):
@@ -83,6 +84,22 @@ class IdleWorktreeBuilds(unittest.TestCase):
         old = self.worktree("lane-d", 24 * 3 + 1)
         dg.drop_idle_worktree_builds()
         self.assertFalse(os.path.exists(os.path.join(old, "node_modules")))
+
+    def test_nearly_full_disk_takes_any_build_idle_over_an_hour(self):
+        old, new = self.worktree("lane-f", 1.5), self.worktree("lane-g", 0.5)
+        dg.gib_free = lambda: dg.URGENT_BELOW_GIB - 1
+        dg.drop_idle_worktree_builds()
+        self.assertFalse(os.path.exists(os.path.join(old, "node_modules")))
+        self.assertTrue(os.path.exists(os.path.join(old, "src", "app.ts")))
+        self.assertTrue(os.path.exists(os.path.join(new, "node_modules")))
+
+    def test_nearly_full_disk_keeps_a_build_a_process_has_open(self):
+        wt = self.worktree("lane-h", 5)
+        dg.gib_free = lambda: dg.URGENT_BELOW_GIB - 1
+        dg.open_paths = lambda: [os.path.join(wt, "src")]
+        dg.drop_idle_worktree_builds()
+        self.assertTrue(os.path.exists(os.path.join(wt, "node_modules")))
+
 
     def test_landed_named_worktree_waits_like_a_subagent(self):
         wt = self.worktree("lane-e", 3)

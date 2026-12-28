@@ -225,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         open = target
     }
 
+
     func popoverWillClose(_ notification: Notification) {
         if let p = notification.object as? NSPopover {
             closed = (p, ProcessInfo.processInfo.systemUptime)
@@ -233,6 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if (notification.object as? NSPopover) === batteryPopover { battery.popoverClosed() }
         if (notification.object as? NSPopover) === macsPopover { macs.popoverClosed() }
     }
+
 
     /// Hands focus back to the app that was in front, once no popover is left open. A switch
     /// between popovers shows the next one before this runs, and a click into another app has

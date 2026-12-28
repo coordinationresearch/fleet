@@ -24,7 +24,7 @@ How I run my own agents around it – the turn-ending rules, the hooks that enfo
 - For temperatures, fan speeds and GPU detail: [macmon](https://github.com/vladkens/macmon) (`brew install macmon`) on each Mac.
 - For the Macs item, on each Mac: Xcode's command line tools (`xcode-select --install`), whose Python runs the collector.
 - For Macs beyond this one: SSH from this Mac to each other Mac by an alias in `~/.ssh/config`, with key login.
-- For Pipeline's Lands and Land time: the [GitHub CLI](https://cli.github.com) (`gh`), signed in. For its waiting sessions, Workspaces and Blockers: ParaDev and the stage hook below.
+- For Pipeline's Lands and Landing: the [GitHub CLI](https://cli.github.com) (`gh`), signed in. For its waiting sessions, Workspaces and Blockers: ParaDev and the stage hook below.
 
 ## Install
 
@@ -97,13 +97,13 @@ The Pipeline item shows merges in the last hour over a bar of the projects that 
 | Section | What it shows | Needs |
 |---|---|---|
 | Lands | Merges per hour over 24 hours, and per day over 90, one bar per project | `gh` signed in, and projects with `lands` in `projects.json` |
-| Land time | How long changes took to build, review and land | `gh`; the review stage only in a repo whose land adds a `land-ready` label |
+| Landing | How long changes took to build, review and land | `gh`; the review stage only in a repo whose land adds a `land-ready` label |
 | Working | Sessions and subagents working on each Mac | Nothing beyond the Macs item |
 | Workspaces | Each ParaDev workspace by the stage it waits in | ParaDev and the stage hook |
 | Blockers | What held your sessions up each day: you, systems, tokens or compute | ParaDev's stage log, which the stage hook writes, and `hosts.json` for the other Macs |
 | Sessions | Claude Code and Codex sessions started per hour on each Mac | Nothing beyond the Macs item |
 
-Blockers reads only ParaDev's stage log, so without ParaDev it stays hidden. Without `gh`, the bars count what git's reflogs show: each `main` project's main branch, and for every other ParaDev project on this Mac the branch its checkout has out, so a commit there counts in Other. Land time then reads only the `main` projects; the popover says once which tools it is missing.
+Blockers reads only ParaDev's stage log, so without ParaDev it stays hidden. Without `gh`, the bars count what git's reflogs show: each `main` project's main branch, and for every other ParaDev project on this Mac the branch its checkout has out, so a commit there counts in Other. Landing then reads only the `main` projects; the popover says once which tools it is missing.
 
 Projects come from the same `macload/projects.json` that `heavy` reads, with two optional keys:
 

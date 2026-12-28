@@ -8,13 +8,14 @@ struct StackClip: Equatable {
     var scale: YScale
     var clipped: Bool
 
-    init(totals: [Double], floor: Double = 10) {
+    /// `line` is the highest point of a line over the bars, which the scale always reaches: only bars are cut.
+    init(totals: [Double], floor: Double = 10, line: Double = 0) {
         let peak = totals.max() ?? 0
         let sorted = totals.sorted()
         let p95 = sorted.isEmpty ? 0 : sorted[Int(Double(sorted.count - 1) * 0.95)]
-        let cap = max(floor, p95 * 1.5)
+        let cap = max(floor, p95 * 1.5, line)
         clipped = peak > cap * 1.25
-        scale = YScale(peak: clipped ? cap : peak)
+        scale = YScale(peak: max(clipped ? cap : peak, line))
     }
 
     var top: Double { scale.top }
@@ -77,7 +78,7 @@ struct SessionBand: Equatable {
     }
 
     private static func mac(_ reported: String, in macs: [Host]) -> String {
-        if macs.contains(where: { $0.name == reported }) { return reported }
+        if let known = macs.first(where: { $0.name == reported || $0.id == reported }) { return known.name }
         return Host.this(macs, names: [reported])?.name ?? other.label
     }
 }
@@ -93,6 +94,8 @@ struct SessionsPanel: View {
     var starts: [SessionStart]
     /// What `hours`, `days` and `starts` leave out of Codex's sessions.
     var codexStarts: CodexStarts? = nil
+    /// When the starts were read.
+    var readAt: Date? = nil
 
     @AppStorage("pipelineRange") private var rangeMinutes = TimeRange.h2.minutes
     @AppStorage("pipelineSessionsAll") private var all = true
@@ -207,10 +210,10 @@ struct SessionsPanel: View {
 
     /// Starts of the kinds shown, by day index and Mac (cloud starts under Cloud), for By Mac's 30d and 90d.
     private func startsByDay(_ d: SessionDays) -> [Int: [String: Int]] {
-        let kinds = SessionKind.shown(all: all), cal = Calendar.current
+        let kinds = SessionKind.shown(all: all), cal = d.calendar
         var out: [Int: [String: Int]] = [:]
         for s in starts where kinds.contains(s.kind) {
-            let i = cal.dateComponents([.day], from: d.first, to: cal.startOfDay(for: s.at)).day ?? -1
+            let i = cal.days(from: d.first, to: s.at)
             out[i, default: [:]][s.kind == .cloud ? SessionBand.cloud.label : SessionBand.mac(s.mac), default: 0] += 1
         }
         return out
@@ -335,15 +338,35 @@ struct SessionsPanel: View {
     private func dayBars(_ d: SessionDays, count: Int) -> some View {
         let last = d.today, firstIndex = max(0, last - count + 1)
         let idx = Array(firstIndex...last)
-        let xs = idx.map { d.date($0) }
+        let xs = idx.map { d.shown($0) }
         let perMac = byMac ? startsByDay(d) : [:]
         let values: [[(String, Double)]] = idx.map { i in bands({ Double(d.counts[$0]?[i] ?? 0) }, mac: { Double(perMac[i]?[$0] ?? 0) }) }
         let totals = values.map { $0.reduce(0) { $0 + $1.1 } }
-        let clip = StackClip(totals: totals)
-        let labels = clip.labels(totals)
+        let average = d.average(SessionKind.shown(all: all), shown: idx.count)
+        let projected = d.projected(SessionKind.shown(all: all), starts: starts, read: readAt)
+        // Today as high as its faint bar, so a cut one says its number as the others do.
+        let tops: [Double] = totals.dropLast() + [max(totals.last ?? 0, projected ?? 0)]
+        let clip = StackClip(totals: tops, line: average.map(\.value).max() ?? 0)
+        let labels = clip.labels(tops)
         let cal = Calendar.current
         let axis = xs.filter { count > 30 ? cal.component(.day, from: $0) == 1 : cal.component(.weekday, from: $0) == 2 }
         let width: CGFloat = count > 30 ? 3 : 9
+        return VStack(alignment: .trailing, spacing: 4) {
+            // Its own line: the section's header keeps the agents now and their peak.
+            if let now = average.last { TrendKey(label: "7-day avg", value: Format.short(now.value) + "/d", today: projected.map(Format.short)) }
+            dayBarsChart(d, xs: xs, values: values, totals: totals, clip: clip, labels: labels, axis: axis, width: width, average: average, projected: projected)
+        }
+    }
+
+    /// The number over today's bar when it's cut: "~" when only the projection reaches past the top.
+    private func cutToday(_ soFar: Double, _ projected: Double?, top: Double) -> String {
+        guard let projected, projected > soFar, soFar <= top else { return Format.short(soFar) }
+        return "~" + Format.short(projected)
+    }
+
+    private func dayBarsChart(_ d: SessionDays, xs: [Date], values: [[(String, Double)]], totals: [Double], clip: StackClip, labels: [Int], axis: [Date],
+                              width: CGFloat, average: [RollingAverage.Point], projected: Double?) -> some View {
+        let cal = Calendar.current
         return Chart {
             ForEach(xs.indices, id: \.self) { j in
                 let cut = clip.cut(values[j].map(\.1))
@@ -357,9 +380,13 @@ struct SessionsPanel: View {
             ForEach(labels, id: \.self) { j in
                 PointMark(x: .value("day", xs[j], unit: .day), y: .value("started", clip.top)).opacity(0)
                     .annotation(position: .top, spacing: 0) {
-                        Text(Format.short(totals[j])).font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
+                        Text(j == xs.count - 1 ? cutToday(totals[j], projected, top: clip.top) : Format.short(totals[j])).font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
                     }
             }
+            if let projected, let day = xs.last, let soFar = totals.last {
+                RestOfDayBar(x: .value("day", day, unit: .day), from: soFar, to: min(projected, clip.top), width: width)
+            }
+            TrendLine(points: average.map { (x: RollingAverage.midday(xs[xs.count - 1 + $0.offset]), y: $0.value) })
         }
         .chartForegroundStyleScale(domain: scale.map(\.label), range: scale.map(\.color))
         .chartXAxis { AxisMarks(values: axis) { v in CenteredDateLabel.mark(v, .dateTime.month(.abbreviated).day()) } }
@@ -376,7 +403,7 @@ struct SessionsPanel: View {
         .panel(isPresented: Binding(get: { hover.map { xs.indices.contains($0) } ?? false },
                                     set: { if !$0 { hover = nil } }), arrowEdge: .leading) {
             if let h = hover, xs.indices.contains(h) {
-                SessionDayDetail(day: xs[h], starts: starts, all: all).frame(width: 300 * widen).padding(12)
+                SessionDayDetail(day: d.date(d.today - xs.count + 1 + h), starts: starts, all: all, calendar: d.calendar).frame(width: 300 * widen).padding(12)
             }
         }
     }
@@ -532,9 +559,11 @@ struct SessionDayDetail: View {
     var starts: [SessionStart]
     var all: Bool
     var hour: Int? = nil
+    /// The calendar `day` is in.
+    var calendar = Calendar.current
 
     var body: some View {
-        let cal = Calendar.current
+        let cal = calendar
         let kinds = SessionKind.shown(all: all)
         let today = starts.filter { cal.isDate($0.at, inSameDayAs: day) && kinds.contains($0.kind) }
         let byHour = (0..<24).map { h in today.filter { cal.component(.hour, from: $0.at) == h } }
@@ -545,7 +574,7 @@ struct SessionDayDetail: View {
             }.joined(separator: " · ")
         }
         VStack(alignment: .leading, spacing: 8) {
-            Text(day.formatted(.dateTime.weekday(.wide).month(.abbreviated).day())).font(.headline)
+            Text(day.formatted(Date.FormatStyle(timeZone: cal.timeZone).weekday(.wide).month(.abbreviated).day())).font(.headline)
             Text(tally(today)).font(.callout).foregroundStyle(.secondary).monospacedDigit()
             if let hour {
                 HStack(spacing: 10) {

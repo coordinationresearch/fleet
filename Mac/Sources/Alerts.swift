@@ -183,8 +183,8 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         if logins.own {
             for sub in claude {
                 let text = elsewhere.map { (Self.loginTitle(sub, on: $0), Self.loginBody(on: $0)) }
-                    ?? ("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Open Fleet and click Log in on its row.")
-                login(ownLoginKey(sub), sub, dead: sub.needsLogin, own: true, text: text, now: now)
+                    ?? ("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Its details in Quotas say why the last try failed.")
+                login(ownLoginKey(sub), sub, dead: sub.needsLogin && sub.disabled != true, own: true, text: text, now: now)
             }
         }
         for sub in claude {
@@ -237,6 +237,8 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     /// A login banners once fresh readings have shown it dead this long: longer than relogin's own 35-minute limit, so
     /// relogin has had its full try (pinned-priority decision 13).
     nonisolated static let loginWait: TimeInterval = 40 * 60
+    /// Any login but the daily Mac's own: that Mac's Fleet first tries it an hour in (LoginWatch).
+    nonisolated static let farLoginWait: TimeInterval = LoginWatch.firstTry + LoginWatch.tryLimit
 
     /// Starts relogin for this Mac's own expired login, without waiting for it.
     typealias Relogin = @MainActor (Sub) -> Void
@@ -249,7 +251,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     nonisolated static func sinceKey(_ key: String) -> String { "alert.loginSince." + key.dropFirst("alert.login.".count) }
 
     /// One fresh reading of one login. Dead starts its clock, and relogin for this Mac's own login on the daily Mac, then
-    /// tells once when the clock reaches `loginWait`; alive clears the flag and the clock, so the next expiry is told again.
+    /// tells once when the clock reaches its wait; alive clears the flag and the clock, so the next expiry is told again.
     private func login(_ key: String, _ sub: Sub, dead: Bool, own: Bool, text: (title: String, body: String), now: Date) {
         let since = Self.sinceKey(key)
         guard dead else {
@@ -263,7 +265,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
             if own, posts { relogin(sub) }
             return
         }
-        guard now.timeIntervalSince1970 - defaults.double(forKey: since) >= Self.loginWait else { return }
+        guard now.timeIntervalSince1970 - defaults.double(forKey: since) >= (own && elsewhere == nil ? Self.loginWait : Self.farLoginWait) else { return }
         defaults.set(true, forKey: key)
         post(text.title, text.body, key: key)
     }
@@ -385,7 +387,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated static func loginTitle(_ sub: Sub, on mac: String) -> String { "\(sub.label)'s Claude login expired on \(mac)" }
     nonisolated static func loginBody(on mac: String) -> String {
-        "Sessions there can't use it. On \(mac), log in with Claude Code, then run cswap add."
+        "Sessions on \(mac) can't use it until it's logged in again. Its details in Quotas say why the last try failed."
     }
 
     /// A category's button by its short name (Raised.action).
@@ -399,13 +401,13 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
 
     /// The alerts that need your hands: battery running out and Low Power failing to switch on, a Claude login
     /// relogin couldn't fix, the wake and Check-in nudges, Out mode ending (pinned-priority decision 13), session watch
-    /// going blind, ParaDev upkeep's problems (docs/plans/alert-router.md), an automation whose rerun failed too and a failing
-    /// job (docs/plans/jobs.md). Only these post a banner and reach the outbox, so the phone. Every other alert (Fable
+    /// going blind, ParaDev upkeep's problems (docs/plans/alert-router.md), an automation whose rerun failed too, a failing
+    /// job (docs/plans/jobs.md) and each time Fleet signed Codex in again, or couldn't (docs/plans/codex-parity.md). Only these post a banner and reach the outbox, so the phone. Every other alert (Fable
     /// leads, the Macs' health, disk and memory, the land servers, Devin, buying subs, Claude running dry) keeps its
     /// flags and shows only in its menu bar item. A kind ending in a dot covers every key under it. The phone's push service takes these alone (AlertOutbox).
     nonisolated static let bannerKinds = ["alert.battery.", "alert.low-power-failed", "alert.login.", wakeNudgeID,
                                           "saver.check-in-done", "saver.out-ended", "alert.session-watch.", "alert.upkeep.",
-                                          "alert.automations.", "alert.jobs."]
+                                          "alert.automations.", "alert.jobs.", "alert.codex-login."]
 
     nonisolated static func banners(_ key: String) -> Bool {
         bannerKinds.contains { $0.hasSuffix(".") ? key.hasPrefix($0) : key == $0 }

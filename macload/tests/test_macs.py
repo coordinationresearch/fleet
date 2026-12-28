@@ -251,7 +251,7 @@ class CollectMatchesHostload(unittest.TestCase):
 
     def test_power_max_age(self):
         self.assertEqual(collect.POWER_MAX_AGE, hostload.POWER_MAX_AGE)
-        self.assertEqual(collect.POWER_FILE, hostload.POWER)
+        self.assertEqual(collect.POWER_FILE, hostload.POWER_FILE)
 
 
 class MacList(unittest.TestCase):
@@ -369,6 +369,28 @@ class HoldLast(unittest.TestCase):
                 menu.patient_main("B", self.path)
             self.assertEqual(start.call_count, 1, "one at a time")
         self.assertEqual(menu.hold_last({"B": (None, "x")}, self.path)["B"][0]["cores"], 18)
+
+    def test_a_waiting_run_starts_one_reader_a_mac_until_it_ends(self):
+        hung = mock.Mock(**{"poll.return_value": None})
+        with mock.patch.dict(hostload.READERS, clear=True), \
+                mock.patch.object(hostload.subprocess, "Popen", return_value=hung) as p:
+            for _ in range(5):
+                hostload.connect("B")
+            hostload.connect("C")
+            self.assertEqual([c[0][0][-1] for c in p.call_args_list], ["B", "C"], "a hung reader isn't joined by more")
+            hung.poll.return_value = 0
+            hostload.connect("B")
+            self.assertEqual(p.call_count, 3, "one that ended is followed by a new one")
+            hung.poll.return_value = None
+            hostload.connect("B")
+            hung.kill.assert_not_called()
+            hostload.READERS["B"] = (hung, time.monotonic() - hostload.READER_SECS - 1)
+            hostload.connect("B")
+            hung.kill.assert_called_once_with()
+            self.assertEqual(p.call_count, 3, "never two at once, even while the stuck one goes")
+            hung.poll.return_value = -9
+            hostload.connect("B")
+            self.assertEqual(p.call_count, 4)
 
     def test_only_remote_misses_are_chased(self):
         macs = [dict(MAC, key=k, ssh=k, here=k == "A") for k in "ABC"]
@@ -1215,6 +1237,39 @@ class PowerTick(unittest.TestCase):
         self.assertEqual(hostload.power_busy(self.read()), "drawing more than its adapter gives", "one dip")
         self.tick(adapter_deficit=0.5)
         self.assertIsNone(hostload.power_busy(self.read()))
+
+    def test_spare_battery_stops_at_30_and_comes_back_at_35(self):
+        def spare(pct, on_battery=False):
+            return self.tick(adapter_deficit=0.0, battery_pct=pct, on_battery=on_battery)["spare"]
+        self.assertIs(spare(31), True)
+        self.assertIs(spare(31, on_battery=True), False)
+        self.assertIs(spare(31), True, "a short unplug isn't a stop")
+        self.assertIs(spare(30), False)
+        self.assertIs(spare(34), False, "it doesn't flip around 30")
+        spare(33, on_battery=True)
+        spare(None)
+        self.t += 3600
+        self.assertIs(spare(34), False, "nor after an unplug, an unread percent or an hour asleep")
+        self.assertIs(spare(35), True)
+        self.assertIs(spare(31), True)
+        self.assertIs(spare(None), False)
+        self.assertIs(spare(29, on_battery=True), False)
+        self.assertIs(spare(31), False, "down to 30 on battery alone counts too")
+
+    def test_a_daily_mac_spending_its_battery_keeps_its_own_builds_and_takes_no_others(self):
+        mine = {"per_core": 1.8, "room": 1, "held": [], "adapter_busy": True, "adapter_deficit": 30.0, "thermal": "nominal"}
+        free = {"per_core": 0.2, "room": 4, "held": []}
+        with mock.patch.object(hostload, "takes_builds", return_value=True):
+            def choose(**kw):
+                return hostload.choose_among(dict(mine, **kw), {"Atlas": free}, daily=True)
+            self.assertEqual(choose(), ("there", "Atlas"), "the usual routing")
+            self.assertEqual(choose(burn=True), ("here", None))
+            for full in ({"room": 0}, {"on_battery": True}, {"thermal": "serious"}, {"per_core": 60.0}, {"saver": "out"}):
+                self.assertEqual(choose(burn=True, **full), ("there", "Atlas"), full)
+            self.assertFalse(hostload.takes_now("Laptop", dict(free, burn=True)))
+            self.assertFalse(hostload.worth_waiting("Laptop", dict(free, burn=True)))
+            self.assertIn("only its own builds", hostload.refusal(free, dict(free, burn=True)))
+        self.assertEqual((hostload.daily_under({}), hostload.daily_under({"burn": True})), (1.5, 2.5))
 
     def test_close_ticks_change_nothing_and_old_ones_start_over(self):
         self.tick(adapter_deficit=8.0)

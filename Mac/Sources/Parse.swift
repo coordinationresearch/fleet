@@ -24,6 +24,15 @@ enum Parse {
         var usageStatus: String?
         /// cswap's last good reading, kept when the account's login has expired.
         var lastGoodUsage: Usage?
+        var lastGoodFetchedAt: String?
+        var loginExpiresAt: String?
+        var disabled: Bool?
+
+        /// relogin's `signed_out`, so Fleet warns about every account relogin would log in. With the keychain `locked`,
+        /// cswap says "no_credentials" for logins that are fine (one read over SSH, 2026-12-26).
+        func signedOut(_ now: Date, locked: Bool) -> Bool {
+            usageStatus == "relogin_required" || (usageStatus == "no_credentials" && !locked) || (date(loginExpiresAt).map { $0 <= now } ?? false)
+        }
     }
     /// `scoped` holds the limits inside the week, such as Fable's: its use counts against the week and against its own limit.
     private struct Usage: Decodable { var fiveHour: Window?; var sevenDay: Window?; var scoped: [Window]? }
@@ -32,6 +41,7 @@ enum Parse {
     static func claudeSubs(cswap data: Data, now: Date) throws -> [Sub] {
         let list = try JSONDecoder().decode(CswapList.self, from: data)
         let aliases = Set(list.accounts.compactMap(\.alias))
+        let locked = list.accounts.contains { $0.usageStatus == "keychain_unavailable" }
         return list.accounts.map { a in
             // An account without an alias goes by its email's local part, else the whole email, else its slot:
             // the first that no account's alias already has (dev@example.org beside "dev", 2026-12-13).
@@ -47,10 +57,6 @@ enum Parse {
             if stale, let r = date(fable?.resetsAt), r <= now { fable = nil }
             if stale, let r = date(week?.resetsAt), r <= now { week = nil }
             let reset = date(week?.resetsAt)
-            var extras: [String] = []
-            if a.usageStatus == "relogin_required" {
-                extras.append(stale ? "Login expired · last reading" : "Login expired")
-            }
             return Sub(
                 name: a.alias ?? fallback ?? "account \(a.number)",
                 kind: .claude,
@@ -62,8 +68,10 @@ enum Parse {
                 sessionReset: date(session?.resetsAt),
                 fableUsed: fable?.pct,
                 fableReset: date(fable?.resetsAt),
-                extras: extras,
-                needsLogin: a.usageStatus == "relogin_required",
+                needsLogin: a.signedOut(now, locked: locked),
+                lastGood: stale ? date(a.lastGoodFetchedAt) : nil,
+                disabled: a.disabled,
+                loginUnread: locked ? true : nil,
                 slot: a.number,
                 email: a.email
             )
@@ -229,9 +237,12 @@ enum Format {
     /// "17,785": every digit, for a hover that backs up a short number.
     static func count(_ v: Double) -> String { Int(v.rounded()).formatted() }
 
-    static func time(_ d: Date) -> String {
+    static func time(_ d: Date, zone: TimeZone = .current) -> String {
         let f = DateFormatter()
-        f.dateFormat = Calendar.current.component(.minute, from: d) == 0 ? "ha" : "h:mma"
+        f.timeZone = zone
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        f.dateFormat = calendar.component(.minute, from: d) == 0 ? "ha" : "h:mma"
         f.amSymbol = "am"; f.pmSymbol = "pm"
         return f.string(from: d)
     }
@@ -243,6 +254,15 @@ enum Format {
         if let next = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(d, inSameDayAs: next) { return "tmrw " + time(d) }
         return weekday(d) + " " + time(d)
     }
+    /// `when` on another zone's clock.
+    static func when(_ d: Date, now: Date, zone: TimeZone) -> String {
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        if calendar.isDate(d, inSameDayAs: now) { return time(d, zone: zone) }
+        var day = Date.FormatStyle.dateTime.weekday(.abbreviated)
+        day.timeZone = zone
+        return d.formatted(day) + " " + time(d, zone: zone)
+    }
     static func weekday(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated)) }
     static func day(_ d: Date) -> String { d.formatted(.dateTime.month(.abbreviated).day()) }
     /// "45m", "5h", "60h" or "4d": minutes up to 90, then hours up to 72, since "2d" could mean
@@ -251,6 +271,11 @@ enum Format {
         let m = Int((h * 60).rounded())
         if m <= 90 { return "\(max(0, m))m" }
         return h < 72.5 ? "\(Int(h.rounded()))h" : "\(Int((h / 24).rounded()))d"
+    }
+    /// Minutes as one number of hours: tenths to "9.9h", then "14h", never hours and minutes.
+    static func hours(_ minutes: Double, _ rule: FloatingPointRoundingRule = .down) -> String {
+        let tenths = (minutes / 6).rounded(rule)
+        return tenths < 100 ? String(format: "%gh", tenths / 10) : "\(Int((minutes / 60).rounded(rule)))h"
     }
     static func until(_ d: Date, now: Date = .now) -> String { span(hours: d.timeIntervalSince(now) / 3600) }
 }

@@ -25,7 +25,8 @@ struct Burn: Equatable, Sendable, Codable {
     /// The log's last rise.
     var until: Date? = nil
     /// When cswap's usage reads started failing for every account, while they still fail. On 2026-12-09 they
-    /// failed with "network" from 19:44 to 23:09 and the 2h tile read 0.0×.
+    /// failed with "network" from 19:44 to 23:09 and the 2h tile read 0.0×. Also when this Mac went to sleep, from its
+    /// wake until cswap logs a reading.
     var dark: Date? = nil
 
     /// When the log stopped, if it has had no rise for 12 hours. Atlas's ended on 2026-12-05 and read 0.0× for days;
@@ -39,6 +40,9 @@ struct Burn: Equatable, Sendable, Codable {
         guard capacity > 0, stopped == nil, !darkens(minutes) else { return false }
         return since.map { $0 <= now.addingTimeInterval(3600 - Double(minutes) * 60) } ?? true
     }
+
+    /// Since when reads fail, once that's most of the last hour: Pace band then says so in place of a verdict.
+    var paceUnread: Date? { darkens(60) ? dark : nil }
 
     /// Whether failed reads cover more than half of the window.
     func darkens(_ minutes: Int) -> Bool { dark.map { now.timeIntervalSince($0) > Double(minutes) * 30 } ?? false }
@@ -86,6 +90,15 @@ struct Burn: Equatable, Sendable, Codable {
         var outages: [Date] = []
         /// Each account's steps over the two hours before its last rise, for the account rows' numbers.
         var recent: [String: [Step]] = [:]
+        /// The stretches this Mac slept through (`Burn.asleep`), oldest first, and the newest usage line's own time.
+        var asleep: [DateInterval] = []
+        var lastUsage: Date?
+
+        /// When an account last read at `seen` stopped being read, for a rise logged at `at`: the sleep that ended
+        /// between them, within the hour before `at`. A later rise is use since the wake.
+        func slept(seen: Date, at: Date) -> Date? {
+            asleep.last { $0.end > seen && $0.end <= at && at < $0.end.addingTimeInterval(3600) }.map { max($0.start, seen) }
+        }
 
         /// Points each account used in the last `minutes`, two hours at most, for the accounts that used any.
         func used(minutes: Int, now: Date) -> [String: Double] {
@@ -100,11 +113,35 @@ struct Burn: Equatable, Sendable, Codable {
         /// rate limit (account 9 alone draws http-429s most days).
         var outage: Date? { failing.count >= 3 ? failSince : nil }
 
-        /// The start of a stretch of failed reads still going on at `now`: one failed within the hour.
+        /// The start of a stretch of failed reads still going on at `now`: one failed within the hour, or the Mac woke
+        /// within it and cswap has logged no usage since. After a battery ran out overnight,
+        /// the last 4 hours read 0 points until the next reading, so every account's bar said all of it would expire.
         func dark(now: Date) -> Date? {
-            guard let lastFail, now.timeIntervalSince(lastFail) < 3600 else { return nil }
-            return outage
+            let failing = lastFail.flatMap { now.timeIntervalSince($0) < 3600 ? outage : nil }
+            let slept = asleep.last.flatMap { sleep -> Date? in
+                let last = lastUsage ?? sleep.start
+                return last < sleep.end && now < sleep.end.addingTimeInterval(3600) ? max(sleep.start, last) : nil
+            }
+            return [failing, slept].compactMap { $0 }.min()
         }
+    }
+
+    /// The stretches over an hour with none of `beats`, the times something here ran: Fleet's own samples, one every 10
+    /// minutes while it's open, and every line of cswap's log. The log alone can go quiet for over 2 hours on an awake
+    /// Mac, and the samples stop when Fleet is closed, so a stretch counts only if the Mac last woke or started (`woke`)
+    /// after it began.
+    static func asleep(_ beats: [Date], woke: Date? = nil) -> [DateInterval] {
+        let beats = beats.sorted(), woke = woke ?? .distantFuture
+        return zip(beats, beats.dropFirst()).compactMap { $1.timeIntervalSince($0) > 3600 && $0 < woke ? DateInterval(start: $0, end: $1) : nil }
+    }
+
+    /// When this Mac last woke from sleep, or started if it hasn't slept since. Nil when macOS doesn't say.
+    static var woke: Date? {
+        ["kern.waketime", "kern.boottime"].compactMap { name in
+            var t = timeval(), size = MemoryLayout<timeval>.size
+            guard sysctlbyname(name, &t, &size, nil, 0) == 0, t.tv_sec > 0 else { return nil }
+            return Date(timeIntervalSince1970: Double(t.tv_sec))
+        }.max()
     }
 
     /// One usage reading or failed read, from cswap's log or the usage series.
@@ -199,11 +236,19 @@ struct Burn: Equatable, Sendable, Codable {
         steps(readings(text), state: &state)
     }
 
+    /// The minutes cswap's log has any line in.
+    static func minutes(_ text: Substring) -> [Date] {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return Set(text.split(separator: "\n").map { $0.prefix(16) }).compactMap { f.date(from: String($0)) }
+    }
+
     /// Turns readings into steps: each rise in an account's weekly percent since its last reading. A drop
     /// is a reset and counts nothing. `state` carries each account's last reading
     /// across calls, so the log can be read a piece at a time. A rise that ends a
-    /// stretch of failed reads is spread over that stretch in 5-minute steps, since
-    /// its points were used through it.
+    /// stretch of failed reads, or of this Mac's sleep, is spread over that stretch in
+    /// 5-minute steps, since its points were used through it.
     static func steps(_ readings: [Reading], state: inout LogState) -> [Step] {
         var out: [Step] = []
         for r in readings {
@@ -216,10 +261,13 @@ struct Burn: Equatable, Sendable, Codable {
             }
             if let start = state.outage { state.outages.append(start) }
             state.failing = []; state.failSince = nil; state.lastFail = nil
+            state.lastUsage = max(state.lastUsage ?? at, at)
             let account = r.account
             if let prev = state.last[account] {
                 if pct > prev {
-                    let gap = state.seen[account].flatMap { p in state.outages.first { $0 > p && $0 < at } }
+                    let gap = state.seen[account].flatMap { p in
+                        [state.outages.first { $0 > p && $0 < at }, state.slept(seen: p, at: at)].compactMap { $0 }.min()
+                    }
                     let rise = spread(pct - prev, from: gap ?? at, to: at)
                     out += rise
                     state.recent[account, default: []] += rise
@@ -268,6 +316,20 @@ final class BurnLog {
     private var rows: [Burn.Reading] = []
     private var logFirst: Date?
     private var state = Burn.LogState()
+    /// When Fleet sampled, and the minutes of the log's lines read so far (Burn.asleep).
+    private var beats: [Date] = []
+    private var logMinutes: [Date] = []
+    private var woke: Date?
+    /// The sleeps the merged steps were last worked out with.
+    private var steppedAsleep: [DateInterval] = []
+
+    /// Notes that cswap ran at each of `text`'s lines, before its steps are worked out. No beats, no sleep: the log's
+    /// own quiet proves nothing.
+    private func hear(_ text: Substring = "") {
+        guard !beats.isEmpty else { return }
+        logMinutes += Burn.minutes(text)
+        state.asleep = Burn.asleep(beats + logMinutes + rows.map(\.at), woke: woke)
+    }
     private var steps: [Burn.Step] = []
     /// Whether the last call had a series file to merge.
     private var merging = false
@@ -279,7 +341,7 @@ final class BurnLog {
 
     static var defaultArchive: URL? {
         guard Archive.installed else { return nil }
-        return Archive.aiUsage.appendingPathComponent("cswap-log/" + (Host.this(Host.all())?.name ?? "this-mac"))
+        return Archive.aiUsage.appendingPathComponent("cswap-log/" + (Host.this(Host.all())?.id ?? "this-mac"))
     }
 
     /// FLEET_CSWAP_LOG reads another log, such as a copy of Laptop's for a snapshot on a worker.
@@ -348,7 +410,11 @@ final class BurnLog {
     /// Points each account, by email, used in the last `minutes`, as of the last `read`.
     func used(minutes: Int, now: Date) -> [String: Double] { state.used(minutes: minutes, now: now) }
 
-    func read(now: Date) -> [Burn.Step] {
+    /// `beats` are the times of Fleet's own samples and `woke` when the Mac last did, which show when it slept.
+    func read(now: Date, beats: [Date] = [], woke: Date? = nil) -> [Burn.Step] {
+        self.woke = woke
+        self.beats = beats.isEmpty ? [] : beats + [now]
+        hear()
         let merge = series.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         if merge != merging {  // the series came or went: read everything again
             merging = merge; offset = 0
@@ -368,11 +434,12 @@ final class BurnLog {
         if size < offset || (inode != nil && node != inode) { offset = 0 }  // the log was rotated
         inode = node
         if offset == 0 {
-            state = Burn.LogState(); steps = []; first = nil
+            state = Burn.LogState(); steps = []; first = nil; logMinutes = []
             for b in backups {
                 guard let text = try? String(contentsOf: b, encoding: .utf8) else { continue }
                 keep(text)
                 first = first ?? Self.firstDate(text[...])
+                hear(text[...])
                 steps += Burn.steps(text[...], state: &state)
             }
         }
@@ -383,6 +450,7 @@ final class BurnLog {
         let whole = text[...end]
         if offset == 0 { first = first ?? Self.firstDate(whole) }
         offset += UInt64(whole.utf8.count)
+        hear(whole)
         steps += Burn.steps(whole, state: &state)
         let keep = now.addingTimeInterval(-Double(Burn.windows.max()!) * 60)
         steps.removeAll { $0.at < keep }
@@ -401,18 +469,20 @@ final class BurnLog {
             inode = node
             if offset == 0 {
                 // The first read, or a rotation, which starts both files over.
-                logged = []; logFirst = nil; rows = []; seriesOffset = 0; seriesInode = nil
+                logged = []; logFirst = nil; rows = []; seriesOffset = 0; seriesInode = nil; logMinutes = []
                 changed = true
                 for b in backups {
                     guard let text = try? String(contentsOf: b, encoding: .utf8) else { continue }
                     keep(text)
                     logFirst = logFirst ?? Self.firstDate(text[...])
+                    hear(text[...])
                     logged += Burn.readings(text[...], after: logged.last?.key)
                 }
             }
             let start = offset
             if let whole = Self.newLines(h, offset: &offset) {
                 if start == 0 { logFirst = logFirst ?? Self.firstDate(whole) }
+                hear(whole)
                 let new = Burn.readings(whole, after: logged.last?.key)
                 if !new.isEmpty { logged += new; changed = true }
             }
@@ -434,8 +504,12 @@ final class BurnLog {
                 rows = []; seriesOffset = 0; seriesInode = nil; changed = true
             }
         }
-        if changed {
+        // A late line can show the Mac was awake after all, and the rises it spread go back to when they were read.
+        hear()
+        if changed || state.asleep != steppedAsleep {
             state = Burn.LogState()
+            hear()
+            steppedAsleep = state.asleep
             steps = Burn.steps(Burn.merge(logged, rows), state: &state)
             first = [logFirst, rows.map(\.at).min()].compactMap { $0 }.min()
         }

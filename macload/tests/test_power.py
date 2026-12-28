@@ -3,6 +3,7 @@ runs nothing and needs no root), collect.py's `pmset -g custom` parse and powerm
 `act powermode` routing, and the per-Mac fields in "macs".
 Run: /usr/bin/python3 -m unittest discover -s tests -p 'test_power.py'"""
 import importlib.util
+import contextlib
 import io
 import json
 import os
@@ -45,6 +46,17 @@ DESKTOP = """AC Power:
  womp                 1
  sleep                0
 """
+
+
+REAL_POWER_LOCK = collect.POWER_LOCK
+
+
+def setUpModule():  # no test touches this Mac's own lock or picks
+    state = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(state.cleanup)
+    patcher = mock.patch.object(collect, "POWER_LOCK", os.path.join(state.name, "power.lock"))
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class Run:
@@ -112,13 +124,21 @@ class Helper(unittest.TestCase):
         code, out, err = self.run_helper("auto", "charger")
         self.assertEqual((code, err), (1, "fleet-powermode: needs root (sudo -n)"))
 
+    def test_raises_its_priority_before_it_reads_anything(self):
+        # At 24 per core in Low Power Mode, a helper at normal priority took over 30 s (Laptop, 2026-12-26).
+        with open(HELPER) as f:
+            code = f.read().split("set -eu", 1)[1]
+        self.assertLess(code.index("/usr/bin/renice -n -20 -p $$"), code.index("/usr/bin/pmset -g custom"))
+        for forked in ("/usr/bin/grep", "/usr/bin/head", "/usr/bin/id"):
+            self.assertNotIn(forked, code)
+
     def test_trusts_no_environment(self):
         with open(HELPER) as f:
             text = f.read()
         self.assertTrue(text.startswith("#!/bin/bash -p\n"))
         self.assertIn("\nPATH=/usr/bin:/bin:/usr/sbin:/sbin\n", text)
         code = re.sub(r'echo "[^"]*"', "", text.split("set -eu", 1)[1])
-        for tool in ("pmset", "grep", "head", "id"):
+        for tool in ("pmset", "renice", "grep", "head", "id"):
             bare = re.findall(r"(?<![/\w-])%s " % tool, code)
             self.assertEqual(bare, [], "%s without its absolute path" % tool)
 
@@ -201,6 +221,52 @@ class Action(unittest.TestCase):
         msg = collect.action_powermode("low", "battery", tool="/nonexistent/fleet-powermode", run=run)
         self.assertEqual(msg, "power mode helper not installed; run: sudo ~/.local/share/fleet/mac-load/power/install-power.sh")
         self.assertEqual(run.calls, [])
+
+    def test_a_pick_that_timed_out_cannot_land_after_the_next(self):
+        # Laptop, 2026-12-26: Automatic timed out at 16:26:19, High ran at 16:26:21, and Automatic's root helper, which
+        # nobody could stop, then set Automatic. The helper keeps the lock as its stdin, so the next pick waits for it.
+        with tempfile.TemporaryDirectory() as d:
+            tool, landed = os.path.join(d, "tool"), os.path.join(d, "landed")
+            open(tool, "w").close()
+            helpers = []
+
+            def run(cmd, stdin=None, **kw):
+                slow = cmd[3] == "auto"
+                p = subprocess.Popen(["/bin/sh", "-c", "sleep %s; echo %s >> %s" % (1 if slow else 0, cmd[3], landed)],
+                                     stdin=stdin)
+                helpers.append(p)
+                if slow:
+                    raise subprocess.TimeoutExpired(cmd, 30)
+                p.wait()
+                return subprocess.CompletedProcess(cmd, 0, stdout=b"ok")
+            lock = os.path.join(d, "power.lock")
+            self.assertIsInstance(collect.action_powermode("auto", "charger", tool=tool, run=run, lock=lock), collect.Unsure)
+            self.assertEqual(collect.action_powermode("high", "charger", tool=tool, run=run, lock=lock), "ok")
+            for p in helpers:
+                p.wait()
+            with open(landed) as f:
+                self.assertEqual(f.read().split(), ["auto", "high"])
+
+    def test_a_pick_waiting_behind_a_newer_one_gives_way(self):
+        run = Run(b"ok")
+        with tempfile.TemporaryDirectory() as d:
+            tool, lock = os.path.join(d, "tool"), os.path.join(d, "power.lock")
+            open(tool, "w").close()
+            real = collect.power_lock
+
+            @contextlib.contextmanager
+            def newer_first(*args, **kw):  # High is picked while this Automatic waits
+                with real(*args, **kw) as held:
+                    collect.note_pick("charger", lock)
+                    yield held
+            with mock.patch.object(collect, "power_lock", newer_first):
+                got = collect.action_powermode("auto", "charger", tool=tool, run=run, lock=lock)
+            self.assertIsInstance(got, collect.Refused)
+            self.assertEqual(run.calls, [])
+            with real(lock), mock.patch.object(collect, "POWER_LOCK_WAIT", 0):
+                self.assertIsInstance(collect.action_powermode("auto", "charger", tool=tool, run=run, lock=lock), collect.Refused)
+            self.assertEqual(run.calls, [])
+
 
     def test_main_routes_powermode(self):
         for argv, call in ((["powermode", "low", "battery"], ("low", "battery")), (["powermode", "high"], ("high", None))):

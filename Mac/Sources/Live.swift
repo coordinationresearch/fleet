@@ -68,6 +68,8 @@ struct LiveSeries: Equatable, Sendable, Codable {
     var coveredHours: Double
     /// Dollars in each window's buckets, oldest first, summed over the Macs; see `bucketMinutes`.
     var usdBuckets: [Int: [Double]] = [:]
+    /// When the reading's last minute ends, which every bucket counts back from.
+    var end: Date { start.addingTimeInterval(Double(sessions.count) * 60) }
     /// Minutes in one bucket of each window (keyed by its minutes), as live.py's BUCKETS cuts them.
     static let bucketMinutes = [30: 2, 120: 5, 720: 30, 1440: 60, 10080: 420]
     /// Each Mac's sessions and spawned runs in the minute in progress, by hostname.
@@ -486,10 +488,18 @@ struct LiveMinute: Equatable, Sendable, Codable {
         switch kind { case .yours: sessions; case .subagent: subagents; case .headless: headless; case .cloud: cloud }
     }
 
+    /// The counts under the names the Macs go by now: a line from before a Mac's `shown` name has its label.
+    static func renamed(_ counts: [String: [Int]], hosts: [Host]) -> [String: [Int]] {
+        Dictionary(counts.map { word, n in (hosts.first { $0.name == word || $0.id == word }?.name ?? word, n) }) { a, b in
+            zip(a, b).map(+)
+        }
+    }
+
     /// The minutes of the last `hours` in the archive's day files, oldest first.
     static func read(in dir: URL, now: Date, hours: Double = 24) -> [LiveMinute] {
         let since = now.addingTimeInterval(-hours * 3600)
         let iso = ISO8601DateFormatter()
+        let hosts = Host.all()
         var out: [LiveMinute] = []
         for day in [since, now] where day == since || Archive.dayName(day) != Archive.dayName(since) {
             guard let data = try? Data(contentsOf: Archive.dayFile(in: dir, at: day)) else { continue }
@@ -501,7 +511,7 @@ struct LiveMinute: Equatable, Sendable, Codable {
                 out.append(LiveMinute(t: t, sessions: o["sessions"] as? Int ?? 0,
                                       subagents: o["subagents"] as? Int ?? (o["spawned"] as? Int ?? 0) - headless,
                                       headless: headless, cloud: o["cloud"] as? Int ?? 0,
-                                      macs: o["macs"] as? [String: [Int]] ?? [:]))
+                                      macs: renamed(o["macs"] as? [String: [Int]] ?? [:], hosts: hosts)))
             }
         }
         return out.sorted { $0.t < $1.t }

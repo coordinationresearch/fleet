@@ -33,6 +33,7 @@ entries, and the next run puts them back.
   account-moves.py --check    print how many are missing in each config, change nothing
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -62,6 +63,10 @@ TAKEOVER_STALE = 5.0
 
 # Keys taken out of every config under the same lock.
 DROPPED = ()
+# Keys set once in each config, under the same lock. ONCE_RECORDS holds a file per config with what it was given, read and
+# written only under that config's lock, so a value the user changes afterwards stays.
+ONCE = {}
+ONCE_RECORDS = os.path.expanduser("~/.local/state/account-moves/once")
 
 
 
@@ -101,6 +106,26 @@ def missing(config, ids):
 
 def dropped(config):
     return [k for k in DROPPED if k in config]
+
+
+def once_record(path):
+    return os.path.join(ONCE_RECORDS, hashlib.sha256(path.encode()).hexdigest()[:16] + ".json")
+
+
+def unset(path):
+    """The ONCE keys this config hasn't been given yet."""
+    given = mapping(mapping(load(once_record(path))).get("given"))
+    return {k: v for k, v in ONCE.items() if k not in given}
+
+
+def record_once(path, values):
+    record = once_record(path)
+    given = dict(mapping(mapping(load(record)).get("given")), **values)
+    os.makedirs(ONCE_RECORDS, exist_ok=True)
+    tmp = "%s.%d" % (record, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump({"config": path, "given": given}, f, indent=1, sort_keys=True)
+    os.replace(tmp, record)
 
 
 def load(path):
@@ -200,8 +225,8 @@ def held(lock, ident, within):
 
 
 def approve(path, ids, folder=None):
-    """Add the missing pairs to one config, and take out its DROPPED keys, under its lock. How many pairs it added, or
-    None when a live writer holds the lock or this run lost it while holding it."""
+    """Add the missing pairs to one config, take out its DROPPED keys and set the ONCE keys it hasn't had, under its
+    lock. How many pairs it added, or None when a live writer holds the lock or this run lost it while holding it."""
     lock = path + ".lock"
     ident = take(lock)
     if ident is None:
@@ -210,11 +235,15 @@ def approve(path, ids, folder=None):
         config = load(path)  # again, under the lock: a writer may have saved since the first read
         if config is None:
             return 0
+        once = unset(path)  # under the lock too: another run may have set them, and the user changed one, since main looked
         gaps = missing(config, ids)
-        if not gaps and not dropped(config):
+        if not gaps and not dropped(config) and all(config.get(k) == v for k, v in once.items()):
+            if once:
+                record_once(path, once)
             return 0
         for key in dropped(config):
             del config[key]
+        config.update(once)
         if config.get("approvedAccountMoves") is None:  # missing, or null: missing() read both as empty
             config["approvedAccountMoves"] = {}
         config["approvedAccountMoves"].update({k: True for k in gaps})
@@ -231,6 +260,8 @@ def approve(path, ids, folder=None):
             if not held(lock, ident, STALE / 2):
                 os.unlink(tmp)
                 return None
+            if once:  # before the save: a run killed between the two leaves the user's value, never undoes it later
+                record_once(path, once)
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -273,7 +304,7 @@ def main(argv):
         return 0
     added, busy = [], []
     for label, folder, path, n, extra in gaps:
-        if not n and not extra:
+        if not n and not extra and not unset(path):
             continue
         try:
             got = approve(path, ids, folder)

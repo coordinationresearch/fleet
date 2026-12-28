@@ -6,11 +6,16 @@ import SwiftUI
 struct InsightsSections: View, Equatable {
     var store: QuotasStore
     var extra: Int
+    /// The day whose menu is open on the daily chart, from the pointer, a tap or the arrow keys.
     var day: String?
     /// Bumps on every refresh, so moving the selection in the list doesn't redraw these charts.
     var version: Int
     var setExtra: (Int) -> Void
-    var setDay: (String) -> Void
+    var setDay: (String?) -> Void
+    /// Who started a day's dollars, in its menu.
+    var startedBy: ((Date?, Double?) -> AnyView)? = nil
+    /// On the phone, the tapped bar's place in the chart, which its menu points at.
+    @State private var spot: CGRect? = nil
     /// Claude's spend today from the live ledger, and where today's pace ends it at midnight (LiveSeries.today).
     var todaySoFar: Double? = nil
     var todayProjected: Double? = nil
@@ -232,8 +237,9 @@ struct InsightsSections: View, Equatable {
             if d.date == todayKey, let s = todaySoFar { d.claude = max(d.claude, s) }
             return d
         }
+        let average = RollingAverage.spend(store.spendHistory, shown: days.map(\.date), today: todayKey)
         let projected = todayProjected.flatMap { p in days.last.flatMap { $0.date == todayKey && p > $0.claude ? p : nil } }
-        let sel = days.first { $0.date == day } ?? days.last
+        let sel = days.first { $0.date == day }
         let usesClaude: Bool = days.contains { $0.claude > 0 }
         let usesCodex: Bool = days.contains { $0.codex > 0 || $0.codexShort != nil }
         let rate = store.dollarsPerPoint
@@ -257,6 +263,21 @@ struct InsightsSections: View, Equatable {
             let span = days.suffix(k)
             let total = span.reduce(0) { $0 + $1.total }
             return Stat(label: "\(span.count) days", value: Day.money(total, short: Day.short(span)), sub: "\(Format.money(total / Double(max(1, span.count))))/day")
+        }
+        func menu(_ d: Day) -> SpendMenu {
+            var parts: [SpendMenu.Part] = []
+            // A service with no spend over the days shown isn't in use, so it isn't named.
+            if usesClaude { parts.append(.init(color: claudeColor(d.claude), text: "\(Format.money(d.claude)) Claude")) }
+            if usesCodex {
+                parts.append(.init(color: Theme.codex, text: "\(Day.money(d.codex, short: d.codexShort != nil)) Codex", tip: d.codexShort ?? ""))
+            }
+            // Shown on every day while the days shown had any, so the grey always has its name beside it.
+            if unusedPoints >= 0.5 {
+                let u = store.unused[d.date] ?? UnusedDay()
+                parts.append(.init(color: Theme.unused, text: "\(Format.money(wasted(d.date))) unused",
+                                   tip: "\(Int(u.claude.rounded())) Claude and \(Int(u.codex.rounded())) Codex points left when their weeks reset this day"))
+            }
+            return SpendMenu(title: dayLabel(d.date), total: Day.money(d.total, short: d.codexShort != nil), parts: parts, startedBy: startedBy?(Archive.noon(d.date), d.total))
         }
         // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
         let unusedMoney: Double = covered.reduce(0.0) { $0 + wasted($1.date) }
@@ -289,32 +310,37 @@ struct InsightsSections: View, Equatable {
                     BarMark(x: .value("day", t.date), yStart: .value("spend", top), yEnd: .value("spend", top + projected - t.claude))
                         .foregroundStyle(claudeColor(projected).opacity(0.35)).cornerRadius(2)
                 }
-                // The picked day: a white tick under its bar.
-                if let sel {
-                    BarMark(x: .value("day", sel.date), yStart: .value("spend", -peak * 0.06), yEnd: .value("spend", -peak * 0.02))
-                        .foregroundStyle(Theme.onFill).cornerRadius(1)
-                }
                 if let target {
                     RuleMark(y: .value("target", target)).foregroundStyle(Theme.onFill.opacity(0.9))
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
                 }
+                TrendLine(points: average.map { (x: $0.date, y: $0.usd) })
             }
             .chartLegend(.hidden)
             .chartYAxis(.hidden)
             .chartXAxis(.hidden)
+            // Fixed, so nothing the pointer adds can rescale the bars.
+            // The average counts too: a spike just before the first day can carry it over every bar.
+            .chartYScale(domain: 0...max(peak, average.map(\.usd).max() ?? 0, 1))
             .chartOverlay { proxy in
-                GeometryReader { _ in
-                    Rectangle().fill(.clear).contentShape(Rectangle())
-                        .onTapGesture { location in
-                            if let s: String = proxy.value(atX: location.x) { setDay(s) }
+                GeometryReader { g in
+                    if let sel, let bar = proxy.positionRange(forX: sel.date) {
+                        BarTick(x: bar.lowerBound, width: bar.upperBound - bar.lowerBound, under: g.size.height)
+                    }
+                    ChartPicker { x in
+                        guard let x, let s: String = proxy.value(atX: x) else { if day != nil { setDay(nil) }; return }
+                        if let bar = proxy.positionRange(forX: s) {
+                            spot = CGRect(x: bar.lowerBound, y: 0, width: bar.upperBound - bar.lowerBound, height: g.size.height)
                         }
-                        // Hovering a bar picks its day, so its numbers show in the legend below.
-                        .point { phase in
-                            if case .active(let location) = phase, let s: String = proxy.value(atX: location.x), s != day { setDay(s) }
-                        }
+                        if s != day { setDay(s) }
+                    }
+                    .accessibilityLabel("Spend by day, last \(n) days")
                 }
             }
             .frame(height: 90)
+            .panel(isPresented: Binding(get: { sel != nil }, set: { if !$0 { setDay(nil) } }), arrowEdge: .leading, spot: spot) {
+                if let sel { menu(sel) }
+            }
             // The ends' dates under the chart rather than as axis labels, which centered on the first bar and ran off the edge.
             HStack {
                 Text(days.first.map { dayLabel($0.date) } ?? "")
@@ -325,26 +351,6 @@ struct InsightsSections: View, Equatable {
                 Text(projected.map { "today, ~\(Format.money($0 + (days.last?.codex ?? 0))) by 12am" } ?? "today")
             }
             .font(.caption).foregroundStyle(.secondary)
-            // The picked day's numbers double as the legend.
-            if let sel {
-                HStack(spacing: 12) {
-                    Text(dayLabel(sel.date)).fontWeight(.semibold)
-                    // A service with no spend over the days shown isn't in use, so it isn't named.
-                    if usesClaude { Legend(color: claudeColor(sel.claude), text: "\(Format.money(sel.claude)) Claude") }
-                    if usesCodex {
-                        Legend(color: Theme.codex, text: "\(Day.money(sel.codex, short: sel.codexShort != nil)) Codex")
-                            .tip(sel.codexShort ?? "")
-                    }
-                    // Shown on every day while the days shown had any, so the grey always has its name beside it.
-                    if unusedPoints >= 0.5 {
-                        let u = store.unused[sel.date] ?? UnusedDay()
-                        Legend(color: Theme.unused, text: "\(Format.money(wasted(sel.date))) unused")
-                            .tip("\(Int(u.claude.rounded())) Claude and \(Int(u.codex.rounded())) Codex points left when their weeks reset this day")
-                    }
-                    Spacer()
-                }
-                .font(.callout).monospacedDigit()
-            }
         }
     }
 
@@ -434,7 +440,7 @@ struct Stat: View {
 }
 
 /// A swatch and its label; several colors draw a wider gradient swatch.
-private struct Legend: View {
+struct Legend: View {
     var colors: [Color], text: String
     var round = false
     init(color: Color, text: String, round: Bool = false) { self.init(colors: [color], text: text, round: round) }

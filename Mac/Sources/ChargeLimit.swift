@@ -131,7 +131,8 @@ struct ChargeTopUp: Codable, Equatable {
 
 /// How the battery sits against the charge limit, for the menu bar.
 enum LimitState: Equatable, Sendable {
-    /// No limit, a top-up, off the charger, charging up to the limit, or more than `slack` under it.
+    /// No limit, a top-up, off the charger, charging up to the limit, more than `slack` under it, or draining there for
+    /// longer than a spike (`outrun`).
     case none
     /// On the charger, at the limit or up to `slack` under it, and not charging: macOS holds it there, and lets the
     /// battery cover load the adapter doesn't (-0.4 to -6.9 W at 80% on 2026-12-07). That isn't draining, and it has
@@ -167,11 +168,23 @@ enum LimitState: Equatable, Sendable {
     static func of(_ r: BatteryReading, limit: Int?, toppingUp: Bool, day: [BatterySample], now: Double, gauging: Bool = false) -> LimitState {
         guard let limit, limit < 100, !toppingUp, r.external else { return .none }
         if gauging { return .calibrating(limit) }
-        if r.pct <= limit { return r.state != .charging && r.pct >= limit - slack ? .holding(limit) : .none }
+        if r.pct <= limit {
+            return r.state != .charging && r.pct >= limit - slack && !outrun(r, day: day, now: now) ? .holding(limit) : .none
+        }
         if r.state == .charging && r.pct > limit + slack { return .notHolding(limit) }
         let hour = day.filter { now - $0.t <= 3600 }
         let stuck = hour.count >= 50 && (hour.first.map { now - $0.t >= 3300 } ?? false)
             && hour.allSatisfy { $0.ac && $0.pct > limit + slack && $0.batt > -0.5 }
         return stuck ? .notHolding(limit) : .settling(limit)
+    }
+
+    /// Whether the load has outrun the charger: the battery has given more than 10 W in every sample across the last five
+    /// minutes, with no gap a sleep could have left, and still does. Under the limit that's draining, where a shorter
+    /// spike is macOS holding it.
+    static func outrun(_ r: BatteryReading, day: [BatterySample], now: Double) -> Bool {
+        let last = Array(day.suffix(6))  // a minute apart, or up to 70 s: readings come every 10 s
+        guard r.batteryW < -10, last.count == 6, last.allSatisfy({ $0.ac && $0.batt < -10 }) else { return false }
+        let times = last.map(\.t)
+        return times[5] - times[0] > 299 && now - times[5] <= 90 && zip(times.dropFirst(), times).allSatisfy { $0 - $1 <= 90 }
     }
 }

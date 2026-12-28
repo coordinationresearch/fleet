@@ -21,11 +21,27 @@ struct LiveSpend: View {
     var band: Band? = nil
     /// The stats and chart for a 30d or 90d pick, in place of this card's own bars: InsightsSections' `daily` part.
     var daily: AnyView? = nil
+    /// Who started the window's dollars, in the menu the bar at a time opens (StartedBy, from Pipeline's ledger reading).
+    var startedBy: ((Date?, Double?) -> AnyView)? = nil
+    /// The time whose bar's menu is open, kept as a time so a new reading moves the bar and not the pick, and on the
+    /// phone the bar's place in the chart, which the menu points at.
+    @State private var pointed: Date? = nil
+    @State private var spot: CGRect? = nil
+    /// Where the bars are in the chart, past the dollar labels.
+    @State private var plot: CGRect = .zero
     /// The window the burn row picked; the runway card reads the same key.
     @AppStorage("runwayMinutes") private var picked = TimeRange.d1.minutes
     /// The window to draw in place of the pick: the popover passes 30d when it draws no Burn row to pick with.
     var pick: Int? = nil
     private var minutes: Int { pick ?? picked }
+
+    /// The key of the 7-day average the 30d and 90d charts draw.
+    private var averageKey: TrendKey? {
+        guard minutes > TimeRange.d7.minutes, daily != nil else { return nil }
+        let shown = days.suffix((TimeRange(rawValue: minutes) ?? .d30).days).map(\.date)
+        return RollingAverage.spend(days, shown: shown, today: Archive.dayName(.now)).last
+            .map { TrendKey(label: "7-day avg", value: Day.money($0.usd, short: $0.short) + "/d") }
+    }
 
     var body: some View {
         if let live, let l = live.series {
@@ -36,7 +52,9 @@ struct LiveSpend: View {
             Card(title: "Spend · last \(range.label)", key: "Spend", summary: {
                 MiniBars(values: MiniBars.binned(shown.map(\.total)), color: Self.tint(claude: shown.map(\.claude)))
                 Text("\(Self.dollars(shown.reduce(0) { $0 + $1.total }))\(Day.short(shown) ? "+" : "") last \(shown.count)d").foregroundStyle(.secondary).monospacedDigit()
-            }) { daily }
+            }, note: { averageKey }) {
+                daily
+            }
         }
     }
 
@@ -96,7 +114,10 @@ struct LiveSpend: View {
             paceText ?? Text("\(Self.dollars(total))\(more) \(spanLabel)").foregroundStyle(.secondary).monospacedDigit()
         }, note: {
             // Open, the chart and its line below say the dollars; only the pace ratio adds to them.
-            if let paceText { paceText }
+            HStack(spacing: 10) {
+                averageKey
+                if let paceText { paceText.lineLimit(1) }
+            }
         }) {
             if daily, let dailyView = self.daily {
                 dailyView
@@ -157,8 +178,43 @@ struct LiveSpend: View {
     /// The closed header's bars: amber, or Codex's teal where Claude spent nothing.
     static func tint(claude: [Double]) -> Color { claude.contains { $0 > 0 } ? Theme.amber : Theme.codex }
 
+    /// A bar's times: "2:12pm to 3:12pm", "Sat 2:12pm to 9:12pm".
+    static func times(_ i: Int, of n: Int, size: Int, minutes: Int, end: Date) -> String {
+        "\(label((i - n) * size, minutes: minutes, end: end)) to \(Format.time(end.addingTimeInterval(Double((i + 1 - n) * size) * 60)))"
+    }
+
+    /// The middle of a bar, counted back from the reading's own end, never from now: an old reading's bars keep their times.
+    static func middle(_ i: Int, of n: Int, size: Int, end: Date) -> Date { end.addingTimeInterval((Double(i - n) + 0.5) * Double(size) * 60) }
+
+    /// The bar holding `t`, nil once it's off the chart.
+    static func bar(holding t: Date, of n: Int, size: Int, end: Date) -> Int? {
+        let i = n + Int((t.timeIntervalSince(end) / Double(size * 60)).rounded(.down))
+        return (0..<n).contains(i) ? i : nil
+    }
+
+    /// The bar under `x`, nil off the plot or with no bars.
+    static func bar(at x: Double, of n: Int, from left: Double, width: Double) -> Int? {
+        guard n > 0, width > 0, x >= left, x <= left + width else { return nil }
+        return min(n - 1, Int((x - left) / width * Double(n)))
+    }
+
+    private func menu(_ i: Int, _ buckets: [Double], codex: [Double], fable: [Double], line: Double?, size: Int, n: Int, l: LiveSeries) -> some View {
+        let claude = buckets[safe: i] ?? 0, codexPart = codex[safe: i] ?? 0, fablePart = fable[safe: i] ?? 0
+        var parts = [SpendMenu.Part(color: line.map { Self.barColor(claude / max($0, 0.01)) } ?? Theme.amber, text: "\(Self.dollars(claude)) Claude")]
+        if fablePart > 0 { parts.append(.init(color: Theme.fable, text: "\(Self.dollars(fablePart)) of it Fable")) }
+        // "–" where a Mac hasn't read all of the window's Codex.
+        if let c = l.codex {
+            if c.dollars(minutes: minutes) == nil { parts.append(.init(color: Theme.codex, text: "– Codex")) }
+            else if codex.contains(where: { $0 > 0 }) { parts.append(.init(color: Theme.codex, text: "\(Self.dollars(codexPart)) Codex")) }
+        }
+        // No total for the split: its columns are the ledger's whole hours, which this bar straddles.
+        return SpendMenu(title: Self.times(i, of: n, size: size, minutes: minutes, end: l.end), total: Self.dollars(claude + codexPart) + Self.more(l.codex, minutes), parts: parts,
+                         startedBy: startedBy?(Self.middle(i, of: n, size: size, end: l.end), nil))
+    }
+
     private func bars(_ buckets: [Double], codex: [Double], fableBuckets: [Double], line: Double?, peak: Int?, y: YScale, span: Int, size: Int, gap: Double, n: Int, l: LiveSeries) -> some View {
-            Chart {
+            let bar = pointed.flatMap { Self.bar(holding: $0, of: n, size: size, end: l.end) }
+            return Chart {
                 ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
                     // A span on x with one y value draws a floating pill at that value; bars need yStart at 0.
                     RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
@@ -203,7 +259,7 @@ struct LiveSpend: View {
                 }
             }
             .chartXAxis { AxisMarks(values: [-span * 3 / 4, -span / 2, -span / 4]) { v in
-                AxisValueLabel { Text(Self.label(v.as(Int.self) ?? 0, minutes: minutes)) }
+                AxisValueLabel { Text(Self.label(v.as(Int.self) ?? 0, minutes: minutes, end: l.end)) }
             } }
             .chartYScale(domain: y.domain)
             // Every other tick, so the dollar labels don't stack on a short chart.
@@ -211,17 +267,39 @@ struct LiveSpend: View {
                 AxisGridLine(); AxisValueLabel { Text(Self.dollars(v.as(Double.self) ?? 0)) }
             } }
             .chartXScale(domain: -span...0)
+            .chartBackground { proxy in
+                GeometryReader { g in
+                    let frame = proxy.plotFrame.map { g[$0] } ?? .zero
+                    Color.clear.onChange(of: frame, initial: true) { plot = frame }
+                }
+            }
             .frame(height: 84)
             // Swift Charts keeps an axis label while its value stays the same; the values here are offsets
-            // from now, so without this the times froze at the first draw (40 minutes stale on 2026-11-25).
+            // from the reading's end, so without this the times froze at the first draw (40 minutes stale on 2026-11-25).
             .id(l.start)
+            // Outside the id, or the menu would close with the chart each new minute.
+            .overlay {
+                ChartPicker { x in
+                    guard let x, let i = Self.bar(at: x, of: n, from: plot.minX, width: plot.width) else { pointed = nil; return }
+                    let t = Self.middle(i, of: n, size: size, end: l.end), step = plot.width / Double(n)
+                    if pointed != t { pointed = t }
+                    spot = CGRect(x: plot.minX + Double(i) * step, y: plot.minY, width: step, height: plot.height)
+                }
+                .accessibilityLabel("Spend, last \(TimeRange(rawValue: minutes)?.label ?? "")")
+                // As wide as the bar, whose gaps are 12% of its slot.
+                let step = plot.width / Double(n)
+                if let bar { BarTick(x: plot.minX + (Double(bar) + 0.12) * step, width: 0.76 * step, under: plot.maxY) }
+            }
+            .panel(isPresented: Binding(get: { bar != nil }, set: { if !$0 { pointed = nil } }), arrowEdge: .leading, spot: spot) {
+                if let bar { menu(bar, buckets, codex: codex, fable: fableBuckets, line: line, size: size, n: n, l: l) }
+            }
     }
 
 
 
-    /// A bucket edge `offset` minutes back: a time within 12 hours, a weekday and time beyond.
-    static func label(_ offset: Int, minutes: Int) -> String {
-        let d = Date.now.addingTimeInterval(Double(offset) * 60)
+    /// A bucket edge `offset` minutes back from the reading's end: a time within 12 hours, a weekday and time beyond.
+    static func label(_ offset: Int, minutes: Int, end: Date) -> String {
+        let d = end.addingTimeInterval(Double(offset) * 60)
         return minutes > TimeRange.d7.minutes ? Format.day(d) : minutes > 720 ? Format.weekday(d) + " " + Format.time(d) : d.formatted(date: .omitted, time: .shortened)
     }
 
@@ -242,5 +320,75 @@ struct LiveSpend: View {
     static func dollars(_ v: Double) -> String {
         if let k = Format.thousands(v) { return "$" + k }
         return v == 0 ? "$0" : v >= 100 ? String(format: "$%.0f", v) : v >= 10 ? String(format: "$%.1f", v) : String(format: "$%.2f", v)
+    }
+}
+
+/// What a bar of the Spend chart opens: its time and dollars, Claude's, Codex's and the rest of them, and who started
+/// them. The card showed these under the chart until 2026-12-27 (user: "be in a hover menu to keep it tight").
+struct SpendMenu: View {
+    struct Part {
+        var color: Color
+        var text: String
+        var tip = ""
+    }
+
+    var title: String
+    var total: String
+    var parts: [Part]
+    var startedBy: AnyView? = nil
+    @Environment(\.popoverWiden) private var widen
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    Text(total)
+                }
+                .fontWeight(.semibold)
+                HStack(spacing: 12) {
+                    ForEach(Array(parts.enumerated()), id: \.offset) { _, p in Legend(color: p.color, text: p.text).tip(p.tip) }
+                }
+                .font(.caption)
+            }
+            .monospacedDigit().lineLimit(1)
+            startedBy
+        }
+        .frame(width: 290 * widen).padding(14)
+    }
+}
+
+/// The white tick under the bar whose menu is open, below the plot. As a mark in the chart it stretched the scale and
+/// moved every bar.
+struct BarTick: View {
+    var x: Double
+    var width: Double
+    var under: Double
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1).fill(Color.primary)
+            .frame(width: max(2, width), height: 3)
+            .position(x: x + width / 2, y: under + 3.5)
+            .allowsHitTesting(false)
+    }
+}
+
+/// The clear layer over a chart that picks the bar under the pointer, or under a tap on the phone, by its x; nil when
+/// the pointer leaves.
+struct ChartPicker: View {
+    var pick: (Double?) -> Void
+
+    var body: some View {
+        Rectangle().fill(.clear).contentShape(Rectangle())
+            #if os(macOS)
+            .point { phase in
+                if case .active(let p) = phase { pick(p.x) } else { pick(nil) }
+            }
+            #else
+            // A tap, never a hold: `point`'s hold took a button's taps here, and a swipe must still scroll.
+            .onTapGesture { p in pick(p.x) }
+            .accessibilityElement().accessibilityAddTraits(.isButton)
+            #endif
     }
 }

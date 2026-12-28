@@ -43,11 +43,13 @@ import datetime
 import fcntl
 import glob
 import hashlib
+import itertools
 import json
 import os
 import math
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -192,6 +194,7 @@ MOVE_DELAY = 5
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
 CHECK_EVERY = 2  # user replies between rename checks.
 RETRY_WAITS = (0, 30, 90, 240)  # Seconds before each try of a failed update.
+FIT_TRIES = 3  # Stops at which a name is looked at once more, when Haiku gives no answer.
 HOLD = 2 * 3600  # A name stays at least this long before another rename.
 NAME_MAX = 18  # A name's longest, its emoji included and the stage, mark and clock left out: the title policy's limit.
 SETTLE = 600  # Name changes this soon after the hook first sees a workspace are the title policy's.
@@ -290,11 +293,13 @@ def log(msg):
         pass
 
 
+
+
 def nested(pid):
     """True when this hook's claude was started by another claude: one sits above it, or
     its own environment has CLAUDECODE=1, which a Bash tool passes to what it starts. A
     background `cswap run … -p` builder is reparented to launchd, so only the second shows."""
-    seen = 0
+    seen, own = 0, ""
     for _ in range(30):
         out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
                              capture_output=True, text=True).stdout.split(None, 1)
@@ -306,6 +311,7 @@ def nested(pid):
             seen += 1
             env = subprocess.run(["ps", "eww", "-o", "command=", "-p", str(pid)],
                                  capture_output=True, text=True).stdout
+            own = own or env
             if seen == 1 and re.search(r"(^|\s)CLAUDECODE=1(\s|$)", env):
                 return True
         if ppid <= 1:
@@ -395,61 +401,92 @@ def owner_wrote(prompt):
     return True
 
 
-def owner_prompts(path, counts=owners):
-    """The session's first prompt and its last three, from the transcript, of those `counts` accepts."""
-    def prompts(raw):
-        out = []
-        for l in raw.splitlines():
+def says_the_work(prompt):
+    """True for a prompt that can tell what its thread is about."""
+    return owners(prompt)
+
+
+ROW_TEXT = re.compile(rb'"type": ?"text"')  # A tool result's row can hold his words too.
+TAIL_REACH = 64_000_000  # How far back a transcript is read for his messages and the agent's.
+
+
+def rows_back(path, reach=TAIL_REACH):
+    """The transcript's user and assistant rows, newest first, those with only a tool result left out. Read a piece at
+    a time, so a caller that stops early reads little. The last 1 MB alone held none of his messages in 54 of 88 rename checks (2026-12-26):
+    one turn's tool output is often longer, and the check kept every name it had no messages to judge by."""
+    with open(path, "rb") as f:
+        at = f.seek(0, 2)
+        stop, rest = max(0, at - reach), []  # `rest`: the pieces of a line whose start is further back, newest first.
+        while at > stop:
+            size = min(1_000_000, at - stop)
+            at -= size
+            f.seek(at)
+            lines = f.read(size).split(b"\n")
+            if len(lines) == 1 and at:
+                rest.append(lines[0])
+                continue
+            lines[-1] = b"".join([lines[-1], *reversed(rest)])
+            rest = [lines.pop(0)] if at else []
+            for raw in reversed(lines):
+                if b'"user"' not in raw and b'"assistant"' not in raw or b'"tool_use_id"' in raw and not ROW_TEXT.search(raw):
+                    continue
+                try:
+                    o = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(o, dict) and o.get("type") in ("user", "assistant"):
+                    yield o
+
+
+def row_text(o):
+    """What a transcript row says, or ""; a machine's row in his seat says nothing."""
+    if o.get("isMeta") or o.get("isCompactSummary"):
+        return ""
+    c = (o.get("message") or {}).get("content")
+    if isinstance(c, list):
+        c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+    return c.strip() if isinstance(c, str) else ""
+
+
+def owner_prompts(path, counts=owners, reach=TAIL_REACH, latest=3):
+    """The session's first prompt and its `latest` last ones, from the transcript, of those `counts` accepts."""
+    first, at = "", 0
+    with open(path, "rb") as f:
+        while not first and at < reach and (raw := f.readline()):  # Whole rows: a screenshot makes one of megabytes.
+            at += len(raw)
+            if b'"user"' not in raw or b'"tool_use_id"' in raw and not ROW_TEXT.search(raw):
+                continue
             try:
-                o = json.loads(l)
+                o = json.loads(raw)
             except ValueError:
                 continue
-            if o.get("type") != "user" or o.get("isMeta") or o.get("isCompactSummary"):
-                continue
-            c = o.get("message", {}).get("content")
-            if isinstance(c, list):
-                c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-            if isinstance(c, str) and counts(c):
-                out.append(c.strip())
-        return out
-    with open(path, "rb") as f:
-        head = f.read(300_000).decode(errors="ignore")
-        f.seek(0, 2)
-        f.seek(max(0, f.tell() - 1_000_000))
-        tail = f.read().decode(errors="ignore")
-    first = prompts(head)
-    return (first[0] if first else ""), prompts(tail)[-3:]
+            if isinstance(o, dict) and o.get("type") == "user" and counts(row_text(o)):
+                first = row_text(o)
+    said = (row_text(o) for o in rows_back(path, reach) if o["type"] == "user")
+    return first, list(itertools.islice((p for p in said if counts(p)), latest))[::-1]
+
+
+def agent_around(path):
+    """The agent's words before your newest prompt, and those since. The first show what that prompt answers: a
+    name he picks for an account or a person in reply to the agent's question isn't a name for the workspace."""
+    parts = [[]]  # Newest first: since his newest prompt, then before it.
+    try:
+        for o in rows_back(path):
+            text = row_text(o)
+            if o["type"] == "assistant":
+                parts[-1] += [text] if text else []
+            elif owners(text):
+                if len(parts) == 2:
+                    break
+                parts.append([])
+    except OSError:
+        return "", ""
+    since, before = ("\n".join(reversed(p)) for p in (parts + [[]])[:2])
+    return before, since
 
 
 def agent_before(path):
-    """The agent's last words before your newest prompt, so Haiku can see what that prompt answers: a name he
-    picks for an account or a person in reply to the agent's question isn't a name for the workspace."""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 1_000_000))
-            tail = f.read().decode(errors="ignore")
-    except OSError:
-        return ""
-    said, before = [], ""  # Every text record since his last prompt: one reply can span several.
-    for l in tail.splitlines():
-        try:
-            o = json.loads(l)
-        except ValueError:
-            continue
-        if not isinstance(o, dict):
-            continue
-        c = (o.get("message") or {}).get("content")
-        if o.get("type") == "assistant" and isinstance(c, list):
-            text = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-            if text.strip():
-                said.append(text.strip())
-        elif o.get("type") == "user" and not o.get("isMeta") and not o.get("isCompactSummary"):
-            if isinstance(c, list):
-                c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-            if isinstance(c, str) and owners(c):
-                before, said = "\n".join(said), []
-    return before
+    return agent_around(path)[0]
 
 
 def lifted(n, first, last):
@@ -633,6 +670,8 @@ def renamed(base, first, last, manual, history, before=""):
         "mentions). A workspace named for a job, like a release, keeps that name while side fixes "
         "happen in it. Never name it after a person, an account or another proper noun from his "
         "messages.\n"
+        "One name is never worth keeping: one built on a typo or a misheard word of his, which names "
+        "something the work was never about.\n"
         "First, in one short line, say what the session's main job is now, judging only by the "
         "user's messages. Then, on the last line, answer. If the name still fits, write: keep. "
         "If the main job is clearly something else, write a new name: one emoji that fits, a "
@@ -648,6 +687,37 @@ def renamed(base, first, last, manual, history, before=""):
             "a product he mentioned, not the work. If the main job really is something else now, name that work "
             "as a sentence-case noun phrase; otherwise write: keep. Reply with only the answer."))
     return n if n and n.lower() != "keep" and n != base and not lifted(n, first, last) else None
+
+
+MISTYPED = "The prompts are dictated or typed fast, so words are often misspelled or misheard. "
+
+
+def refit(base, first, last, said):
+    """A better name when the one a model wrote from the first prompt alone is misread or says nothing, the same name
+    when it's fine, and None when Haiku gave no usable answer. A typo in that
+    prompt can name a workspace for something it isn't about."""
+    asks = "\n".join(f"- {p[:600]!r}" for p in last)
+    prompt = (
+        f"A coding workspace in a sidebar is named \"{base}\". A model wrote that name from your first prompt "
+        f"alone, before any work was done. {MISTYPED}\n"
+        f"His first prompt: {first[:600]!r}\nHis latest messages:\n{asks}\nThe agent's latest reply, which knows what "
+        f"the work is: {said[:1500]!r}\n\n"
+        "Replace the name only if one of these is true:\n"
+        "1. It has a word or acronym that is really a typo of his or a misreading, so it names something the work was "
+        "never about.\n"
+        "2. It names no subject at all, like \"Unclear task\", \"Unknown items\", \"Wrong line\" or \"This one\".\n"
+        "Otherwise keep it. He finds workspaces by name, so a name that is loose, partial, or that you could word "
+        "better stays, and so does one whose work has since grown.\n"
+        "First write his first prompt's opening words spelled right, then in one short line say what the work is and whether "
+        "1 or 2 is true. Then, on the last line, answer: "
+        "keep, or one emoji that fits, a space, and a short noun phrase naming the specific thing the work is about "
+        "now, 18 characters at most including the emoji and aiming for 10 to 14, like \"⚡ Scroll perf\" or "
+        "\"🔐 iOS login bug\". Never use 💬, 📝, 🚨 or ⭐, the product name, or umbrella words like update, fixes, "
+        "issues, UI or stuff.")
+    n = retry_name(prompt, haiku(prompt))
+    if not n:
+        return None
+    return base if n.lower() == "keep" or lifted(n, first, last) else n
 
 
 def asked_name(base, last, before=""):
@@ -690,7 +760,7 @@ def repaired(first, last):
     prompt = (
         "Name a coding workspace for a sidebar. Its naming step failed, so it has no name yet. "
         f"The session began with: {first[:800]!r}\nThe user's latest messages:\n{asks}\n\n"
-        "Name the specific thing the work is about now: one emoji that fits, a space, and a "
+        f"{MISTYPED}Name the specific thing the work is about now: one emoji that fits, a space, and a "
         "short noun phrase, 18 characters at most including the emoji and aiming for 10 to 14, "
         "like \"⚡ Scroll perf\", \"🔐 iOS login bug\" or \"🐢 Slow sync job\". Never use 💬, 📝, "
         "🚨 or ⭐, the product name, or umbrella words like update, fixes, issues, UI or stuff. Reply "
@@ -785,7 +855,7 @@ def track_run(st, kind, line, mine, now):
 
 def due_at(line, now):
     """The epoch time a Running line's clock names: when "tomorrow" qualifies the clock, its first
-    reading on tomorrow's date; otherwise its next occurrence, or the one just past when the next is
+    reading on tomorrow's date; when "today" does, its next one on today's; otherwise its next occurrence, or the one just past when the next is
     more than ETA_AHEAD off and the line doesn't say tomorrow (a woken agent's held line after its time)."""
     clock = CLOCK.search(line or "")
     if not clock:
@@ -795,7 +865,8 @@ def due_at(line, now):
     options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
     aheads = [(o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options]
     before, after = line[:clock.start()].lower(), line[clock.end():].lower()
-    said = re.match(r"\s*(?:([ap])\.?m\.?)?\s*(?:(?:[a-z]{1,3}t|utc|gmt)\b)?\s*,?\s*tomorrow\b", after)
+    said = re.match(r"\s*(?:([ap])\.?m\.?)?\s*(?:(?:[a-z]{1,3}t|utc|gmt)\b)?\s*,?\s*(tomorrow|today)\b", after)
+    today = said and said.group(2) == "today"
     if said or re.search(r"\btomorrow(?:\s+at)?\s*$", before):
         # The clock itself says tomorrow: its earliest reading on tomorrow's date, so "11:40 tomorrow" at 11:38 is a
         # day off, not two minutes, and a daylight-saving change that night doesn't move it (hook-tomorrow 01). An AM
@@ -803,8 +874,10 @@ def due_at(line, now):
         half = said and said.group(1)
         if half and hour <= 12:
             options = [hour % 12 + (12 if half == "p" else 0)]
-        readings = [time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, o, minute, 0, 0, 0, -1)) for o in options]
+        readings = [time.mktime((t.tm_year, t.tm_mon, t.tm_mday + (not today), o, minute, 0, 0, 0, -1)) for o in options]
         real = [r for r, o in zip(readings, options) if time.localtime(r)[3:5] == (o, minute)]
+        if today:  # The one still ahead, else the one just past.
+            return min([r for r in readings if r > now - 60] or [max(readings)])
         return min(real or readings)
     ahead = min(aheads)
     if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
@@ -812,26 +885,31 @@ def due_at(line, now):
     return now + ahead * 60 - t.tm_sec
 
 
-# Waits and lateness move in these steps (minutes), so a name doesn't change every sweep.
-STEPS = (1, 2, 3, 4, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720, 1440)
+# Under an hour, waits and lateness move in these steps (minutes), so a name doesn't change every sweep.
+STEPS = (1, 2, 3, 4, 5, 10, 15, 20, 30, 45)
+HOURS_MAX = 90  # The last whole hour shown before days.
 
 
 def span(minutes):
-    """A wait as its step: "4m", "45m", "1.5h", "3h", "2d"."""
-    if minutes >= 1440:
-        return f"{int(minutes // 1440)}d"
-    step = max([m for m in STEPS if m <= minutes] or [0])
-    if step < 60:
-        return f"{step}m"
-    return f"{step / 60:g}h"
+    """A wait as "45m", then tenths of an hour to "9.9h", whole hours to "90h", then days, "3d" (user, 2026-12-26)."""
+    if minutes < 60:
+        return f"{max([m for m in STEPS if m <= minutes] or [0])}m"
+    hours = int(minutes // 60)
+    if hours < 10:
+        return f"{int(minutes // 6) / 10:g}h"
+    return f"{hours}h" if hours <= HOURS_MAX else f"{hours // 24}d"
 
 
 def left(minutes):
-    """Time to a due time: exact to 10 minutes, then in 5s, then hours and 15s ("1h15m")."""
+    """Time to a due time: exact to 10 minutes, then in 5s, then tenths of an hour ("1.3h", never "1h15m": user,
+    2026-12-27) and whole hours from 10."""
     m = math.ceil(minutes)
-    if m > 10:
-        m = math.ceil(m / 5) * 5 if m < 60 else math.ceil(m / 15) * 15
-    return f"{m}m" if m < 60 else f"{m // 60}h" + (f"{m % 60}m" if m % 60 else "")
+    if 10 < m < 60:
+        m = math.ceil(m / 5) * 5
+    if m < 60:
+        return f"{m}m"
+    tenths = math.ceil(m / 6)
+    return f"{tenths / 10:g}h" if tenths < 100 else f"{math.ceil(m / 60)}h"
 
 
 # Each due time gets its own color.
@@ -979,13 +1057,15 @@ def shape_problem(line, text):
     if low.startswith("grill") and not re.search(r"❓|\*\*Q\d+\*\*", text) and not re.search(r"\bQ\d+\b", line):
         return ("this is a Grill, so put each question in the grilling skill's round format: "
                 "`❓ **Q1** - **<title>**: <question>`, then `➡️ <your recommendation>`, with `---` "
-                "between questions, worded so \"yes\" takes the recommendation. Then end with one "
+                "between questions, worded so \"yes\" takes the recommendation, and a `You give up: <what goes away>` line "
+                "above the ➡️ when something does. "
+                "Then end with one "
                 "short line such as `Grill: answer Q1 to Q3, or say yes to take every recommendation.`")
     if low.startswith("quick") and len(SENTENCE.split(line.strip())) > QUICK_MAX:
         return (f"its Quick line runs past {QUICK_MAX} sentences. Keep the Quick line to the one "
                 "question and how to answer it (\"Say yes or no.\"). Move the context, reasons and "
                 "recommendation above it, as short bullets.")
-    if low.startswith("quick") and CHOICE.search(low) and not YES_NO.search(low) and not RECOMMEND.search(text):
+    if low.startswith("quick") and CHOICE.search(ANSWER_OR.sub("", low)) and not YES_NO.search(low) and not RECOMMEND.search(text):
         return ("its Quick line offers a choice (\"X or Y\") and the reply never says which one you'd "
                 "pick. Add a short bullet above the Quick line with your recommendation and why, such as "
                 "\"- I'd land it now: the fix is tested and Devin passed it.\"")
@@ -1102,6 +1182,10 @@ HIDDEN_ASK = re.compile(r"\banswers? (?:to )?q\d+\b|\bsay yes\b|\b(?:say|reply) 
 # two sessions said these on 2026-12-22 and 12-23 and filed as countdowns. "Answer those two findings, then land" is the
 # session's own work.
 TYPE_ASK = re.compile(rf"(?:{_START}(?:or )?|{_START}{_LOOK}\b[^.;:?!]{{0,80}}?\b(?:and|or) )(?:reply|say) ‹code›", re.I)
+# "Say A or B for the under-load card" sat under a Peek for four hours, six times over, and "say A, B, or C" on
+# 12-25. Capitals only, so "pick a or the" asks nothing.
+PICK_LETTER = re.compile(rf"(?i:{_START}(?:or )?(?:say|reply|pick|choose|answer))(?: with)? \*{{0,2}}[A-H]\b\*{{0,2}}"
+                         r"(?:, \*{0,2}[A-H]\b\*{0,2}){0,6},? or \*{0,2}[A-H]\b")
 ANSWER_THOSE = re.compile(rf"{_START}answer (?:those|these|the) (?:two|three|four|five|six|seven|eight|nine|ten|\d{{1,3}})"
                           r"(?: questions?\b|(?=\s*(?:[.;,!)]|$))|(?= (?:if|when|whenever|please)\b)"
                           r"|(?= (?:on|in) (?:the|this|that) (?:[\w'’-]+ ){0,3}page\b))", re.I)
@@ -1134,13 +1218,17 @@ def his_hands(words):
 def hidden_ask(line, text):
     """The ask a Running or Peek line hides, else None."""
     raw = raw_line(line, text)
-    words = re.sub(r"`[^`]*`", " ", raw)  # Code asks nothing: "checking the `say yes` fixture".
+    letters = re.sub(r"`([A-Za-z])`", r"\1", raw)  # An option's letter is a word: "pick `A` or `B`".
+    words = re.sub(r"`[^`]*`", " ", letters)  # Code asks nothing: "checking the `say yes` fixture".
     # One word for each span: what a span holds never asks, and "answer those two `findings`" keeps its noun.
     spans = CODE_SPAN.sub("‹code›", raw)
-    m = TYPE_ASK.search(spans) or HIDDEN_ASK.search(words) or ANSWER_THOSE.search(spans) or his_hands(words) \
+    m = TYPE_ASK.search(spans) or HIDDEN_ASK.search(words) or ANSWER_THOSE.search(spans) or PICK_LETTER.search(words) \
+        or his_hands(words) \
         or QUESTION_MARK.search(NOT_ASKED.sub(" ", raw)) \
         or (not SETTLED.search(words) and Q_RANGE.search(words))
     return m and m.group(0)
+
+
 
 
 def ending_problem(line, text):
@@ -1262,6 +1350,8 @@ def unfiled_problem(ws_id, text, transcript=None):
 # A Quick that offers "X or Y" with no pick drew "your rec" back in three sessions on 2026-11-25.
 # A yes-or-no Quick proposes its yes, so it needs no separate pick.
 CHOICE = re.compile(r"\bor\b")
+# `Say "good", or tell me which sheet to reprint`: how to answer, not a second option.
+ANSWER_OR = re.compile(r"\b(?:say|reply|answer) [\"“][^\"”]{1,30}[\"”](?:(?! or )[^.?!])*, or tell me (?:what|which|who|when|where|why|how)\b")
 YES_NO = re.compile(r"\b(yes|no|ok|okay|go|go ahead)\b|\bor not\b")
 RECOMMEND = re.compile(r"recommend|\bmy pick\b|\bi'd\b|\bi would\b|\bi lean\b|\bi suggest\b|\bi'll go with\b|"
                        r"\bgo with\b|\bmy rec\b|\brec:|➡️|\bbetter\b|\bbest\b|\bprefer\b|\bdefault\b", re.I)
@@ -1331,8 +1421,18 @@ def touch(path, when):
 
 def note_owner(ws_id, when):
     """His own prompt to ws_id at `when`: the workspace's check-in clock, and that he's around."""
-    touch(os.path.join(STATE, ws_id + ".owner"), when)
+    owner_wrote_at(ws_id, when)
     touch(os.path.join(STATE, "owner.last"), when)
+
+
+def owner_wrote_at(ws_id, when):
+    """Moves `.owner` forward to `when`, never back: the time a move brings can cross a prompt of his in the new
+    workspace. The lock is this file's own, held for a stat and a touch, so a prompt never waits on ParaDev."""
+    path = os.path.join(STATE, ws_id + ".owner")
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if when > (mark_time(path) or 0):
+            touch(path, when)
 
 
 def owner_around(now):
@@ -1418,14 +1518,16 @@ def track_done(st, ws_id, line, now):
         return
     start = max(owner_time(ws_id) or 0, checkin_mark(ws_id).get("at", 0))
     clock = m.group(1)
+    # "done ~20:00 tomorrow" means tomorrow's, not tonight's.
+    tomorrow = re.match(r"\s*(?:[ap]\.?m\.?)?\s*,?\s*tomorrow\b", line[m.end():], re.I)
+    first = due_at(line[m.start(1):], now) if tomorrow else next_at(clock, now)
     if st.get("done_given", 0) < start or not st.get("done_first"):
-        st.update(done_first=next_at(clock, now), done_clock=clock, done_last=clock, done_given=now)
-    elif clock != st.get("done_last"):
+        st.update(done_first=first, done_clock=clock, done_last=clock, done_given=now)
+    elif clock != st.get("done_last") or first < st["done_first"]:  # or the same clock, moved up from tomorrow
         # The check-in counts from the earliest finish, so its notice names that one, and the
         # later one it slipped to.
-        at = next_at(clock, now)
-        if at < st["done_first"]:
-            st.update(done_first=at, done_clock=clock)
+        if first < st["done_first"]:
+            st.update(done_first=first, done_clock=clock)
         st["done_last"] = clock
 
 
@@ -1542,6 +1644,25 @@ def mark_of(name, tool_input):
     gains the answers, a plan's approval its mode) and MCP elicitations match by name alone."""
     by_name = name in ("AskUserQuestion", "ExitPlanMode") or name.startswith("Elicitation:")
     return json.dumps([name, None if by_name else tool_input], sort_keys=True), by_name
+
+
+REFUSER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "answer-removal-check.py")
+
+
+def refused_for_him(event):
+    """Whether the removal check's hook refuses this ask itself, by its own rule (answer-removal-check.py answer), so no
+    dialog waits on the user. Both hooks hear the same PermissionRequest at once, and a refused call fires no
+    PostToolUse: this filed a working session under Quick for 12 minutes (2026-12-27)."""
+    if event.get("hook_event_name") != "PermissionRequest":
+        return False
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("removal_check", REFUSER)
+        refuser = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(refuser)
+        return refuser.answer(event) is not None
+    except Exception:  # Not on this Mac, or broken: the dialog waits on him.
+        return False
 
 
 def resolved(waiting, transcript):
@@ -1869,6 +1990,8 @@ def mock_due(text, transcript):
 
 
 
+
+
 # A Running time needs a timer that wakes the agent by then, and the work itself (a land, a
 # deploy, a `heavy` run) is never one, since a hung run never ends. A timer is a background Bash that waits on the clock, a Monitor, or a
 # ScheduleWakeup, still running: no completion notice and no TaskStop for it yet.
@@ -1974,6 +2097,8 @@ def waker_running(transcript):
         return True  # Nothing to judge by: let the stop stand.
     return any(name in ("Monitor", "ScheduleWakeup", "Wake") or (name == "Bash" and TIMER.search(command))
                for name, command in tasks)
+
+
 
 
 # A timer that only waits on the clock, with nothing to test: `end=$((...)); until [ $(date +%s) -ge $end ]; do
@@ -2656,7 +2781,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         st["shift"] = st.get("shift") or bool(SHIFT.search(prompt))
         st["asked"] = bool(ASK_RENAME.search(prompt))
     if kind == "stop" and transcript and st.pop("asked", False) and has_emoji(base):
-        new = asked_name(base, owner_prompts(transcript)[1], agent_before(transcript))
+        new = asked_name(base, owner_prompts(transcript, says_the_work)[1], agent_before(transcript))
         log(f"{ws_id[:8]} rename asked: {base} -> {new or 'keep'}")
         if new:
             st["history"] = (st.get("history", []) + [base])[-5:]
@@ -2664,13 +2789,28 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             st.update(replies=0, shift=False)
     if (kind == "stop" and transcript and st.get("shift") and st.get("replies", 0) >= CHECK_EVERY
             and now - st.get("renamed_at", 0) > HOLD and has_emoji(base) and not in_workstreams(ws)):
-        first, last = owner_prompts(transcript)
+        first, last = owner_prompts(transcript, says_the_work, latest=6)  # Three can all be nits on one detail.
         new = renamed(base, first, last, st.get("manual"), st.get("history", [])[-3:], agent_before(transcript))
         log(f"{ws_id[:8]} rename check: {base} -> {new or 'keep'}")
         st.update(replies=0, shift=False)
         if new:
             st["history"] = (st.get("history", []) + [base])[-5:]
             base, st["manual"], st["renamed_at"] = new, False, now
+    # A name written from the first prompt alone gets one look once the agent has answered. ParaDev's own second try is
+    # lost when this hook writes a countdown into the name, which it takes for a rename by hand. Only a branch ParaDev
+    # named, ending in the workspace's id, shows that a model wrote the name: `ws create --name` may be anyone's choice.
+    if (kind == "stop" and transcript and st.get("fit", 0) < FIT_TRIES and not cron and not st.get("manual")
+            and not st.get("renamed_at") and str(ws.get("branch") or "").endswith("-" + ws_id[:8])
+            and has_emoji(base) and ws.get("type") != "main" and not in_workstreams(ws)):
+        first, last = owner_prompts(transcript, says_the_work) if os.path.exists(transcript) else ("", [])
+        said = agent_around(transcript)[1] if first else ""
+        if said:
+            new = refit(base, first, last, said)
+            st["fit"] = FIT_TRIES if new else st.get("fit", 0) + 1
+            log(f"{ws_id[:8]} name check: {base} -> {'keep' if new == base else new or 'none'}")
+            if new and new != base:
+                st["history"] = (st.get("history", []) + [base])[-5:]
+                base, st["renamed_at"] = new, now
     folder = target
     last_set = base
     if time.time() - read_at > RECHECK_AFTER:
@@ -2918,6 +3058,9 @@ def main():
         log(f"{ws_id[:8]} zone record error: {e}")
     if kind in ("blocked", "resume") and nested(parent):
         return  # A `claude -p` a Bash tool started asks no one; its refusals never resume.
+    # Claude only: the removal check is Claude Code's, and a Codex approval always waits on a person.
+    if kind == "blocked" and AGENT == "claude" and refused_for_him(event):
+        return
     marker = os.path.join(STATE, ws_id + ".blocked")
     tool_name = event.get("tool_name") or ("Elicitation:" + str(event.get("mcp_server_name")))
     tool, by_name = mark_of(tool_name, event.get("tool_input"))
@@ -2947,7 +3090,8 @@ def main():
             touch(os.path.join(STATE, ws_id + ".mine"), stamp)
         except OSError as e:
             log(f"{ws_id[:8]} mine mark error: {e}")
-    if kind == "submit" and owner_wrote(event.get("prompt")):
+    # A test chat an agent types into isn't him at his desk, whatever it says. nested() last: it walks the tree.
+    if kind == "submit" and owner_wrote(event.get("prompt")) and not nested(parent):
         try:  # Now, not in the child: a quick stop must see it (the check-in, the sticky Review).
             note_owner(ws_id, stamp)
         except OSError as e:
@@ -3023,7 +3167,8 @@ def main():
                       f"again with the last line `{says} until H:MM:` naming when the work should "
                       f"be done, within the next few hours, with {waker_words()}. "
                       "Don't redo any work. (session-stage hook)")
-            if not problem and line == stands and stage_of(stands) in RUNS and event.get("transcript_path"):
+            waits = False
+            if not problem and not waits and line == stands and stage_of(stands) in RUNS and event.get("transcript_path"):
                 try:
                     alarm = waker_running(event["transcript_path"])
                 except Exception as e:  # A hook must never break the session.
@@ -3129,7 +3274,7 @@ def main():
             return
     # A turn that waits on him with a clock timer still running, and nothing else the session started still
     # running, goes back once per set of timers: the timer would only wake the session to re-read its whole
-    # context and end on the same line. Last of the send-backs, since a retry gets none: it never takes a stop
+    # context and end on the same line. After the other send-backs, since a retry gets none: it never takes a stop
     # from another check.
     if kind == "stop" and not retry and not waiting and event.get("transcript_path") and "timers" in RULES:
         stands = held(load_names(ws_id), line)

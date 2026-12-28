@@ -592,10 +592,11 @@ private struct Bar: View {
     var value: Double
     var color: Color
     var height: CGFloat
+    var track: Color = Theme.track
     var body: some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(Theme.track)
+                Capsule().fill(track)
                 Capsule().fill(color).frame(width: g.size.width * min(max(value, 0), 100) / 100)
             }
         }
@@ -616,8 +617,8 @@ struct OutBanner: View {
 
     static func title(_ s: SaverState?) -> String {
         switch s?.low_power {
-        case true?: "Out mode: Low Power Mode is on"
-        case false?: "Out mode at full power"
+        case true?: "Out at low power"
+        case false?: "Out at full power"
         case nil: "Out mode"
         }
     }
@@ -628,23 +629,32 @@ struct OutBanner: View {
             let min = max(1, Int((left / 60).rounded(.up)))
             return "On a \(w)charger, so it ends in \(min) min."
         }
-        return "Builds and tests go to the worker until you end it."
+        return s?.outLines ?? "Builds and tests go to the worker until you end it."
     }
 
     var body: some View {
         let ink = Theme.ink.opacity(0.88)
-        HStack(spacing: 8) {
-            Image(systemName: "leaf.fill").font(.system(size: 13, weight: .semibold))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(Self.title(saver)).font(.callout.weight(.semibold))
-                Text(failed ?? Self.detail(saver)).font(.caption).opacity(failed == nil ? 0.8 : 1)
+        // The buttons leave the title about 130 points, so the detail takes the full width under them, and both wrap
+        // rather than end in an ellipsis. A failed press gets a line for each thing it left undone.
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Image(systemName: failed == nil ? "leaf.fill" : "exclamationmark.triangle.fill").font(.system(size: 13, weight: .semibold))
+                Text(Self.title(saver)).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                if let power {
+                    pill(saver?.low_power == true ? "Full power" : "Low power", action: power)
+                }
+                pill("End out", action: end)
             }
-            Spacer(minLength: 4)
-            if let power {
-                pill(saver?.low_power == true ? "Full power" : "Low power", action: power)
+            Text(failed ?? Self.detail(saver)).font(.caption).opacity(failed == nil ? 0.8 : 1)
+                .fixedSize(horizontal: false, vertical: true)
+            // A failed press or the charger's countdown takes the line over, so the bar would have nothing beside it.
+            if failed == nil, saver?.on_the_move != false, let progress = saver?.out_move?.progress {
+                Bar(value: progress * 100, color: ink, height: 4, track: Theme.ink.opacity(0.15)).padding(.vertical, 2)
+                    .accessibilityHidden(true)  // the line has its numbers
             }
-            pill("End out", action: end)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .foregroundStyle(ink)
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.saverOut))

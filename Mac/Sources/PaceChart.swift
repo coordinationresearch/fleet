@@ -11,6 +11,8 @@ struct PaceChart: View {
     /// Points an hour, oldest first, the last ending now; nil for an hour nobody read.
     var past: [Double?]
     var color: Color
+    /// The pace isn't known now, so nothing carries it on.
+    var unread = false
 
     /// Each of the last 24 hours' points. An hour is unread when most of it is before cswap's log starts or after its
     /// reads began failing.
@@ -64,11 +66,13 @@ struct PaceChart: View {
                 ctx.fill(Path(roundedRect: CGRect(x: left, y: from, width: wide, height: h - from), cornerRadius: 1), with: .color(c))
                 if v > top { ctx.fill(Path(roundedRect: CGRect(x: left, y: 0, width: wide, height: 5), cornerRadius: 1), with: .color(c)) }
             }
-            let mark = y(now)
-            var line = Path()
-            line.move(to: CGPoint(x: mid, y: mark)); line.addLine(to: CGPoint(x: w, y: mark))
-            ctx.stroke(line, with: .color(.primary), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-            ctx.fill(Path(ellipseIn: CGRect(x: mid - 3.5, y: mark - 3.5, width: 7, height: 7)), with: .color(.primary))
+            let mark = unread ? -1 : y(now)
+            if !unread {
+                var line = Path()
+                line.move(to: CGPoint(x: mid, y: mark)); line.addLine(to: CGPoint(x: w, y: mark))
+                ctx.stroke(line, with: .color(.primary), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                ctx.fill(Path(ellipseIn: CGRect(x: mid - 3.5, y: mark - 3.5, width: 7, height: 7)), with: .color(.primary))
+            }
             ctx.fill(Path(CGRect(x: 0, y: h, width: w, height: 0.5)), with: .color(Color.primary.opacity(0.3)))
             // The band's edges now, in numbers beside the end of the chart, then what lies past each, in the widest step's zones.
             let floor = band.legs.first?.needed ?? 0, high = min(y(band.ceilingNow), h - 18), low = max(y(floor), high + 12)

@@ -9,14 +9,22 @@ import Observation
 /// use too. A new Mac needs only an entry there: its key is the start of its
 /// hostname unless its `hostnames` list names the starts to match instead
 /// (Nova holds "Laptop", the daily role, since 2026-11-25; Ember holds "Server"
-/// under its new name and its old one, Server-MacBook-Pro), `label` is your name for it (Atlas, Ember), and
-/// `ssh` the alias the other Macs reach it by.
-/// `name` is the older word the hooks use ("the worker"), shown only when an
-/// entry has no label.
+/// under its new name and its old one), `label` is the name files and records keep for it
+/// (Nova, Ember), `shown` the name the user reads where that differs (Nova is Laptop to him, 2026-12-25), and
+/// `ssh` the alias the other Macs reach it by. hosts.json's `name` is the older word the hooks use ("the worker").
 struct Host: Equatable, Sendable {
     var key: String
+    /// What every view and line draws: `shown`, else `label`, else `name`, else the key.
     var name: String
     var ssh: String
+    /// What files keep, so a new `shown` name loses no history: hosts.json's label. Nil when it's `name`.
+    var label: String?
+    /// The name to write in a file or a folder's name.
+    var id: String { label ?? name }
+    /// Whether `word` means this Mac, in any case: a name it's drawn by, kept under, keyed by or reached by.
+    func answers(to word: String) -> Bool {
+        [name, id, key, ssh].contains { $0.caseInsensitiveCompare(word) == .orderedSame }
+    }
     var role: String = "worker"
     var hostnames: [String] = []
     /// The worker that runs agent-driven UI, and where Check-in mode moves sessions (the battery saver's target).
@@ -32,11 +40,11 @@ struct Host: Equatable, Sendable {
     var sessions = true
 
     private struct Entry: Decodable {
-        var name: String?; var label: String?; var ssh: String?; var role: String?; var hostnames: [String]?; var ui: Bool?
+        var name: String?; var label: String?; var shown: String?; var ssh: String?; var role: String?; var hostnames: [String]?; var ui: Bool?
         var tailscale: String?; var color: String?; var hostID: String?; var sessions: Bool?
 
         enum CodingKeys: String, CodingKey {
-            case name, label, ssh, role, hostnames, ui, tailscale, color, sessions
+            case name, label, shown, ssh, role, hostnames, ui, tailscale, color, sessions
             case hostID = "host_id"
         }
     }
@@ -44,7 +52,7 @@ struct Host: Equatable, Sendable {
     static func parse(_ data: Data) -> [Host] {
         guard let all = try? JSONDecoder().decode([String: Entry].self, from: data) else { return [] }
         return all.compactMap { key, e in
-            e.ssh.map { Host(key: key, name: e.label ?? e.name ?? key, ssh: $0, role: e.role ?? "worker",
+            e.ssh.map { Host(key: key, name: e.shown ?? e.label ?? e.name ?? key, ssh: $0, label: e.shown == nil ? nil : e.label ?? e.name ?? key, role: e.role ?? "worker",
                              hostnames: e.hostnames ?? [], ui: e.ui ?? false, tailscale: e.tailscale, color: e.color,
                              hostID: e.hostID, sessions: e.sessions ?? true) }
         }.sorted { $0.key < $1.key }
@@ -124,36 +132,58 @@ final class PhoneHosts {
 }
 #endif
 
-/// Each other Mac's cswap logins, read over SSH from cswap's usage cache, a plain
-/// file, so it needs no keychain. A login cswap struck as dead there needs
-/// `claude auth login` and `cswap add` on that Mac.
+/// Each other Mac's cswap logins, read over SSH. The daily Mac's Fleet, which acts on them, asks cswap in that Mac's GUI
+/// session, where the keychain opens: over plain SSH cswap calls live logins missing. The others read cswap's usage
+/// cache, a plain file that knows only the logins cswap struck as dead.
 enum RemoteLogins {
     /// Per Mac, each account's email and whether its login is dead. A Mac that
     /// didn't answer is left out.
-    struct Reading: Equatable, Sendable { var host: Host; var dead: [String: Bool] }
+    struct Reading: Equatable, Sendable { var host: Host; var dead: [String: Bool]; var tries: [LoginTry] = [] }
+
+    /// Divides cswap's cache from relogin's tries in one answer.
+    static let split = "--- tries ---"
+
+    static func reading(_ host: Host, _ data: Data) -> Reading? {
+        let cut = data.range(of: Data((split + "\n").utf8))
+        guard let dead = parse(cut.map { Data(data[..<$0.lowerBound]) } ?? data) else { return nil }
+        return Reading(host: host, dead: dead, tries: LoginTry.parse(cut.map { Data(data[$0.upperBound...]) }))
+    }
 
     private struct Cache: Decodable { var accounts: [String: Row] }
     private struct Row: Decodable { var email: String?; var authDeadStrikes: Int? }
 
-    static func parse(_ data: Data) -> [String: Bool]? {
-        guard let cache = try? JSONDecoder().decode(Cache.self, from: data) else { return nil }
+    static func parse(_ data: Data, now: Date = .now) -> [String: Bool]? {
         var out: [String: Bool] = [:]
-        for row in cache.accounts.values { if let e = row.email { out[e] = (row.authDeadStrikes ?? 0) >= 1 } }
-        return out
+        if let subs = try? Parse.claudeSubs(cswap: data, now: now) {
+            // Behind a locked keychain, a list says nothing about its logins.
+            guard !subs.contains(where: { $0.loginUnread == true }) else { return nil }
+            for s in subs { if let e = s.email { out[e.lowercased()] = s.needsLogin && s.disabled != true } }
+        } else if let cache = try? JSONDecoder().decode(Cache.self, from: data) {
+            for row in cache.accounts.values { if let e = row.email { out[e.lowercased()] = (row.authDeadStrikes ?? 0) >= 1 } }
+        }
+        // A Mac that names no account would read as lacking all of them.
+        return out.isEmpty ? nil : out
     }
 
     /// The Macs whose logins count: the others that run sessions. A Mac with none needs no login, and asking for one
     /// there put "Not on VForge" on every account.
     static func hosts(_ all: [Host], hostname: String? = nil) -> [Host] { Host.others(all, hostname: hostname).filter(\.sessions) }
 
-    static func read(_ hosts: [Host]) async -> [Reading] {
+    /// Prints a Mac's accounts. Without its GUI session, gui-run prints nothing rather than answer from plain SSH.
+    static func command(asks: Bool) -> String {
+        let accounts = asks ? "GUI_RUN_NO_FALLBACK=1 perl -e 'alarm 25; exec @ARGV' ~/.local/share/fleet-shell/gui-run.sh ~/.local/bin/cswap list --json"
+            : "cat ~/.claude-swap-backup/cache/usage.json"
+        return "\(accounts) && echo && echo '\(split)' && cat ~/.local/state/relogin/tries.json 2>/dev/null; true"
+    }
+
+    static func read(_ hosts: [Host], asks: Bool = false) async -> [Reading] {
         await withTaskGroup(of: Reading?.self) { group in
             for host in hosts {
                 group.addTask {
                     guard let data = await Readers.run("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host.ssh,
-                                                                     "cat ~/.claude-swap-backup/cache/usage.json"], timeout: 20),
-                          let dead = parse(data) else { return nil }
-                    return Reading(host: host, dead: dead)
+                                                                     command(asks: asks)], timeout: asks ? 40 : 20)
+                    else { return nil }
+                    return reading(host, data)
                 }
             }
             var out: [Reading] = []
@@ -165,17 +195,16 @@ enum RemoteLogins {
     /// Marks each sub with the Macs where its login is dead or missing.
     static func annotate(_ subs: [Sub], with readings: [Reading]) -> [Sub] {
         subs.map { sub in
-            guard let email = sub.email else { return sub }
+            guard let email = sub.email?.lowercased() else { return sub }
             var s = sub
             for r in readings {
                 switch r.dead[email] {
                 case .some(true): s.loginExpiredOn.append(r.host.name)
-                case .none: s.missingOn.append(r.host.name)
+                // Turned off here, it isn't wanted where it's missing.
+                case .none: if sub.disabled != true { s.missingOn.append(r.host.name) }
                 case .some(false): break
                 }
             }
-            if !s.loginExpiredOn.isEmpty { s.extras.append("Login expired on " + s.loginExpiredOn.joined(separator: ", ")) }
-            if !s.missingOn.isEmpty { s.extras.append("Not on " + s.missingOn.joined(separator: ", ")) }
             return s
         }
     }

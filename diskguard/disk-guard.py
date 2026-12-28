@@ -326,6 +326,9 @@ def open_paths():
 OPEN_REUSE_SECONDS = 5  # how old an lsof listing may be for a temp entry: a busy Mac's temp folder can hold 95,000
 TEMP_SECONDS = 600      # and the temp pass stops after this long; the next run goes on with the rest
 CACHE_SECONDS = 600     # the package cache pass stops after this long too
+# Folders in the temp folder that many runs share, each making one of its own inside. Every run touches the shared one, so
+# its entries are aged one by one.
+TEMP_SHARED = ()
 _listing = [0.0, None, None]
 
 
@@ -562,6 +565,10 @@ def held(wt, sha, drop_ignored=False):
                 else:
                     walk(e.path)
             elif stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                # An ignored node_modules that links to another checkout's: only the link goes, never what it names.
+                if stat.S_ISLNK(st.st_mode) and e.name in REGENERABLE and ignored(wt, e.path, tree, False):
+                    regen.add(e.path)
+                    continue
                 if drop_ignored and rel not in tree and ignored(wt, e.path, tree, False):
                     regen.add(e.path)
                     continue
@@ -671,6 +678,8 @@ def remove_worktree(path, sha, ref, drop_ignored=False):
     try:
         files, regen = held(path, sha, drop_ignored)
         check_worktree(path)
+        if lent(path):  # after the snapshot, which takes long enough for a new link
+            raise Keep("another worktree's node_modules links into it")
         if busy(path):
             raise Keep("in use")
         if ask(path, "rev-parse", "--verify", ref).strip() != sha:
@@ -718,10 +727,10 @@ def pushed(wt):
 
 def worktree_folders(repo):
     """[(folder, its entries)] that may hold a repo's stale worktrees: .claude/worktrees, and .scratch/worktrees, where
-    Notes's cloud lane puts its cloud-<slug> ones since 2026-12-14. Only those names count there: .scratch
-    is otherwise a session's own. A hidden name never counts, as the `*` glob these replaced skipped it."""
+    Notes's cloud lane puts its cloud-<slug> ones since 2026-12-14 and sessions put their own (own_worktree). A
+    hidden name never counts, as the `*` glob these replaced skipped it."""
     out = []
-    for place, prefix in ((".claude", ""), (".scratch", "cloud-")):
+    for place in (".claude", ".scratch"):
         root = os.path.join(repo, place, "worktrees")
         # A folder that links elsewhere is swept under its own path, or sits on a drive, which stays as it is.
         # scan_safe refused it each run: 468 lines on Atlas for quotas' .claude, which links to Fleet's.
@@ -730,8 +739,16 @@ def worktree_folders(repo):
         except Refused:
             continue
         if os.path.isdir(root):
-            out.append((root, [e for e in scan_safe(root) if e.name.startswith(prefix) and not e.name.startswith(".")]))
+            out.append((root, [e for e in scan_safe(root) if not e.name.startswith(".")]))
     return out
+
+
+OWN_WORKTREE_HOURS = 24  # a session's own worktree in .scratch/worktrees, untouched this long, however low the disk
+
+
+def own_worktree(root, name):
+    """True for a worktree in .scratch/worktrees the cloud lane didn't make: a session's or a spend-down run's."""
+    return os.path.basename(os.path.dirname(root)) == ".scratch" and not name.startswith("cloud-")
 
 
 # Linked worktrees of these repos that sit in one of these folders go like the named ones in .claude/worktrees: a
@@ -745,10 +762,20 @@ LAND_WORKTREE = re.compile(r"/notes-land-(?:cause|notes)-tree/\d+/[0-9a-f]{16}")
 LAND_WORKTREE_HOURS = 24
 
 
+# s/<12 digits>/scratchpad/<worktree> or <project>/<session id>/scratchpad/<worktree>, under the Claude temp root.
+SCRATCH_WORKTREE = re.compile(r"/(?:s/\d{12}|-[^/]+/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/scratchpad/.+")
+
+
+def scratch_worktree(real):
+    """True for a path inside a Claude session's own scratchpad, by the names Claude Code gives those folders. A folder of that name anywhere else, such as in a task's output, isn't one."""
+    root = os.path.realpath(claude_tmp_root())
+    return real.startswith(root + "/") and bool(SCRATCH_WORKTREE.fullmatch(real[len(root):]))
+
+
 def cache_worktrees(repos):
     """[(repo, path, hours)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
-    CACHE_WORKTREE_ROOTS, or are the land queue's checkouts in the temp folder, each once, with the hours untouched after
-    which it may go."""
+    CACHE_WORKTREE_ROOTS or a session's scratchpad, or are the land queue's checkouts in the temp folder, each once, with
+    the hours untouched after which it may go."""
     roots = [os.path.realpath(os.path.expanduser(r)) for r in CACHE_WORKTREE_ROOTS]
     tmp = user_temp()
     out, seen = [], set()
@@ -771,6 +798,9 @@ def cache_worktrees(repos):
             if tmp and real.startswith(tmp + "/") and LAND_WORKTREE.fullmatch(real[len(tmp):]):
                 seen.add(real)
                 out.append((repo, path, LAND_WORKTREE_HOURS))
+            elif scratch_worktree(real):
+                seen.add(real)
+                out.append((repo, path, OWN_WORKTREE_HOURS))
             elif any(real.startswith(root + "/") for root in roots):
                 seen.add(real)
                 out.append((repo, path, CACHE_WORKTREE_HOURS))
@@ -813,6 +843,74 @@ def save_unsafe(data):
         pass
 
 
+def passes_through(path, root):
+    """True when opening path goes through the folder root at any step, links inside links included. realpath gives only
+    where it ends, which skips a worktree whose own node_modules is a link too. Folders are told apart by inode, since a
+    link may spell a name in another case."""
+    here = os.stat(root)
+    todo, at, hops = path.split("/")[::-1], "/", 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            at = os.path.dirname(at)
+            continue
+        step = os.path.join(at, part)
+        try:
+            st = os.lstat(step)
+        except FileNotFoundError:  # a link to nothing
+            return False
+        if os.path.samestat(st, here):
+            return True
+        if not stat.S_ISLNK(st.st_mode):
+            at = step
+            continue
+        hops += 1
+        if hops > 40:
+            return False
+        to = os.readlink(step)
+        if to.startswith("/"):
+            at = "/"
+        todo += to.split("/")[::-1]
+    return False
+
+
+def inside(folder):
+    """The folders in one checkout's folder that could hold a package. One that can't be read has none."""
+    try:
+        with os.scandir(folder) as found:
+            return [e.path for e in found if e.name != "node_modules" and not e.name.startswith(".")
+                    and e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
+def lent(path):
+    """True when a node_modules in another checkout links into path, so removing path would break that one's packages.
+    Forge on 2026-12-27: 30 worktrees linked to one's. Looks in every checkout of path's repo and every one
+    REPO_GLOBS names, at its top, two folders down, and beside each package.json git tracks in path's repo. An untracked
+    package deeper than that isn't seen: asking git for those took about 90 s a removal. Raises when git can't say."""
+    listed = ask(path, "worktree", "list", "--porcelain", "-z")
+    own = {f[len("worktree "):] for f in listed.split("\0") if f.startswith("worktree ")}
+    home = os.path.expanduser("~")
+    others = {p for pat in REPO_GLOBS for p in glob.glob(os.path.expanduser(pat)) if p != home}
+    for wt in sorted(own | others):
+        if not os.path.lexists(os.path.join(wt, ".git")) or os.path.samefile(wt, path):
+            continue
+        folders = {wt}
+        for d in [wt] + inside(wt):
+            folders.update([d] + inside(d))
+        if wt in own:
+            tracked = ask(wt, "ls-files", "-z", "--", "package.json", "**/package.json")
+            folders |= {os.path.join(wt, os.path.dirname(f)) for f in tracked.split("\0") if f}
+        for folder in folders:
+            link = os.path.join(folder, "node_modules")
+            if os.path.islink(link) and passes_through(link, path):
+                return True
+    return False
+
+
 def prune_agent_worktrees(stale_hours):
     now = time.time()
     seen = set()
@@ -835,12 +933,15 @@ def prune_agent_worktrees(stale_hours):
             for wt_root, found in worktree_folders(repo):
                 if os.path.realpath(wt_root) not in seen:
                     seen.add(os.path.realpath(wt_root))
-                    candidates += [(repo, e.path, e.name, stale_hours, False) for e in found]
-    candidates += [(repo, path, os.path.basename(path), hours, True)
+                    for e in found:
+                        own = own_worktree(wt_root, e.name)
+                        candidates.append((repo, e.path, e.name, max(stale_hours, OWN_WORKTREE_HOURS) if own else stale_hours,
+                                           own, own))
+    candidates += [(repo, path, os.path.basename(path), hours, True, scratch_worktree(os.path.realpath(path)))
                    for repo, path, hours in cache_worktrees(repos.values())]
     k = int(time.time() // 1800) % len(candidates) if candidates else 0
     visited = set()
-    for repo, path, name, hours, cached in candidates[k:] + candidates[:k]:
+    for repo, path, name, hours, saved_only, own in candidates[k:] + candidates[:k]:
         if time.monotonic() > stop:
             log("worktree_pass_out_of_time", left=len(candidates) - len(visited), seconds=WORKTREE_SECONDS)
             break
@@ -872,9 +973,10 @@ def prune_agent_worktrees(stale_hours):
         # A named one (landing, a build wave's builder) goes only once its commits are on a main line, and
         # then its ignored files go with it,
         # or on a pushed branch, keeping any ignored file the snapshot can't hold.
-        # One in a cache folder goes only that way too, whatever its name.
+        # One in a cache folder or a session's own goes only that way too, whatever its name, and a session's own keeps
+        # its ignored files on a main line as well: they may be its captures.
         on_main = landed(path)
-        if (cached or not name.startswith("agent-")) and not on_main and not pushed(path):
+        if (saved_only or not name.startswith("agent-")) and not on_main and not pushed(path):
             continue
         touched = last_touched(path)
         if touched is None or (now - touched) / 3600 < hours:
@@ -887,7 +989,7 @@ def prune_agent_worktrees(stale_hours):
         # Taking the snapshot reads the index, so the age is read again, not assumed.
         if not why and not DRY:
             again = last_touched(path)
-            why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main)
+            why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main and not own)
         if why:
             log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
             # Only a state the checks saw: a quick read that moved since may have ended the refusal.
@@ -1028,22 +1130,32 @@ def prune_code_sign_clones(root=None, now=None):
     root = root or code_sign_clone_root()
     if not root:
         return 0
+    return prune_untouched(lambda cutoff, index: launch_copies(root, cutoff, index), CODE_SIGN_CLONE_HOURS, now)
+
+
+def prune_untouched(listed, hours, now=None, ask_again=False):
+    """Removes the folders listed(cutoff, index) names that nothing changed for hours and no process has open, for up to
+    CODE_SIGN_CLONE_SECONDS. With ask_again, lsof is asked anew just before each goes, for a folder a process could open
+    without making it anew. The number removed."""
     found = open_paths()
     if found is None:  # lsof can't say, so every copy counts as open
         return 0
     index = held_index(found)
-    cutoff = (now or time.time()) - CODE_SIGN_CLONE_HOURS * 3600
+    cutoff = (now or time.time()) - hours * 3600
     stop, removed = time.monotonic() + CODE_SIGN_CLONE_SECONDS, 0
 
     def check(entry, st):
         if time.monotonic() > stop:
-            raise Refused("the launch copy pass ran out of time")
+            raise Refused("the pass ran out of time")
         if not stat.S_ISDIR(st.st_mode) and launch_time(st) >= cutoff:
             raise Refused(f"{entry} changed")
-    for _, path in launch_copies(root, cutoff, index):
+    for _, path in listed(cutoff, index):
         if time.monotonic() > stop:
             break
-        # The age is read again just before (the walk, then each file as it goes); the listing stays the pass's own.
+        if ask_again and busy(path):
+            continue
+        # The age is read last, after lsof's seconds (the walk, then each file as it goes): a process that changed a folder
+        # and closed it before lsof looked leaves only that folder's time. The listing stays the pass's own.
         latest = launch_copy_newest(path, stop)
         if latest is None or latest >= cutoff:
             continue
@@ -1053,6 +1165,38 @@ def prune_code_sign_clones(root=None, now=None):
         elif remove_tree(path, check=check):
             removed += 1
     return removed
+
+
+# Folders a tool makes in the temp folder and removes when it ends, so a killed run leaves one: `xcodebuild
+# -exportArchive` keeps the whole app in its own, made anew each run.
+TEMP_LEFTOVERS = re.compile(r"XcodeDistPipeline\.~~~[A-Za-z0-9]{6}")
+TEMP_LEFTOVER_HOURS = 3  # far past either's longest run, and a live one has its files open
+
+
+def temp_leftovers(root, cutoff, index):
+    """[(folder's own time, path)] of the TEMP_LEFTOVERS folders in root, oldest first, leaving out any that changed
+    since cutoff or that index has open."""
+    found = []
+    for e in scan_safe(root):
+        if not TEMP_LEFTOVERS.fullmatch(e.name) or not e.is_dir(follow_symlinks=False):
+            continue
+        try:
+            own = launch_time(e.stat(follow_symlinks=False))
+        except OSError:
+            continue
+        if own < cutoff and not held_in(index, e.path):
+            found.append((own, e.path))
+    return sorted(found)
+
+
+def prune_temp_leftovers(root=None, now=None):
+    """Removes the TEMP_LEFTOVERS folders in the user's temp folder that nothing changed for TEMP_LEFTOVER_HOURS and no
+    process has open, at any free space. The number removed."""
+    root = root or user_temp()
+    if not root:
+        return 0
+    return prune_untouched(lambda cutoff, index: temp_leftovers(root, cutoff, index), TEMP_LEFTOVER_HOURS, now,
+                           ask_again=True)
 
 
 CLAUDE_TMP_DAYS = 2           # a dead session's scratchpad or task output untouched this long goes, at any free space
@@ -1286,6 +1430,118 @@ def runtimes_ready():
         return False
 
 
+# An install copies packages out of its cache by cloning them, which holds no file open, so lsof shows nothing: on
+# 2026-12-25 the cache pass took 57 packages from under a `bun install`, and the build failed.
+# Each command line is read as its package manager, through an interpreter when there is one, and its first real command
+# word: a shell's, an agent's or a dev script's own arguments can name any command.
+MANAGER = re.compile(r"(npm|npx|pnpm|pnpx|yarn|yarnpkg|bun|bunx|uv|uvx|pip|pipx|brew|corepack)(?:-cli|-berry)?"
+                     r"(?:[-@]?\d[\w.-]*?)?(?:\.(?:[cm]?js|py|rb|sh))?")
+INTERPRETER = re.compile(r"node|bun|[Pp]ython[\d.]*|ruby|bash|sh")
+INSTALL_WORDS = frozenset(
+    "install i in ci clean-install install-test it cit add a update up upgrade reinstall sync dedupe remove rm uninstall "
+    "link fetch create init import bundle download wheel lock focus".split())
+RUNNERS = frozenset(("npx", "bunx", "pnpx", "uvx", "pipx"))  # They install what they run first.
+RUNNER_WORDS = {"npm": ("exec", "x"), "bun": ("x",), "pnpm": ("dlx",), "yarn": ("dlx",), "uv": ("run",)}
+GROUP_WORDS = frozenset(("pip", "tool", "global", "workspaces", "python"))  # `uv pip install`, `yarn global add`
+VALUE_FLAGS = frozenset(
+    "--prefix -C --dir --cwd --registry --cache --cache-dir --cache-folder --modules-folder --global-folder --mutex "
+    "--network-timeout --network-concurrency --use-yarnrc --userconfig --loglevel --workspace --filter -F --store-dir "
+    "--reporter --config --config-file --directory --project --color --python --log --proxy --timeout --retries "
+    "--cert".split())
+
+
+def manager(word):
+    m = MANAGER.fullmatch(os.path.basename(word))
+    return m and ("yarn" if m[1] == "yarnpkg" else m[1])
+
+
+def manager_run(words):
+    """(package manager, its arguments) of a command line's words, or (None, [])."""
+    if not words:
+        return None, []
+    name = manager(words[0])
+    if name == "corepack":
+        return manager_run(words[1:])
+    if name and not (name == "bun" and len(words) > 1 and "/" in words[1] and manager(words[1])):
+        return name, words[1:]
+    if not INTERPRETER.fullmatch(os.path.basename(words[0])):
+        return None, []
+    after_flag = False  # A word after a flag may be its value, so the script is still to come.
+    for i, w in enumerate(words[1:], 1):
+        if w == "-m":
+            return manager_run(words[i + 1:])
+        if re.fullmatch(r"-[a-z]*c|-e|--eval", w):
+            break
+        if w.startswith("-"):
+            after_flag = "=" not in w
+        elif manager(w):
+            return manager_run(words[i:])
+        elif after_flag:
+            after_flag = False
+        else:
+            break
+    return None, []
+
+
+def command_word(name, args):
+    """The first word of a package manager's arguments that is its command, past flags, their values and group words."""
+    rest = list(args)
+    while rest:
+        w = rest.pop(0)
+        if w in VALUE_FLAGS or (name == "npm" and w == "-w") or w == "workspace":
+            del rest[:1]
+        elif w == "--":
+            break
+        elif w.startswith("-"):
+            # A flag not in the list takes the next word when an install word comes right after that one.
+            if "=" not in w and len(rest) > 1 and rest[0][:1] != "-" and rest[0] != "run" \
+                    and rest[0] not in INSTALL_WORDS and rest[1] in INSTALL_WORDS:
+                del rest[:1]
+        elif w not in GROUP_WORDS:
+            return w
+    return None
+
+
+def install_kind(line):
+    """"install", "runner" (installs what it then runs) or None for one command line."""
+    name, args = manager_run(line.split())
+    if not name:
+        return None
+    word = command_word(name, args)
+    if name in RUNNERS or word in RUNNER_WORDS.get(name, ()):
+        return "runner"
+    if word in INSTALL_WORDS or (name == "yarn" and word is None and not {"-v", "--version", "-h", "--help"} & set(args)):
+        return "install"
+    return None
+
+
+def process_rows():
+    """Every running process as "pid ppid elapsed command", or None when ps can't say."""
+    try:
+        r = subprocess.run(["/bin/ps", "-axww", "-o", "pid=", "-o", "ppid=", "-o", "etime=", "-o", "command="],
+                           capture_output=True, text=True, errors="surrogateescape", timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def installing():
+    """True while any package manager installs, or when ps can't say. Read fresh for each entry: an install that began
+    after an earlier listing holds no file open either. A runner such as npx counts until it has started what it runs,
+    since that can stay up for days, and nothing counts after a day."""
+    out = process_rows()
+    if out is None:
+        return True
+    rows = [r for r in (line.split(None, 3) for line in out.splitlines()) if len(r) == 4]
+    parents = {r[1] for r in rows}
+    for pid, _ppid, elapsed, command in rows:
+        if "-" not in elapsed:  # days-hours:minutes:seconds
+            kind = install_kind(command)
+            if kind == "install" or (kind == "runner" and pid not in parents):
+                return True
+    return False
+
+
 def clear_caches():
     # The cache pass stops after CACHE_SECONDS, as the temp pass does, so the mirror and snapshot steps after it still run.
     # Each entry waits on a fresh lsof listing: on 2026-12-19 Atlas spent two hours on 2,364 of bun's, and the watchdog
@@ -1299,9 +1555,14 @@ def clear_caches():
         for e in scan_safe(os.path.expanduser(p)):
             if time.monotonic() > stop:
                 break
-            # busy() can wait on a fresh lsof listing, so the clock is read again before a removal starts.
-            if not busy(e.path, OPEN_REUSE_SECONDS) and time.monotonic() <= stop:  # a package manager can be mid-install
-                remove(e.path, link_ok=True)
+            # busy() can wait on a fresh lsof listing and installing() on ps, so the clock is read again before a
+            # removal starts. An install ends the pass: the next run goes on.
+            if not busy(e.path, OPEN_REUSE_SECONDS) and time.monotonic() <= stop:
+                if installing():
+                    stop = 0
+                    break
+                if time.monotonic() <= stop:
+                    remove(e.path, link_ok=True)
     # Temp entries with nothing newer than TEMP_KEEP_DAYS inside (test runs leave thousands of fixtures)
     tmp = user_temp()
     if tmp:
@@ -1310,6 +1571,8 @@ def clear_caches():
             entries = list(os.scandir(tmp))
         except OSError:
             entries = []
+        shared = [e.path for e in entries if e.name in TEMP_SHARED and e.is_dir(follow_symlinks=False)]
+        entries = [e for p in shared for e in scan_safe(p)] + [e for e in entries if e.path not in shared]
         stop = time.monotonic() + TEMP_SECONDS
         for e in entries:
             if time.monotonic() > stop:
@@ -1398,11 +1661,14 @@ def build_output(path):
 
 AGENT_BUILD_IDLE_HOURS = 2  # under the floor, for worktrees too young to remove
 NAMED_BUILD_IDLE_DAYS = 3   # named worktrees (landing, build waves) can sit idle between steps
+URGENT_BUILD_IDLE_HOURS = 1  # any worktree's, under URGENT_BELOW_GIB: a build costs minutes, a full disk every session
 
 
 def build_idle_hours(wt):
     """How long a worktree must sit untouched before its build output goes. A named one whose work has landed waits
-    no longer than a subagent's."""
+    no longer than a subagent's, and under URGENT_BELOW_GIB none waits over an hour."""
+    if gib_free() < URGENT_BELOW_GIB:
+        return URGENT_BUILD_IDLE_HOURS
     if os.path.basename(wt).startswith("agent-") or landed(wt):
         return AGENT_BUILD_IDLE_HOURS
     return NAMED_BUILD_IDLE_DAYS * 24
@@ -1454,6 +1720,8 @@ def drop_idle_worktree_builds():
                 log("dropped_worktree_build", path=wt, freed_gib=round(gib_free() - before, 2))
                 dropped += 1
     return dropped
+
+
 
 
 def prune_device_support():
@@ -1597,15 +1865,16 @@ def main():
     # Quick, at any free space, and before any thin, so the thin also frees what a snapshot kept of them.
     PHASE[0] = "removing apps' leftover launch copies"
     clones = prune_code_sign_clones()
+    leftovers = prune_temp_leftovers()
     PHASE[0] = "removing dead Claude Code sessions' temp folders"
     claude_tmp = prune_claude_tmp()
+    builds_dropped = 0
     if gib_free() < FLOOR_GIB:   # after any thin, so space it freed keeps young worktrees (land review 1)
         stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"
     tsx_entries = cap_tsx_cache()
     PHASE[0] = "removing stale agent worktrees"
     removed = prune_agent_worktrees(stale)
-    builds_dropped = 0
     if gib_free() < CACHE_BELOW_GIB:
         PHASE[0] = "clearing caches"
         b = gib_free()
@@ -1614,7 +1883,7 @@ def main():
     if gib_free() < FLOOR_GIB:
         PHASE[0] = "dropping idle worktree builds"
         prune_device_support()
-        builds_dropped = drop_idle_worktree_builds()
+        builds_dropped += drop_idle_worktree_builds()
     PHASE[0] = "writing the status"
     end = gib_free()
     problems = problem_list(end)
@@ -1622,6 +1891,7 @@ def main():
               "free_gib": round(end, 1),
               "start_gib": round(start, 1), "floor_gib": FLOOR_GIB, "worktrees_removed": removed,
               "builds_dropped": builds_dropped, "tsx_cache_entries": tsx_entries, "launch_copies_removed": clones,
+              "temp_leftovers_removed": leftovers,
               "claude_tmp_removed": claude_tmp,
               "low": end < ALERT_BELOW_GIB, "problems": problems, "dry": DRY}
     if not DRY:

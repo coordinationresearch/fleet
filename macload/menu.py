@@ -573,7 +573,7 @@ def mac_list(hosts=None, here=None, spread_off=None):
     out = []
     for i, (key, f) in enumerate(hosts.items()):
         role = f.get("role") or ("worker" if f.get("ui") else "daily")
-        out.append({"key": key, "name": f.get("label") or f.get("name") or key, "role": role,
+        out.append({"key": key, "name": f.get("shown") or f.get("label") or f.get("name") or key, "role": role,
                     "color": f.get("color") or PALETTE[i % len(PALETTE)],
                     "symbol": f.get("symbol") or ("laptopcomputer" if role == "daily" else "desktopcomputer"),
                     "ssh": f.get("ssh"), "here": key == here, "ui": f.get("ui") is True,

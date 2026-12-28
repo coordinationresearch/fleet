@@ -67,19 +67,28 @@ final class QuotasTests: XCTestCase {
            "lastGoodUsage": {"sevenDay": {"pct": 100.0, "resetsAt": "2026-11-25T22:00:00.491874+00:00"}}},
           {"number": 4, "alias": "gone", "usageStatus": "relogin_required", "usage": null,
            "lastGoodUsage": {"sevenDay": {"pct": 80.0, "resetsAt": "2026-11-20T22:00:00+00:00"}}},
-          {"number": 5, "alias": "fresh", "usage": {"sevenDay": {"pct": 0, "resetsAt": null}}}
+          {"number": 5, "alias": "fresh", "usage": {"sevenDay": {"pct": 0, "resetsAt": null}}},
+          {"number": 6, "alias": "bare", "usageStatus": "no_credentials", "usage": null},
+          {"number": 7, "alias": "lapsed", "usageStatus": "token_expired", "usage": null, "loginExpiresAt": "2020-01-01T00:00:00Z",
+           "lastGoodUsage": {"sevenDay": {"pct": 10.0, "resetsAt": "2026-11-25T22:00:00Z"}}, "lastGoodFetchedAt": "2026-11-20T10:00:00Z"},
+          {"number": 8, "alias": "renews", "usageStatus": "token_expired", "usage": null, "loginExpiresAt": "2099-01-01T00:00:00Z"}
         ]}
         """
         let subs = try Parse.claudeSubs(cswap: Data(json.utf8), now: now)
         XCTAssertTrue(subs[0].needsLogin)
         XCTAssertTrue(subs[0].isFull)
         XCTAssertEqual(subs[0].weekReset, Parse.date("2026-11-25T22:00:00Z"))
-        XCTAssertEqual(subs[0].extras.count, 1)
+        XCTAssertEqual(subs[0].extras, [], "its triangle and details say it, not a second line")
         // A last reading from a week that has since reset says nothing about now.
         XCTAssertEqual(subs[1].weekUsed, 0)
         XCTAssertNil(subs[1].weekReset)
         XCTAssertFalse(subs[1].unstarted)
         XCTAssertTrue(subs[2].unstarted)
+        XCTAssertEqual(subs[3...].map(\.needsLogin), [true, true, false], "what relogin calls signed out, and no token that renews itself")
+        XCTAssertEqual(subs[4].lastGood, Parse.date("2026-11-20T10:00:00Z"))
+        let locked = try Parse.claudeSubs(cswap: Data(#"{"accounts": [{"number": 1, "usageStatus": "keychain_unavailable"}, {"number": 2, "usageStatus": "no_credentials"}]}"#.utf8), now: now)
+        XCTAssertEqual(locked.map(\.needsLogin), [false, false])
+        XCTAssertEqual(locked.map(\.loginUnread), [true, true])
     }
 
     func testAnUnaliasedAccountNeverTakesAnotherAccountsAlias() throws {
@@ -459,9 +468,15 @@ final class QuotasTests: XCTestCase {
         let subs = [Sub(name: "a", kind: .claude, weekUsed: 80, weekReset: now.addingTimeInterval(10 * 3600)),
                     Sub(name: "b", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(20 * 3600))]
         let band = Band.from(subs: subs, forecast: [1], now: now)
-        XCTAssertEqual(band.expiring(at: 1).now, ["A": 10, "B": 50])
-        XCTAssertEqual(band.expiring(at: 0).now, ["A": 20, "B": 60])
+        XCTAssertEqual(band.expiring(at: 1).now, ["claude:a": 10, "claude:b": 50])
+        XCTAssertEqual(band.expiring(at: 0).now, ["claude:a": 20, "claude:b": 60])
         XCTAssertEqual(band.expiring(at: band.floor).now, [:], "the floor wastes nothing")
+        // Two accounts that show one name each lose their own.
+        let twins = [Sub(name: "ab-cd", kind: .claude, weekUsed: 80, weekReset: now.addingTimeInterval(10 * 3600)),
+                     Sub(name: "ab-CD", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(20 * 3600))]
+        XCTAssertEqual(twins[0].label, twins[1].label)
+        let lost = Band.from(subs: twins, forecast: [1], now: now).expiring(at: 1).now
+        XCTAssertEqual(twins.map { Band.lost($0, in: lost) }, [10, 50])
     }
 
     func testNoPathInsideTheBandRunsDry() {
@@ -498,6 +513,26 @@ final class QuotasTests: XCTestCase {
         // One step past the day drawn is the only one said.
         let far = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(60 * 3600))], forecast: [1], now: now)
         XCTAssertEqual(PaceChart.spoken(band: far, past: [nil]), "Points an hour that waste nothing and don't run dry: 1.0 to 1.0.")
+    }
+
+    @MainActor func testPaceUnreadGetsNoVerdict() {
+        let band = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(60 * 3600))], forecast: [1], now: now)
+        XCTAssertEqual(PaceSection(band: band, now: 1, window: 240, past: []).word, "on pace")
+        XCTAssertEqual(PaceSection(band: band, now: 1, window: 240, past: [], unread: now).word, "unread since \(Format.when(now))")
+        // A gap shorter than the chart's hour leaves the 4 hours' pace standing.
+        let burn = { (minutes: Double) in Burn(perHour: [240: 1], capacity: 1, now: self.now, dark: self.now.addingTimeInterval(-minutes * 60)) }
+        XCTAssertNil(burn(11).paceUnread)
+        XCTAssertEqual(burn(31).paceUnread, now.addingTimeInterval(-31 * 60))
+        // Past 12 hours there's no rate, and the section still says it's unread.
+        let store = QuotasStore(), long = now.addingTimeInterval(-13 * 3600)
+        var state = store.state
+        state.burn = Burn(perHour: [240: 1], capacity: 1, now: now, until: long, dark: long)
+        store.apply(state)
+        XCTAssertNil(store.recentRate)
+        XCTAssertEqual(store.paceRate?.perHour, 0)
+        state.burn?.dark = nil
+        store.apply(state)
+        XCTAssertNil(store.paceRate)
     }
 
     @MainActor func testPaceChartHours() {
@@ -545,11 +580,11 @@ final class QuotasTests: XCTestCase {
         // a's 10 minutes away doesn't set the floor; its points count toward b's deadline: 60 over 30h.
         XCTAssertEqual(band.floor, 2, accuracy: 0.001)
         // It still takes this pace first, and loses what 10 minutes can't spend.
-        XCTAssertEqual(band.expiring(at: 10).now["A"] ?? 0, 10 - 10.0 / 6, accuracy: 0.01)
+        XCTAssertEqual(band.expiring(at: 10).now["claude:a"] ?? 0, 10 - 10.0 / 6, accuracy: 0.01)
         let soon = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 80, weekReset: now.addingTimeInterval(600)),
                                     Sub(name: "b", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(3600))], forecast: [1], now: now)
-        XCTAssertEqual(soon.expiring(at: 60).now["A"] ?? 0, 10, accuracy: 0.01)
-        XCTAssertEqual(soon.expiring(at: 60).now["B"] ?? 0, 10, accuracy: 0.01, "10 of the hour's 60 went to a")
+        XCTAssertEqual(soon.expiring(at: 60).now["claude:a"] ?? 0, 10, accuracy: 0.01)
+        XCTAssertEqual(soon.expiring(at: 60).now["claude:b"] ?? 0, 10, accuracy: 0.01, "10 of the hour's 60 went to a")
     }
 
     func testBandForecastRepeatsTheSameHoursOfPastWeeks() {
@@ -636,6 +671,23 @@ final class QuotasTests: XCTestCase {
 
 
 
+    /// Nova is Laptop to the user: views draw `shown`, files keep the label, and either names the Mac.
+    func testAShownNameIsDrawnAndTheLabelKept() {
+        let hosts = Host.parse(Data(#"""
+        {"Laptop": {"name": "Laptop", "label": "Nova", "shown": "Laptop", "ssh": "desk", "hostnames": ["Nova"]},
+         "Atlas": {"label": "Atlas", "ssh": "atlas", "hostnames": ["Atlas", "Old-Name"]}}
+        """#.utf8))
+        let daily = hosts[1], other = hosts[0]
+        XCTAssertEqual([daily.name, daily.id, other.name, other.id], ["Laptop", "Nova", "Atlas", "Atlas"])
+        XCTAssertTrue(["nova", "Laptop", "desk"].allSatisfy(daily.answers(to:)))
+        XCTAssertFalse(other.answers(to: "Laptop"), "Atlas's old hostname doesn't make it Laptop")
+        XCTAssertEqual(Host.this(hosts, names: ["Old-Name"])?.name, "Atlas")
+        XCTAssertEqual(LiveMinute.renamed(["Nova": [2, 1], "Laptop": [1, 0], "Gone": [4, 4]], hosts: hosts),
+                       ["Laptop": [3, 1], "Gone": [4, 4]], "minutes archived under both names add up")
+        XCTAssertEqual(Host.parse(Data(#"{"A": {"name": "Attic", "shown": "Desk", "ssh": "a"}}"#.utf8)).map(\.id), ["Attic"],
+                       "a shown name never becomes the one files use")
+    }
+
     func testOtherMacsComeFromHostsJSONAndLoginsAreMarked() {
         let hosts = Host.parse(Data("""
         {"Laptop": {"name": "Laptop", "ssh": "daily-mac", "min_slots": 3},
@@ -661,7 +713,7 @@ final class QuotasTests: XCTestCase {
         let out = RemoteLogins.annotate([cr, open], with: [.init(host: hosts[1], dead: dead)])
         XCTAssertEqual(out[0].loginExpiredOn, ["Ember"])
         XCTAssertEqual(out[1].missingOn, ["Ember"])
-        XCTAssertEqual(out[1].extras, ["Not on Ember"])
+        XCTAssertEqual(out.flatMap(\.extras), [], "a login adds no second line to the row")
         // A Mac that runs no sessions needs no logins (VForge flagged every account, 2026-12-20).
         let rented = Host.parse(Data("""
         {"Laptop": {"label": "Nova", "ssh": "daily-mac", "role": "daily", "hostnames": ["Nova"]},
@@ -792,6 +844,83 @@ final class QuotasTests: XCTestCase {
         var one = Burn.LogState()
         _ = Burn.steps("2026-12-09 19:40:00,000 - WARNING - Usage fetch failed for account 9: http-429\n", state: &one)
         XCTAssertNil(one.dark(now: start.addingTimeInterval(60)))
+    }
+
+    /// A Mac's battery ran out overnight. Until cswap logged a reading after the wake the last 4 hours read 0 points, and every account's bar turned amber to its end.
+    @MainActor func testHoursTheMacSleptAreUnknownNotIdle() throws {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        let at = { (time: String) in f.date(from: "2026-12-15 " + time)! }
+        let files = try BurnFiles(log: """
+        2026-12-15 02:07:00,000 - INFO - usage b@x: 7d 20% (resets Dec 19 16:00)
+        2026-12-15 02:22:00,000 - INFO - usage a@x: 7d 38% (resets Dec 16 21:00)
+        2026-12-15 07:32:48,000 - WARNING - Usage fetch failed for account 1: network
+        2026-12-15 07:32:49,000 - WARNING - Usage fetch failed for account 2: network
+        2026-12-15 07:32:50,000 - WARNING - Usage fetch failed for account 3: network
+        2026-12-15 02:39:00,000 - INFO - usage a@x: 7d 39% (resets Dec 16 21:00)
+
+        """, series: nil)
+        defer { files.remove() }
+        let reader = BurnLog(url: files.log, archive: nil)
+        let beats = ["02:09", "02:19", "02:29", "07:32"].map(at)
+
+        var now = at("07:46")
+        var steps = reader.read(now: now, beats: beats)
+        XCTAssertEqual(reader.dark(now: now), at("02:39"), "from the last reading before the sleep")
+        let dark = Burn.from(steps, subs: 7, now: now, since: at("00:00"), dark: reader.dark(now: now))
+        XCTAssertEqual(dark.paceUnread, at("02:39"))
+        XCTAssertNil(dark.rate(picked: Burn.recent).flatMap { $0.minutes == Burn.recent ? $0 : nil }, "no pace of 0")
+        XCTAssertNil(reader.dark(now: at("08:33")), "an hour after the wake, no line means no use")
+
+        // The first readings carry the night's use, spread over it: 13 points in the 311 minutes from 2:39.
+        try files.append("2026-12-15 07:50:00,000 - INFO - usage a@x: 7d 52% (resets Dec 16 21:00)\n", to: files.log)
+        now = at("07:50")
+        steps = reader.read(now: now, beats: beats)
+        XCTAssertNil(reader.dark(now: now))
+        XCTAssertEqual(steps.reduce(0) { $0 + $1.points }, 14, accuracy: 0.001)
+        XCTAssertEqual(Burn.from(steps, subs: 7, now: now, since: at("00:00")).perHour[Burn.recent]!, 13 * 60 / 311, accuracy: 0.05)
+        // Only the readings within an hour of the wake carry the sleep's use; a later rise is use since it.
+        let state = Burn.LogState(asleep: Burn.asleep(beats))
+        XCTAssertEqual(state.slept(seen: at("02:07"), at: at("07:50")), at("02:29"))
+        XCTAssertNil(state.slept(seen: at("02:07"), at: at("09:30")))
+        XCTAssertNil(state.slept(seen: at("07:40"), at: at("07:50")), "already read since the wake")
+        // cswap can log the rise before Fleet's first sample after the wake: its own lines date the wake.
+        let early = try BurnFiles(log: """
+        2026-12-15 02:39:00,000 - INFO - usage a@x: 7d 39% (resets Dec 16 21:00)
+        2026-12-15 07:32:10,000 - INFO - usage a@x: 7d 52% (resets Dec 16 21:00)
+
+        """, series: nil)
+        defer { early.remove() }
+        let first = BurnLog(url: early.log, archive: nil)
+        let spread = first.read(now: at("07:36"), beats: ["02:29", "07:35"].map(at))
+        XCTAssertNil(first.dark(now: at("07:36")), "read since the wake")
+        XCTAssertGreaterThan(spread.count, 50)
+        XCTAssertEqual(spread.reduce(0) { $0 + $1.points }, 13, accuracy: 0.001)
+        // Fleet closed on an awake Mac isn't sleep: cswap's log went on, so the rise counts when it was logged.
+        let closed = try BurnFiles(log: """
+        2026-12-15 02:39:00,000 - INFO - usage a@x: 7d 39% (resets Dec 16 21:00)
+        2026-12-15 03:30:00,000 - INFO - Refresh starting for account 1 (sha256:00).
+        2026-12-15 04:25:00,000 - INFO - Refresh starting for account 2 (sha256:11).
+        2026-12-15 05:10:00,000 - INFO - usage a@x: 7d 52% (resets Dec 16 21:00)
+
+        """, series: nil)
+        defer { closed.remove() }
+        XCTAssertEqual(BurnLog(url: closed.log, archive: nil).read(now: at("05:12"), beats: ["02:29", "05:05"].map(at)),
+                       [Burn.Step(at: at("05:10"), points: 13)])
+        // Nor is Fleet closed while cswap has nothing to log: the Mac hasn't woken since.
+        let quiet = BurnLog(url: early.log, archive: nil)
+        XCTAssertEqual(quiet.read(now: at("07:36"), beats: ["02:29", "07:35"].map(at), woke: at("01:00")).map(\.points), [13])
+        XCTAssertNotNil(Burn.woke)
+        // With a series: two readings hours apart spread a rise until late log lines show the Mac was awake.
+        let merged = try BurnFiles(log: "2026-12-15 02:00:00,000 - INFO - Refresh starting for account 1 (sha256:00).\n",
+                                   series: row(at("02:00"), "a@x", 39) + row(at("05:00"), "a@x", 52))
+        defer { merged.remove() }
+        let both = merged.reader()
+        XCTAssertGreaterThan(both.read(now: at("05:05"), beats: [at("02:00"), at("05:00")]).count, 30)
+        try merged.append(["02:50", "03:40", "04:30"].map { "2026-12-15 \($0):00,000 - INFO - Refresh starting for account 1 (sha256:00).\n" }.joined(), to: merged.log)
+        XCTAssertEqual(both.read(now: at("05:06"), beats: [at("02:00"), at("05:00")]).map(\.points), [13])
+        // cswap's log alone, quiet as long, says nothing about sleep.
+        XCTAssertNil(BurnLog(url: files.log, archive: nil).dark(now: now))
+        XCTAssertEqual(Burn.asleep(["02:09", "02:19", "03:10"].map(at)), [])
     }
 
     // MARK: A usage series beside cswap's log

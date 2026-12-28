@@ -130,15 +130,25 @@ struct FlowPanel: View {
     /// the popover, so the chart gets the room.
     private var stageRow: some View {
         let rows = flow.changes(from: from)
-        return HStack(spacing: 12) {
-            ForEach(FlowReading.stages, id: \.0) { key, label in
-                HStack(spacing: 4) {
-                    Text(label).foregroundStyle(.tertiary)
-                    Text(FlowReading.stats(FlowReading.values(rows, key)).map { FlowReading.duration($0.median) } ?? "–")
-                        .foregroundStyle(.secondary)
+        let medians = FlowReading.stages.map { key, label in
+            (label, FlowReading.stats(FlowReading.values(rows, key)).map { FlowReading.duration($0.median) } ?? "–")
+        }
+        return HStack(spacing: 0) {
+            // Long times close the gaps up before a label would wrap.
+            ViewThatFits(in: .horizontal) {
+                ForEach([12.0, 7, 4], id: \.self) { gap in
+                    HStack(spacing: gap) {
+                        ForEach(medians, id: \.0) { label, time in
+                            HStack(spacing: gap / 3) {
+                                Text(label).foregroundStyle(.tertiary)
+                                Text(time).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .lineLimit(1)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 6)
             Image(systemName: "tablecells").foregroundStyle(.tertiary)
         }
         .font(.caption2).monospacedDigit()

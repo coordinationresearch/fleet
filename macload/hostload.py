@@ -75,6 +75,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -91,6 +92,9 @@ RENTED_FLOOR = 1.0  # load per core from which a worker with room still sends a 
 SPREAD_FLOOR = 2.0  # and from which it sends one to a clear worker of your own, as fresh sessions do (early_floor)
 DAILY_WAIT = 10 * 60.0  # seconds the daily Mac's heavy waits for a worker slot before it runs here
 DAILY_UNDER = 1.5   # load per core under which the daily Mac takes builds, a last resort
+BURN_UNDER = 2.5    # DAILY_UNDER while the daily Mac spends its battery on builds (saver.py's builds_here, 2026-12-26)
+BURN_STOP = 30      # battery percent at which it stops, so its builds go to the workers again
+BURN_RESUME = 35    # and at which it starts again, so a battery hovering at BURN_STOP doesn't flip the routing
 DAILY_JOBS = 2      # most jobs the daily Mac runs at once, heavy's and untracked ones together
 SWAP_GATE = 0.25    # share of its RAM in swap over which a Mac takes no new job (mem_gate; user, 2026-12-10)
 FREE_GATE = 0.20    # share of its RAM free under which a Mac takes no new job (mem_gate; user, 2026-12-10)
@@ -234,7 +238,8 @@ LAND_SLOT = "slotland.lock"
 # land slot is free (its reading's land_free) as room for one, so the choice of Mac sees the reserved slot too.
 LAND = [False]
 TICKS = os.path.join(STATE, "cpu-ticks.json")
-POWER = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick); readers use power_reading
+POWER_FILE = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick) writes it
+POWER = os.environ.get("MAC_LOAD_POWER") or POWER_FILE  # the one power_reading reads; the variable is for tests that start a real heavy
 CACHE = os.path.join(STATE, "remote-load.json")
 # This Mac's process table, which every waiting heavy's resources() shares (process_table). MAC_LOAD_PROCS moves it,
 # for tests that start a real heavy.
@@ -361,16 +366,25 @@ def mac_name(mac):
     return MACS[mac].get("name") or MACS[mac].get("label") or mac if mac in MACS else "this Mac"
 
 
-def mac_label(mac):
-    """The Mac's own name (hosts.json's label, such as Nova), which the battery saver's lines use."""
+def mac_id(mac):
+    """The name records keep for a Mac: hosts.json's label (Nova), whatever the user reads."""
     facts = MACS.get(mac) or {}
     return facts.get("label") or facts.get("name") or "this Mac"
 
 
+def mac_label(mac):
+    """The name the user reads for a Mac: hosts.json's `shown` (the daily Mac is Laptop to him), else its label.
+    Files and records keep the label."""
+    facts = MACS.get(mac) or {}
+    return facts.get("shown") or facts.get("label") or facts.get("name") or "this Mac"
+
+
 # saver.py's modes in which the daily Mac takes no builds or tests, and "desk": the user is using the daily Mac and
 # the command is a test run that opens windows (heavy's desk_test, projects.py's desk_tests), so only that run stays off.
+# "asleep": the daily Mac is on battery while the user is asleep (asleep_state), so nothing heavy starts there.
 DESK_MODE = "desk"
-SAVER_MODES = ("out", "check-in", DESK_MODE)
+ASLEEP_MODE = "asleep"
+SAVER_MODES = ("out", "check-in", DESK_MODE, ASLEEP_MODE)
 DESK_IDLE = 5 * 60  # seconds with no key press or mouse movement before the user counts as away from the daily Mac
 # heavy sets DESK[0] to desk_state for a command projects.py lists as a desk test, so saver_state() reads the desk mode
 # for this process alone; every other process, and every other command, sees only saver.py's modes.
@@ -411,10 +425,61 @@ SAVER_SHARED = 5.0
 SAVER_LOCK_WAIT = 0.2  # seconds share_saver tries for the lock beside SAVER_NOW before it shares nothing
 
 
-def saver_state(mac=None, now=None, max_age=0.0):
-    """saver.state() for this Mac when it is hosts.json's daily Mac and in a saver mode (SAVER_MODES), else None.
-    Any Mac with another role reads as no saver mode, and so does a daily Mac without saver.py (not deployed yet;
-    deploy-agents.py deploys it with heavy and this file).
+# Where the user is, as this Mac last heard: {"ts": when it was asked for, "presence": {"state", "at", "reason"}}. With no
+# such file nothing reads as asleep. MAC_LOAD_PRESENCE moves it, for tests that start a real heavy.
+PRESENCE = os.environ.get("MAC_LOAD_PRESENCE") or os.path.join(STATE, "presence.json")
+# Seconds after which a reading no longer says where he is. A live read allows 180: this copy may be 45 s
+# behind a file that was itself 127 s old on a loaded Mac, and one stale moment would start a waiting build.
+PRESENCE_STALE = 300.0
+
+
+def kept_presence():
+    try:
+        with open(PRESENCE) as f:
+            kept = json.load(f)
+        return {"ts": float(kept["ts"]), "presence": dict(kept["presence"])}
+    except Exception:  # noqa: BLE001 - whatever is there reads as nothing kept
+        return {"ts": 0.0, "presence": {}}
+
+
+def asleep_state(now=None, power=None):
+    """The asleep mode while this Mac is on battery and the user is asleep, else None. Builds that start
+    after a charger drops overnight help drain the battery. Power or a presence that can't be read, or is stale, changes
+    nothing. It reads two local files and nothing else."""
+    now = time.time() if now is None else now
+    if (power or power_reading)(now=now)["on_battery"] is not True:
+        return None
+    found = kept_presence()["presence"]
+    at = found.get("at")
+    fresh = isinstance(at, (int, float)) and not isinstance(at, bool) and abs(now - at) <= PRESENCE_STALE
+    if not fresh or found.get("state") != "asleep":
+        return None
+    return {"mode": ASLEEP_MODE, "why": found["reason"] if isinstance(found.get("reason"), str) else "asleep"}
+
+
+def saver_phrase(mode):
+    """"in battery saver (out mode)", or "on battery while the user is asleep"."""
+    return "on battery while the user is asleep" if mode == ASLEEP_MODE else f"in battery saver ({mode} mode)"
+
+
+def saver_state(mac=None, now=None, max_age=0.0, burn=False):
+    """The daily Mac's battery saver mode, or the asleep mode when it has none (asleep_state), else None. Any other Mac
+    reads as None. now and max_age are saver_read's.
+    Out whose builds run here (saver.py's builds_here) reads as no saver mode, except with burn, for the callers that
+    must tell it from Out being off: resources(), and heavy taking another Mac's run. It needs a charger, so a reading
+    that says battery while he's asleep wins over it."""
+    mac = mac or this_mac()
+    if (MACS.get(mac) or {}).get("role") != "daily":
+        return None
+    found = saver_read(now, max_age)
+    if found and not found.get("builds_here"):
+        return found
+    return asleep_state(now) or (found if burn else None)
+
+
+def saver_read(now=None, max_age=0.0):
+    """saver.state() on the daily Mac when it is in one of saver.py's modes, or the desk mode, else None. A daily Mac
+    without saver.py (not deployed yet; deploy-agents.py deploys it with heavy and this file) reads as no saver mode.
     A read counts only when it is clean: a dict whose mode is check-in, out, or off with pmset's power mode and Out's
     flag read (a saver.py before 2026-12-16 sends no out_flag).
     Each clean read is kept in SAVER_LAST. A read that fails (saver raises, returns something else, or says off
@@ -422,10 +487,9 @@ def saver_state(mac=None, now=None, max_age=0.0):
     slow pmset never lets the daily Mac build when it was in a saver mode a moment ago, and no saver bug crashes
     heavy or the build hook.
     Each clean read is also shared in SAVER_NOW. With max_age, a shared read that began at most max_age seconds
-    ago stands in for pmset; a failed read and the desk mode are never shared. A run's first read passes none."""
-    mac = mac or this_mac()
-    if (MACS.get(mac) or {}).get("role") != "daily":
-        return None
+    ago stands in for pmset; a failed read and the desk mode are never shared. A run's first read passes none.
+    SAVER_LAST never keeps builds_here, so after a read that fails Out holds builds off this Mac: the charger or the
+    battery may have changed since."""
     desk = DESK[0]() if DESK[0] else None
     if desk:
         return desk  # never kept in SAVER_LAST: it stands only for this process's command
@@ -541,13 +605,13 @@ def shared_saver(now, max_age):
         return None
     if state is None:
         return (None,)
-    if isinstance(state, dict) and state.get("mode") in SAVER_MODES and state["mode"] != DESK_MODE:
+    if isinstance(state, dict) and state.get("mode") in ("out", "check-in"):
         return (state,)
     return None
 
 
 def saver_mode(mac=None):
-    """"out" or "check-in" while saver_state() has one, else None. It takes a read under SAVER_SHARED old."""
+    """saver_state()'s mode ("out", "check-in", "asleep"), else None. It takes a read under SAVER_SHARED old."""
     found = saver_state(mac, max_age=SAVER_SHARED)
     return found["mode"] if found else None
 
@@ -893,13 +957,23 @@ def _read_power(path):
     return saved if isinstance(saved, dict) and isinstance(saved.get("ts"), (int, float)) else None
 
 
+def spare_stopped(r, was):
+    """Whether the battery has been down to BURN_STOP percent and not back at BURN_RESUME since. The last answer (was)
+    holds between the two and through an unread percent, on battery and on a charger alike."""
+    pct = r.get("battery_pct")
+    if pct is None or BURN_STOP < pct < BURN_RESUME:
+        return bool(was)
+    return pct <= BURN_STOP
+
+
 def power_tick(r, path=None, now=None):
     """Writes power.json from r, nice.py's live power read every 15 s (collect.power_state's fields with
     "thermal"), adding "ts", "adapter_hit" and "adapter_busy", and returns the record. adapter_busy turns on only
     when two consecutive ticks hit (power_hits) and off only when two consecutive ticks miss, so one spike or one
     dip doesn't flip routing. Ticks count as consecutive when POWER_GAP to POWER_MAX_AGE seconds apart; a tick
     under POWER_GAP after the last one changes nothing, and after a longer gap the flag starts off. An unread
-    shortfall turns it off. The file is replaced atomically, and nothing else writes it."""
+    shortfall turns it off. "spare" says whether a Mac on a charger has battery to spend beyond what the charger gives, from
+    "spare_stopped", which outlasts any gap between ticks. The file is replaced atomically, and nothing else writes it."""
     path = path or POWER
     now = time.time() if now is None else now
     last = _read_power(path)
@@ -914,7 +988,9 @@ def power_tick(r, path=None, now=None):
         busy = True
     elif not hit and was is False:
         busy = False
-    record = dict(r, ts=now, adapter_hit=hit, adapter_busy=busy)
+    stopped = spare_stopped(r, (last or {}).get("spare_stopped"))
+    spare = r.get("on_battery") is False and r.get("battery_pct") is not None and not stopped
+    record = dict(r, ts=now, adapter_hit=hit, adapter_busy=busy, spare=spare, spare_stopped=stopped)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}"
@@ -1477,6 +1553,11 @@ def mem_gate(r, fresh=0):
     return None
 
 
+def daily_under(r):
+    """The load per core under which the daily Mac takes builds, at reading r."""
+    return BURN_UNDER if r.get("burn") else DAILY_UNDER
+
+
 def slot_math(r, mac=None):
     """Adds "room" (how many more heavy jobs start now), "slots" (the jobs running plus room),
     "jobs" (the jobs running), "slots_load" (what they fill, by the CPU they use), "min_slots", and
@@ -1546,7 +1627,7 @@ def slot_math(r, mac=None):
     r["room_any"] = room
     gate = mem_gate(r, fresh)
     r["mem_gate"] = gate
-    r["daily_busy"] = bool(daily and r.get("per_core") is not None and r["per_core"] >= DAILY_UNDER)
+    r["daily_busy"] = bool(daily and r.get("per_core") is not None and r["per_core"] >= daily_under(r))
     if gate or r["daily_busy"]:
         room = 0
     r["room"] = room
@@ -1598,9 +1679,14 @@ def resources(mac=None, slot_dir=None, power=True):
     mac = mac or this_mac()
     saving = None
     if power:
+        out["disk_free_gib"] = disk_free_gib()
         out.update(power_reading())
         out["thermal"] = thermal_state()
-        saving = saver_mode(mac)
+        found = saver_state(mac, max_age=SAVER_SHARED, burn=True)
+        if found and found.get("builds_here"):
+            out["burn"] = True  # before slot_math, which gives it more load to build under
+        elif found:
+            saving = found["mode"]
     out["cores"] = cores
     one, five, _ = os.getloadavg()
     out["per_core"] = round(per_core(one, five, cores), 2)
@@ -1832,13 +1918,26 @@ def connected(alias, limit=1.0):
         return False
 
 
+READERS = {}  # {mac: (the last patient read this process started for it, when)}
+READER_SECS = 150.0  # twice what menu.py gives a patient read (PATIENT_SECS): one still running then is stuck
+
+
 def connect(mac):
     """Starts menu.py's patient read of a Mac, which has a minute to open the shared connection and runs once at a
-    time per Mac. It outlives this process, which doesn't wait for it."""
+    time per Mac. It outlives this process, which doesn't wait for it. The one-at-a-time lock is taken by menu.py
+    itself, so a reader that hangs before its first line holds none: while the last one this process started is still
+    running, it starts no other. On 2026-12-25 one waiting heavy had 827 of them on a Mac whose protected reads hung.
+    One still running after READER_SECS is ended, and the next call after it's gone starts another."""
+    last, began = READERS.get(mac, (None, 0.0))
+    if last is not None and last.poll() is None:
+        if time.monotonic() - began > READER_SECS:
+            last.kill()
+        return
     try:
-        subprocess.Popen(["/usr/bin/python3", "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "menu.py"),
-                          "patient", mac], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        READERS[mac] = (subprocess.Popen(
+            ["/usr/bin/python3", "-I", os.path.join(os.path.dirname(os.path.realpath(__file__)), "menu.py"), "patient", mac],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
+            time.monotonic())
     except OSError:
         pass
 
@@ -2104,6 +2203,9 @@ def early_floor(mac):
     return None if is_daily(mac) or facts.get("spare") or not facts else SPREAD_FLOOR
 
 
+DISK_MIN_GIB = 30  # heavy's MIN_FREE, the least free disk it takes a sent build with
+
+
 def takes_builds(mac):
     """Whether heavy may send another Mac's runs to mac: hosts.json's "builds", true unless set false. No Mac sets
     it now. Ember had it on 2026-11-30 for ten minutes, when two offloaded builds took its 10 cores and 32 GB to
@@ -2126,7 +2228,7 @@ def worth_waiting(mac, r):
     """Whether the daily Mac's heavy waits for this worker to have room rather than build here: it answered over
     SSH, takes builds, and nothing that outlasts a wait refuses it (a battery saver mode, battery power, a failing
     health check). A full, overloaded or exclusively held worker clears in minutes."""
-    return bool(r) and takes_builds(mac) and r.get("saver") not in SAVER_MODES and not r.get("on_battery") \
+    return bool(r) and takes_builds(mac) and r.get("saver") not in SAVER_MODES and not r.get("burn") and not r.get("on_battery") \
         and not health_stops(r, "builds")
 
 
@@ -2142,11 +2244,29 @@ def ssh_full(r):
     return f"{n} SSH connections open (it stops at {SSH_CAP}, and takes no sent run from {SSH_GATE})"
 
 
+def disk_free_gib(path=None):
+    """GiB free on the disk that holds the home folder, rounded down so 29.96 stays under a floor of 30, or None when it
+    can't be read."""
+    try:
+        return shutil.disk_usage(path or os.path.expanduser("~")).free * 10 // (1 << 30) / 10
+    except OSError:
+        return None
+
+
+def disk_short(r):
+    """Why a reading's Mac has too little disk for a build, as a phrase, or None. A reading without the field, from a
+    copy older than 2026-12-27, reads as fine. Until then only the receiving Mac's heavy checked its disk, so a full
+    Mac kept its own builds: two iPhone builds, 6 GB each, took Atlas to 1 GiB free."""
+    free = (r or {}).get("disk_free_gib")
+    return f"at {int(free)} GB of free disk, under the {DISK_MIN_GIB} a build needs" if free is not None and free < DISK_MIN_GIB else None
+
+
 def takes_now(mac, r, fallback=False):
     """Whether mac, at reading r, takes another Mac's run now: it answered, takes builds, isn't held, saving, short of
-    power, failing health, overloaded or near its SSH limit, and has room (choose_among's fits)."""
-    return bool(r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES
-                and not power_busy(r) and not health_stops(r, "builds") and not overloaded(r) and not ssh_full(r)
+    power or disk, failing health, overloaded or near its SSH limit, and has room (choose_among's fits)."""
+    return bool(r and takes_builds(mac) and not reading_held(r) and r.get("saver") not in SAVER_MODES and not r.get("burn")
+                and not power_busy(r) and not disk_short(r) and not health_stops(r, "builds") and not overloaded(r)
+                and not ssh_full(r)
                 and room(r, fallback) >= 1)
 
 
@@ -2190,8 +2310,10 @@ def choose_among(mine, theirs, daily=False):
     last resort (user, 2026-12-10), with room only under DAILY_UNDER per core and DAILY_JOBS jobs (slot_math); with
     no Mac free the choice is wait. From 2026-12-08 to 12-10 it built only when no worker answered. Installs, signing and
     deploys stay here, since heavy runs those with --here or as LOCAL_COMMANDS.
+    A daily Mac in Out at full power with battery to spare (the reading's "burn", saver.py's builds_here) keeps its own
+    runs while it has room, over its adapter too, and takes none from another Mac (user, 2026-12-26).
     A Mac that power_busy() names (on battery, throttling, over its adapter) takes no job from another Mac,
-    and sends its own to any Mac that would take one before the rules below.
+    and sends its own to any Mac that would take one before the rules below. So does one disk_short() names.
     Workers at their load cap count as overloaded even when some cores are idle. A Mac near Remote Login's
     connection limit takes no sent run (ssh_full)."""
     fallback = all_over(mine, theirs)
@@ -2203,19 +2325,23 @@ def choose_among(mine, theirs, daily=False):
     if reading_held(mine) or mine.get("saver") in SAVER_MODES or mine.get("off_list"):
         target = best(fits)
         return ("there", target) if target else ("busy", None)
+    short = disk_short(mine)
+    if mine.get("burn") and not mine.get("on_battery") and not power_hits(mine)["thermal"] and not overloaded(mine) and room(mine, fallback) >= 1:
+        target = best(fits) if short else None
+        return ("there", target) if target else ("here", None)
     if daily:
         # The daily Mac is the last resort: it keeps a run only when no worker has room, and has
         # room itself only under DAILY_UNDER per core, under DAILY_JOBS, past the gates (slot_math).
         me = None if power_busy(mine) or overloaded(mine) or room(mine, fallback) < 1 else [(None, mine)]
-        target = best(fits + (me or []))
+        target = best(fits + ([] if short else me or []))
         if target:
             return "there", target
         if me:
             return "here", None
         if any(worth_waiting(mac, r) for mac, r in theirs.items()):
             return "wait", None
-    if power_busy(mine):
-        # On battery, throttling, or over its adapter: send the job to any Mac that takes it, and with none,
+    if power_busy(mine) or short:
+        # On battery, throttling, over its adapter, or short of disk: send the job to any Mac that takes it, and with none,
         # decide as if this Mac were fine, so work never stalls.
         target = best(fits)
         if target:
@@ -2240,12 +2366,14 @@ def choose_among(mine, theirs, daily=False):
 
 
 def age_text(seconds):
-    """"45 s", "12 min", "1 h 5 min"."""
+    """"45 s", "12 min", "1.3 h"."""
     seconds = max(0, int(seconds))
     if seconds < 60:
         return f"{seconds} s"
     minutes = seconds // 60
-    return f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+    if minutes < 60:
+        return f"{minutes} min"
+    return f"{minutes // 6 / 10:g} h" if minutes < 600 else f"{minutes // 60} h"
 
 
 def refusal(mine, r, now=None, daily=False, fallback=False):
@@ -2263,8 +2391,10 @@ def refusal(mine, r, now=None, daily=False, fallback=False):
         age = f" for {age_text((now or time.time()) - since)}" if since else ""
         return f"held by {hold_text(only)}{age}, an exclusive hold"
     if r.get("saver") in SAVER_MODES:
-        return f"in battery saver ({r['saver']} mode)"
-    hot = power_busy(r)
+        return saver_phrase(r["saver"])
+    if r.get("burn"):
+        return "in battery saver (out mode), running only its own builds"
+    hot = power_busy(r) or disk_short(r)
     if hot:
         return hot
     sick = health_stops(r, "builds")
@@ -2282,7 +2412,7 @@ def refusal(mine, r, now=None, daily=False, fallback=False):
     if gate and room(r, fallback) < 1:
         return f"memory gate: {gate}"
     if r.get("daily_busy"):
-        return f"at {r['per_core']:.1f} per core, and the daily Mac takes builds only under {DAILY_UNDER:g}"
+        return f"at {r['per_core']:.1f} per core, and the daily Mac takes builds only under {daily_under(r):g}"
     if room(r, fallback) < 1:
         free_gb = r.get("free_gb")
         if free_gb is not None and free_gb < JOB_GB:
@@ -2312,7 +2442,7 @@ def refusals(mine, theirs, choice, target, now=None, daily=False):
             "runs only the commands its hosts.json lists" if off_list(mac) else "takes no builds (hosts.json)"
         if why is None:
             spare = not reading_held(mine) and not mine.get("saver") and not mine.get("off_list") \
-                and not power_busy(mine) and room(mine, fallback) >= 1
+                and (mine.get("burn") or not power_busy(mine)) and room(mine, fallback) >= 1
             # A worker with room that sent the run to another Mac only because that one was clear (choose_among).
             early = spare and not daily and not overloaded(mine) and choice == "there"
             here, floor = mine.get("per_core", 0.0), early_floor(mac)
@@ -2415,12 +2545,12 @@ def mac_line(mac, r):
     if gate:
         line += f", closed by its memory gate ({gate})"
     elif r.get("daily_busy"):
-        line += f", over the {DAILY_UNDER:g} per core it builds under"
+        line += f", over the {daily_under(r):g} per core it builds under"
     hot = power_busy(r)
     if hot:
         line += f", {hot}"
     if r.get("saver") in SAVER_MODES:
-        line += f", in battery saver ({r['saver']} mode), so it takes no heavy work"
+        line += f", {saver_phrase(r['saver'])}, so it takes no heavy work"
     if lossy(r):
         line += f", its link losing {r['link_loss'] * 100:.0f}% of packets"
     old = [s for s in r.get("sims") or () if s["hours"] > SIM_HOURS]

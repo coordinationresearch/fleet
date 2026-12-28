@@ -80,14 +80,14 @@ struct BlockersReading: Codable, Equatable {
 
         static let unknown = "Unknown cause"
 
-        /// "38h 40m", "45m", "<1m", "at least 2h 5m", "about 2h 5m", or "unknown" for none found in a partial read.
+        /// "39h", "45m", "<1m", "at least 2.1h", "about 2.1h", or "unknown" for none found in a partial read.
         var time: String {
             if bound == .lower || bound == .either, hours <= 0 { return "unknown" }
             // Round outward so a lower bound of 42 seconds never claims a full minute.
             if bound == .lower && hours < 1 / 60.0 { return ">0m" }
             let rounding: FloatingPointRoundingRule = bound == .lower ? .down : bound == .upper ? .up : .toNearestOrAwayFromZero
             let m = Int((hours * 60).rounded(rounding))
-            let t = hours > 0 && m == 0 ? "<1m" : m < 60 ? "\(m)m" : "\(m / 60)h \(m % 60)m"
+            let t = hours > 0 && m == 0 ? "<1m" : m < 60 ? "\(m)m" : Format.hours(rounding == .toNearestOrAwayFromZero ? hours * 60 : Double(m), rounding)
             switch bound {
             case .lower: return "at least \(t)"
             case .upper: return hours > 0 ? "up to \(t)" : t

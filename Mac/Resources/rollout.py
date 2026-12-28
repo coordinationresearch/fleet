@@ -908,23 +908,27 @@ def rollouts(days=None, home=None, archived=False, since=None):
                     continue  # The packed copy beside a plain one.
                 for name in (path, path + ".zst"):  # Codex may pack it after the listing.
                     try:
-                        found[key] = os.path.getmtime(name), name
+                        at = os.path.getmtime(name)
+                        if key not in found or at >= found[key][0]:  # An archived copy left behind never hides a live one.
+                            found[key] = at, name
                         break
                     except FileNotFoundError:
                         pass
     return [path for at, path in sorted(found.values()) if at >= since]
 
 
-def find(thread):
-    """The rollout of a thread, in any home, or None. All 11,539 on one Mac were in the folder for the day in their id or
+def find(thread, home=None):
+    """The rollout of a thread, in any home or only in `home`, or None. All 11,539 on one Mac were in the folder for the day in their id or
     the day before it (2026-12-24): a session can run on another zone's clock."""
     if not isinstance(thread, str) or not re.match(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$", thread):
         return None  # Only an id of this kind starts with a time.
     made, found = int(thread[:8] + thread[9:13], 16) / 1000, []
-    for home in homes():
+    for each in [home] if home else homes():
         for day in (-1, 0, 1):
-            folder = os.path.join(home, "sessions", time.strftime("%Y/%m/%d", time.localtime(made + day * 86400)))
+            folder = os.path.join(each, "sessions", time.strftime("%Y/%m/%d", time.localtime(made + day * 86400)))
             for path in glob.glob(os.path.join(glob.escape(folder), "rollout-*-%s.jsonl*" % thread)):
+                if not path.endswith((".jsonl", ".jsonl.zst")):
+                    continue  # Somebody's own copy beside it.
                 try:
                     found.append((os.path.getmtime(path), path))
                 except OSError:

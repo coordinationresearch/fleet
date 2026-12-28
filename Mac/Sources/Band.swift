@@ -6,6 +6,8 @@ import Foundation
 struct Band: Equatable, Sendable, Codable {
     struct Deadline: Equatable, Sendable, Codable {
         var name: String
+        /// The account's `Sub.id`, since two accounts can show the same name. Nil from a Mac before 2026-12-26.
+        var account: String?
         var reset: Date
         /// Points left on this account.
         var left: Double
@@ -109,7 +111,7 @@ struct Band: Equatable, Sendable, Codable {
         return out
     }
     /// What `perHour` held from now leaves to expire, spending the soonest deadline first: `now`, by the account the points
-    /// are on, and `later`, of the weeks free resets give back, which no account holds yet. A reset minutes away counts here,
+    /// are on (its `Sub.id`, which `lost(_:in:)` looks up), and `later`, of the weeks free resets give back, which no account holds yet. A reset minutes away counts here,
     /// though not for the floor: it takes this pace first, and what it loses is lost.
     func expiring(at perHour: Double) -> (now: [String: Double], later: Double) {
         var spent = 0.0, now: [String: Double] = [:], later = 0.0
@@ -118,10 +120,12 @@ struct Band: Equatable, Sendable, Codable {
             let take = min(d.left, max(0, perHour * d.hours - spent)), lost = d.left - take
             spent += take
             guard lost > 0.5 else { continue }
-            if back { later += lost } else { now[d.name, default: 0] += lost }
+            if back { later += lost } else { now[d.account ?? d.name, default: 0] += lost }
         }
         return (now, later)
     }
+    /// What one account loses of `expiring(at:).now`: nil when nothing. By its name where the deadlines hold no account.
+    static func lost(_ sub: Sub, in now: [String: Double]) -> Double? { now[sub.id] ?? now[sub.label] }
     enum Zone: Sendable { case under, inside, over }
     func zone(_ perHour: Double) -> Zone { perHour < floor ? .under : perHour > ceiling ? .over : .inside }
     /// The zone of a rate over the last few hours, against ceilingNow.
@@ -141,7 +145,7 @@ struct Band: Equatable, Sendable, Codable {
             return h > 0 ? (s, h) : nil
         }.sorted { $0.1 < $1.1 }
         return from(deadlines: open.map { s, h in
-            Deadline(name: s.label, reset: now.addingTimeInterval(h * 3600), left: s.left, cumulative: 0, hours: h, forecast: 0,
+            Deadline(name: s.label, account: s.id, reset: now.addingTimeInterval(h * 3600), left: s.left, cumulative: 0, hours: h, forecast: 0,
                      week: s.weekReset.flatMap { $0.timeIntervalSince(now) / 3600 > h ? $0 : nil })
         }, forecast: forecast)
     }
@@ -158,7 +162,7 @@ struct Band: Equatable, Sendable, Codable {
             return d
         }
         let returned = free.compactMap { d in
-            d.week.map { filled(Deadline(name: d.name, reset: $0, left: 100, cumulative: 0, hours: d.refill, forecast: 0)) }
+            d.week.map { filled(Deadline(name: d.name, account: d.account, reset: $0, left: 100, cumulative: 0, hours: d.refill, forecast: 0)) }
         }
         // Two resets at one moment still add up row by row, so only the weeks given back are taken from `filled`.
         var left = 0.0

@@ -143,6 +143,7 @@ class Deletion(unittest.TestCase):
         with mock.patch.object(dg, "CACHE_PATHS", roots), \
                 mock.patch.object(dg, "user_temp", lambda: None), \
                 mock.patch.object(dg, "open_paths", lambda: ["/nothing"]), \
+                mock.patch.object(dg, "installing", lambda: False), \
                 mock.patch.object(dg.os.path, "expanduser", lambda p: p.replace("~", self.d)), \
                 mock.patch.object(dg.subprocess, "run") as run:
             dg.clear_caches()

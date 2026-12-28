@@ -162,12 +162,12 @@ extension View {
 
     /// What a hover opens beside the view: a popover on the Mac. On the phone it opens over the screen as a small
     /// popover, drawn at the popover screen's own text size and scale (Phone/PhoneFit.swift's PhonePanel), and a tap
-    /// outside it closes it.
-    func panel<Panel: View>(isPresented: Binding<Bool>, arrowEdge: Edge, @ViewBuilder content: @escaping () -> Panel) -> some View {
+    /// outside it closes it. `spot` is the part of the view it points at there, nil for the whole of it.
+    func panel<Panel: View>(isPresented: Binding<Bool>, arrowEdge: Edge, spot: CGRect? = nil, @ViewBuilder content: @escaping () -> Panel) -> some View {
         #if os(macOS)
         return popover(isPresented: isPresented, arrowEdge: arrowEdge, content: content)
         #else
-        return modifier(PhonePanel(isPresented: isPresented, panel: content))
+        return modifier(PhonePanel(isPresented: isPresented, spot: spot, panel: content))
         #endif
     }
 

@@ -5,8 +5,10 @@ import SwiftUI
 /// CodexBar's ProviderIcon SVGs (MIT), in ServiceIcons.xcassets as templates, so the iPhone build draws them too.
 struct ServiceIcon: View {
     static let size: CGFloat = 14
-    /// The indent that lines a row's second line up with its name: the icon and the row's 10-point spacing.
-    static let indent: CGFloat = size + 10
+    /// Between a row's icon and its name.
+    static let gap: CGFloat = 6
+    /// The indent that lines a row's second line up with its name.
+    static let indent: CGFloat = size + gap
 
     /// The asset's name: "claude", "codex" (OpenAI's mark, for Codex and the API row) or "devin".
     var name: String

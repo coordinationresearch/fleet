@@ -349,7 +349,7 @@ final class PipelineStore {
 
 extension PipelineStore {
     /// What the Pipeline popover and item read each refresh, as one value: the feed's `pipeline` part
-    /// (docs/plans/fleet-iphone.md, Contracts). fleet.py's reading, Live, Queue time (backlog), Blockers
+    /// (docs/plans/fleet-iphone.md, Contracts). fleet.py's reading, Live, the land queue (backlog), Blockers
     /// (blockers) and Leverage, each dated: `updatedAt`, `live.readAt`, `backlogAt`, `blockersAt` and `leverageAt`,
     /// with a failed read's flag beside its time.
     /// A stored property in neither this, `HistoryState` nor `localOnly` fails a test.

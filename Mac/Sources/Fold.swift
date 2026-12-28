@@ -83,6 +83,8 @@ struct Fold<Content: View>: View {
     var accessory: AnyView?
     /// A caption that explains the open rows, such as a chart's legend, shown only while open.
     var note: String = ""
+    /// The key of a line the open chart draws, at the header's end, shown only while open.
+    var key: TrendKey?
     /// Room between the title and its rows when open, so a fold reads as one block.
     var spacing: CGFloat = SectionTitle.below
     var toggle: () -> Void
@@ -116,8 +118,9 @@ struct Fold<Content: View>: View {
                         // The button's press animation otherwise leaves the old summary over the open fold.
                         .transition(.identity)
                         #endif
-                    } else if !note.isEmpty {
-                        Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    } else {
+                        if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                        if let key { key }
                     }
                 }
                 .contentShape(Rectangle())
@@ -151,7 +154,7 @@ struct FoldChevron: View {
 
 /// The sections he opened or closed, by popover and name, shared by the app's popovers. A click holds until his next
 /// one, relaunches included: every install relaunches Fleet, so a section he had closed kept coming back open (user,
-/// 2026-12-23). It keeps open or closed, not "flipped", since some sections start open only at times (Inbox, Heavy now)
+/// 2026-12-23). It keeps open or closed, not "flipped", since some sections start open only at times (Heavy now)
 /// and a kept flip would turn over with them.
 @MainActor @Observable
 final class Folds {
@@ -164,6 +167,13 @@ final class Folds {
     }
     private(set) var choices: Choices
     @ObservationIgnored private let defaults: UserDefaults?
+    /// The sections that drew open since the popover opened, the ones he never clicked too, for the log of what stood
+    /// open (SectionLog). One he then closes stays in it: it was in front of him.
+    @ObservationIgnored private(set) var stoodOpen: Set<String> = []
+    /// Read by every section, so changing it draws them all again.
+    private var visit = 0
+    /// Told of each click, after it's kept.
+    @ObservationIgnored var clicked: ((String, Bool) -> Void)?
 
     /// With no `defaults`, as in snapshots and demos, nothing is read or kept.
     init(_ kept: [String: Bool] = [:], in defaults: UserDefaults? = nil) {
@@ -172,12 +182,25 @@ final class Folds {
     }
 
     /// `opens` is how the section starts, until he clicks it.
-    func isOpen(_ id: String, _ opens: Bool) -> Bool { choices.brought.contains(id) || (choices.kept[id] ?? opens) }
+    func isOpen(_ id: String, _ opens: Bool) -> Bool {
+        _ = visit
+        let open = choices.brought.contains(id) || (choices.kept[id] ?? opens)
+        if open { stoodOpen.insert(id) }
+        return open
+    }
+
+    /// Starts a popover's count: forgets what stood open and has every section on screen draw again, so one inside a
+    /// closed fold isn't counted.
+    func startVisit() {
+        stoodOpen = []
+        visit += 1
+    }
 
     func click(_ id: String, open: Bool) {
         choices.brought.remove(id)
         choices.kept[id] = open
         defaults?.set(choices.kept, forKey: Self.key)
+        clicked?(id, open)
     }
 
     /// One popover's choices, for its picture on the phone.

@@ -22,6 +22,7 @@ os.environ.pop("MAC_LOAD_OFFLOADED", None)
 # heavy's UI route log goes to a scratch file, here and in every heavy these tests start, never the live
 # ~/.local/state/mac-load/ui-route.jsonl.
 os.environ["MAC_LOAD_UI_LOG"] = os.path.join(tempfile.mkdtemp(), "ui-route.jsonl")
+os.environ["MAC_LOAD_UI_KILL"] = os.path.join(tempfile.mkdtemp(), "ui-kill.json")  # never this Mac's own switch
 loader = importlib.machinery.SourceFileLoader("heavy", os.path.join(ROOT, "heavy"))
 spec = importlib.util.spec_from_loader("heavy", loader)
 heavy = importlib.util.module_from_spec(spec)
@@ -40,6 +41,9 @@ heavy.hostload.SAVER_LAST = os.path.join(tempfile.mkdtemp(), "saver-last.json")
 # The shared process table and saver read go to scratch files too, and so do those of every heavy these tests start.
 heavy.hostload.PROCS = os.environ["MAC_LOAD_PROCS"] = os.path.join(tempfile.mkdtemp(), "process-table.json")
 heavy.hostload.SAVER_NOW = os.environ["MAC_LOAD_SAVER_NOW"] = os.path.join(tempfile.mkdtemp(), "saver-now.json")
+# This Mac's battery and the presence file too: the suite passes on the daily Mac on battery at night.
+heavy.hostload.POWER = os.environ["MAC_LOAD_POWER"] = os.path.join(tempfile.mkdtemp(), "power.json")
+heavy.hostload.PRESENCE = os.environ["MAC_LOAD_PRESENCE"] = os.path.join(tempfile.mkdtemp(), "presence.json")
 heavy.EXPRESS_DIR = tempfile.mkdtemp()  # the express slot's history: a scratch folder, never ~/.local/state/mac-load
 # A test that calls main() arms the wait marker: its files go to a scratch folder, never this Mac's heavy-slots.
 heavy.WAIT.folder = tempfile.mkdtemp()
@@ -49,6 +53,53 @@ def snap(choice, mine=5.2, theirs=0.4, here="Server"):
     other = {"Server": "Laptop", "Laptop": "Server"}[here]
     return {"here": here, "other": other, "choice": choice,
             "mine": {"per_core": mine}, "theirs": None if theirs is None else {"per_core": theirs}}
+
+
+class DiskShort(unittest.TestCase):
+    """A Mac under 30 GB of free disk sends its builds away and takes none (2026-12-27, Atlas at 1 GiB)."""
+
+    def mac(self, free, per_core=1.0, room=2):
+        return {"per_core": per_core, "room": room, "held": [], "cores": 14, "free_gb": 40.0, "disk_free_gib": free}
+
+    def test_a_short_mac_sends_its_build_to_one_with_disk(self):
+        hl = heavy.hostload
+        self.assertEqual(hl.choose_among(self.mac(12.0), {"Ember": self.mac(49.0, 2.0)}), ("there", "Ember"))
+        self.assertEqual(hl.choose_among(self.mac(31.0), {"Ember": self.mac(49.0, 2.0)}), ("here", None))
+
+    def test_no_mac_sends_a_build_to_a_short_one(self):
+        hl = heavy.hostload
+        theirs = {"Forge": self.mac(14.0, 0.5), "Ember": self.mac(49.0, 2.0)}
+        self.assertEqual(hl.choose_among(self.mac(12.0), theirs), ("there", "Ember"))
+        self.assertIn("14 GB of free disk", hl.refusal(self.mac(12.0), theirs["Forge"]))
+
+    def test_with_every_mac_short_the_build_still_runs(self):
+        self.assertEqual(heavy.hostload.choose_among(self.mac(12.0), {"Ember": self.mac(9.0)}), ("here", None))
+
+    def test_the_daily_mac_in_out_mode_sends_it_away_too(self):
+        hl, there = heavy.hostload, {"Ember": self.mac(49.0, 2.0)}
+        for free, want in ((12.0, ("there", "Ember")), (200.0, ("here", None))):
+            self.assertEqual(hl.choose_among(dict(self.mac(free), burn=True), there, daily=True), want)
+        # Over its adapter with every worker full, it builds here as it does with disk to spare, and never waits for one.
+        full = {"Ember": self.mac(49.0, 2.0, room=0)}
+        for free in (12.0, 200.0):
+            mine = dict(self.mac(free), burn=True, adapter_busy=True)
+            self.assertEqual(hl.choose_among(mine, full, daily=True), ("here", None))
+
+    def test_just_under_the_floor_never_rounds_up_to_it(self):
+        usage = mock.Mock(free=int(29.96 * (1 << 30)))
+        with mock.patch.object(heavy.hostload.shutil, "disk_usage", return_value=usage):
+            free = heavy.hostload.disk_free_gib()
+        self.assertEqual(free, 29.9)
+        self.assertIn("29 GB", heavy.hostload.disk_short({"disk_free_gib": free}))
+
+    def test_a_reading_without_the_field_is_fine(self):
+        old = self.mac(1.0)
+        del old["disk_free_gib"]
+        self.assertIsNone(heavy.hostload.disk_short(old))
+        self.assertTrue(heavy.hostload.takes_now("Ember", old))
+
+    def test_the_floor_is_the_one_a_receiving_mac_checks(self):
+        self.assertEqual(heavy.hostload.DISK_MIN_GIB << 30, heavy.MIN_FREE)
 
 
 class Arguments(unittest.TestCase):
@@ -1717,7 +1768,8 @@ class SlotLineLive(unittest.TestCase):
         runner = subprocess.Popen([sys.executable, "-c", QUICK_HEAVY, os.path.join(ROOT, "heavy"), str(poll), str(fresh), gate,
                                    "--here", "--", "sh", "-c", f"echo {name} >> {shlex.quote(self.log)}"],
                                   env=env, cwd=self.work, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
-                                  preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                                  # nohup or a background shell starts the suite with these ignored, and a child keeps that
+                                  preexec_fn=lambda: [signal.signal(sig, signal.SIG_DFL) for sig in (signal.SIGINT, signal.SIGHUP)])
         self.addCleanup(self.stop, runner)
         said = []
         for line in runner.stderr:
@@ -4498,6 +4550,13 @@ class GiveBack(unittest.TestCase):
         clock.now += 1
         why = check("a slot", clock.now)
         self.assertIn("on Server for a slot, and Third takes it now", why)
+
+
+    def test_the_sender_reads_which_give_back_it_was(self):
+        for code, actions in ((heavy.GIVE_BACK, False), (heavy.GIVE_BACK_ACTIONS, True)):
+            with mock.patch.object(heavy, "say"), self.assertRaises(heavy.GaveBack) as raised:
+                heavy.stream(["sh", "-c", f"exit {code}"], b"{}\n", "Server", "m")
+            self.assertEqual(raised.exception.actions, actions)
 
     def test_only_time_spent_waiting_counts_never_the_setup_before_it(self):
         # Codex: the clock started at serve_run's start, so a 5-minute checkout gave a

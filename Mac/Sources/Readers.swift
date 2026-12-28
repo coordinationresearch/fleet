@@ -334,6 +334,9 @@ final class HistoryStore {
     }
 
     /// Every sample taken since `since`: each sub's weekly percent used and, when saved, its reset.
+    /// When each sample was taken: every 10 minutes while this Mac is awake.
+    var times: [Date] { lines.map(\.at) }
+
     func readings(since: Date) -> [Reading] {
         lines.filter { $0.at >= since }.map { ($0.at, $0.used, $0.resets ?? [:]) }
     }
@@ -394,17 +397,32 @@ final class HistoryStore {
         }
         if reset == sub.weekReset { points.append(UsagePoint(at: now, used: sub.weekUsed)) }
         points.sort { $0.at < $1.at }
-        // A window starts at zero; usage never goes down inside one, but for an offer's one free reset.
+        // A window starts at zero; usage never goes down inside one, but for a reset that leaves its reset time in place:
+        // Claude's one free reset, and Devin's, which went from 100 to 0 with 39 hours left.
         var out = [UsagePoint(at: start, used: 0)], restarted = false
-        for p in points where p.at > start {
-            if sub.kind == .claude, !restarted, Offer.resets(from: out.last!.used, to: p.used, at: p.at) {
+        points.removeAll { $0.at <= start }
+        for (i, p) in points.enumerated() {
+            let was = out.last!.used
+            let restart = sub.kind == .claude ? !restarted && Offer.resets(from: was, to: p.used, at: p.at)
+                : sub.kind == .devin && Self.restarts(from: was, to: p.used, next: i + 1 < points.count ? points[i + 1].used : nil)
+            if restart {
                 restarted = true
+                // Level until the drop: a slope down to it would read as use given back over the minutes between readings.
+                out.append(UsagePoint(at: max(out.last!.at, p.at.addingTimeInterval(-1)), used: was))
                 out.append(p)
             } else {
-                out.append(UsagePoint(at: p.at, used: max(out.last!.used, p.used)))
+                out.append(UsagePoint(at: p.at, used: max(was, p.used)))
             }
         }
         return out
+    }
+
+    /// Whether a week's use going from `was` to `used` is a reset, not one bad reading, after which the next is back at
+    /// `was` or over. The newest reading has no next, and counts, since the row beside the curve shows it. Not for Codex,
+    /// whose curve also takes CodexBar's samples, which don't say whose they are: two accounts with one reset time would
+    /// read as resets.
+    nonisolated static func restarts(from was: Double, to used: Double, next: Double?) -> Bool {
+        used <= was - 10 && (next ?? used) < was
     }
 
     /// Usage at `t`, read off the curve by straight lines between samples.

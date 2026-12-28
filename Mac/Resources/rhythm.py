@@ -4,9 +4,9 @@
     python3 Mac/Resources/rhythm.py [--weeks N] [--json]
 
 It says how bursty you are, so you can batch session work and leave room for everything else. It reads the message
-times kept for every finished day in ~/.local/state/fleet/leverage-days.json (every Mac's typed messages, times only,
-no text), so it reads no transcript. A day that file doesn't hold is unknown and left out; `days` says how many a row
-counts.
+times kept for every finished day in ~/.local/state/fleet/leverage-days.json and codex-word-days.json (every Mac's typed
+messages, times only, no text), so it reads no transcript. A day those files don't hold is unknown and left out; `days`
+says how many a row counts.
 
 - batch: messages with no silence over BATCH_GAP between them. Its length runs from the first message to the last.
 - break: the silence between two batches, under LONG_BREAK, so nights stay out.
@@ -17,6 +17,10 @@ import datetime as dt
 import json
 import os
 import statistics
+import sys
+
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import replies  # noqa: E402
 
 CACHE = os.path.join(os.path.expanduser("~"), ".local/state/fleet/leverage-days.json")
 BATCH_GAP = 20 * 60
@@ -59,13 +63,18 @@ def span(days, end, n=7):
             "rest": minutes(breaks), "hours": [round(h / len(known), 1) for h in hours]}
 
 
-def read_days(path=CACHE):
+def kept(path):
     try:
         with open(path) as f:
             days = json.load(f).get("days")
         return days if isinstance(days, dict) else {}
     except (OSError, ValueError, AttributeError):
         return {}
+
+
+def read_days(path=CACHE, codex=replies.CODEX_DAYS):
+    """The kept days with his messages to Claude and to Codex, a day only one of them holds left out (replies.joined)."""
+    return replies.joined(kept(path), kept(codex))
 
 
 def reading(today=None, days=None):

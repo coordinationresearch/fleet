@@ -129,6 +129,7 @@ GIVE_BACK_EVERY = 60.0  # seconds between the worker's reads of the other Macs o
 RESENDS = 2  # the most times a run whose send failed before it started is placed again; after that it runs here
 GIVE_BACKS = 2  # the most times one run goes back to its sender; after that it waits where it was sent
 GIVE_BACK = 6  # the worker's exit when it gives a run back, before its started line (stream raises GaveBack)
+GIVE_BACK_ACTIONS = 7  # the same, for a run whose wait there used up what its sender allows before GitHub Actions
 # One line per run this Mac's heavy placed (log_placement): where it ran, its project, whether it was a cloud lane
 # Linux check, its exit and length, and its peak memory when it ran here. collect.py sums the last hour for Fleet.
 # MAC_LOAD_PLACEMENTS moves both, for tests that run a real heavy.
@@ -176,7 +177,9 @@ class StayHere(Exception):
 
 class GaveBack(OffloadError):
     """The other Mac gave the run back before it started there (GIVE_BACK): main() places it again without that Mac.
-    Every other caller of offload treats it as any offload that never started."""
+    Every other caller of offload treats it as any offload that never started. actions: its wait there was up, so the
+    sender takes it to GitHub Actions (GIVE_BACK_ACTIONS)."""
+    actions = False
 
 
 class NotStarted(OffloadError):
@@ -184,7 +187,12 @@ class NotStarted(OffloadError):
 
 
 class GivingBack(Exception):
-    """The other Mac's side: the wait for a slot ends, for the reason given, and serve_run exits GIVE_BACK."""
+    """The other Mac's side: the wait for a slot ends, for the reason given, and serve_run exits GIVE_BACK, or
+    GIVE_BACK_ACTIONS when the reason is a ForActions."""
+
+
+class ForActions(str):
+    """A GiveBackCheck reason: the wait its sender allows before GitHub Actions is up."""
 
 
 # ---------------------------------------------------------------- arguments
@@ -249,6 +257,8 @@ def drives_ui(command):
         if match:
             return match.group(0)
     return None
+
+
 
 
 def local_kind(command):
@@ -944,10 +954,10 @@ def refused_part(snap):
 
 
 def power_part(snap):
-    """hostload.power_busy's phrase for this Mac ("on battery", "throttling (thermal state serious)", ...), or None,
-    so a job that moved for power doesn't read as a misroute."""
+    """hostload.power_busy's phrase for this Mac ("on battery", "throttling (thermal state serious)", ...), or
+    disk_short's, or None, so a job that moved for power or disk doesn't read as a misroute."""
     try:
-        return hostload.power_busy(snap.get("mine"))
+        return hostload.power_busy(snap.get("mine")) or hostload.disk_short(snap.get("mine"))
     except Exception:  # noqa: BLE001 - a status line never fails the run
         return None
 
@@ -1127,7 +1137,7 @@ def note_refusals(snap, placed=None):
     for mac, phrase in (snap.get("refused") or {}).items():
         if not phrase or str(phrase).startswith("not needed"):
             continue
-        counts = placed.setdefault("refusals", {}).setdefault(hostload.mac_label(mac), {})
+        counts = placed.setdefault("refusals", {}).setdefault(hostload.mac_id(mac), {})
         kind = refusal_kind(phrase)
         counts[kind] = counts.get(kind, 0) + 1
 
@@ -2101,8 +2111,10 @@ def stream(argv, first, name, mirror):
             pass
     reader.join(timeout=5)
     if not scan.started:
-        if code == GIVE_BACK:
-            raise GaveBack(f"{name} gave it back before it started")
+        if code in (GIVE_BACK, GIVE_BACK_ACTIONS):
+            back = GaveBack(f"{name} gave it back before it started")
+            back.actions = code == GIVE_BACK_ACTIONS
+            raise back
         raise NotStarted(f"{name} didn't start the command (exit {code})")
     if code == LOST:
         say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
@@ -2456,7 +2468,8 @@ class GiveBackCheck:
     """serve_run's give_back for wait_for. Called with what the run waits for and the seconds this wait has lasted,
     once the run has spent GIVE_BACK_AFTER in its waits here (the mirror's and the slot's, never the checkout or local
     file setup between them), at most every GIVE_BACK_EVERY, it returns why the run goes back to its sender when
-    another Mac takes it now (taker_now), else None. ended(waited) adds a finished wait."""
+    another Mac takes it now (taker_now), else None. A sender that offers GitHub Actions ("actions_after") gets it back
+    after that many seconds instead, whatever the other Macs say. ended(waited) adds a finished wait."""
 
     def __init__(self, here, back, project, command, clock=time.monotonic, read=None):
         self.here, self.back, self.project, self.command = here, back, project, command
@@ -2508,7 +2521,7 @@ def serve_run(serve, command):
     slots = Slots(slot_count(here))
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     give_back = give_back_check(serve, command, here)
-    if give_back:
+    if give_back and serve["give_back"].get("moves") is not False:
         # This run's own connection is in the count, so of a burst of senders that all read room, the ones past the
         # limit each see it. A land job, or a run out of moves, stays.
         open_now = hostload.process_table(max_age=0).get("ssh")
@@ -2561,8 +2574,9 @@ def serve_run(serve, command):
         return code if code != LOST else 1
     except GivingBack as why:
         # Before the started line, with no slot taken: the sender places it again without this Mac (main()).
-        say(f"{why}, so it goes back to {serve.get('from') or 'the sender'} to be placed again.")
-        return GIVE_BACK
+        actions = bool(why.args) and isinstance(why.args[0], ForActions)
+        say(f"{why}, so it goes back to {serve.get('from') or 'the sender'}{'' if actions else ' to be placed again'}.")
+        return GIVE_BACK_ACTIONS if actions else GIVE_BACK
     except (OffloadError, OSError, subprocess.SubprocessError) as error:
         say(f"{mac_name(here)} couldn't run it: {error}.")
         return 4
@@ -2636,13 +2650,13 @@ def main(argv):
     # --there reads every Mac too, or forced_target has none to rank: until 2026-12-25 it read only this one, and all
     # 195 of Atlas's --there runs in 6 hours went to the daily Mac first, 70 of them for 5 minutes or more.
     snapshot = local_snapshot if mode == "here" else hostload.snapshot
-    saver_on = None
+    saver_on = wait_ends = None
 
     def run_here_after_wait():
         if slots.elsewhere:
             say(f"{slots.elsewhere}, so it doesn't run; exit 3.")
             return 3
-        where, slot = place("here", local_snapshot, slots, announce=False, give_up=saver_on, express=express)
+        where, slot = place("here", local_snapshot, slots, announce=False, give_up=wait_ends, express=express)
         if where == "express":
             return run_express(command, express, slots, here_mac)
         return run_here(command, slot, slots, here_mac)
@@ -2655,7 +2669,7 @@ def main(argv):
     try:
         # A pin the run needs (an offload, a land's own suite, a command that only runs here, a UI run) gets no hint.
         needs_pin = mode == "here" and (offloaded or reason or hostload.LAND[0] or drives_ui(command))
-        give_up = saver_on
+        give_up = wait_ends
         where, found = place(mode, snapshot, slots, announce=announce, give_up=give_up,
                              movable=None if needs_pin else movable, express=express)
     except KeyboardInterrupt:
@@ -2683,7 +2697,7 @@ def main(argv):
                 return offload(info, target, command)
             except GaveBack as back:
                 gave_back.append(target)
-                PLACED["gave_back"] = [hostload.mac_label(m) for m in gave_back]
+                PLACED["gave_back"] = [hostload.mac_id(m) for m in gave_back]
                 say(f"{back}, so it's placed again "
                     f"without {mac_name(target)} (move {len(gave_back)} of {GIVE_BACKS}).")
                 break
@@ -2717,7 +2731,7 @@ def main(argv):
         skip = tuple(gave_back + left_out)
         try:
             where, found = place(mode, lambda use_cache=True: hostload.snapshot(use_cache, skip=skip), slots,
-                                 give_up=saver_on, movable=movable, express=express)
+                                 give_up=wait_ends, movable=movable, express=express)
         except KeyboardInterrupt:
             return 130
         if where == "refused":
@@ -2757,7 +2771,7 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             **({"workspace": os.environ["SUPERSET_WORKSPACE_ID"]} if os.environ.get("SUPERSET_WORKSPACE_ID") else {}),
             # An offload's Mac, and the seconds from sending it to its started line there: the copy, the prepare
             # step and the wait for a slot on that Mac, which waited (the wait here) leaves out.
-            **({"to": hostload.mac_label(PLACED["to"])} if where == "there" and PLACED.get("to") else {}),
+            **({"to": hostload.mac_id(PLACED["to"])} if where == "there" and PLACED.get("to") else {}),
             **({"queued": round(PLACED["started_there"] - PLACED["at"])}
                if where == "there" and PLACED.get("started_there") and PLACED.get("at") else {}),
             # Each other Mac's reasons for refusing the run while it waited, in polls (note_refusals).

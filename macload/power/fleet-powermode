@@ -41,25 +41,32 @@ case "$source" in
     *) usage ;;
 esac
 
+# Root first raises its own priority, which everything it starts inherits: on 2026-12-26 Laptop, in Low Power Mode with
+# 24 runnable processes per core, took over 30 s to run this. Bash's own matching below spares it six more processes.
+if [ "$print" = 0 ] && [ "$EUID" = 0 ]; then
+    /usr/bin/renice -n -20 -p $$ >/dev/null 2>&1 || true
+fi
+
 custom="$(/usr/bin/pmset -g custom)"
+nl=$'\n'
 if [ -z "$source" ]; then
-    if /usr/bin/pmset -g ps | /usr/bin/head -n 1 | /usr/bin/grep -q "'Battery Power'"; then
-        source=battery
-    else
-        source=charger
-    fi
+    now="$(/usr/bin/pmset -g ps)"
+    case "${now%%"$nl"*}" in
+        *"'Battery Power'"*) source=battery ;;
+        *) source=charger ;;
+    esac
 fi
 case "$source" in
     battery)
         flag=-b
-        printf '%s\n' "$custom" | /usr/bin/grep -q '^Battery Power:' || { echo "fleet-powermode: this Mac has no battery" >&2; exit 3; }
+        [[ "$nl$custom" == *"${nl}Battery Power:"* ]] || { echo "fleet-powermode: this Mac has no battery" >&2; exit 3; }
         ;;
     charger) flag=-c ;;
 esac
 
-if printf '%s\n' "$custom" | /usr/bin/grep -Eq '^[[:space:]]+powermode[[:space:]]'; then
+if [[ "$nl$custom" =~ $nl[[:blank:]]+powermode[[:blank:]] ]]; then
     key=powermode
-elif printf '%s\n' "$custom" | /usr/bin/grep -Eq '^[[:space:]]+lowpowermode[[:space:]]'; then
+elif [[ "$nl$custom" =~ $nl[[:blank:]]+lowpowermode[[:blank:]] ]]; then
     key=lowpowermode
     [ "$value" != 2 ] || { echo "fleet-powermode: this Mac has no High Power Mode" >&2; exit 3; }
 else
@@ -71,6 +78,6 @@ if [ "$print" = 1 ]; then
     echo "/usr/bin/pmset $flag $key $value"
     exit 0
 fi
-[ "$(/usr/bin/id -u)" = 0 ] || { echo "fleet-powermode: needs root (sudo -n)" >&2; exit 1; }
+[ "$EUID" = 0 ] || { echo "fleet-powermode: needs root (sudo -n)" >&2; exit 1; }
 /usr/bin/pmset "$flag" "$key" "$value"
 echo "power mode $mode ($key $value) for $source"

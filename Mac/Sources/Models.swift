@@ -31,6 +31,12 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var extras: [String] = []
     /// cswap can't read this account until it's logged in again.
     var needsLogin = false
+    /// When the numbers here were read, for a login that's out: cswap keeps the last reading that worked.
+    var lastGood: Date?
+    /// Turned off in cswap on purpose here: no warning, alert or login is about it. Optional, as an older feed has neither.
+    var disabled: Bool?
+    /// cswap couldn't open the keychain, so whether logins are out is unknown this time.
+    var loginUnread: Bool?
     /// Codex credits or Devin's extra-usage dollars left, recorded so Fleet can show what was spent.
     var balance: Double?
     /// The sub with its balance at zero when this read had none. CodexBar leaves Codex's credits and
@@ -51,6 +57,7 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var label: String {
         return name.split(separator: "-").enumerated().map { i, word in
             let w = String(word)
+            if i > 0, let short = Self.shortened[w] { return short }
             if let spelled = Self.spellings[w] { return spelled }
             let acronym = w.count <= 3 && (i > 0 || !name.contains("-"))
             return acronym ? w.uppercased() : w.prefix(1).uppercased() + w.dropFirst()
@@ -58,9 +65,12 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     }
     /// Names cswap lowercases that are written another way.
     static let spellings = ["openai": "OpenAI"]
+    static let shortened: [String: String] = [:]
     /// Other Macs where this account's login is dead, or that don't have it at all.
     var loginExpiredOn: [String] = []
     var missingOn: [String] = []
+    /// The same with when each began and how relogin's last try went (LoginWatch). Nil when none is out, or from an older feed.
+    var loginTroubles: [LoginTrouble]?
     /// cswap's slot number and email, for logging the account back in.
     var slot: Int?
     var email: String?

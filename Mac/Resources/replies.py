@@ -1,7 +1,7 @@
 """What your replies did, for `blockers.py --replies`.
 
-Each message you typed into a Claude session is sorted by the closing line it answered (Quick, Grill, Review,
-Running, Done, or none) and by what it did:
+Each message you typed into a Claude or Codex session is sorted by the closing line it answered (Quick, Grill,
+Review, Running, Done, or none) and by what it did:
 
 - rubber-stamp: "yes", "agreed on all", "go" and other short approvals, or the word the ask offered
   (Say "soak" -> "soak"). The agent could have gone on.
@@ -13,7 +13,7 @@ Running, Done, or none) and by what it did:
 Four rates come out of that, each one to push down: rubber stamps per Quick and Grill reply, corrections per
 Review reply and per Done reply, and nursing messages. The sorting is word patterns, so it is rough. Prompts scripts
 and other sessions send (AUTOMATED) don't count. It reads this Mac's transcripts only, so sessions that ran on other
-Macs are left out.
+Macs are left out. Codex's side needs rollout.py beside this file, and is left out without it.
 
 word_kinds() splits one message's words into new direction, corrections, and approvals or nudges, a sentence
 at a time. leverage.py runs it on every Mac.
@@ -25,13 +25,31 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# Claude only: until what he types to Codex counts in the productivity numbers.
+if "__file__" in globals():
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+try:
+    import rollout
+except ImportError:  # sent to another Mac as text for Claude's rows alone, or a copy without Codex's reader
+    rollout = None
+
+# Claude's transcripts. Codex's conversations are found by rollout.py.
 TRANSCRIPTS = os.path.expanduser("~/.claude/projects/*/*.jsonl")
 # Each transcript's replies, how far it was read and the scan's state there (collect).
 CACHE = os.path.expanduser("~/.local/state/fleet/replies-scan.json")
 CACHE_VERSION = 1  # raise it when replies() or AUTOMATED change what a line gives
+# The same for each Codex conversation (codex_rows).
+CODEX_CACHE = os.path.expanduser("~/.local/state/fleet/codex-replies-scan.json")
+CODEX_CACHE_VERSION = 1  # raise it when codex_home(), codex_said() or AUTOMATED change what a conversation gives, and
+# leverage.py's WORDS_VERSION with it
+CODEX_SECONDS = 60  # a first read opens thousands of rollouts, inside Fleet's 300-second limit for the whole Pipeline read
+# leverage.py's file of each finished day's messages to Codex, apart from Claude's, and the first day both count: the
+# first one Claude's words are whole.
+CODEX_DAYS = os.path.expanduser("~/.local/state/fleet/codex-word-days.json")
+CODEX_SINCE = "2026-10-26"
 OPENING = re.compile(r"^(Grill|Quick|Review|Running|Done|Later)\b")
 # Prompts that scripts, cloud lanes, hooks, away and other sessions type into a session.
 AUTOMATED = re.compile(
@@ -74,6 +92,15 @@ def _typed(content):
     return None
 
 
+def _reply(t, text, first, last, last_t):
+    """One reply's row: `last` is what the agent had said before it, at `last_t`."""
+    ends = [x for x in (last or "").strip().splitlines() if x.strip()]
+    ask = ends[-1].strip("*_ ") if ends else ""
+    m = OPENING.match(ask)
+    return {"t": t, "wait": t - last_t if last_t else None, "first": first or last is None,
+            "opening": m[1] if m else "none", "ask": ask[:300], "reply": text[:600]}
+
+
 def replies(lines, since=0, state=None):
     """[{t, wait, first, opening, ask, reply}] for each message the user typed in one transcript's lines. `state` (a
     dict) carries the scan from one call to the next, so the lines added to a transcript later continue it."""
@@ -103,11 +130,7 @@ def replies(lines, since=0, state=None):
         if not text or AUTOMATED.search(text):
             continue
         if t is not None and t >= since:
-            ends = [x for x in (last or "").strip().splitlines() if x.strip()]
-            ask = ends[-1].strip("*_ ") if ends else ""
-            m = OPENING.match(ask)
-            out.append({"t": t, "wait": t - last_t if last_t else None, "first": first or last is None,
-                        "opening": m[1] if m else "none", "ask": ask[:300], "reply": text[:600]})
+            out.append(_reply(t, text, first, last, last_t))
         first = False
     state.update(last=last, last_t=last_t, first=first)
     return out
@@ -256,30 +279,292 @@ def scan(path, kept=None):
             "state": state, "rows": rows}, True
 
 
-def _load(cache):
+def _load(cache, version=CACHE_VERSION):
     try:
         with open(cache) as f:
             c = json.load(f)
-        return c["files"] if c.get("v") == CACHE_VERSION and isinstance(c["files"], dict) else {}
+        return c["files"] if c.get("v") == version and isinstance(c["files"], dict) else {}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}
 
 
-def _save(cache, files):
+def _save(cache, files, version=CACHE_VERSION):
     try:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         tmp = f"{cache}.{os.getpid()}.tmp"
         # It holds his replies and the agents' closing lines, so only he may read it, as with the transcripts.
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-            json.dump({"v": CACHE_VERSION, "files": files}, f)
+            json.dump({"v": version, "files": files}, f)
         os.replace(tmp, cache)
     except OSError:
         pass  # the next read scans those transcripts again
 
 
+class Unread(Exception):
+    """Why a Codex conversation, or the ledger of what was sent to one, can't be counted: a failed read or a new shape."""
+
+
+# Folders agents run their own test conversations in.
+SCRATCH = re.compile(r"^(/private)?(/tmp|/var/tmp|/var/folders)(/|$)|/(\.?scratch|scratchpad)(/|$)")
+SLASH = re.compile(r"/[\w:.-]+(\s+\S+)?\Z")  # a message that is only a slash command, such as `/review main`
+# What starts a turn. A message he sends from his phone, or while Codex works, waits in the queue, so `queue` never
+# marks a machine's.
+HIS_TURNS, OTHERS_TURNS = (None, "user", "queue", "goal"), ("agent", "exec")
+
+
+def codex_home(path):
+    """The id of the conversation at `path` when he may type in it, None when he can't: a batch run, a subagent, or one that
+    ran in a temporary or scratch folder. "" when nothing is written yet. Unread or OSError when nobody can say."""
+    t = rollout.thread(path)
+    if t["whose"] in ("exec", "subagent"):
+        return None
+    if t["whose"] != "home" or not isinstance(t["cwd"], str) or not isinstance(t["id"], str):
+        if next(rollout.rows(path), None) is None:
+            return ""
+        raise Unread("it doesn't say whose it is, or where it ran")
+    return None if SCRATCH.search(t["cwd"]) else t["id"]
+
+
+def _codex_rows_checked(path):
+    """The conversation's rows for rollout.messages(). Raises Unread on a shape that could hide a message of his."""
+    begun, quiet = {}, set()  # what started each turn, and the turns that hold a message or never do
+    for row, _ in rollout.since(path, 0, ("item_completed", "task_started", "task_complete")):
+        event, payload, item = rollout.event_of(row), row["payload"], rollout.item_of(row)
+        turn = payload.get("turn_id")
+        if row["type"] == "unreadable":
+            raise Unread("a row doesn't read")
+        if event == "task_started":
+            origin = payload.get("turn_attribution")
+            begun[turn] = origin.get("turn_trigger") if isinstance(origin, dict) else None
+        elif item.get("type") in ("UserMessage", "ContextCompaction", "EnteredReviewMode", "ExitedReviewMode"):
+            quiet.add(turn)
+        elif event == "task_complete" and begun.get(turn) in ("user", "queue") and turn not in quiet \
+                and payload.get("error") is None:
+            raise Unread("a turn he began holds no message")
+        yield row
+
+
+def codex_said(path):
+    """[{t, text, his, client, last, last_t}] for each message sent to Codex in one conversation, from its start: `client` is
+    the message's own id, or None, and `last` what Codex had said before it, at `last_t`.
+
+    `his` is false for a turn another agent or a batch run started, AUTOMATED's prompts, and a message that is only a
+    slash command. codex_typed() leaves those out, and what another program sent. Codex marks no pasted text, so a long
+    paste counts. Raises Unread or OSError rather than give part of a conversation."""
+    out, last, last_t = [], None, None
+    for m in rollout.messages(_codex_rows_checked(path)):
+        if m["who"] == "codex":
+            if m["text"]:
+                last, last_t = m["text"], m["at"]
+            continue
+        if m["at"] is None or not (m["text"] or m["images"]):
+            raise Unread("a message has no time, or its words are in a new shape")
+        if m["trigger"] not in HIS_TURNS + OTHERS_TURNS:
+            raise Unread("something new started a turn: %.40r" % (m["trigger"],))
+        if m["text"]:
+            his = m["trigger"] in HIS_TURNS and not AUTOMATED.search(m["text"]) and not SLASH.match(m["text"])
+            out.append({"t": m["at"], "text": m["text"], "his": his, "client": m["client"], "last": last, "last_t": last_t})
+    return out
+
+
+def words_id(text):
+    """A message's words as a short mark, whatever its spaces and line breaks."""
+    return hashlib.md5(" ".join(text.split()).encode("utf-8", "ignore")).hexdigest()
+
+
+def codex_sends():
+    """What another program sent into Codex conversations on this Mac: nothing keeps a list here."""
+    return []
+
+
+def codex_sent(threads, sends):
+    """The (t, words) marks of the messages the ledger's `sends` put in `threads`, {thread: {mark: message}}. A send is the
+    message with its id. Without one, or while no message has it, it's one with the same words from about then: the last before
+    it was seen to arrive, or the first since it was sent when nobody saw that, else the nearest. It's never one that has
+    another send's id, and each send takes out one message at most."""
+    named = {(thread, m["client"]): mark for thread, said in threads.items() for mark, m in said.items() if m["client"]}
+    taken, machine, loose = set(), set(), []
+    for s in sends:
+        mark = named.get((s["thread"], s["client"])) if s["client"] else None
+        if mark:
+            taken.add((s["thread"], mark))
+            if not s["own"]:
+                machine.add(mark)
+        elif not s["own"]:
+            loose.append(s)
+    for s in sorted(loose, key=lambda s: s["at"]):
+        near = [mark for mark, m in threads.get(s["thread"], {}).items()
+                if mark[1] == s["words"] and s["from"] <= mark[0] <= s["until"] and (s["thread"], mark) not in taken
+                and not (s["client"] and m["client"])]
+        if near:
+            seen = s.get("seen") or s["at"]
+            mark = min(near, key=lambda mark: (mark[0] < s["at"] or seen > s["at"] and mark[0] > seen, abs(mark[0] - seen)))
+            taken.add((s["thread"], mark))
+            machine.add(mark)
+    return machine
+
+
+def codex_typed(said, sends):
+    """[(message, whether it's the first he typed in its conversation)] for the ones he typed among `said`, in order: dicts
+    with `thread`, `t`, `words` (words_id), `client` and `his`, whole conversations from as many copies as there are. A
+    message in two copies counts once. The machine's sends go before the first is decided."""
+    threads = {}
+    for m in said:
+        threads.setdefault(m["thread"], {}).setdefault((m["t"], m["words"]), m)
+    machine, out = codex_sent(threads, sends), {}
+    for messages in threads.values():
+        first = True
+        for mark in sorted(messages):
+            if messages[mark]["his"] and mark not in machine:
+                out.setdefault(mark, (messages[mark], first))
+                first = False
+    return [out[mark] for mark in sorted(out)]
+
+
+# What codex_scan() keeps of each message, beside what its caller adds: each key's types, or a check of its value.
+CODEX_ROW = {"t": lambda t: isinstance(t, (int, float)) and 0 <= t < 1e11, "words": str, "client": (str, type(None)), "his": bool}
+
+
+def _codex_usable(entry, shape):
+    """Whether a kept conversation is in the shape codex_scan() writes. One that isn't is read again."""
+    if not isinstance(entry, dict) or not all(isinstance(entry.get(k), int) for k in ("size", "mtime")):
+        return False
+    fits = lambda v, want: isinstance(v, want) if isinstance(want, (type, tuple)) else want(v)  # noqa: E731
+    thread, rows = entry.get("thread", ""), entry.get("rows")
+    if not isinstance(rows, list) or (rows if thread is None else not isinstance(thread, str) or not thread):
+        return False
+    return all(isinstance(r, dict) and all(k in r and fits(r[k], want) for k, want in shape.items()) for r in rows)
+
+
+def _codex_keep(cache, version, shape, new, found, reach):
+    """Adds the conversations in `new` to `cache`, under a lock, since two reads can run at once. One that isn't in `found`
+    goes once its last change is over `reach` seconds old."""
+    import fcntl
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            oldest = (time.time() - reach) * 1e9
+            files = {n: e for n, e in _load(cache, version).items()
+                     if _codex_usable(e, shape) and (n in found or e["mtime"] > oldest)}
+            files.update(new)
+            _save(cache, files, version)
+    except OSError as e:
+        print("replies: Codex's conversations weren't kept: %s" % e, file=sys.stderr)
+
+
+def codex_scan(since, until, row, shape, cache, version, reach=0, newest=False, save=True):
+    """({name: entry}, {path: why it doesn't read}, [paths left for the next read]) for this Mac's Codex conversations
+    changed since `since`. An entry is {"thread", "size", "mtime", "rows"}: `thread` is None for one he can't type in, and
+    a row is what `row(message)` gives for each of codex_said()'s, with CODEX_ROW's keys, in the `shape` given.
+
+    None is begun past `until` (epoch seconds, or None). Each is kept in `cache` as it's read, by its home and file name, so
+    one that is packed or archived stays the same one, and a read that runs out of time or is killed goes on from there next
+    time. Without `save` nothing is written. OSError when the conversations can't be listed."""
+    found = {}
+    for path in rollout.rollouts(since=since, archived=True):
+        home = re.split(r"/(?:archived_)?sessions/", path)[0]
+        found[os.path.join(home, os.path.basename(path).split(".jsonl")[0])] = path
+    had = _load(cache, version)
+    kept = {n: e for n, e in had.items() if _codex_usable(e, shape)}
+
+    def one(name):
+        """(the entry or None, whether it's new, why there is none)"""
+        was = kept.get(name)
+        if was and was["thread"] is None:
+            return was, False, None
+        try:
+            st = os.stat(found[name])
+            if was and (was["size"], was["mtime"]) == (st.st_size, st.st_mtime_ns):
+                return was, False, None
+            if until is not None and time.time() >= until:
+                return None, False, "late"
+            thread = codex_home(found[name])
+            if thread == "":
+                return None, False, None
+            rows = [row(m) for m in codex_said(found[name])] if thread else []
+            return {"thread": thread, "size": st.st_size, "mtime": st.st_mtime_ns, "rows": rows}, True, None
+        except Exception as e:  # OSError, Unread, or a shape nobody foresaw: one conversation never costs the others
+            return None, False, "%s: %s" % (type(e).__name__, e)
+
+    names = list(reversed(list(found))) if newest else list(found)
+    entries, new, unread, left, saved = {}, {}, {}, [], time.monotonic()
+    with ThreadPoolExecutor(8) as pool:
+        jobs = {pool.submit(one, name): name for name in names}
+        for job in as_completed(jobs):
+            name, (entry, fresh, why) = jobs[job], job.result()
+            if why == "late":
+                left.append(found[name])
+            elif why:
+                unread[found[name]] = why
+            elif entry:
+                entries[name] = entry
+            if fresh:
+                new[name] = entry
+            if save and new and time.monotonic() - saved > SAVE_EVERY:
+                _codex_keep(cache, version, shape, new, found, reach)
+                new, saved = {}, time.monotonic()
+    if save and (new or any(n not in found for n in had) and not reach):
+        _codex_keep(cache, version, shape, new, found, reach)
+    return entries, unread, left
+
+
+def codex_rows(since, seconds=CODEX_SECONDS):
+    """replies()'s rows for this Mac's Codex conversations since `since`, newest conversation first for at most `seconds`.
+    What can't be read is named on stderr and left out, and the next call tries it again."""
+    if rollout is None:
+        return []
+
+    def row(m):
+        return dict(_reply(m["t"], m["text"], False, m["last"], m["last_t"]), words=words_id(m["text"]), client=m["client"],
+                    his=m["his"])
+    try:
+        sends = codex_sends()
+        entries, unread, left = codex_scan(since, time.time() + seconds, row, dict(ROW, **CODEX_ROW), CODEX_CACHE,
+                                           CODEX_CACHE_VERSION, newest=True)
+    except (OSError, Unread) as e:
+        print("replies: Codex's conversations are left out: %s" % e, file=sys.stderr)
+        return []
+    for path, why in unread.items():
+        print("replies: Codex: %s: %s" % (os.path.basename(path).split(".jsonl")[0], why), file=sys.stderr)
+    if left:
+        print("replies: Codex: %d of %d conversations wait for the next read" % (
+            len(left), len(left) + len(entries) + len(unread)), file=sys.stderr)
+    typed = codex_typed([dict(r, thread=e["thread"]) for e in entries.values() for r in e["rows"]], sends)
+    # The first is his first message, or any sent before Codex had said a word, as replies() has it.
+    return [dict({k: v for k, v in m.items() if k in ROW}, first=first or m["first"]) for m, first in typed if m["t"] >= since]
+
+
+def joined(claude, codex):
+    """{day: entry} with Codex's part of each day added to Claude's, for leverage.py's days, its words by kind and
+    rhythm.py's times. From CODEX_SINCE on, a day only one side holds is left out: its words aren't known. An earlier day
+    is Claude's alone."""
+    out = {}
+    for day, a in claude.items():
+        if day < CODEX_SINCE:
+            out[day] = a
+            continue
+        try:
+            b, both = codex[day], {}
+            for k, v in a.items():
+                if k == "hour_words":
+                    hours = collections.Counter()
+                    for h, w in v + b[k]:
+                        hours[h] += w
+                    both[k] = sorted([h, w] for h, w in hours.items())
+                elif k == "active":
+                    both[k] = sorted(set(v) | set(b[k]))
+                else:
+                    both[k] = sorted(v + b[k]) if isinstance(v, list) else v + b[k]
+            out[day] = both
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
 def collect(days, pattern=TRANSCRIPTS, cache=None):
-    """Every reply of the last `days` days in the transcripts `pattern` names. `cache` defaults to CACHE for the real
-    transcripts and to none for any other pattern."""
+    """Every reply of the last `days` days in the transcripts `pattern` names, and for the real transcripts in this Mac's
+    Codex conversations too. `cache` defaults to CACHE for the real transcripts and to none for any other pattern."""
     cache = (CACHE if pattern == TRANSCRIPTS else None) if cache is None else cache
     since = (dt.datetime.combine(dt.date.today(), dt.time()) - dt.timedelta(days=days - 1)).timestamp()
     kept = _load(cache) if cache else {}
@@ -299,6 +584,8 @@ def collect(days, pattern=TRANSCRIPTS, cache=None):
     if cache and (changed or kept.keys() != files.keys()):
         _save(cache, files)
     rows = [dict(r) for entry in files.values() for r in entry["rows"] if r["t"] >= since]
+    if pattern == TRANSCRIPTS:
+        rows += codex_rows(since)
     for r in rows:
         r["kind"] = kind(r)
     return rows

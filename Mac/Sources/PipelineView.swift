@@ -2,7 +2,7 @@ import Charts
 import SwiftUI
 
 /// The Pipeline popover: the header's counts, then sections that fold to one line with their numbers and
-/// a small graphic, as the Macs popover's do. Live, merges and agents start open.
+/// a small graphic, as the Macs popover's do. Lands and Working start open.
 struct PipelineView: View {
     var store: PipelineStore
     var scrolls = true
@@ -50,8 +50,9 @@ struct PipelineView: View {
         // Rows are links; without this the first one shows a focus ring when the popover opens.
         .focusEffectDisabled()
         .task {
-            // The phone's -demoPanel blockers fixture opens just this folded section.
+            // The phone's -demoPanel blockers and landing open just that folded section.
             if demoPanel == "blockers" { folds.bring("Blockers"); return }
+            if demoPanel == "landing" { folds.bring("Landing"); return }
             // A demo screenshot on the phone opens the newest Merged bar's breakdown or the first cloud session's detail
             // once the screen has read its parts.
             guard demoPanel == "merge" || demoPanel == "cloud" else { return }
@@ -72,8 +73,8 @@ struct PipelineView: View {
                 // every popover opens at about the same height.
                 VStack(alignment: .leading, spacing: SectionTitle.gap) {
                     merges(r)
-                    // How long those lands took, under the lands.
-                    flowSection
+                    // How long those lands took and what waits to land, under the lands.
+                    landingSection(r)
                     agents(r)
                     // Every workspace by stage, under the sessions at work. ParaDev lists them.
                     if r.has("ParaDev") { workspacesSection }
@@ -128,44 +129,63 @@ struct PipelineView: View {
     private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && (expandAll || folds.isOpen(name, opens)) }
 
     private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool, accessory: AnyView? = nil,
-                         note: String = "", @ViewBuilder _ body: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, toggle: {
+                         note: String = "", key: TrendKey? = nil, @ViewBuilder _ body: @escaping () -> some View) -> some View {
+        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, key: key, toggle: {
             folds.click(name, from: isOpen(name, opens))
         }, content: body)
     }
 
-    /// Follows the picked range and the stage picked in the open chart (Landing or Lead). Closed: that stage across every
-    /// repo, as bars of its median over the range and the range's median and slowest 10%.
-    @ViewBuilder private var flowSection: some View {
-        if let f = store.flow {
-            let to = Date.now.timeIntervalSince1970
-            let span = min(range.seconds, TimeRange.d90.seconds)
-            let picked = FlowReading.charted.first { $0.0 == flowStage } ?? FlowReading.charted[0]
-            let lead = f.stats(picked.0, from: to - span)
-            let n = f.changes(from: to - span).count
-            let bins = range == .h2 ? 12 : range == .d1 ? 24 : range == .d7 ? 14 : 30
+    /// Land time, Queue time and Land queue in one section. Closed: what's wrong first, then the
+    /// range's median time to land with bars of it, the lands waiting and the longest of those waits. It follows the picked
+    /// range and the stage picked in the open chart (Landing or Lead).
+    @ViewBuilder private func landingSection(_ r: PipelineReading) -> some View {
+        let flow = store.flow.map { f in (reading: f, head: FlowHead(f, stage: flowStage, range: range)) }
+        let slow = Self.unreadRepos(store.flow?.missing ?? [])
+        if let flow {
+            section("Landing", lines: Header.lines(slow.map { Text($0).foregroundStyle(Theme.amber) } + flow.head.parts, keep: 1 + slow.count),
+                    level: slow.isEmpty ? 0 : 1, opens: false, accessory: flow.head.bars, note: slow.joined()) {
+                timeToLand(flow.reading)
+            }
+        }
+    }
+
+
+    /// The open section's times: what each stage took, then the picked stage over the range.
+    private func timeToLand(_ f: FlowReading) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            let n = f.changes(from: Date.now.timeIntervalSince1970 - min(range.seconds, TimeRange.d90.seconds)).count
+            Text("Time to land, \(Format.short(n)) changes").font(.caption2).foregroundStyle(.secondary)
+            FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))))
+        }
+    }
+
+    /// Landing's closed header from flow.py: the picked stage across every repo as its median, how it runs now and its
+    /// slowest 10%, over bars of the median.
+    private struct FlowHead {
+        var parts: [Text]
+        var bars: AnyView
+
+        init(_ f: FlowReading, stage: String, range: TimeRange, now: Date = .now) {
+            let to = now.timeIntervalSince1970, span = min(range.seconds, TimeRange.d90.seconds)
+            let picked = FlowReading.charted.first { $0.0 == stage } ?? FlowReading.charted[0]
+            let usual = f.stats(picked.0, from: to - span)
             // The last twelfth of the range against the whole, as the open chart's trailing window: green when it's
             // more than a tenth faster, amber when more than a tenth slower.
             let latest = f.stats(picked.0, from: to - span / 12).flatMap { $0.n >= 5 ? $0 : nil }
             let tone: Color = {
-                guard let l = latest, let u = lead else { return .secondary }
+                guard let l = latest, let u = usual else { return .secondary }
                 return l.median < u.median * 0.9 ? Theme.green : l.median > u.median * 1.1 ? Theme.amber : .secondary
             }()
-            let unread = Self.unreadRepos(f.missing).map { Text($0).foregroundStyle(Theme.amber) }
-            let lines = lead.map { u in
-                Header.lines([Header.num(FlowReading.duration(u.median)) + Text(" median \(picked.1.lowercased())")] + unread
-                           + (latest.map { [Text("now ") + Header.num(FlowReading.duration($0.median), tone == .secondary ? .primary : tone)] } ?? [])
-                           + [Text("p90 \(FlowReading.duration(u.p90))")], keep: 1 + unread.count)
-            } ?? Header.lines([Text("no lands")] + unread, keep: 1 + unread.count)
-            let mini = f.binned(picked.0, from: to - span, to: to, count: bins).map { log10(1 + $0) }
-            Fold(name: "Land time", lines: lines, level: f.missing.isEmpty ? 0 : 1, open: isOpen("Land time", false),
-                 // Log scale, so one slow stretch doesn't flatten the rest; the newest bar takes the trend's color.
-                 accessory: AnyView(MiniBars(values: mini, colors: mini.indices.map { $0 == mini.count - 1 ? tone : .secondary })),
-                 note: "\(Format.short(n)) changes", toggle: {
-                     folds.click("Land time", from: isOpen("Land time", false))
-                 }) {
-                FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))))
-            }
+            // The section's own name says the usual stage; only Lead needs naming.
+            parts = usual.map { u in
+                [Header.num(FlowReading.duration(u.median), picked.0 == "landing" ? "median" : "median \(picked.1.lowercased())")]
+                    + (latest.map { [Text("now ") + Header.num(FlowReading.duration($0.median), tone == .secondary ? .primary : tone)] } ?? [])
+                    + [Text("p90 \(FlowReading.duration(u.p90))")]
+            } ?? [Text("no lands")]
+            // Log scale, so one slow stretch doesn't flatten the rest; the newest bar takes the trend's color.
+            let mini = f.binned(picked.0, from: to - span, to: to, count: range == .h2 ? 12 : range == .d1 ? 24 : range == .d7 ? 14 : 30)
+                .map { log10(1 + $0) }
+            bars = AnyView(MiniBars(values: mini, colors: mini.indices.map { $0 == mini.count - 1 ? tone : .secondary }))
         }
     }
 
@@ -232,7 +252,8 @@ struct PipelineView: View {
     /// and the queue in its own section, so the header doesn't repeat them.
     private func header(_ r: PipelineReading) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HeroLine(value: "\(r.lastHour)", label: "landed in the last hour") { EmptyView() }
+            HeroLine(value: "\(r.lastHour)", label: "landed in the last hour") {
+            }
             rangeRow(r).padding(.top, 4)
         }
     }
@@ -336,7 +357,7 @@ struct PipelineView: View {
                        accessory: l.map { _ in AnyView(StackedMiniBars(bars: shape)) },
                        note: l.map { "\($0.now.total) agents now · \($0.peak()) peak 1h" } ?? "") {
             SessionsPanel(live: l, day: store.live.day, hours: store.sessions, days: store.sessionDays, starts: store.starts,
-                          codexStarts: store.sessionsCodex)
+                          codexStarts: store.sessionsCodex, readAt: store.sessionsAt)
         }
     }
 
@@ -390,7 +411,22 @@ struct PipelineView: View {
         let ticks = recent ? Self.ticks(slot: fine ? 300 : 3600, count: count) : Self.ticks(days: days, count: count)
         let width: CGFloat = recent ? min(30, max(3, 260 / CGFloat(count))) : days == 7 ? 1.6 : days == 30 ? 9 : 3
         let over = recent && range > .d1 ? "24h" : range == .d182 && !recent ? "90d" : range.label
-        let y = YScale(peak: Double(Dictionary(grouping: bars, by: \.hour).values.map { $0.reduce(0) { $0 + $1.n } }.max() ?? 0))
+        // The average over every project, from as far back as the history goes. None up to 24h, which has too few bars.
+        let average: [RollingAverage.Point] = {
+            guard !recent, let h else { return [] }
+            let window = byDay ? RollingAverage.days : RollingAverage.hours
+            let have = byDay ? h.days : h.slot(.now) + 1
+            let n = min(count + window, have)
+            let totals = names.map { byDay ? h.days($0, last: n) : h.hours($0, last: n) }
+                .reduce(Array(repeating: 0, count: n)) { zip($0, $1).map(+) }
+            return RollingAverage.points(totals.map(Double.init), window: window, shown: count)
+        }()
+        let tallest = Double(Dictionary(grouping: bars, by: \.hour).values.map { $0.reduce(0) { $0 + $1.n } }.max() ?? 0)
+        // Only a day's bar has a rest of the day to fill in.
+        let soFar = Double(bars.reduce(0) { $0 + ($1.hour == 0 ? $1.n : 0) })
+        let projected = byDay && !recent ? h.flatMap { RestOfDay.lands($0, repos: names, read: store.historyAt) } : nil
+        // The line can start above every bar, when busier days came before the chart.
+        let y = YScale(peak: max(tallest, projected ?? 0, average.map(\.value).max() ?? 0))
         // Closed: the chart's bars stacked by the same projects in the same colors, the range's total and its rate.
         // The last hour is the popover's headline, so the header leaves it out.
         let stacks = MiniBars.binned(Dictionary(grouping: bars, by: \.hour).sorted { $0.key < $1.key }.map { slot in
@@ -399,6 +435,8 @@ struct PipelineView: View {
         let total = bars.reduce(0) { $0 + $1.n }
         let spanHours = recent ? (range > .d1 ? 24 : range.hours) : Double(days * 24)
         let rate = spanHours > 24 * 7 ? "\(Format.short(Double(total) / spanHours * 24))/day" : "\(Format.short(Double(total) / spanHours))/h"
+        let averageKey = average.last.map { TrendKey(label: byDay ? "7-day avg" : "24h avg", value: Format.short($0.value) + (byDay ? "/d" : "/h"),
+                                                           today: projected.map(Format.short)) }
         let top = shown.map { ($0.name, $0.counts.reduce(0, +)) }.max { $0.1 < $1.1 }
         let lines = Header.lines([Header.num(Format.short(total)) + Text(" in \(over)"), Text(rate)]
                                + (stale ? [Text("old").foregroundStyle(Theme.amber)] : [])
@@ -425,13 +463,19 @@ struct PipelineView: View {
             })
         }
         return section("Lands", lines: lines, level: stale ? 1 : 0, opens: true,
-                       accessory: AnyView(StackedMiniBars(bars: stacks.map { Array(zip($0, colors)) }))) {
-            Chart(bars) { b in
-                BarMark(x: .value("slot", b.hour), y: .value("merged", b.n),
-                        width: .fixed(width))
-                    .foregroundStyle(by: .value("repo", b.repo))
-                    .cornerRadius(2)
-                    .opacity(mergeHover == nil || mergeHover == b.hour ? 1 : 0.55)
+                       accessory: AnyView(StackedMiniBars(bars: stacks.map { Array(zip($0, colors)) })), key: averageKey) {
+            Chart {
+                ForEach(bars) { b in
+                    BarMark(x: .value("slot", b.hour), y: .value("merged", b.n),
+                            width: .fixed(width))
+                        .foregroundStyle(by: .value("repo", b.repo))
+                        .cornerRadius(2)
+                        .opacity(mergeHover == nil || mergeHover == b.hour ? 1 : 0.55)
+                }
+                if let projected {
+                    RestOfDayBar(x: .value("slot", 0), from: soFar, to: projected, width: width)
+                }
+                TrendLine(points: average.map { (x: $0.offset, y: $0.value) })
             }
             .chartForegroundStyleScale(domain: shown.map(\.name), range: colors)
             .chartXAxis {
@@ -538,9 +582,6 @@ struct PipelineView: View {
     }
 
     // MARK: queue
-
-
-    // MARK: phone checks
 
 
     // MARK: agents
@@ -715,9 +756,8 @@ struct PipelineView: View {
     }
 
 
-
     static func age(_ minutes: Int) -> String {
-        minutes >= 60 ? "\(minutes / 60)h\(String(format: "%02d", minutes % 60))" : "\(minutes)m"
+        minutes >= 60 ? Format.hours(Double(minutes)) : "\(minutes)m"
     }
 
 }
@@ -749,19 +789,6 @@ private struct StageDots: View {
             }
         }
         .padding(.top, 3)  // The first row sits on the name's line.
-    }
-}
-
-/// One small square per item, up to `limit`, for a section header.
-private struct Pips: View {
-    var colors: [Color]
-    var limit = 16
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(Array(colors.prefix(limit).enumerated()), id: \.offset) { _, c in
-                RoundedRectangle(cornerRadius: 1).fill(c).frame(width: 5, height: 8)
-            }
-        }
     }
 }
 

@@ -85,6 +85,8 @@ final class QuotasStore {
     var pickedRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: pickedMinutes) }
     /// Pace band's rate (Burn.recent), or the picked window's from a Mac whose feed has no such window yet.
     var recentRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: Burn.recent) ?? pickedRate }
+    /// What Pace band draws. After 12 hours unread there's no rate left, and the section stays to say it's unread.
+    var paceRate: (minutes: Int, perHour: Double)? { recentRate ?? (burn?.paceUnread == nil ? nil : (Burn.recent, 0)) }
 
     /// The runway's hourly use for the next week: the `minutes` window's rate, spread over the hours the way
     /// last week used it. Before cswap's log loads, Fleet's own last 24 hours, flat.
@@ -213,20 +215,27 @@ final class QuotasStore {
         let (claudeSubs, codex, devin) = await (c, x, d)
         // The Macs whose logins this refresh read, for the login alerts: a kept reading is shown, but never alerted on.
         var answered: Set<String> = []
-        if let claudeSubs {
+        // With the keychain locked, whether this Mac's logins are out is unknown: they stay as they were.
+        let ownLogins = claudeSubs.map { !$0.contains { $0.loginUnread == true } } ?? false
+        if var claudeSubs {
+            if !ownLogins {
+                let out = Set(claude.filter(\.needsLogin).compactMap(\.email))
+                for i in claudeSubs.indices where claudeSubs[i].email.map(out.contains) == true { claudeSubs[i].needsLogin = true }
+            }
             // Other Macs' logins, read at most every 5 minutes; a Mac that doesn't answer keeps its last reading.
             if now.timeIntervalSince(remoteReadAt) > 300 {
                 remoteReadAt = now
                 let all = Host.all()
                 let wanted = RemoteLogins.hosts(all)
-                let fresh = await RemoteLogins.read(wanted)
+                let asks = false
+                let fresh = await RemoteLogins.read(wanted, asks: asks)
                 // A Mac that stopped taking sessions loses its kept reading; an unreadable hosts.json keeps them all.
                 remote = fresh + remote.filter { old in
                     !fresh.contains { $0.host == old.host } && (all.isEmpty || wanted.contains { $0.key == old.host.key })
                 }
                 answered = Set(fresh.map(\.host.name))
             }
-            claude = Sub.ordered(RemoteLogins.annotate(claudeSubs, with: remote))
+            claude = markLogins(Sub.ordered(RemoteLogins.annotate(claudeSubs, with: remote)), own: ownLogins, answered: answered, now: now)
         }
         // Each service's own read, which `readAt` dates by kind.
         let services = [codex, devin].compactMap { $0 }
@@ -255,8 +264,23 @@ final class QuotasStore {
             alerts.check(fleet: fleet, rates: runwayRates(minutes: TimeRange.d1.minutes, now: now),
                          devin: others.first { $0.kind == .devin }, claude: claude,
                          // When the readings came in, not when the refresh began: the login rule's clock starts here.
-                         logins: Alerts.LoginReads(own: claudeSubs != nil, macs: answered), now: .now)
+                         logins: Alerts.LoginReads(own: ownLogins, macs: answered), now: .now)
         }
+    }
+
+    /// Dates what's out and, on the daily Mac, starts relogin for what has stayed out (LoginWatch).
+    private func markLogins(_ subs: [Sub], own ownRead: Bool, answered: Set<String>, now: Date) -> [Sub] {
+        #if os(macOS)
+        let hosts = Host.all(), here = Host.this(hosts), own = here?.name ?? "this Mac"
+        var clock = UserDefaults.standard.dictionary(forKey: LoginWatch.clockKey) as? [String: Double] ?? [:]
+        let before = clock, fresh = ownRead ? answered.union([own]) : answered
+        let out = LoginWatch.mark(subs, own: own, fresh: fresh, tries: LoginTry.here() + LoginTry.started + remote.flatMap(\.tries), hosts: hosts,
+                                  clock: &clock, now: now)
+        if clock != before { UserDefaults.standard.set(clock, forKey: LoginWatch.clockKey) }
+        return out
+        #else
+        return subs
+        #endif
     }
 
     /// Claude turned off here: its accounts go, with all that was worked out from them, even when nothing else answers
@@ -279,7 +303,7 @@ final class QuotasStore {
     /// Everything worked out from `claude`, `others` and the logs after a read.
     func settle(now: Date) {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
-        let steps = burnLog.read(now: now)
+        let steps = burnLog.read(now: now, beats: history.times, woke: Burn.woke)
         let used2h = burnLog.used(minutes: 120, now: now), lately = burnLog.used(minutes: Burn.current, now: now)
         let starts = NewSessions.defaultLogin
         let freeResets = freeResets(claude, now: now)

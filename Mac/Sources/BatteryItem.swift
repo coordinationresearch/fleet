@@ -277,7 +277,7 @@ enum SaverMark {
     /// with nothing left on this Mac.
     static func tooltip(_ s: SaverState?) -> String? {
         switch (s?.mode, s?.move) {
-        case ("out", _): "Out mode: builds and tests run on the worker."
+        case ("out", _): "Out mode: " + (s?.outLines ?? "builds and tests run on the worker.")
         case ("check-in", "done"): "Check-in mode: sessions run on the worker, so the lid can close."
         case ("check-in", "moving"): "Check-in mode: sessions are moving to the worker, so keep the lid open until it's done."
         case ("check-in", _): "Check-in mode: some sessions stayed on this Mac and pause while the lid is closed."

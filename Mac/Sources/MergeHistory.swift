@@ -13,12 +13,16 @@ struct MergeHistory: Codable, Equatable, Sendable {
     var projects: [String: [Int]]?
     /// Repos whose gh query failed for some day; their counts are short.
     var missing: [String]
+    /// The time zone its days are in, the reading Mac's; nil from before 2026-12-26.
+    var zone: String? = nil
+    /// When each series with another Mac's lands in it was read, in seconds since 1970: the older of the two reads.
+    var asOf: [String: Double]? = nil
 
     var startDate: Date { Date(timeIntervalSince1970: start) }
 
     /// The hour slot `date` falls in, counting from the first midnight.
     func slot(_ date: Date, calendar: Calendar = .current) -> Int {
-        let day = calendar.dateComponents([.day], from: calendar.startOfDay(for: startDate), to: calendar.startOfDay(for: date)).day ?? 0
+        let day = calendar.days(from: startDate, to: date)
         return day * 24 + calendar.component(.hour, from: date)
     }
 
@@ -61,7 +65,9 @@ struct MergeHistory: Codable, Equatable, Sendable {
     /// About 25 seconds the first time on a Mac (90 days of gh queries), about a second after.
     static func read() async -> MergeHistory? {
         guard let script else { return nil }
-        return await Readers.run("/usr/bin/python3", [script, "90"], timeout: 300)
+        var h = await Readers.run("/usr/bin/python3", [script, "90"], timeout: 300)
             .flatMap { try? JSONDecoder().decode(MergeHistory.self, from: $0) }
+        h?.zone = TimeZone.current.identifier
+        return h
     }
 }

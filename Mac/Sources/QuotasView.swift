@@ -12,6 +12,8 @@ struct QuotasView: View {
     var live: LiveStore?
     /// Spend a land, under spend now: the app passes it in, since its reading is Pipeline's.
     var spendALand: AnyView? = nil
+    /// The Spend card's split by who started it, for whether the Burn row picks the window.
+    var startedBy: ((Bool, Date?, Double?) -> AnyView)? = nil
     /// False for snapshots, which draw the whole sheet at full height.
     var scrolls = true
     /// Only the header, for a snapshot of it.
@@ -37,12 +39,13 @@ struct QuotasView: View {
     @State private var day: String?
     @State private var contentHeight: CGFloat = 600
 
-    init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, scrolls: Bool = true, initialExpanded: String? = nil,
+    init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, startedBy: ((Bool, Date?, Double?) -> AnyView)? = nil, scrolls: Bool = true, initialExpanded: String? = nil,
          headerOnly: Bool = false) {
         self.store = store
         self.headerOnly = headerOnly
         self.live = live
         self.spendALand = spendALand
+        self.startedBy = startedBy
         self.scrolls = scrolls
         _selected = State(initialValue: initialExpanded)
         _expanded = State(initialValue: initialExpanded)
@@ -78,14 +81,14 @@ struct QuotasView: View {
             // 2026-12-18 (user: the same 30 bars twice).
             let daily: AnyView? = dailyDays.flatMap { n in store.spendUpdatedAt == nil ? nil : AnyView(insights(.daily(n), today)) }
             // With no live ledger, a 30d or 90d pick still draws its days from the spend history.
-            if live != nil || daily != nil { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band, daily: daily, pick: picksWindow ? nil : TimeRange.d30.minutes).padding(.horizontal, 10) }
+            if live != nil || daily != nil { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band, daily: daily, startedBy: started, pick: picksWindow ? nil : TimeRange.d30.minutes).padding(.horizontal, 10) }
             // What that spend bought: dollars a land and its split by phase.
             if let spendALand { spendALand.padding(.horizontal, 10) }
             // Pace between spend now and the runway.
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
-            if let band = store.band, let rate = store.recentRate {
+            if let band = store.band, let rate = store.paceRate {
                 let past = PaceChart.past(store.burnSteps, now: store.burn?.now ?? .now, since: store.burn?.since, dark: store.burn?.dark)
-                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past).padding(.horizontal, 10)
+                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past, unread: paceUnread).padding(.horizontal, 10)
             }
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
             if !store.claude.isEmpty {
@@ -97,9 +100,15 @@ struct QuotasView: View {
                 .padding(.horizontal, 14).padding(.bottom, 8)
     }
 
+    /// Who started a bar's dollars, given a time in it and, for a day, what it cost, over the Spend card's window.
+    private var started: ((Date?, Double?) -> AnyView)? {
+        let picks = picksWindow
+        return startedBy.map { make in { make(picks, $0, $1) } }
+    }
+
     private func insights(_ part: InsightsSections.Part, _ today: (soFar: Double, projected: Double)?) -> some View {
         InsightsSections(store: store, extra: extraBinding.wrappedValue, day: day, version: store.version,
-                         setExtra: { extra = $0 }, setDay: { day = $0 }, todaySoFar: today?.soFar, todayProjected: today?.projected, part: part)
+                         setExtra: { extra = $0 }, setDay: { day = $0 }, startedBy: started, todaySoFar: today?.soFar, todayProjected: today?.projected, part: part)
             .equatable()
     }
 
@@ -311,15 +320,15 @@ struct QuotasView: View {
     /// The account whose login expired, here or on another Mac: "Test A login", or "2 logins". Short, so the header keeps it
     /// whole; `loginWhere` names the Macs for its tooltip.
     static func loginNote(_ subs: [Sub]) -> String? {
-        let dead = subs.filter { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
+        let dead = subs.filter { $0.loginExpired }
         guard let one = dead.first else { return nil }
         return dead.count > 1 ? "\(dead.count) logins" : "\(one.label) login"
     }
 
     /// Each expired login and where: "Test A: here, Nova".
     static func loginWhere(_ subs: [Sub]) -> String {
-        subs.filter { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
-            .map { "\($0.label): " + (($0.needsLogin ? ["here"] : []) + $0.loginExpiredOn).joined(separator: ", ") }
+        subs.filter { $0.loginExpired }
+            .map { "\($0.label): " + (($0.needsLogin && $0.disabled != true ? ["here"] : []) + $0.loginExpiredOn).joined(separator: ", ") }
             .joined(separator: "; ")
     }
 
@@ -328,7 +337,7 @@ struct QuotasView: View {
         let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
         let columns = widths, unread = self.unread
         // The band counts Claude only, and a Codex account can share a Claude one's name.
-        let lost = store.band.flatMap { b in key == "Claude" ? store.recentRate.map { b.expiring(at: $0.perHour).now } : nil } ?? [:]
+        let lost = store.band.flatMap { b in key == "Claude" && paceUnread == nil ? store.recentRate.map { b.expiring(at: $0.perHour).now } : nil } ?? [:]
         return VStack(alignment: .leading, spacing: 0) {
             Button { folds.click(key, from: open) } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -337,11 +346,11 @@ struct QuotasView: View {
                     Spacer(minLength: 8)
                     // Open, the rows show each account, so the header shows only what their colors mean.
                     if open, key == "Claude" {
-                        RecentUse.Key(starts: subs.contains { $0.takesNew == true }, used: columns.used > 0,
-                                      expires: subs.contains { lost[$0.label] != nil })
+                        RecentUse.Key(starts: subs.contains { $0.takesNew == true }, used: subs.contains { $0.used2h != nil },
+                                      expires: subs.contains { Band.lost($0, in: lost) != nil })
                     }
                     if !open {
-                        let dead = subs.contains { $0.needsLogin || !$0.loginExpiredOn.isEmpty }
+                        let dead = subs.contains { $0.loginExpired }
                         if key == "Claude" || key == "Other" {
                             // Drawn as the menu bar item draws them: red used over green left. Claude's sort
                             // by room; Other's keep the rows' order, as the menu bar keeps Codex and Devin.
@@ -381,7 +390,7 @@ struct QuotasView: View {
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, open ? SectionTitle.below - 4 : 2)
             if open { VStack(alignment: .leading, spacing: 0) { ForEach(subs) { sub in
-                SubRow(sub: sub, selected: sub.id == selected, widths: key == "Claude" ? columns : columns.plain, expiring: lost[sub.label] ?? 0, unread: unread) {
+                SubRow(sub: sub, selected: sub.id == selected, widths: columns, expiring: Band.lost(sub, in: lost) ?? 0, unread: unread) {
                     #if os(iOS)
                     // The tap that ends the long press opening its curve opens nothing.
                     if shown == sub.id { return }
@@ -396,8 +405,8 @@ struct QuotasView: View {
                         get: { shown == sub.id },
                         set: { if !$0 && shown == sub.id { hovered = nil; expanded = nil } }
                     ), arrowEdge: .leading) {
-                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [], expiring: lost[sub.label] ?? 0)
-                            .frame(width: 340 * widen).padding(8)
+                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [], expiring: Band.lost(sub, in: lost) ?? 0, unread: unread)
+                            .frame(width: 340 * widen).padding(16)
                     }
             }
             }.fadesIn() }
@@ -408,23 +417,30 @@ struct QuotasView: View {
 
     /// Whether cswap's reads failed for most of the window an account's current rate covers.
     private var unread: Bool { store.burn?.darkens(Burn.current) ?? false }
+    /// The pace averages 4 hours, so a short gap leaves it standing. Once the chart's last hour is unread, it isn't known.
+    private var paceUnread: Date? { store.burn?.paceUnread }
 
-    /// Name and trailing columns sized to the widest entry in the Claude and Other folds, so the bars take the rest.
+    /// The columns the Claude and Other folds share, so the bars take the rest. The name's holds the longest Claude name,
+    /// up to about 8 characters, then room for RecentUse's numbers whether or not any account has some:
+    /// sized to what was there, every bar moved 53 points when the first numbers came in.
     /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
     /// sub's text, and shared columns took that from every Claude bar.
     private var widths: SubRow.Widths {
         let name = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .medium)
         let trail = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .semibold)
         func w(_ s: String, _ f: PlatformFont) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: f]).width) }
-        let extraName: [CGFloat] = [], extraTrail: [CGFloat] = []
+        let extraTrail: [CGFloat] = []
         let small = PlatformFont.monospacedDigitSystemFont(ofSize: PlatformFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
-        let used = store.all.compactMap { $0.used2h.map { w(RecentUse.points($0), small) } }
-        let rates = store.all.compactMap { RecentUse.rate($0, unread: unread).map { w($0, small) } }
+        let used = (["8.8"] + store.all.compactMap { $0.used2h.map(RecentUse.points) }).map { w($0, small) }.max()! + 4
+        let rate = (["8.8/h"] + store.all.compactMap { RecentUse.rate($0, unread: unread) }).map { w($0, small) }.max()! + 7
+        let longest = store.all.filter { $0.kind == .claude }.map { w($0.label, name) }.max() ?? 0
         return SubRow.Widths(
-            name: ((store.all.map { w($0.label, name) } + extraName).max() ?? 80) + 4,
+            name: min(max(longest, w("OpenAI", name)), w("00000000", name)) + 2 + used + rate
+                // Room for the triangle beside a name while any login is out, on every row, so the bars still start together.
+                + (store.all.contains(where: \.loginOut) ? LoginMark.gap + LoginMark.width : 0),
             // Measured a refresh ahead too: "2h" turning into "90m" is wider, and the columns are sized once per refresh.
             trailing: ((store.all.flatMap { s in [0, 360].map { w(SubRow.trailingText(s, now: .now.addingTimeInterval($0)), trail) } } + extraTrail).max() ?? 90) + 2,
-            used: used.max().map { $0 + 4 } ?? 0, rate: rates.max().map { $0 + 7 } ?? 0)
+            used: used, rate: rate)
     }
 
 
@@ -446,7 +462,8 @@ struct QuotasView: View {
             guard let n = dailyDays else { return .ignored }
             let keys = InsightsSections.dailyKeys(store, n)
             guard !keys.isEmpty else { return .ignored }
-            let at = day.flatMap { keys.firstIndex(of: $0) } ?? keys.count - 1
+            // The first press opens today's menu, the next ones step from it.
+            guard let at = day.flatMap({ keys.firstIndex(of: $0) }) else { day = keys.last; return .handled }
             let step = (press.key == .leftArrow || press.key == "h") ? -1 : 1
             day = keys[min(keys.count - 1, max(0, at + step))]
         case .return, .space:
@@ -454,6 +471,7 @@ struct QuotasView: View {
             reveal(selected)
             expanded = expanded == selected ? nil : selected
         case .escape:
+            if day != nil { day = nil; return .handled }
             if expanded == nil { return .ignored }
             expanded = nil
         default: return .ignored
@@ -533,26 +551,28 @@ struct PaceSection: View {
     var window: Int
     /// The last day's hours, oldest first (PaceChart.past).
     var past: [Double?]
+    /// Since when cswap's reads fail, once that's long enough that the pace isn't known: it gets no verdict.
+    var unread: Date? = nil
 
     private func rate(_ v: Double) -> String { String(format: "%.1f", v) }
 
     var body: some View {
         // Closed by default: the menu bar's color already says where the pace sits.
-        let lately = Text(rate(now)).fontWeight(.semibold).foregroundStyle(color)
+        let lately = unread != nil && now <= 0 ? Text("") : Text(rate(now)).fontWeight(.semibold).foregroundStyle(color)
             + Text(" pts/h last \(TimeRange(rawValue: window)?.label ?? "\(window / 60)h") · ")
         let zone = Text(word).foregroundStyle(color)
         // Closed, what the floor is and when it ends, since it can halve within hours.
         let need = band.legs.first.flatMap { leg in
-            band.zoneNow(now) == .over ? nil : Text("needs ") + Text(rate(leg.needed)).fontWeight(.semibold) + Text(" for \(Format.span(hours: leg.lasts))")
+            unread != nil || band.zoneNow(now) == .over ? nil : Text("needs ") + Text(rate(leg.needed)).fontWeight(.semibold) + Text(" for \(Format.span(hours: leg.lasts))")
         }
         // Open, the chart has the band's numbers but not the rate, so that stays.
         Card(title: "Pace band", opens: false, summary: {
-            MiniMeter(value: now, floor: band.floor, ceiling: band.ceilingNow)
+            if unread == nil { MiniMeter(value: now, floor: band.floor, ceiling: band.ceilingNow) }
             (lately + (need ?? zone)).foregroundStyle(.secondary).monospacedDigit()
         }, note: { (lately + zone).foregroundStyle(.secondary).monospacedDigit() }) {
             VStack(alignment: .leading, spacing: 8) {
-                PaceChart(band: band, now: now, window: Double(window) / 60, past: past, color: color)
-                if let expires { Text(expires) }
+                PaceChart(band: band, now: now, window: Double(window) / 60, past: past, color: color, unread: unread != nil)
+                if unread == nil, let expires { Text(expires) }
                 if let free { Text(free).lineLimit(2) }
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
@@ -577,10 +597,12 @@ struct PaceSection: View {
 
 
     private var color: Color {
-        switch band.zoneNow(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
+        if unread != nil { return .secondary }
+        return switch band.zoneNow(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
     }
-    private var word: String {
-        switch band.zoneNow(now) { case .under: "\(rate(band.floor - now))/h too slow"; case .inside: "on pace"; case .over: "\(rate(now - band.ceilingNow))/h too fast" }
+    var word: String {
+        if let unread { return "unread since \(Format.when(unread))" }
+        return switch band.zoneNow(now) { case .under: "\(rate(band.floor - now))/h too slow"; case .inside: "on pace"; case .over: "\(rate(now - band.ceilingNow))/h too fast" }
     }
 }
 
@@ -635,12 +657,51 @@ struct AdviceLine: View {
     }
 }
 
+/// The left of every row in the accounts and Bills folds: its icon or dot, then its name in a column of a set width. A name
+/// too long for the column fades out at its end, where an ellipsis would take a letter or two more.
+struct RowName<Mark: View>: View {
+    var name: String
+    var width: CGFloat
+    /// The account whose login is out, for the red triangle right after its name.
+    var login: Sub?
+    var mark: Mark
+
+    init(_ name: String, width: CGFloat, login: Sub? = nil, @ViewBuilder mark: () -> Mark) {
+        self.name = name
+        self.width = width
+        self.login = login
+        self.mark = mark()
+    }
+
+    var body: some View {
+        HStack(spacing: ServiceIcon.gap) {
+            mark.frame(width: ServiceIcon.size)
+            HStack(spacing: LoginMark.gap) {
+                ViewThatFits(in: .horizontal) {
+                    text
+                    text.frame(width: width - (login == nil ? 0 : LoginMark.gap + LoginMark.width), alignment: .leading)
+                        .mask(alignment: .leading) {
+                            HStack(spacing: 0) {
+                                Rectangle().fill(Theme.ink)
+                                LinearGradient(colors: [Theme.ink, Theme.ink.opacity(0)], startPoint: .leading, endPoint: .trailing).frame(width: 16)
+                            }
+                        }
+                }
+                // Laid out first: offered half the width, ViewThatFits fades a name that fits.
+                if let login { LoginMark(sub: login).layoutPriority(1) }
+            }
+            .frame(width: width, alignment: .leading)
+        }
+    }
+
+    private var text: some View { Text(name).fontWeight(.medium).lineLimit(1).fixedSize() }
+}
+
 struct SubRow: View {
-    /// `used` and `rate` are RecentUse's two columns, 0 while no account has either.
+    /// `name` is everything between the icon and the bar. `used` and `rate`, RecentUse's two columns, come out of its end
+    /// on a row that has them, so every bar in the folds starts at the same place whatever its row shows.
     struct Widths {
         var name: CGFloat, trailing: CGFloat, used: CGFloat = 0, rate: CGFloat = 0
-        /// One name column as wide as the three, for a fold with no recent use to show, so its bars start in line.
-        var plain: Widths { Widths(name: name + used + rate, trailing: trailing) }
     }
     var sub: Sub
     var selected: Bool
@@ -649,18 +710,18 @@ struct SubRow: View {
     var expiring = 0.0
     /// cswap's reads are failing (RecentUse).
     var unread = false
-    /// Selects the row and opens its usage page. It sits on the row's parts, not around the whole row: a
-    /// tap gesture around the Log in buttons took their clicks, so only a button's left edge worked.
+    /// Selects the row and opens its usage page.
     var onTap: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 10) {
-                ServiceIcon(sub.kind, tint: sub.needsLogin ? Theme.amber : sub.takesNew == true ? Theme.claude : sub.loginExpiredOn.isEmpty ? .secondary : Theme.amber)
-                    .tip(sub.needsLogin ? "Login expired" : sub.loginExpiredOn.isEmpty ? "" : "Login expired on " + sub.loginExpiredOn.joined(separator: ", "))
                 HStack(spacing: 0) {
-                    Text(sub.label).fontWeight(.medium).lineLimit(1).frame(width: widths.name, alignment: .leading)
-                    if widths.used > 0 { RecentUse(sub: sub, widths: widths, unread: unread) }
+                    let recent = widths.used > 0 && (sub.used2h != nil || RecentUse.rate(sub, unread: unread) != nil)
+                    RowName(sub.label, width: widths.name - (recent ? widths.used + widths.rate : 0), login: sub.loginOut ? sub : nil) {
+                        ServiceIcon(sub.kind, tint: sub.takesNew == true ? Theme.claude : .secondary)
+                    }
+                    if recent { RecentUse(sub: sub, widths: widths, unread: unread) }
                 }
                 UsageBar(sub: sub, expiring: expiring)
                 // At least the column's width, never cut: a countdown that outgrows it between refreshes takes the room from its bar.
@@ -670,12 +731,10 @@ struct SubRow: View {
             .onTapGesture(perform: onTap)
             let lines = [Offer.rowLine(sub)].compactMap { $0 } + sub.extras
             if !lines.isEmpty {
-                HStack(spacing: 8) {
-                    EachMinute { Text(([Offer.rowLine(sub)].compactMap { $0 } + sub.extras).joined(separator: " · ")) }
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                        .contentShape(Rectangle())
-                        .onTapGesture(perform: onTap)
-                }
+                EachMinute { Text(([Offer.rowLine(sub)].compactMap { $0 } + sub.extras).joined(separator: " · ")) }
+                    .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onTap)
                 .padding(.leading, ServiceIcon.indent)
             }
         }
@@ -701,7 +760,7 @@ struct SubRow: View {
     /// Time to the reset, or why there isn't one.
     static func resetText(_ sub: Sub, now: Date = .now) -> String {
         if let reset = sub.weekReset { return Format.until(reset, now: now) }
-        if sub.needsLogin { return "log in" }
+        if sub.needsLogin { return "no login" }
         return sub.unstarted ? "unstarted" : "—"
     }
 
@@ -790,78 +849,178 @@ struct RecentUse: View {
     }
 }
 
-/// A sub's weekly curve against the even-pace line, and what it means.
+/// An account's details, which hovering its row opens: what's left, a login that's out, the week's curve against even
+/// pace, and its limits as bars.
 struct SubDetail: View {
     var sub: Sub
     var curve: [UsagePoint]
     /// Points that expire at the Pace band's pace.
     var expiring = 0.0
+    /// cswap's reads are failing (RecentUse).
+    var unread = false
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let start = sub.windowStart, let reset = sub.weekReset, let last = curve.last {
-                // Percent left, counting down from 100 like CodexBar's chart; the dashed line is even pace.
-                Chart {
-                    ForEach([(start, 100.0), (reset, 0.0)], id: \.1) { t, v in
-                        LineMark(x: .value("t", t), y: .value("left", v), series: .value("s", "pace"))
-                            .foregroundStyle(Color.secondary).lineStyle(StrokeStyle(lineWidth: 1.2, dash: [4, 4]))
-                    }
-                    ForEach(Array(curve.enumerated()), id: \.offset) { _, p in
-                        LineMark(x: .value("t", p.at), y: .value("left", 100 - p.used), series: .value("s", "left"))
-                            .foregroundStyle(Theme.color(sub.status))
-                            .lineStyle(StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-                    }
-                    PointMark(x: .value("t", last.at), y: .value("left", 100 - last.used))
-                        .foregroundStyle(Theme.color(sub.status)).symbolSize(70)
-                }
-                .chartXScale(domain: start...reset)
-                .chartYScale(domain: 0...100)
-                .chartYAxis {
-                    AxisMarks(position: .trailing, values: [0, 50, 100]) { _ in
-                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                        AxisValueLabel()
-                    }
-                }
-                .chartXAxis {
-                    AxisMarks(values: [start, reset]) { v in
-                        AxisValueLabel(anchor: v.index == 0 ? .topLeading : .topTrailing) {
-                            if let d = v.as(Date.self) {
-                                Text(d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) + "\n" + Format.time(d))
-                                    .multilineTextAlignment(v.index == 0 ? .leading : .trailing)
-                            }
-                        }
-                    }
-                }
-                .frame(height: 140)
-            }
-            ForEach(lines, id: \.self) { Text($0) }
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-        }
-        .padding(10)
+    /// The curve as far as it was read: a login that's out has nothing after its last reading.
+    static func known(_ sub: Sub, _ curve: [UsagePoint]) -> [UsagePoint] {
+        guard sub.needsLogin, let at = sub.lastGood else { return curve }
+        return curve.filter { $0.at <= at }
     }
 
-    private var lines: [String] {
-        // The full email first: the short names stop saying which account is which once there are a dozen.
-        var out: [String] = sub.email.map { [$0] } ?? []
-        if let s = sub.sessionUsed { out.append("Session \(Int(s))%" + (sub.sessionReset.map { " · resets \(Format.time($0))" } ?? "")) }
-        if let f = sub.fableUsed { out.append("Fable \(Int(f))%" + (sub.fableReset.map { " · resets \(Format.when($0))" } ?? "")) }
-        if let reset = sub.weekReset {
-            if sub.isFull {
-                let ranOut = curve.first(where: { $0.used >= 98 })?.at
-                out.append((ranOut.map { "Ran out \(Format.when($0)) · " } ?? "") + "resets \(Format.when(reset))")
-            } else if let pace = sub.pace {
-                let d = Int((sub.weekUsed - pace).rounded())
-                out.append(d > 0 ? "\(d) pts ahead of pace · resets \(Format.when(reset))" : "\(-d) pts under pace · resets \(Format.when(reset))")
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if sub.loginOut { LoginBox(sub: sub) }
+            if let start = sub.windowStart, let reset = sub.weekReset, let last = Self.known(sub, curve).last { chart(Self.known(sub, curve), start, reset, last) }
+            let says = Self.verdict(sub, curve: curve)
+            let expiring = sub.needsLogin ? 0 : expiring
+            if says != nil || expiring > 0.5 {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let says { (Text(says.0).fontWeight(.semibold) + Text(says.1).foregroundStyle(.secondary)).fixedSize(horizontal: false, vertical: true) }
+                    if expiring > 0.5 { Text("\(Format.short(expiring)) pts expire at the last 4 hours' pace").foregroundStyle(Theme.amber) }
+                }
+                .font(.callout)
+            }
+            if hasRows { Divider(); rows }
+        }
+        .monospacedDigit()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var name: String {
+        switch sub.kind {
+        case .claude, .devin: sub.label
+        case .codex: sub.label == "Codex" ? "Codex" : "Codex \(sub.label)"
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 9) {
+            ServiceIcon(sub.kind, tint: sub.takesNew == true ? Theme.claude : .secondary).padding(.top, 2)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(name).font(.headline)
+                // The full address too: the short names stop saying which account is which once there are a dozen.
+                if let email = sub.email { Text(email).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 1) {
+                // With the login out here, the last reading is the line under the curve, with its time.
+                Text(sub.needsLogin ? "unknown" : "\(Int(sub.left))% left").font(.headline)
+                if let reset = sub.weekReset {
+                    EachMinute { Text("resets \(Format.when(reset)) · \(Format.until(reset))") }.font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .fixedSize()
+        }
+    }
+
+    private func chart(_ curve: [UsagePoint], _ start: Date, _ reset: Date, _ last: UsagePoint) -> some View {
+        let color = Theme.color(sub.status)
+        // Percent left, counting down from 100; the dashed line is even pace.
+        return Chart {
+            ForEach(Array(curve.enumerated()), id: \.offset) { _, p in
+                AreaMark(x: .value("t", p.at), yStart: .value("none", 0), yEnd: .value("left", 100 - p.used))
+                    .foregroundStyle(color.opacity(0.13))
+            }
+            ForEach([(start, 100.0), (reset, 0.0)], id: \.1) { t, v in
+                LineMark(x: .value("t", t), y: .value("left", v), series: .value("s", "pace"))
+                    .foregroundStyle(Color.secondary).lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 4]))
+            }
+            ForEach(Array(curve.enumerated()), id: \.offset) { _, p in
+                LineMark(x: .value("t", p.at), y: .value("left", 100 - p.used), series: .value("s", "left"))
+                    .foregroundStyle(color)
+                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            }
+            PointMark(x: .value("t", last.at), y: .value("left", 100 - last.used)).foregroundStyle(color).symbolSize(55)
+            if let at = Self.refill(curve) {
+                // Primary ink: inside a chart, secondary is a flat gray that a bright window behind the glass drowns.
+                // Before the climb, where the curve is low, unless the week's edge is there.
+                let early = at.timeIntervalSince(start) < 0.2 * reset.timeIntervalSince(start)
+                PointMark(x: .value("t", at), y: .value("left", 92)).symbolSize(0)
+                    .annotation(position: early ? .trailing : .leading, spacing: 6) { Text("reset").font(.caption2).foregroundStyle(Color.primary.opacity(0.8)) }
             }
         }
-        if expiring > 0.5 { out.append("\(Format.short(expiring)) pts expire at the last 4 hours' pace") }
-        if sub.needsLogin {
-            out.append("Login expired, so cswap can't read this account. Log in fixes it: about 10 seconds in the browser.")
-        } else if sub.unstarted {
-            out.append("The week hasn't started. It starts with this account's first message and resets 7 days later.")
-        } else if curve.count <= 2 {
-            out.append("History fills in as Fleet runs.")
+        .chartXScale(domain: start...reset)
+        .chartYScale(domain: 0...100)
+        .chartYAxis {
+            AxisMarks(position: .trailing, values: [0, 50, 100]) { v in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                AxisValueLabel { if let n = v.as(Int.self) { Text("\(n)%") } }
+            }
+        }
+        .chartXAxis {
+            AxisMarks(values: Self.midnights(start, reset)) { v in
+                AxisValueLabel(anchor: .top) { if let d = v.as(Date.self) { Text(Format.weekday(d).prefix(2)) } }
+            }
+        }
+        .frame(height: 120)
+    }
+
+    /// Each midnight inside the week.
+    static func midnights(_ start: Date, _ end: Date, calendar: Calendar = .current) -> [Date] {
+        var out: [Date] = [], day = calendar.startOfDay(for: start)
+        while let next = calendar.date(byAdding: .day, value: 1, to: day), next < end {
+            out.append(next)
+            day = next
         }
         return out
+    }
+
+    /// When the week was last given back before its reset: the newest reading well under the one before it.
+    static func refill(_ curve: [UsagePoint]) -> Date? {
+        Array(zip(curve, curve.dropFirst())).last { $0.used - $1.used >= 10 }?.1.at
+    }
+
+    /// When the sub last filled up: after a reset inside the week, not the time it ran out before it.
+    static func ranOut(_ curve: [UsagePoint]) -> Date? {
+        let after = curve.lastIndex { $0.used < 98 }.map { $0 + 1 } ?? 0
+        return after < curve.count ? curve[after].at : nil
+    }
+
+    /// The line under the curve: what it leads with, then the rest.
+    static func verdict(_ sub: Sub, curve: [UsagePoint], now: Date = .now) -> (String, String)? {
+        if sub.needsLogin {
+            return sub.weekReset == nil ? nil : ("\(Int(sub.left))% left", " at the last reading" + (sub.lastGood.map { ", \(LoginNotice.past($0, now: now))" } ?? ""))
+        }
+        if sub.isFull { return ranOut(curve).map { ("Ran out", " \(LoginNotice.past($0, now: now))") } }
+        if sub.unstarted { return ("Not started.", " The week begins with this account's first message.") }
+        guard let pace = sub.pace, sub.weekReset != nil else { return nil }
+        let d = Int((sub.weekUsed - pace).rounded())
+        return d == 0 ? ("At", " even pace") : ("\(abs(d)) \(abs(d) == 1 ? "pt" : "pts") \(d > 0 ? "ahead" : "under")", d > 0 ? " of even pace" : " even pace")
+    }
+
+    private var hasRows: Bool { !sub.needsLogin && (sub.used2h != nil || sub.sessionUsed != nil || sub.fableUsed != nil) }
+
+    private var rows: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 7) {
+            if let used = sub.used2h {
+                GridRow {
+                    Text("Recent").foregroundStyle(.secondary)
+                    (Text("\(RecentUse.points(used)) pts").fontWeight(.semibold).foregroundStyle(Theme.used2h) + Text(" in 2h").foregroundStyle(.secondary)
+                        + (RecentUse.rate(sub, unread: unread).map { Text(" · ").foregroundStyle(.secondary) + Text($0).fontWeight(.semibold) + Text(" now").foregroundStyle(.secondary) } ?? Text("")))
+                        .frame(maxWidth: .infinity, alignment: .trailing).gridCellColumns(2)
+                }
+            }
+            if let used = sub.sessionUsed {
+                limit(sub.kind == .devin ? "Session" : "5 hours", used, Theme.session, reset: sub.sessionReset)
+            }
+            if let used = sub.fableUsed {
+                // Fable's week nearly always ends with the account's, which the header says.
+                limit("Fable", used, Theme.fable, reset: sub.fableReset.flatMap { r in abs(r.timeIntervalSince(sub.weekReset ?? .distantPast)) > 3600 ? r : nil })
+            }
+        }
+        .font(.callout)
+    }
+
+    private func limit(_ name: String, _ used: Double, _ color: Color, reset: Date?) -> some View {
+        GridRow {
+            Text(name).foregroundStyle(.secondary)
+            GeometryReader { g in
+                Capsule().fill(Theme.track).overlay(alignment: .leading) {
+                    Capsule().fill(color).frame(width: g.size.width * min(max(used, 0), 100) / 100)
+                }
+            }
+            .frame(height: 5)
+            (Text("\(Int(max(0, 100 - used)))%").fontWeight(.semibold) + Text(" left" + (reset.flatMap { $0 > .now ? " · \(Format.when($0))" : nil } ?? "")).foregroundStyle(.secondary))
+                .fixedSize().gridColumnAlignment(.trailing)
+        }
     }
 }

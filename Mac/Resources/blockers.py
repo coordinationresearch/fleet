@@ -134,7 +134,7 @@ def other_macs(hostname=None):
                 hosts = json.load(f)
         except (OSError, ValueError):
             continue
-        return [(h.get("label") or key, h["ssh"]) for key, h in hosts.items()
+        return [(h.get("shown") or h.get("label") or key, h["ssh"]) for key, h in hosts.items()
                 if h.get("ssh") and short not in [n.lower() for n in h.get("hostnames") or [key]]]
     return []  # Without hosts.json this Mac is the only one, so its own log and marks are the whole count.
 
