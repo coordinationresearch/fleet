@@ -71,6 +71,8 @@ final class QuotasStore {
     private(set) var burnSteps: [Burn.Step] = []
     /// The pace that wastes nothing and the pace that doesn't run dry, with the forecast against them.
     private(set) var band: Band?
+    /// Pace band's range at each of the last 24 hours, oldest first (Band.past). Nil from a Mac before 2026-12-28.
+    private(set) var pastBand: [Band.Edges?]?
     /// Points left across today's Claude subs at each hour of the last week, from Fleet's own samples.
     private(set) var pastLeft: [Runway.Point] = []
     /// Each sub's weekly curve, worked out once per refresh instead of on every redraw.
@@ -87,6 +89,7 @@ final class QuotasStore {
     var recentRate: (minutes: Int, perHour: Double)? { burn?.rate(picked: Burn.recent) ?? pickedRate }
     /// What Pace band draws. After 12 hours unread there's no rate left, and the section stays to say it's unread.
     var paceRate: (minutes: Int, perHour: Double)? { recentRate ?? (burn?.paceUnread == nil ? nil : (Burn.recent, 0)) }
+
 
     /// The runway's hourly use for the next week: the `minutes` window's rate, spread over the hours the way
     /// last week used it. Before cswap's log loads, Fleet's own last 24 hours, flat.
@@ -300,6 +303,7 @@ final class QuotasStore {
             : Offer.freeResets(history.readings(since: Self.freeResetsFrom), others: Array(farReadings.values), ids: subs.map(\.id), now: now)
     }
 
+
     /// Everything worked out from `claude`, `others` and the logs after a read.
     func settle(now: Date) {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
@@ -320,6 +324,7 @@ final class QuotasStore {
         // The same hours of the last two weeks; with under a week of log, the last 24 hours' rate, flat.
         let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
         band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? Offer.spread(burn?.perHour[TimeRange.d1.minutes] ?? 0, now: now) : forecast, now: now)
+        pastBand = claude.isEmpty ? nil : Band.past(history.readings(since: now.addingTimeInterval(-Double(PaceChart.hours + 4) * 3600)), hours: PaceChart.hours, now: now)
         // Today's reading closes the line at now, where the forecast starts.
         pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-Sub.week - 3600)), ids: claude.map(\.id), now: now)
             .filter { $0.hour < 0 } + [Runway.Point(hour: 0, left: claude.reduce(0) { $0 + 100 - $1.weekUsed })]
@@ -551,6 +556,8 @@ extension QuotasStore {
         var burn: Burn?
         var burnSteps: [Burn.Step]
         var band: Band?
+        /// Nil in a feed from before 2026-12-28, and the chart colors its bars as it did.
+        var pastBand: [Band.Edges?]? = nil
         var pastLeft: [Runway.Point]
         var curves: [String: [UsagePoint]]
     }
@@ -574,7 +581,7 @@ extension QuotasStore {
               spendUpdatedAt: spendUpdatedAt, spendFailed: spendFailed, problem: problem,
               expected: Bars(claude: expected.claude, others: expected.others), fleet: fleet, weeks: weeks, weeksSince: weeksSince, unused: unused,
               pointsUsed14d: Points(claude: pointsUsed14d.claude, codex: pointsUsed14d.codex), burn: burn, burnSteps: burnSteps,
-              band: band, pastLeft: pastLeft, curves: curves)
+              band: band, pastBand: pastBand, pastLeft: pastLeft, curves: curves)
     }
 
     /// Shows a reading taken elsewhere. It reads, records and alerts nothing. `version` moves when anything changed, so
@@ -607,6 +614,7 @@ extension QuotasStore {
         burn = s.burn
         burnSteps = s.burnSteps
         band = s.band
+        pastBand = s.pastBand
         pastLeft = s.pastLeft
         curves = s.curves
         version += 1

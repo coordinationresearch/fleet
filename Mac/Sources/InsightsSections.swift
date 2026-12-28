@@ -69,6 +69,10 @@ struct InsightsSections: View, Equatable {
             ForEach(0...5, id: \.self) { n in Button("+\(n) · \(Self.emptyText(needs, extra: n))") { setExtra(n) } }
         }
         .menuStyle(.borderlessButton).fixedSize()
+        // To the menu's left, over the header's gap, so the menu stays put when the keys show.
+        .overlay(alignment: .leading) {
+            HStack(spacing: 2) { KeyCap("-"); KeyCap("+") }.fixedSize().alignmentGuide(.leading) { $0[.trailing] + 3 }
+        }
         // The picker is a control, so it stays open or closed.
         return Card(title: "Runway at the last \(window)'s rate", key: "Runway", summary: { picker }, note: { picker }) {
             Chart {

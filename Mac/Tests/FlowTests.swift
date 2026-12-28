@@ -19,7 +19,7 @@ final class FlowTests: XCTestCase {
                    "Orchard": [[250, null, null, 3, null, null]], "Other": [[260, null, null, 3, null, null]]}}
         """
         var f = try JSONDecoder().decode(FlowReading.self, from: Data(json.utf8))
-        XCTAssertEqual(f.shown(order: ["Juniper", "Orchard", "Lantern", "Other"]), ["Orchard", "Lantern", "Other"])
+        XCTAssertEqual(f.shown(order: ["Juniper", "Orchard"]), ["Orchard", "Lantern", "Other"], "the rest by how many changes")
         f.repos["Other"] = nil
         XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 0), .init(median: 4, p90: 9, n: 3))
         XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 150)?.n, 2)
@@ -63,5 +63,22 @@ final class FlowTests: XCTestCase {
         XCTAssertEqual(f.stats("lead", repo: "Juniper", from: 0), .init(median: 40, p90: 40, n: 2))
         XCTAssertEqual(f.stats("lead", repo: "Lantern", from: 0)?.median, 6)
         XCTAssertEqual(FlowReading.stages.map(\.0), ["waiting", "building", "reviewing", "landing", "total"])
+    }
+
+    func testARepoRowForEachRepoThatLandedWithASlowOneFirst() throws {
+        let json = """
+        {"missing": [], "slow": [{"repo": "Skiff", "now": 12, "usual": 2, "n": 6}],
+         "repos": {"Lantern": [[100000, null, null, 1, null, 7], [190000, null, null, 3, null, 9], [191000, null, null, 4, null, 9]],
+                   "Skiff": [[195000, null, null, 12, null, 20]], "Orchard": [[10, null, null, 5, null, 5]]}}
+        """
+        let f = try JSONDecoder().decode(FlowReading.self, from: Data(json.utf8))
+        XCTAssertEqual(f.rows("landing", from: 50_000, now: 200_000), [
+            .init(repo: "Skiff", day: 12, median: 12, p90: 12, changes: 1, usual: 2),
+            .init(repo: "Lantern", day: 4, median: 3, p90: 4, changes: 3, usual: nil),
+        ])
+        XCTAssertNil(f.rows("lead", from: 50_000, now: 200_000).first { $0.repo == "Skiff" }?.usual, "slow is landing's")
+        XCTAssertEqual(PipelineView.slowRepos(f.slow!), "Skiff lands in 12m, usually 2m")
+        XCTAssertEqual(PipelineView.slowRepos(f.slow! + f.slow!), "Skiff lands in 12m, usually 2m, 1 more slow")
+        XCTAssertNil(PipelineView.slowRepos([]))
     }
 }

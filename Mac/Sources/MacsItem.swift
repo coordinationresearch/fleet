@@ -54,13 +54,16 @@ extension Host {
 }
 
 #if os(macOS)
-/// The Macs menu bar item: this Mac as a large tile, then every other Mac in hosts.json, rented ones too, and the land
-/// servers as small tiles in two rows, in the popover's order. Every tile has the load per core. This Mac's has two bars
-/// under it on 0 to 100%: CPU in use (blue, amber from 75%, red from 90%) and memory in use (teal, red over 80%, where
-/// heavy stops sending builds). A tile turns amber from 2 per core and red from 4, as its row's does in the popover,
-/// gets a red outline while a health failure stops work there, and goes grey with "–" when it doesn't answer. Builds
-/// waiting show in the popover only. Every state recolors a tile, so the item keeps its width. A click anywhere on the
-/// item opens or closes the popover, whose rows pick the machine.
+/// The Macs menu bar item: All Macs as a large tile, then this Mac, every other Mac in hosts.json, rented ones too, and
+/// the land servers as small tiles in two rows, in the popover's order (docs/plans/fleet-overview.md). The large tile has
+/// how long a build waits to start, amber from 5 minutes and red from 15, over one bar of every core: busy in blue, and in
+/// amber what's idle on a Mac that memory or disk closes to builds. A small tile has its load per core, turns amber from 2
+/// and red from 4, as its row's does in the popover, gets a red outline while a health failure stops work there, and goes
+/// grey with "–" when it doesn't answer. With an odd number of small tiles this Mac's is two rows tall, so no place is
+/// empty, and has two bars on 0 to 100%: CPU in use (blue, amber from 75%, red from 90%) and memory in use (teal, red over
+/// 80%, where heavy stops sending builds). Every state recolors a tile, so the item keeps its width. A click anywhere on
+/// the item opens or closes the popover, which picks what to show. The public build has no All Macs:
+/// this Mac takes the large tile, with the bars.
 @MainActor
 final class MacsItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -80,6 +83,11 @@ final class MacsItemController {
         nil
     }
 
+    /// The large tile; the public build has none.
+    private var allMacs: AllMacs? {
+        nil
+    }
+
     private func observe() {
         withObservationTracking { show() } onChange: { [weak self] in
             Task { @MainActor in self?.observe() }
@@ -88,7 +96,7 @@ final class MacsItemController {
 
     private func show() {
         guard let button = item.button else { return }
-        button.image = Self.image(store.reading, servers: servers)
+        button.image = Self.image(store.reading, servers: servers, all: allMacs)
         button.imagePosition = .imageOnly
         var words = Self.tooltip(store.reading)
         button.toolTip = words ?? store.problem ?? "Loading"
@@ -117,10 +125,11 @@ final class MacsItemController {
 
     nonisolated static func levelColor(_ level: Int) -> NSColor { level >= 2 ? .barRed : level == 1 ? .barAmber : .labelColor }
 
-    /// Design points: this Mac's tile, the gap after it, and the small tiles in two rows, 1.5 apart across and 1 down.
+    /// Design points: the large tile, the gap after it, and the small tiles in two rows, 1.5 apart across and 1 down.
     nonisolated static let mainW: CGFloat = 24, gap: CGFloat = 3, cellW: CGFloat = 16, cellH: CGFloat = 9.5, spacing: CGFloat = 1.5
     nonisolated static let height: CGFloat = 22, tileH: CGFloat = 20
-    /// The number's font, condensed with digits of one width: 12 pt on this Mac's tile, 9 pt on the others.
+    /// The number's font, condensed with digits of one width: 12 pt on the large tile, 9 pt on the small ones, and 10.5 on
+    /// this Mac's when it's two rows tall.
     nonisolated static func font(_ size: CGFloat) -> NSFont {
         let f = NSFont.systemFont(ofSize: size, weight: .bold, width: .condensed)
         let d = f.fontDescriptor.addingAttributes([.featureSettings: [[NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
@@ -137,6 +146,17 @@ final class MacsItemController {
         /// A failure stops work there: the tile gets a red outline.
         var stopped = false
         var rect = NSRect.zero
+        /// Has this Mac's CPU and memory bars under its number.
+        var bars = false
+    }
+
+    /// The large tile's All Macs: the wait, and the shares of every core that are busy, and idle on a closed Mac.
+    struct AllMacs: Equatable {
+        /// Seconds a build waits to start, nil when no build ran in the last 2 hours or it isn't known.
+        var wait: Double?
+        /// False while the wait's reading failed or is old: the tile is grey.
+        var known = false
+        var busy = 0.0, closed = 0.0
     }
 
     /// The tile's tint for a Mac: its load per core's level, by the same rule as its row's in the popover.
@@ -145,39 +165,55 @@ final class MacsItemController {
     }
 
 
-    /// Each machine's place in the item: this Mac at the left, then the others in `macs` order and the land servers,
-    /// across the top row and then the bottom one, the same order as the popover's rows. hosts.json
-    /// lists the Macs most powerful first, rented ones last. One other machine takes the full height.
-    nonisolated static func tiles(_ all: [MacsReading.Mac], servers: Tile? = nil, now: Double = Date().timeIntervalSince1970) -> [Tile] {
+    /// Each machine's place in the item: this Mac, then the others in `macs` order and the land servers, across the top row
+    /// and then the bottom one, the same order as the popover's rows. hosts.json lists the Macs most
+    /// powerful first, rented ones last. With `beside`, All Macs has the large tile's place and every machine is a small
+    /// tile, this Mac's two rows tall when their count is odd. Without it this Mac has the large tile, and one other
+    /// machine takes the full height.
+    nonisolated static func tiles(_ all: [MacsReading.Mac], servers: Tile? = nil, beside: Bool = false, now: Double = Date().timeIntervalSince1970) -> [Tile] {
         guard !all.isEmpty else { return [] }
         let macs = all.filter { $0.here == true } + all.filter { $0.here != true }
         var out = macs.map { Tile(key: $0.key, load: $0.reachable ? $0.per_core : nil, tint: tint($0), stopped: HealthAlert.corner($0, now: now)) }
         if let servers { out.append(servers) }
-        out[0].rect = NSRect(x: 0, y: 1, width: mainW, height: tileH)
-        let others = out.count - 1, across = (others + 1) / 2
-        for i in 0..<others {
-            out[i + 1].rect = NSRect(x: mainW + gap + CGFloat(i % across) * (cellW + spacing), y: others > 1 && i < across ? 1 + tileH - cellH : 1,
-                                     width: cellW, height: others > 1 ? cellH : tileH)
+        var x = mainW + gap, first = 0
+        if !beside {
+            out[0].rect = NSRect(x: 0, y: 1, width: mainW, height: tileH)
+            first = 1
+        } else if out.count % 2 == 1 {
+            out[0].rect = NSRect(x: x, y: 1, width: cellW, height: tileH)
+            x += cellW + spacing
+            first = 1
+        }
+        out[0].bars = first == 1
+        let rest = out.count - first, across = (rest + 1) / 2
+        for i in 0..<rest {
+            out[first + i].rect = NSRect(x: x + CGFloat(i % across) * (cellW + spacing), y: rest > 1 && i < across ? 1 + tileH - cellH : 1,
+                                         width: cellW, height: rest > 1 ? cellH : tileH)
         }
         return out
     }
 
     nonisolated static func width(_ tiles: [Tile]) -> CGFloat { tiles.map(\.rect.maxX).max() ?? mainW }
 
-    static func image(_ r: MacsReading?, servers: Tile? = nil) -> NSImage {
-        let tiles = Self.tiles(r?.macs ?? [], servers: servers)
+    static func image(_ r: MacsReading?, servers: Tile? = nil, all: AllMacs? = nil) -> NSImage {
+        let tiles = Self.tiles(r?.macs ?? [], servers: servers, beside: all != nil)
         let main = tiles.first.flatMap { r?.mac($0.key) }
         func fill(_ rect: NSRect, _ color: NSColor, _ radius: CGFloat) {
             color.setFill()
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
         }
+        func draw(_ n: NSAttributedString, _ x: CGFloat, _ middle: CGFloat, _ font: NSFont) {
+            n.draw(at: NSPoint(x: x - n.size().width / 2, y: middle - font.capHeight / 2 + font.descender))
+        }
+        let track = NSColor.labelColor.withAlphaComponent(0.14)
         return NSImage.bar(NSSize(width: width(tiles), height: height)) { _ in
+            let large = NSRect(x: 0, y: 1, width: mainW, height: tileH)
             if tiles.isEmpty {
-                fill(NSRect(x: 0, y: 1, width: mainW, height: tileH), NSColor.labelColor.withAlphaComponent(MacsItem.tilePlain), 3)
+                if all == nil { fill(large, NSColor.labelColor.withAlphaComponent(MacsItem.tilePlain), 3) }
                 return true
             }
-            for (i, t) in tiles.enumerated() {
-                let off = t.load == nil, radius: CGFloat = i == 0 ? 3 : 2.2
+            for t in tiles {
+                let off = t.load == nil, radius: CGFloat = t.rect.width == mainW ? 3 : t.bars ? 2.6 : 2.2
                 let back: NSColor = off ? NSColor.tileOff
                     : MacsItem.tileTint(t.tint).map { $0.color.withAlphaComponent($0.alpha) } ?? NSColor.labelColor.withAlphaComponent(MacsItem.tilePlain)
                 fill(t.rect, back, radius)
@@ -187,24 +223,25 @@ final class MacsItemController {
                     edge.lineWidth = 1
                     edge.stroke()
                 }
-                let font = Self.font(i == 0 ? 12 : 9)
-                let n = NSAttributedString(string: off ? "–" : MacsItem.loadText(t.load),
-                                           attributes: [.font: font, .foregroundColor: off ? NSColor.secondaryLabelColor : NSColor.labelColor])
+                let font = Self.font(t.rect.width == mainW ? 12 : t.bars ? 10.5 : 9)
                 // The digits' middle: over the bars on this Mac's tile, the tile's own on the others.
-                let middle = i == 0 ? 14.6 : t.rect.midY
-                n.draw(at: NSPoint(x: t.rect.midX - n.size().width / 2, y: middle - font.capHeight / 2 + font.descender))
+                draw(NSAttributedString(string: off ? "–" : MacsItem.loadText(t.load),
+                                        attributes: [.font: font, .foregroundColor: off ? NSColor.secondaryLabelColor : NSColor.labelColor]),
+                     t.rect.midX, t.bars ? 14.6 : t.rect.midY, font)
             }
+            guard let here = tiles.first, here.bars else { return true }
             let use = main.flatMap { r?.usage($0) } ?? (cpu: nil, mem: nil)
             let mem = use.mem.map { $0 > MacsItem.memRed ? NSColor.barRed : MacsItem.memColor } ?? MacsItem.memColor
             let cpuLevel = MacsItem.cpuLevel(use.cpu)
             let cpu = cpuLevel > 0 ? levelColor(cpuLevel) : MacsItem.cpuColor
             for (y, v, color) in [(5.6, use.cpu, cpu), (2.4, use.mem, mem)] {
-                let bar = NSRect(x: 2, y: y, width: mainW - 4, height: 2.4)
-                fill(bar, NSColor.labelColor.withAlphaComponent(0.14), 1)
+                let bar = NSRect(x: here.rect.minX + 2, y: y, width: here.rect.width - 4, height: 2.4)
+                fill(bar, track, 1)
                 if let v, v > 0 { fill(NSRect(x: bar.minX, y: y, width: max(1, bar.width * CGFloat(min(100, max(0, v))) / 100), height: 2.4), color, 1) }
             }
             return true
         }
     }
 }
+
 #endif

@@ -1461,19 +1461,34 @@ class SlotLine(unittest.TestCase):
         earlier = self.waiter(300)
         newcomer = self.slots()
         self.assertIsNone(newcomer.take())
-        self.assertEqual(newcomer.why, f"yielding to an earlier run (pid {os.getppid()}) waiting here for 5 min, which goes first")
+        self.assertEqual(newcomer.why, f"yielding to an earlier run (pid {os.getppid()}) waiting for 5 min, which goes first")
         self.assertEqual(len(self.line()), 2, "and gets in line itself")
         os.unlink(earlier.path)
         earlier.release()
         self.assertEqual(newcomer.take(), 1)
         self.assertEqual(self.line(), [])
 
+    def test_moving_keeps_the_time_already_spent_waiting(self):
+        self.waiter(120)
+        make = heavy.Slots
+        with mock.patch.object(heavy, "slot_count", return_value=1), \
+                mock.patch.object(heavy, "Slots", side_effect=lambda n: make(n, self.folder, held=list, saver=lambda: None)):
+            moved = heavy.receiving_slots({"waiting_since_ns": time.time_ns() - 300 * 10**9}, "worker")
+            self.assertEqual(moved.take(), 1)
+            moved.release()
+            now = time.time_ns()
+            for age in (None, -1, "300000", 1e20, now + 10**12, now - 15 * 10**9):
+                with self.subTest(age=age):
+                    later = heavy.receiving_slots({"waiting_since_ns": age} if age is not None else {}, "worker")
+                    self.assertIsNone(later.take())
+                    later.release()
+
     def test_a_newcomer_takes_a_slot_only_past_one_for_each_earlier_run(self):
         self.waiter(300)
         self.waiter(200)
         two = self.slots(count=2)
         self.assertIsNone(two.take(), "two free slots, two earlier runs")
-        self.assertIn("and 1 more) waiting here for 5 min, which go first", two.why)
+        self.assertIn("and 1 more) waiting for 5 min, which go first", two.why)
         self.assertEqual(self.slots(count=3).take(), 1, "three free slots, two earlier runs")
 
     def test_a_later_run_never_holds_back_an_earlier_one(self):
@@ -1495,7 +1510,7 @@ class SlotLine(unittest.TestCase):
             slots.take = lambda: real() if next(tries) is None else 1
             heavy.place("here", lambda _c: snap("here"), slots, sleep=clock.sleep, clock=clock, jitter=lambda: 0.0,
                         out=said.append)
-        self.assertIn(f"yielding to an earlier run (pid {os.getppid()}) waiting here for 2 min, which goes first; waiting.", said)
+        self.assertIn(f"yielding to an earlier run (pid {os.getppid()}) waiting for 2 min, which goes first; waiting.", said)
 
     def test_a_run_that_first_waited_for_a_worker_keeps_that_wait(self):
         marker = heavy.WaitMarker(self.folder)
@@ -1871,6 +1886,27 @@ class BusyByCpu(unittest.TestCase):
         self.assertIn("worker load cap", heavy.hostload.mac_line("Server", r))
         self.assertGreaterEqual(self.worker(per_core=3.99)["room"], 1)
         self.assertEqual(self.worker(per_core=4.0)["room"], 0)
+
+    @mock.patch.dict(heavy.hostload.MACS, {"Server": dict(heavy.hostload.MACS["Server"], min_slots=2, max_slots=5, extra_job_gb=None)})
+    def test_a_worker_whose_burst_is_over_takes_one_job_at_a_time(self):
+        h = heavy.hostload
+        over = dict(per_core=4.8, one_per_core=0.3, cpu_busy=0.09, free_cores=9.0, free_gb=60.0)
+        r = self.worker(**over)
+        self.assertEqual((r["settled"], r["worker_capped"], r["overloaded"], r["room"]), (True, False, False, 1))
+        self.assertTrue(h.takes_now("Server", r))
+        self.assertNotIn("load cap", h.mac_line("Server", r))
+        self.assertEqual(self.worker(**over, slots_recent=1)["room"], 0, "the job that just started shows no load yet")
+        self.assertFalse(self.worker(**dict(over, per_core=11.0))["overloaded"], "the five-minute load alone is still high")
+        for still in ({"one_per_core": 2.0}, {"cpu_busy": 0.5}, {"cpu_busy": None}, {"one_per_core": None}):
+            r = self.worker(**dict(over, **still))
+            self.assertEqual((r["settled"], r["worker_capped"], r["room"]), (False, True, 0), still)
+        self.assertEqual(self.worker(**over, ram_gb=400)["room"], 0, "its memory gate still closes it")
+        self.assertFalse(self.worker(**dict(over, per_core=3.0))["settled"], "a Mac under the cap keeps all its room")
+
+    def test_a_settled_reading_opens_no_daily_mac(self):
+        r = heavy.hostload.slot_math({"cores": 18, "free_cores": 12.0, "free_gb": 60.0, "per_core": 4.8, "one_per_core": 0.3,
+                                      "cpu_busy": 0.1, "slots_used": 0}, "Laptop")
+        self.assertEqual((r["settled"], r["room"]), (False, 0))
 
     def test_worker_cap_closes_remote_and_reserved_slots(self):
         h = heavy.hostload

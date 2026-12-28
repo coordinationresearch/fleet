@@ -129,6 +129,7 @@ class AccountMovesProfiles(unittest.TestCase):
         profile = self.read(self.profile)
         self.assertEqual(set(profile.pop("approvedAccountMoves")), pairs)
         self.assertIs(profile.pop("claudeInChromeDefaultEnabled", False), False)  # Not in the public copy.
+        self.assertIs(profile.pop("hasCompletedOnboarding", True), True)  # Nor this.
         self.assertEqual(profile, self.profile_data)
         self.assertEqual(set(self.read(self.default)["approvedAccountMoves"]), pairs)
         self.assertEqual(self.read(self.default)["theme"], "dark")
@@ -258,6 +259,7 @@ class AccountMovesProfiles(unittest.TestCase):
         profile = self.read(self.profile)
         self.assertEqual(len(profile.pop("approvedAccountMoves")), 6)
         self.assertIs(profile.pop("claudeInChromeDefaultEnabled", False), False)  # Not in the public copy.
+        self.assertIs(profile.pop("hasCompletedOnboarding", True), True)  # Nor this.
         self.assertEqual(profile, self.profile_data)
 
     def test_an_unreadable_config_is_reported_not_dropped(self):

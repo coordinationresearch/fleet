@@ -31,8 +31,9 @@ enum Theme {
     /// Sessions by who runs them, beside `attention` for the user's own.
     static let subagent = Color(nsColor: .systemMint)
     static let unattended = Color(nsColor: .systemBlue)
-    /// Spend-down's runs, in Spend's split by who started it.
-    static let spendDown = Color.pink
+    /// Spend-down's runs, in Spend's split by who started it. Not `Color.pink`: in the iPhone's menu that ignores
+    /// `opacity`, so it stayed bright beside the dimmed columns.
+    static let spendDown = Color(nsColor: .systemPink)
     /// Power coming in from the adapter.
     static let adapter = Color(nsColor: .systemYellow)
     /// The battery saver's Out banner.

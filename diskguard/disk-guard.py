@@ -354,6 +354,43 @@ def busy(path, reuse=0):
     return _listing[1] is None or held_in(_listing[2], path)
 
 
+SIRI_AI = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"  # on the sealed system volume
+
+
+def app_opens():
+    """Every path a process has open or works in, for app_in_use, or None when lsof can't say. It leaves out the folders
+    Apple's Siri AI app holds: it watches every app's top folder for changes, set-aside copies too, and uses nothing in
+    them (Ember, 2026-12-28)."""
+    try:
+        r = subprocess.run(["/usr/sbin/lsof", "-n", "-P", "-w", "-Fftn"], capture_output=True, text=True,
+                           errors="surrogateescape", timeout=120)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    found, siri, fd, kind = set(), False, "", ""
+    for line in r.stdout.splitlines():
+        field, value = line[:1], line[1:]
+        if field == "p":
+            siri = False
+        elif field == "f":
+            fd, kind = value, ""
+        elif field == "t":
+            kind = value
+        elif line.startswith("n/"):
+            siri |= fd == "txt" and value == SIRI_AI  # lsof lists a process's program before its numbered files
+            if not (siri and kind == "DIR" and fd.isdigit()):
+                found.add(value)
+    return found if r.returncode == 0 and found else None
+
+
+def app_in_use(path, opens):
+    """True when app_opens' listing has path or anything under it, or couldn't say."""
+    if opens is None:
+        return True
+    names = {path, os.path.realpath(path)}
+    names |= {DATA + n for n in names}
+    return any(o in names or o.startswith(tuple(n + "/" for n in names)) for o in opens)
+
+
 def held_in(index, path):
     """True when held_index's index has path, by its written or real name, or with the data volume's prefix."""
     names = {path, os.path.realpath(path)}

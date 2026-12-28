@@ -126,11 +126,15 @@ struct PipelineView: View {
     }
 
 
+    /// Each section's number key, by its place in the popover.
+    static let numbers: [String: Character] = ["Lands": "1", "Landing": "2", "Working": "3", "Workspaces": "4", "Blockers": "5",
+                                               "Sessions": "6", "Leverage": "7"]
+
     private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && (expandAll || folds.isOpen(name, opens)) }
 
     private func section(_ name: String, summary: String = "", lines: [Text] = [], level: Int = 0, opens: Bool, accessory: AnyView? = nil,
                          note: String = "", key: TrendKey? = nil, @ViewBuilder _ body: @escaping () -> some View) -> some View {
-        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, key: key, toggle: {
+        Fold(name: name, summary: summary, lines: lines, level: level, open: isOpen(name, opens), accessory: accessory, note: note, key: key, number: Self.numbers[name], toggle: {
             folds.click(name, from: isOpen(name, opens))
         }, content: body)
     }
@@ -140,10 +144,11 @@ struct PipelineView: View {
     /// range and the stage picked in the open chart (Landing or Lead).
     @ViewBuilder private func landingSection(_ r: PipelineReading) -> some View {
         let flow = store.flow.map { f in (reading: f, head: FlowHead(f, stage: flowStage, range: range)) }
-        let slow = Self.unreadRepos(store.flow?.missing ?? [])
+        let unreadLands = Self.unreadRepos(store.flow?.missing ?? [])
+        let slower = Self.slowRepos(store.flow?.slow ?? []).map { [Text($0).foregroundStyle(Theme.amber)] } ?? []
         if let flow {
-            section("Landing", lines: Header.lines(slow.map { Text($0).foregroundStyle(Theme.amber) } + flow.head.parts, keep: 1 + slow.count),
-                    level: slow.isEmpty ? 0 : 1, opens: false, accessory: flow.head.bars, note: slow.joined()) {
+            section("Landing", lines: Header.lines(slower + unreadLands.map { Text($0).foregroundStyle(Theme.amber) } + flow.head.parts, keep: 1 + slower.count + unreadLands.count),
+                    level: slower.isEmpty && unreadLands.isEmpty ? 0 : 1, opens: false, accessory: flow.head.bars, note: unreadLands.joined()) {
                 timeToLand(flow.reading)
             }
         }
@@ -186,6 +191,14 @@ struct PipelineView: View {
             let mini = f.binned(picked.0, from: to - span, to: to, count: range == .h2 ? 12 : range == .d1 ? 24 : range == .d7 ? 14 : 30)
                 .map { log10(1 + $0) }
             bars = AnyView(MiniBars(values: mini, colors: mini.indices.map { $0 == mini.count - 1 ? tone : .secondary }))
+        }
+    }
+
+    /// The repos landing much slower than usual, as one header part: the worst by name with both times, more as a count.
+    static func slowRepos(_ slow: [FlowReading.Slow]) -> String? {
+        slow.first.map { s in
+            "\(ProjectName.title(s.repo)) lands in \(FlowReading.duration(s.now)), usually \(FlowReading.duration(s.usual))"
+                + (slow.count > 1 ? ", \(slow.count - 1) more slow" : "")
         }
     }
 
@@ -232,7 +245,7 @@ struct PipelineView: View {
             Fold(name: "Blockers", lines: lines,
                  level: store.blockersFailed || !b.missing.isEmpty ? 1 : 0, open: isOpen("Blockers", false),
                  accessory: AnyView(PartsBar(parts: BlockersReading.parts.map { (b.total($0.1, over: range) ?? 0, $0.2) })),
-                 note: old.isEmpty ? "" : String(old.dropFirst(3)), toggle: {
+                 note: old.isEmpty ? "" : String(old.dropFirst(3)), number: Self.numbers["Blockers"], toggle: {
                      folds.click("Blockers", from: isOpen("Blockers", false))
                  }) {
                 BlockersPanel(reading: b, range: range, waiting: store.waitingRead)

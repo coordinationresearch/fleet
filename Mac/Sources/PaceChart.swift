@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The hours just burned beside the pace the coming hours allow, in points an hour at today's cost: a bar an hour for the
-/// last day, the band from now on (its floor steps down at each leg), and the last hours' pace carried on across it.
+/// last day in the color of where it fell in that hour's range, the range behind them, the band from now on (its floor steps
+/// down at each leg), and the last hours' pace across the hours it averages and on over the band.
 struct PaceChart: View {
     static let hours = 24
     var band: Band
@@ -10,6 +11,8 @@ struct PaceChart: View {
     var window: Double
     /// Points an hour, oldest first, the last ending now; nil for an hour nobody read.
     var past: [Double?]
+    /// The range at each of those hours; nil where nobody sampled the accounts.
+    var edges: [Band.Edges?] = []
     var color: Color
     /// The pace isn't known now, so nothing carries it on.
     var unread = false
@@ -28,11 +31,22 @@ struct PaceChart: View {
         }
     }
 
+    /// Where each hour fell in its own range; nil without a reading of either.
+    nonisolated static func zones(_ past: [Double?], _ edges: [Band.Edges?]) -> [Band.Zone?] {
+        guard past.count == edges.count else { return past.map { _ in nil } }
+        return zip(past, edges).map { v, e in v.flatMap { v in e.map { $0.zone(v) } } }
+    }
+
+    static func color(_ zone: Band.Zone) -> Color {
+        switch zone { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
+    }
+
     private func rate(_ v: Double) -> String { String(format: v < 100 ? "%.1f" : "%.0f", v) }
 
     var body: some View {
         // A burst hours ago is cut at the top rather than flattening the band it's compared with.
-        let top = max(band.ceilingNow * 1.7, now * 1.25, 1)
+        // An earlier range over this one's, as before a reset cleared a high floor, still shows where its green began.
+        let top = max(band.ceilingNow * 1.7, now * 1.25, (edges.compactMap { $0?.low }.max() ?? 0) * 1.15, 1), zones = Self.zones(past, edges)
         Canvas { ctx, size in
             let axis: CGFloat = 14, gutter: CGFloat = 30
             let h = size.height - axis, w = size.width - gutter, mid = w / 2, hour = mid / CGFloat(Self.hours)
@@ -51,7 +65,27 @@ struct PaceChart: View {
                 if end - x >= widest.wide { widest = (high, low, end, end - x) }
                 x = end
             }
-            // Behind: what was burned, the hours the pace averages in its color. A bar cut at the top has a gap under its tip.
+            // Behind, the range each hour had, fainter than the one ahead, with its edges drawn as lines.
+            if edges.count == past.count {
+                var floors = Path(), tops = Path(), was: Band.Edges?
+                for (i, e) in edges.enumerated() {
+                    defer { was = e }
+                    guard let e else { continue }
+                    let left = CGFloat(i) * hour, low = y(e.low), high = y(e.high)
+                    ctx.fill(Path(CGRect(x: left, y: 0, width: hour, height: high)), with: .color(Theme.red.opacity(0.1)))
+                    ctx.fill(Path(CGRect(x: left, y: high, width: hour, height: low - high)), with: .color(Theme.green.opacity(0.14)))
+                    ctx.fill(Path(CGRect(x: left, y: low, width: hour, height: h - low)), with: .color(Theme.amber.opacity(0.1)))
+                    func edge(_ p: inout Path, _ at: CGFloat) {
+                        if was == nil { p.move(to: CGPoint(x: left, y: at)) } else { p.addLine(to: CGPoint(x: left, y: at)) }
+                        p.addLine(to: CGPoint(x: left + hour, y: at))
+                    }
+                    edge(&floors, low); edge(&tops, high)
+                }
+                ctx.stroke(tops, with: .color(Theme.red.opacity(0.55)), lineWidth: 1)
+                ctx.stroke(floors, with: .color(Theme.amber.opacity(0.55)), lineWidth: 1)
+            }
+            // What was burned, each hour in its zone's color; with no ranges sent, the hours the pace averages in its color. A
+            // bar cut at the top has a gap under its tip.
             for (i, v) in past.enumerated() {
                 let left = CGFloat(i) * hour + 0.75, wide = hour - 1.5
                 guard let v else {
@@ -61,7 +95,7 @@ struct PaceChart: View {
                     continue
                 }
                 guard v > 0 else { continue }
-                let c = Double(past.count - i) <= window ? color : Color.primary.opacity(0.28)
+                let c = zones[i].map(Self.color) ?? (edges.isEmpty && Double(past.count - i) <= window ? color : Color.primary.opacity(0.28))
                 let from = v > top ? 7 : y(v)
                 ctx.fill(Path(roundedRect: CGRect(x: left, y: from, width: wide, height: h - from), cornerRadius: 1), with: .color(c))
                 if v > top { ctx.fill(Path(roundedRect: CGRect(x: left, y: 0, width: wide, height: 5), cornerRadius: 1), with: .color(c)) }
@@ -69,7 +103,7 @@ struct PaceChart: View {
             let mark = unread ? -1 : y(now)
             if !unread {
                 var line = Path()
-                line.move(to: CGPoint(x: mid, y: mark)); line.addLine(to: CGPoint(x: w, y: mark))
+                line.move(to: CGPoint(x: edges.isEmpty ? mid : max(0, mid - hour * CGFloat(window)), y: mark)); line.addLine(to: CGPoint(x: w, y: mark))
                 ctx.stroke(line, with: .color(.primary), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                 ctx.fill(Path(ellipseIn: CGRect(x: mid - 3.5, y: mark - 3.5, width: 7, height: 7)), with: .color(.primary))
             }
@@ -90,21 +124,23 @@ struct PaceChart: View {
         }
         .frame(height: 112)
         .accessibilityElement()
-        .accessibilityLabel(Self.spoken(band: band, past: past))
+        .accessibilityLabel(Self.spoken(band: band, past: past, edges: edges))
     }
 
     /// The chart in words for VoiceOver: the range to stay in, step by step over the day drawn, then the hours behind it.
-    static func spoken(band: Band, past: [Double?]) -> String {
+    static func spoken(band: Band, past: [Double?], edges: [Band.Edges?] = []) -> String {
         func rate(_ v: Double) -> String { String(format: "%.1f", v) }
         var range: [String] = [], at = 0.0
         for (leg, top) in zip(band.legs + [Band.Leg(needed: 0, hours: .infinity, lasts: .infinity)], band.tops) where at < Double(hours) {
             range.append("\(rate(leg.needed)) to \(rate(top))" + (leg.hours < Double(hours) ? " for \(Format.span(hours: leg.lasts))" : ""))
             at = leg.hours
         }
+        let counted = zones(past, edges).compactMap { $0 }, count = { (z: Band.Zone) in counted.filter { $0 == z }.count }
         let read = past.compactMap { $0 }, unread = past.count - read.count
         return "Points an hour that waste nothing and don't run dry: " + range.joined(separator: ", then ") + "."
             + (read.isEmpty ? "" : " The last \(past.count) hours peaked at \(rate(read.max() ?? 0)); the last hour was \(past.last.flatMap { $0 }.map(rate) ?? "unread").")
             + (unread > 0 && !read.isEmpty ? " Hours unread: \(unread)." : "")
+            + (counted.isEmpty ? "" : " Of \(counted.count) hours, \(count(.over)) ran over their range, \(count(.inside)) inside and \(count(.under)) under.")
     }
 
     /// The middle of a zone's label, 12 points tall: the zone's own middle, or the middle of its larger part beside the

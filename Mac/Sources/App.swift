@@ -155,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func toggleMacs(_ sender: Any? = nil) {
         guard let button = macsItem?.button else { return }
-        // The popover opens on this Mac wherever the click lands; its rows pick another.
+        // The popover opens on All Macs wherever the click lands (docs/plans/fleet-overview.md); its rows pick a machine.
         toggle(macsPopover, from: button, clicked: sender != nil) { [macs] in macs.popoverOpened() }
     }
 
@@ -227,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 
     func popoverWillClose(_ notification: Notification) {
+        PopoverKeys.shared.reset()
         if let p = notification.object as? NSPopover {
             closed = (p, ProcessInfo.processInfo.systemUptime)
             if p === open { open = nil }

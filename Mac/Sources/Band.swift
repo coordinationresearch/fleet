@@ -36,6 +36,37 @@ struct Band: Equatable, Sendable, Codable {
     var floor: Double
     /// The steady pace that just reaches the leanest reset with nothing left.
     var ceiling: Double
+    /// The fastest steady pace that never runs dry over the coming week, spending the account that resets soonest first, as
+    /// cswap does, so what expires on the way isn't counted on. `ceiling` never goes under the floor, which a reset an hour
+    /// away can set at many times this. Nil with no account read.
+    var lasting: Double? {
+        guard !deadlines.isEmpty else { return nil }
+        let week = Sub.week / 3600, sum = deadlines.reduce(0) { $0 + $1.left } + 100 * Double(resets.count + deadlines.count)
+        var low = 0.0, high = sum / week
+        for _ in 0..<40 {
+            let mid = (low + high) / 2
+            if lasts(mid) { low = mid } else { high = mid }
+        }
+        return low
+    }
+    /// Whether `perHour` finds points in every hour of the coming week: each account's own until its reset, then a new 100.
+    private func lasts(_ perHour: Double) -> Bool {
+        let week = Sub.week / 3600, given = Set(resets.map(\.refill))
+        let accounts = deadlines.map { (reset: $0.refill, left: $0.left + ($0.week != nil && given.contains($0.refill) ? 100 : 0)) }.sorted { $0.reset < $1.reset }
+        // In the order they're spent: each account's points now, by its reset, then its next week's, which open at that reset.
+        var pots = accounts.map { (opens: 0.0, ends: $0.reset, left: $0.left) } + accounts.map { (opens: $0.reset, ends: $0.reset + week, left: 100.0) }
+        var at = 0.0
+        for end in accounts.map(\.reset).filter({ $0 < week }) + [week] {
+            var need = perHour * (end - at)
+            for i in pots.indices where pots[i].opens <= at && pots[i].ends >= end && need > 0 {
+                let take = min(need, pots[i].left)
+                pots[i].left -= take; need -= take
+            }
+            if need > 1e-6 { return false }
+            at = end
+        }
+        return true
+    }
     /// The fastest pace right now that can't run dry before the floor's reset and still leaves every later leg its own
     /// pace. A floor set by a reset hours away ends there and the pace drops after it, so it stops a fifth over the floor,
     /// except while free resets are unused: the points they give back are there to spend before they end. Only for a rate
@@ -62,6 +93,34 @@ struct Band: Equatable, Sendable, Codable {
         let total = deadlines.reduce(0) { $0 + $1.left } + 100 * Double(resets(deadlines).count)
         return { d in total + 100 * Double(deadlines.filter { $0.refill < d.refill - same }.count) }
     }
+    /// The range at one past hour, in points at today's cost: under `low` points expired, over `high` the subs ran dry.
+    struct Edges: Equatable, Sendable, Codable {
+        var low: Double, high: Double
+        func zone(_ perHour: Double) -> Zone { perHour < low ? .under : perHour > high ? .over : .inside }
+    }
+    /// The range at the middle of each of the last `hours` hours, oldest first, from Fleet's samples of every account's
+    /// week. An account counts by its last sample within 3 hours, a full week if it reset since. Nil when none has one, as
+    /// after a night's sleep, and while free resets were out, which the samples don't say who had left.
+    static func past(_ readings: [HistoryStore.Reading], hours: Int, now: Date) -> [Edges?] {
+        let readings = readings.sorted { $0.at < $1.at }
+        return (0..<hours).map { i in
+            let t = now.addingTimeInterval((Double(i - hours) + 0.5) * 3600)
+            guard t < Offer.freeReset.start || t >= Offer.freeReset.end else { return nil }
+            var last: [String: (used: Double, reset: Date)] = [:]
+            for r in readings where r.at <= t && t.timeIntervalSince(r.at) <= 3 * 3600 {
+                for (id, used) in r.used where id.hasPrefix("claude:") { if let reset = r.resets[id] { last[id] = (used, reset) } }
+            }
+            guard !last.isEmpty else { return nil }
+            let band = from(deadlines: last.map { id, s in
+                let fresh = s.reset <= t, reset = fresh ? s.reset.addingTimeInterval(Sub.week) : s.reset
+                return Deadline(name: id, account: id, reset: reset, left: fresh ? 100 : max(0, 100 - s.used), cumulative: 0,
+                                hours: reset.timeIntervalSince(t) / 3600, forecast: 0)
+            }.sorted { ($0.hours, $0.name) < ($1.hours, $1.name) }, forecast: [])
+            let cost = Offer.cost(now) / Offer.cost(t)
+            return Edges(low: band.floor * cost, high: band.ceilingNow * cost)
+        }
+    }
+
     /// Points an hour the forecast spends over the next 15 hours.
     var forecast15: Double
 

@@ -761,7 +761,7 @@ class Slots:
             elif ahead and 0 < free <= len(waiting) + len(ahead):
                 since, pid = ahead[0]
                 more = f" and {len(ahead) - 1} more" if len(ahead) > 1 else ""
-                self.why = (f"yielding to an earlier run (pid {pid}{more}) waiting here for "
+                self.why = (f"yielding to an earlier run (pid {pid}{more}) waiting for "
                             f"{hold_age(time.time() - since / 1e9)}, which go{'' if more else 'es'} first")
                 self.keep_place()
                 return None
@@ -1891,6 +1891,7 @@ def node_prefix(major):
 
 
 BASE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+BASE_ASK_S = 60  # over the 40 checkin.py waits for a line on another Mac (BASE_TIMEOUT there)
 
 
 def sender_base(top, commit, project):
@@ -2008,6 +2009,8 @@ def offload(info, there_mac, command):
              "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
              "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
              "base": sender_base(info["top"], commit, project)}
+    if WAIT.live and WAIT.since and not hostload.LAND[0]:
+        serve["waiting_since_ns"] = int(WAIT.since * 1e9)
     if info.get("give_back"):
         # main()'s say that the worker may give this run back (give_back_check); an older worker ignores it.
         serve["give_back"] = info["give_back"]
@@ -2501,6 +2504,17 @@ def give_back_check(serve, command, here, clock=time.monotonic, read=None):
     return GiveBackCheck(here, back, project, command, clock, read)
 
 
+def receiving_slots(serve, here):
+    """Keep the original place in line across transfers. Only the sender has a live wait marker."""
+    slots = Slots(slot_count(here))
+    arrived = serve.get("waiting_since_ns")
+    now = time.time_ns()
+    # An old sender or an implausible clock gets the worker's normal arrival time.
+    if not hostload.LAND[0] and type(arrived) is int and 0 <= now - arrived <= 86400 * 10**9:
+        slots.arrived = arrived
+    return slots
+
+
 def serve_run(serve, command):
     """The other Mac's side of an offload: the mirror, its local files, a slot, then the command."""
     if serve.get("proto") != PROTOCOL:
@@ -2518,7 +2532,7 @@ def serve_run(serve, command):
     mirror_lock = FileLock(mirror + ".flock")
     # A land-queue job the sender recognized goes first here too (Slots), and so does one its command marks.
     hostload.LAND[0] = bool(serve.get("land") or land_job(command, cwd="/"))
-    slots = Slots(slot_count(here))
+    slots = receiving_slots(serve, here)
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     give_back = give_back_check(serve, command, here)
     if give_back and serve["give_back"].get("moves") is not False:
@@ -2552,14 +2566,15 @@ def serve_run(serve, command):
         state = check_out(serve, mirror)
         place_local_files(serve, mirror, sent)
         folder = work_folder(mirror, serve.get("cwd", "."))
-        if slots.take() is None:
+        slotless = None
+        if not slotless and slots.take() is None:
             say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
             wait_for(lambda: took_slot(slots), "a slot", watch, serve.get("deadline"), give_back)
         prepare(serve, mirror, watch)
         watch.check()
         # The sender reads this line as "the command started": a failure before it runs the command there.
         shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
-        say(f"started on {mac_name(here)} in ~/{shown}, slot {slots.number} of {shown_count(slots)}, "
+        say(f"started on {mac_name(here)} in ~/{shown}, {'without a slot' if slotless else f'slot {slots.number} of {shown_count(slots)}'}, "
             f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
             + ("in a new mirror." if state == "new" else "in its mirror from before."))
         env = offloaded_env(serve)

@@ -88,12 +88,27 @@ struct RangeTiles: View {
     var picked: Int?
     var pick: (Int) -> Void
 
+    /// The range `by` tiles from the picked one, or nil past either end.
+    static func next(_ by: Int, from picked: Int?, in minutes: [Int]) -> Int? {
+        guard let i = picked.flatMap({ minutes.firstIndex(of: $0) }), minutes.indices.contains(i + by) else { return nil }
+        return minutes[i + by]
+    }
+
+    private func step(_ by: Int) {
+        if let minutes = Self.next(by, from: picked, in: tiles.map(\.id)) { rolling { pick(minutes) } }
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             ForEach(tiles) { t in
                 // Eight tiles fit 420 pt only with the range over its number.
                 VStack(alignment: .leading, spacing: 2) {
+                    // The keys lie over the end tiles' spare room, so no tile moves when they show.
                     Text(t.range.label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .overlay(alignment: .trailing) {
+                            if t.id == tiles.first?.id { KeyCap("[") } else if t.id == tiles.last?.id { KeyCap("]") }
+                        }
                     Text(t.value).font(.caption.weight(.semibold)).foregroundStyle(t.valueColor).monospacedDigit().lineLimit(1)
                     GeometryReader { g in
                         ZStack(alignment: .leading) {
@@ -124,6 +139,9 @@ struct RangeTiles: View {
                 .onTapGesture { rolling { pick(t.range.minutes) } }
                 .tip(t.tip)
             }
+        }
+        .popoverKeys {
+            [PopoverKey(key: "[", name: "Shorter range") { step(-1) }, PopoverKey(key: "]", name: "Longer range") { step(1) }]
         }
         // The tiles' inset is for the picked one's background; pull the row out by it so the labels line up
         // with the section title and the rows above and below.

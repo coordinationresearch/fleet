@@ -1584,7 +1584,7 @@ def held_ask(where, now_text):
 
 def held_for_look(ws_id):
     """Whether a check-in still holds the workspace in Peek or Review: he hasn't written since it was answered."""
-    since = checkin_mark(ws_id).get("review")
+    since = checkin_mark(ws_id).get("review") if "checkin" in RULES else None
     return bool(since) and (owner_time(ws_id) or 0) < since
 
 
@@ -2570,7 +2570,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     # A check-in's Peek or Review holds until his next own prompt, whatever later turns end on. Both
     # times are marks main() writes before the turn goes on, so the order the children run in
     # doesn't matter; `checkin_review` in the state file mirrors it for readers.
-    since = checkin_mark(ws_id).get("review")
+    since = checkin_mark(ws_id).get("review") if "checkin" in RULES else None
     sticky = bool(since) and not mine and (owner_time(ws_id) or 0) < since
     replay = swept
     if swept and kind == "stop" and answered_stop:

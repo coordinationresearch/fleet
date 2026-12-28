@@ -88,7 +88,7 @@ struct QuotasView: View {
             // It reads the window picked in the Burn row, as the runway and the menu bar do.
             if let band = store.band, let rate = store.paceRate {
                 let past = PaceChart.past(store.burnSteps, now: store.burn?.now ?? .now, since: store.burn?.since, dark: store.burn?.dark)
-                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past, unread: paceUnread).padding(.horizontal, 10)
+                PaceSection(band: band, now: rate.perHour, window: rate.minutes, past: past, edges: store.pastBand ?? [], unread: paceUnread).padding(.horizontal, 10)
             }
             // Nothing read yet, or a Mac with no accounts, draws no section, rather than a forecast and $0 made from nothing.
             if !store.claude.isEmpty {
@@ -96,7 +96,7 @@ struct QuotasView: View {
                 section("Claude accounts · \(store.claude.count)", store.claude)
             }
             if !store.others.isEmpty { section(store.claude.isEmpty ? "Accounts" : "Other accounts", store.others) }
-            Text(fetched).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+            HStack(spacing: 6) { Text(fetched).monospacedDigit(); KeyHint("Refresh", "r").foregroundStyle(.secondary) }.font(.caption2).foregroundStyle(.tertiary)
                 .padding(.horizontal, 14).padding(.bottom, 8)
     }
 
@@ -154,10 +154,20 @@ struct QuotasView: View {
         }
         // Claude's accounts arriving rename Accounts to Other, which starts closed: a curve open on Codex or Devin keeps its row.
         .onChange(of: store.claude.isEmpty) { if let shown { reveal(shown) } }
-        .onKeyPress(keys: [.downArrow, .upArrow, .leftArrow, .rightArrow, "j", "k", "h", "l", "+", "=", "-", .return, .space, .escape, "r"], phases: .down) { press in
+        .onKeyPress(keys: [.downArrow, .upArrow, .leftArrow, .rightArrow, "j", "k", "h", "l", .return, .space, .escape], phases: .down) { press in
             handle(press)
         }
+        .popoverKeys(phone: "r+=-") { keys }
     }
+
+    /// The keys with something on screen to draw them on; `handle` has the arrows and the rest.
+    private var keys: [PopoverKey] {
+        [PopoverKey(key: "r", name: "Refresh", command: true) { Task { await store.refreshUsage(); await store.refreshSpend() } },
+                PopoverKey(key: "+", name: "One more sub") { addSub(1) }, PopoverKey(key: "=", name: "One more sub") { addSub(1) },
+                PopoverKey(key: "-", name: "One less sub") { addSub(-1) }]
+    }
+
+    private func addSub(_ n: Int) { extra = min(5, max(0, extraBinding.wrappedValue + n)) }
 
     // MARK: header
 
@@ -449,15 +459,10 @@ struct QuotasView: View {
     private func handle(_ press: KeyPress) -> KeyPress.Result {
         let ids = store.all.map(\.id)
         let i = selected.flatMap { ids.firstIndex(of: $0) }
-        if press.modifiers.contains(.command) {
-            if press.key == "r" { Task { await store.refreshUsage(); await store.refreshSpend() }; return .handled }
-            return .ignored
-        }
+        if press.modifiers.contains(.command) { return .ignored }
         switch press.key {
         case .downArrow, "j": move(to: i.map { min(ids.count - 1, $0 + 1) } ?? 0, ids)
         case .upArrow, "k": move(to: i.map { max(0, $0 - 1) } ?? 0, ids)
-        case "+", "=": extra = min(5, extraBinding.wrappedValue + 1)
-        case "-": extra = max(0, extraBinding.wrappedValue - 1)
         case .leftArrow, "h", .rightArrow, "l":
             guard let n = dailyDays else { return .ignored }
             let keys = InsightsSections.dailyKeys(store, n)
@@ -540,7 +545,8 @@ struct BurnRow: View {
 }
 
 /// The Pace section.
-/// Closed, one small meter: the last 4 hours, whatever window is picked (Burn.recent), against the band. Open, the last day's hours
+/// Closed, one small meter: the last 4 hours, whatever window is picked (Burn.recent), against the band, and how many more
+/// workspaces fit. Open, the last day's hours
 /// run into the band (PaceChart), since a rate alone didn't say whether it was right; the accounts' rows show what expires, which was
 /// a table of every reset here until 2026-12-25 (user: "do we really need to have all those individual account things").
 struct PaceSection: View {
@@ -551,6 +557,8 @@ struct PaceSection: View {
     var window: Int
     /// The last day's hours, oldest first (PaceChart.past).
     var past: [Double?]
+    /// The range at each of them (Band.past); empty from a Mac that doesn't send it.
+    var edges: [Band.Edges?] = []
     /// Since when cswap's reads fail, once that's long enough that the pace isn't known: it gets no verdict.
     var unread: Date? = nil
 
@@ -571,13 +579,26 @@ struct PaceSection: View {
             (lately + (need ?? zone)).foregroundStyle(.secondary).monospacedDigit()
         }, note: { (lately + zone).foregroundStyle(.secondary).monospacedDigit() }) {
             VStack(alignment: .leading, spacing: 8) {
-                PaceChart(band: band, now: now, window: Double(window) / 60, past: past, color: color, unread: unread != nil)
+                PaceChart(band: band, now: now, window: Double(window) / 60, past: past, edges: edges, color: color, unread: unread != nil)
+                if let hours { hours }
                 if unread == nil, let expires { Text(expires) }
                 if let free { Text(free).lineLimit(2) }
             }
             .font(.callout).foregroundStyle(.secondary).monospacedDigit()
         }
     }
+
+    /// How many of the last day's hours fell over, inside and under their own range.
+    private var hours: Text? {
+        let zones = PaceChart.zones(past, edges).compactMap { $0 }
+        guard !zones.isEmpty else { return nil }
+        let parts = [(Band.Zone.over, "over"), (.inside, "on pace"), (.under, "under")].compactMap { zone, word -> Text? in
+            let n = zones.filter { $0 == zone }.count
+            return n == 0 ? nil : Text("\(n)h").fontWeight(.semibold).foregroundStyle(PaceChart.color(zone)) + Text(" \(word)")
+        }
+        return parts.dropFirst().reduce(Text("Last \(past.count)h: ") + parts[0]) { $0 + Text(" · ") + $1 }
+    }
+
 
     /// What this pace loses, which the accounts' rows show in amber.
     private var expires: String? {
@@ -869,13 +890,20 @@ struct SubDetail: View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if sub.loginOut { LoginBox(sub: sub) }
-            if let start = sub.windowStart, let reset = sub.weekReset, let last = Self.known(sub, curve).last { chart(Self.known(sub, curve), start, reset, last) }
+            if let start = sub.windowStart, let reset = sub.weekReset, let last = Self.known(sub, curve).last { chart(Self.known(sub, curve), start, reset, last, unused: sub.needsLogin ? 0 : expiring) }
             let says = Self.verdict(sub, curve: curve)
             let expiring = sub.needsLogin ? 0 : expiring
             if says != nil || expiring > 0.5 {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let says { (Text(says.0).fontWeight(.semibold) + Text(says.1).foregroundStyle(.secondary)).fixedSize(horizontal: false, vertical: true) }
-                    if expiring > 0.5 { Text("\(Format.short(expiring)) pts expire at the last 4 hours' pace").foregroundStyle(Theme.amber) }
+                // Each line starts with the mark it explains on the chart.
+                VStack(alignment: .leading, spacing: 6) {
+                    if expiring > 0.5 {
+                        line(Rectangle().fill(Theme.amber).frame(width: 4, height: 12), Text(Self.unused(expiring)).fontWeight(.semibold).foregroundStyle(Theme.amber)
+                            + Text(" if all accounts together keep the last 4 hours' pace").foregroundStyle(.secondary))
+                    }
+                    if let says {
+                        let text = Text(says.0).fontWeight(.semibold) + Text(says.1).foregroundStyle(.secondary)
+                        if says.1.hasSuffix("even pace") { line(PaceDash(), text) } else { text.fixedSize(horizontal: false, vertical: true) }
+                    }
                 }
                 .font(.callout)
             }
@@ -884,6 +912,23 @@ struct SubDetail: View {
         .monospacedDigit()
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+
+    private func line(_ mark: some View, _ text: Text) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text(" ").frame(width: 14).overlay { mark }.accessibilityHidden(true)
+            text.fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// The chart's even-pace line, beside the words about it.
+    private struct PaceDash: View {
+        var body: some View {
+            HStack(spacing: 3) { ForEach(0..<3, id: \.self) { _ in Rectangle().fill(.secondary).frame(width: 3, height: 1) } }
+        }
+    }
+
+    /// What the week ends with, in the header's percent.
+    static func unused(_ expiring: Double) -> String { "\(max(1, Int(expiring.rounded())))% will expire unused" }
 
     private var name: String {
         switch sub.kind {
@@ -912,7 +957,7 @@ struct SubDetail: View {
         }
     }
 
-    private func chart(_ curve: [UsagePoint], _ start: Date, _ reset: Date, _ last: UsagePoint) -> some View {
+    private func chart(_ curve: [UsagePoint], _ start: Date, _ reset: Date, _ last: UsagePoint, unused: Double) -> some View {
         let color = Theme.color(sub.status)
         // Percent left, counting down from 100; the dashed line is even pace.
         return Chart {
@@ -928,6 +973,12 @@ struct SubDetail: View {
                 LineMark(x: .value("t", p.at), y: .value("left", 100 - p.used), series: .value("s", "left"))
                     .foregroundStyle(color)
                     .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+            }
+            if unused > 0.5 {
+                // What would still be there when it expires: at the week's end, or at an unused free reset's.
+                RuleMark(x: .value("t", min(reset, Offer.deadline(sub, now: .now) ?? reset)), yStart: .value("none", 0), yEnd: .value("left", unused))
+                    .foregroundStyle(Theme.amber).lineStyle(StrokeStyle(lineWidth: 4))
+                    .offset(x: -2)  // Inside the plot: a line is drawn half on each side of its time.
             }
             PointMark(x: .value("t", last.at), y: .value("left", 100 - last.used)).foregroundStyle(color).symbolSize(55)
             if let at = Self.refill(curve) {
@@ -983,8 +1034,9 @@ struct SubDetail: View {
         if sub.isFull { return ranOut(curve).map { ("Ran out", " \(LoginNotice.past($0, now: now))") } }
         if sub.unstarted { return ("Not started.", " The week begins with this account's first message.") }
         guard let pace = sub.pace, sub.weekReset != nil else { return nil }
-        let d = Int((sub.weekUsed - pace).rounded())
-        return d == 0 ? ("At", " even pace") : ("\(abs(d)) \(abs(d) == 1 ? "pt" : "pts") \(d > 0 ? "ahead" : "under")", d > 0 ? " of even pace" : " even pace")
+        // Where the dashes are now, in the header's percent: a difference read as a share, and "6 pts under" sat beside a line
+        // above the dashes.
+        return ("\(Int((100 - min(100, max(0, pace))).rounded()))% left", " now would be even pace")
     }
 
     private var hasRows: Bool { !sub.needsLogin && (sub.used2h != nil || sub.sessionUsed != nil || sub.fableUsed != nil) }
@@ -994,8 +1046,8 @@ struct SubDetail: View {
             if let used = sub.used2h {
                 GridRow {
                     Text("Recent").foregroundStyle(.secondary)
-                    (Text("\(RecentUse.points(used)) pts").fontWeight(.semibold).foregroundStyle(Theme.used2h) + Text(" in 2h").foregroundStyle(.secondary)
-                        + (RecentUse.rate(sub, unread: unread).map { Text(" · ").foregroundStyle(.secondary) + Text($0).fontWeight(.semibold) + Text(" now").foregroundStyle(.secondary) } ?? Text("")))
+                    (Text("\(RecentUse.points(used))% used").fontWeight(.semibold).foregroundStyle(Theme.used2h) + Text(" in 2h").foregroundStyle(.secondary)
+                        + (RecentUse.rate(sub, unread: unread).map { Text(" · ").foregroundStyle(.secondary) + Text($0.replacing("/h", with: "%/h")).fontWeight(.semibold) + Text(" now").foregroundStyle(.secondary) } ?? Text("")))
                         .frame(maxWidth: .infinity, alignment: .trailing).gridCellColumns(2)
                 }
             }
@@ -1019,7 +1071,8 @@ struct SubDetail: View {
                 }
             }
             .frame(height: 5)
-            (Text("\(Int(max(0, 100 - used)))%").fontWeight(.semibold) + Text(" left" + (reset.flatMap { $0 > .now ? " · \(Format.when($0))" : nil } ?? "")).foregroundStyle(.secondary))
+            // Used, since the bar fills with use: "100% left" beside an empty bar read as a contradiction.
+            (Text("\(Int(min(100, max(0, used)).rounded(.up)))%").fontWeight(.semibold) + Text(" used" + (reset.flatMap { $0 > .now ? " · \(Format.when($0))" : nil } ?? "")).foregroundStyle(.secondary))
                 .fixedSize().gridColumnAlignment(.trailing)
         }
     }

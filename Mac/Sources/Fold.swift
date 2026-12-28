@@ -87,6 +87,8 @@ struct Fold<Content: View>: View {
     var key: TrendKey?
     /// Room between the title and its rows when open, so a fold reads as one block.
     var spacing: CGFloat = SectionTitle.below
+    /// The number that opens and closes it from the keyboard.
+    var number: Character?
     var toggle: () -> Void
     @ViewBuilder var content: () -> Content
 
@@ -95,7 +97,7 @@ struct Fold<Content: View>: View {
             Button { toggle() } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     SectionTitle(name)
-                    FoldChevron(open: open)
+                    FoldChevron(open: open).keyOver(number)  // in its place, so a long summary keeps all its numbers
                     Spacer(minLength: 8)
                     // A closed fold says what's in it; an open one shows its rows, so the summary would repeat them.
                     if !open {
@@ -130,6 +132,7 @@ struct Fold<Content: View>: View {
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open { content().fadesIn() }
         }
+        .sectionKey(number, name, open: open, toggle: toggle)
     }
 }
 

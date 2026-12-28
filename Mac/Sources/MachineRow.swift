@@ -16,6 +16,8 @@ struct MachineRow<Status: View>: View {
     /// A last reading from a machine that no longer answers: grey numbers over empty bars.
     var dim = false
     var picked = false
+    /// The number that picks the row from the keyboard, over its symbol while he holds ⌘.
+    var number: Character?
     @ViewBuilder var status: Status
     @Environment(\.popoverWiden) private var widen
 
@@ -23,6 +25,7 @@ struct MachineRow<Status: View>: View {
         HStack(spacing: Self.gap) {
             HStack(spacing: 7) {
                 Image(systemName: symbol).font(.system(size: symbolSize * widen)).foregroundStyle(dim ? .tertiary : .secondary).frame(width: 18 * widen)
+                    .keyOver(number)
                 Text(name).font(.system(size: 13 * widen, weight: picked ? .semibold : .regular)).foregroundStyle(dim ? .secondary : .primary).lineLimit(1)
             }
             .frame(width: Self.nameW * widen, alignment: .leading)

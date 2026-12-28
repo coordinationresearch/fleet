@@ -545,6 +545,41 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(cut.map { $0 == nil }, [true, true] + Array(repeating: false, count: 20) + [true, true])
     }
 
+    func testPastBandIsTheRangeOfThatHour() {
+        let end = Offer.spans[0].end, now = end.addingTimeInterval(30 * 86_400), a = now.addingTimeInterval(1.5 * 3600), b = now.addingTimeInterval(20 * 3600)
+        func read(_ ago: Double, _ used: [String: Double], a: Date = a) -> HistoryStore.Reading {
+            (now.addingTimeInterval(-ago * 3600), used, ["claude:a": a, "claude:b": b, "codex:x": b])
+        }
+        // At 2.5 hours ago a had 40 left with 4 hours to go, and b 90 with 22.5. Codex's week is no part of it.
+        let past = Band.past([read(0.5, ["claude:a": 90, "claude:b": 20]), read(2.6, ["claude:a": 60, "claude:b": 10, "codex:x": 0])], hours: 8, now: now)
+        XCTAssertEqual(past.count, 8)
+        XCTAssertEqual(past[5]!.low, 10, accuracy: 0.001)
+        XCTAssertEqual(past[7]!.low, max(10.0 / 2, 90.0 / 20.5), accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(past[5]!.high, past[5]!.low)
+        // An hour and a half ago still reads the sample from 2.6 hours ago; hours before any sample have no range.
+        XCTAssertNotNil(past[6])
+        XCTAssertEqual(past.prefix(5).map { $0 == nil }, Array(repeating: true, count: 5))
+        // The band now and the band at an hour's middle agree on the same sample.
+        let subs = [Sub(name: "a", kind: .claude, weekUsed: 90, weekReset: a), Sub(name: "b", kind: .claude, weekUsed: 20, weekReset: b)]
+        let then = Band.from(subs: subs, forecast: [], now: now.addingTimeInterval(-1800))
+        XCTAssertEqual(past[7]!.low, then.floor, accuracy: 0.001)
+        XCTAssertEqual(past[7]!.high, then.ceilingNow, accuracy: 0.001)
+        // An account that reset since its sample holds a full week.
+        let reset = Band.past([read(1, ["claude:a": 100], a: now.addingTimeInterval(-0.75 * 3600))], hours: 1, now: now)
+        XCTAssertEqual(reset[0]!.low, 100 / (168 - 0.25), accuracy: 0.001)
+        XCTAssertEqual(PaceChart.zones([12, 5, nil, 40], [past[5], past[5], past[5], nil]), [past[5]!.zone(12), .under, nil, nil])
+        XCTAssertEqual(PaceChart.zones([1, 2], []), [nil, nil], "a feed with no ranges")
+    }
+
+    /// Points before an offer count at today's cost, for the range as for the bars, so an hour's color can't change with the offer.
+    func testPastBandFollowsWhatAPointCosts() {
+        let end = Offer.spans[0].end, now = end.addingTimeInterval(2 * 3600), reset = now.addingTimeInterval(30 * 3600)
+        let past = Band.past([(now.addingTimeInterval(-2.6 * 3600), ["claude:a": 50], ["claude:a": reset])], hours: 3, now: now)
+        XCTAssertEqual(past[0]!.low, 50 / 32.5 * 2, accuracy: 0.001)
+        XCTAssertEqual(past[1]!.low, 50 / 31.5, accuracy: 0.001)
+    }
+
+
     @MainActor func testPaceChartLabelsKeepClearOfThePaceLine() {
         for from in stride(from: CGFloat(0), through: 90, by: 3) {
             for to in stride(from: from, through: 98, by: 3) {

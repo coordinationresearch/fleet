@@ -1,8 +1,8 @@
 import Charts
 import SwiftUI
 
-/// The Macs popover: one list of every machine (the hosts.json Macs, the rented Macs, the land servers as one row),
-/// then the picked one. A Mac's controls come
+/// The Macs popover: All Macs, one list of every machine (the hosts.json Macs, the rented Macs, the land servers as one
+/// row), then what's picked. It opens on All Macs, with its Sections (FleetUseView.swift). A Mac's controls come
 /// first (fans, power mode, simulators), then a line of state chips (thermal, power, watchdog, locks), the
 /// history graph, and collapsible sections: CPU and Memory open; GPU, Sensors, Disk, Network, heavy jobs,
 /// heavy runs and the Apps list closed, each header keeping numbers and a small graphic. Heavy now opens
@@ -47,24 +47,67 @@ struct MacsView: View {
         .onAppear {
             focused = true
         }
-        // 1, 2, … pick the machine in that row.
-        .onKeyPress(characters: .decimalDigits, phases: .down) { press in
-            guard let n = Int(press.characters), n >= 1, let rows = store.reading.map(rows), n <= rows.count, let row = rows[n - 1] else { return .ignored }
-            pick(row)
-            return .handled
-        }
-        // The arrows pick the machine above or below the picked one.
+        // The arrows pick the machine above or below the picked one, and All Macs over the first.
         .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow], phases: .down) { press in
-            guard let rows = store.reading.map({ rows($0).compactMap { $0 } }), !rows.isEmpty else { return .ignored }
+            guard let rows = store.reading.map({ top + rows($0).compactMap { $0 } }), !rows.isEmpty else { return .ignored }
             let step = press.key == .downArrow || press.key == .rightArrow ? 1 : -1
             let next = rows.firstIndex(of: picked).map { min(max($0 + step, 0), rows.count - 1) } ?? (step > 0 ? 0 : rows.count - 1)
             pick(rows[next])
             return .handled
         }
+        .popoverKeys(phone: "123456789") { keys }
     }
 
-    /// A row that can be picked: a Mac by its key, a rented Mac by its builders.json key, or the land servers.
-    private enum Row: Equatable { case mac(String), rented(String), land }
+    /// The popover's keys, each only while a click on its button would do something: 1, 2, … pick the machine in that row,
+    /// and the rest are the picked one's.
+    var keys: [PopoverKey] {
+        guard let m = store.reading else { return [] }
+        var out = rows(m).enumerated().compactMap { i, row -> PopoverKey? in
+            guard let row, let key = Self.number(i) else { return nil }
+            return PopoverKey(key: key, name: "Pick \(key)") { pick(row) }
+        }
+        guard !picksLand, !picksAll, let mac = openMac else { return out }
+        if let share = store.screenShareURL(mac) {
+            out.append(PopoverKey(key: "\r", name: "Screen Share") { store.openShare(share) })
+        }
+        guard mac.reachable, controlsOn else { return out }
+        if let power = PowerMode.of(mac) {
+            out += PowerPicker.keys(power, picked: store.shownPower(mac.key, power), section: "Controls") { mode in
+                Task { await store.setPowerMode(mac, mode, source: power.source) }
+            }
+        }
+        if let f = mac.fans, f.installed == true, store.actionHost(mac) != nil {
+            let next = Self.nextFans(store.shownFans(mac) ?? f.picked)
+            out.append(PopoverKey(key: "f", name: "Fans", section: "Controls") { Task { await store.setFans(mac, next) } })
+        }
+        if canTest(mac), store.acting == nil, mac.readings?.network != nil {
+            out.append(PopoverKey(key: "t", name: "Test", section: "Network") { Task { await store.speedTest(mac) } })
+        }
+        return out
+    }
+
+    /// The number key of the list's row `i`, for the first nine.
+    static func number(_ i: Int) -> Character? { (0..<9).contains(i) ? Character("\(i + 1)") : nil }
+
+    /// The fan mode after `mode`, in the picker's order and around.
+    static func nextFans(_ mode: String) -> String {
+        let order = ["follow", "pinned", "auto"]
+        return order[((order.firstIndex(of: mode) ?? -1) + 1) % order.count]
+    }
+
+    private func canTest(_ mac: MacsReading.Mac) -> Bool { !showsLast && !store.remote && store.actionHost(mac) != nil }
+
+    /// What can be picked: All Macs, a Mac by its key, a rented Mac by its builders.json key, or the land servers.
+    private enum Row: Equatable { case all, mac(String), rented(String), land }
+
+    /// What's over the list's rows. The number keys count the list alone, so 1 stays its first machine.
+    private var top: [Row] {
+        []
+    }
+
+    private var picksAll: Bool {
+        false
+    }
 
     /// The list's rows in order, nil for one with nothing to pick.
     private func rows(_ m: MacsReading) -> [Row?] {
@@ -82,7 +125,10 @@ struct MacsView: View {
         nil
     }
 
-    private var picked: Row { pickedRentedKey.map { .rented($0) } ?? (picksLand ? .land : .mac(store.selected ?? "")) }
+    private var picked: Row {
+        if picksAll { return .all }
+        return pickedRentedKey.map { .rented($0) } ?? (picksLand ? .land : .mac(store.selected ?? ""))
+    }
 
     /// One click picks the row, so its numbers show below, and a double-click opens its screen. One handler, so the first click picks with no wait for a
     /// second. macOS counts a double-click by time and distance, not by row, so the second click opens only a row the
@@ -96,8 +142,11 @@ struct MacsView: View {
     private func pick(_ row: Row) {
         guard row != picked else { return }
         switch row {
+        case .all:
+            break   // the public build has no All Macs, and a case needs a statement
         case .mac(let key):
-            let same = store.selected == key
+            // All Macs samples no Mac every 2 seconds, so the Mac under it needs a read too.
+            let same = store.selected == key && !picksAll
             store.selected = key
             if !same { Task { await store.refreshSelected() } }
         case .rented(let key):
@@ -114,7 +163,7 @@ struct MacsView: View {
                 VStack(alignment: .leading, spacing: SectionTitle.below) {
                     hero(mac, m)
                     machines(m)
-                    if mac.reachable, !picksLand, pickedRentedKey == nil { rangeRow(mac) }
+                    if mac.reachable, picked == .mac(mac.key) { rangeRow(mac) }
                 }
                 .padding(.horizontal, 14).padding(.top, 12)
                 Group {
@@ -136,7 +185,7 @@ struct MacsView: View {
     private func machines(_ m: MacsReading) -> some View {
         VStack(spacing: 0) {
             MachineHeader().padding(.bottom, 1)
-            ForEach(m.macs, id: \.key) { macRow($0, m) }
+            ForEach(Array(m.macs.enumerated()), id: \.element.key) { macRow($1, m, number: Self.number($0)) }
         }
         .padding(.horizontal, -6)
     }
@@ -159,8 +208,8 @@ struct MacsView: View {
     private static func since(_ ts: Double) -> String { ago(max(0, Date().timeIntervalSince1970 - ts)) }
 
     /// One Mac's row. A quiet Mac keeps its last numbers, in grey and with their age, over an empty meter.
-    private func macRow(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
-        let on = !picksLand && pickedRentedKey == nil && store.selected == mac.key
+    private func macRow(_ mac: MacsReading.Mac, _ m: MacsReading, number: Character?) -> some View {
+        let on = picked == .mac(mac.key)
         let off = !mac.reachable
         let quiet = off ? m.quiet?[mac.key] : nil
         let shown = quiet?.entry ?? mac
@@ -168,7 +217,7 @@ struct MacsView: View {
         let stops = stopLines(mac, off: off)
         return MachineRow(symbol: mac.symbol ?? "desktopcomputer", name: mac.name,
                           perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
-                          stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on) {
+                          stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on, number: number) {
             if off {
                 // A quiet Mac: how long since it answered, which its icons can't say.
                 if let ts = quiet?.ts {
@@ -273,7 +322,7 @@ struct MacsView: View {
                 if let q = quiet, q.answered != nil { ReachStrip(quiet: q) }
                 HStack(spacing: 8) {
                     if let share = store.screenShareURL(mac) {
-                        Button(Self.screenWord) { store.openShare(share) }
+                        Button { store.openShare(share) } label: { KeyLabel(Self.screenWord, "\r") }
                     }
                     #if os(macOS)
                     // Find My answers for a Mac that's asleep or off the tailnet. It and the ssh command are the Mac's alone (docs/plans/fleet-iphone.md,
@@ -444,7 +493,7 @@ struct MacsView: View {
         VStack(alignment: .leading, spacing: 5) {
             if let share = store.screenShareURL(mac) {
                 label("Screen") {
-                    Button(Self.screenButton(mac.name)) { store.openShare(share) }.controlSize(.small)
+                    Button { store.openShare(share) } label: { KeyLabel(Self.screenButton(mac.name), "\r") }.controlSize(.small)
                     Spacer(minLength: 0)
                 }
             }
@@ -470,6 +519,8 @@ struct MacsView: View {
                         .tip(f.since.map { "Since " + Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened) } ?? "")
                     Spacer(minLength: 0)
                 }
+                // Beside the word, in the label column's spare room.
+                .overlay(alignment: .leading) { KeyCap("f").offset(x: 29) }
             } else {
                 label("Fans") {
                     if !rpm.isEmpty { Text(rpm).font(.caption.weight(.semibold)).monospacedDigit(); unit("rpm") }
@@ -1022,8 +1073,8 @@ struct MacsView: View {
                 unit("not run")
             }
             Spacer(minLength: 0)
-            if !showsLast, !store.remote, store.actionHost(mac) != nil {
-                Button("Test") { Task { await store.speedTest(mac) } }
+            if canTest(mac) {
+                Button { Task { await store.speedTest(mac) } } label: { KeyLabel("Test", "t") }
                     .controlSize(.small).disabled(!controlsOn || store.acting != nil)
             }
         }

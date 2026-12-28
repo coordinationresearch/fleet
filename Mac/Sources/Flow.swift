@@ -9,9 +9,18 @@ struct FlowReading: Codable, Equatable {
     var repos: [String: [[Double?]]]
     var missing: [String]
 
-    /// Other is every PR the gh account merged in any other repo.
-    /// The repos flow.py reads: every project projects.json gives "lands".
-    static let repoOrder = PipelineProjects.current.map(\.name) + ["Other"]
+    /// A repo landing much slower than its usual: flow.py's slowdowns, the last day's median against the 14 days before.
+    struct Slow: Codable, Equatable {
+        var repo: String
+        var now: Double
+        var usual: Double
+        var n: Int
+    }
+    /// Worst first; nil from a flow.py before 2026-12-28.
+    var slow: [Slow]? = nil
+
+    /// The projects projects.json gives "lands", which lead every other repo.
+    static let repoOrder = PipelineProjects.current.map(\.name)
     /// Waiting: issue filed to work started. Building: started to the PR opened
     /// (for Fleet, its last commit). Reviewing: opened to ready to land (the
     /// PR's last `land-ready` label; only labeled PRs have it). Landing: ready to on main, from the PR opening when it has no
@@ -28,8 +37,37 @@ struct FlowReading: Codable, Equatable {
 
     var shownRepos: [String] { shown(order: Self.repoOrder) }
 
-    /// The repos this reading has, in `order`.
-    func shown(order: [String]) -> [String] { order.filter { repos[$0] != nil } }
+    /// The repos this reading has: `order`'s first, then the rest by how many changes they landed.
+    func shown(order: [String]) -> [String] {
+        let rest = repos.filter { !order.contains($0.key) && !$0.value.isEmpty }
+        return order.filter { repos[$0] != nil } + rest.sorted { ($0.value.count, $1.key) > ($1.value.count, $0.key) }.map(\.key)
+    }
+
+    /// One repo's row in the open section: its last day, its median and slowest 10% over the range, and its changes there.
+    struct RepoRow: Equatable, Identifiable {
+        var repo: String
+        var day: Double?
+        var median: Double?
+        var p90: Double?
+        var changes: Int
+        /// What the last day's median usually is, for a repo flow.py calls slow.
+        var usual: Double?
+        var id: String { repo }
+    }
+
+    /// The repos that landed anything since `from`, a slow one first, then as shown.
+    func rows(_ stage: String, from: Double, now: Double) -> [RepoRow] {
+        let rows = shownRepos.compactMap { name -> RepoRow? in
+            let all = changes(name, from: from)
+            guard !all.isEmpty else { return nil }
+            let s = Self.stats(Self.values(all, stage))
+            // Slow is landing's; Lead has no usual to compare.
+            let slow = stage == "landing" ? slow?.first { $0.repo == name } : nil
+            return RepoRow(repo: name, day: slow?.now ?? stats(stage, repo: name, from: now - 86_400)?.median, median: s?.median, p90: s?.p90,
+                           changes: all.count, usual: slow?.usual)
+        }
+        return rows.filter { $0.usual != nil } + rows.filter { $0.usual == nil }
+    }
 
     /// Changes landed in [from, to), every repo's when `repo` is nil.
     func changes(_ repo: String? = nil, from: Double, to: Double = .infinity) -> [[Double?]] {
@@ -123,8 +161,47 @@ struct FlowPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             stageRow
             chart
+            repoRows
         }
     }
+
+    /// Every repo's own time for the picked stage, always in view. The stages by repo stay in the hover table.
+    private var repoRows: some View {
+        let rows = flow.rows(stage, from: from, now: to)
+        // Up to a day the last day is the range, or longer than it.
+        let day = range > .d1
+        return Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 4) {
+            GridRow {
+                Text("\(stageName) by repo").gridColumnAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                if day { Text("24h") }
+                Text(range == .d182 ? TimeRange.d90.label : range.label)
+                Text("p90")
+                Text("changes")
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            ForEach(rows) { row in
+                GridRow {
+                    HStack(spacing: 5) {
+                        Circle().fill(colors[row.repo] ?? .secondary).frame(width: 6, height: 6)
+                        ProjectIcon(project: row.repo, initial: true)
+                        Text(ProjectName.title(row.repo)).lineLimit(1)
+                        if let usual = row.usual {
+                            Text(range >= .d1 ? "usually \(FlowReading.duration(usual))" : "24h \(FlowReading.duration(row.day ?? 0)), usually \(FlowReading.duration(usual))")
+                                .foregroundStyle(Theme.amber).lineLimit(1)
+                        }
+                    }
+                    if day { time(row.day).foregroundStyle(row.usual != nil ? Theme.amber : .primary) }
+                    time(row.median).foregroundStyle(range == .d1 && row.usual != nil ? Theme.amber : .primary)
+                    time(row.p90).foregroundStyle(.secondary)
+                    Text(Format.short(row.changes)).foregroundStyle(.secondary)
+                }
+                .font(.caption)
+            }
+        }
+        .monospacedDigit()
+    }
+
+    private func time(_ minutes: Double?) -> Text { Text(minutes.map(FlowReading.duration) ?? "–") }
 
     /// Every repo's median per stage in one row; hovering it opens the table by repo, with each slowest 10%, beside
     /// the popover, so the chart gets the room.

@@ -419,7 +419,8 @@ final class MacsStore {
     private(set) var powerPress: [String: Pressed<String>] = [:]
     /// The fan picker's presses shown before the Mac answers, by Mac key.
     private(set) var fanPress: [String: Pressed<String>] = [:]
-    /// The Mac open in the popover, by key. Picking one, even the same one, puts the land servers and a rented Mac away.
+    /// The Mac open in the popover, by key. Picking one, even the same one, puts All Macs, the land servers and a rented
+    /// Mac away.
     var selected: String? {
         didSet {
         }
@@ -433,7 +434,7 @@ final class MacsStore {
     /// of the open Mac. Unlike `updatedAt`, a read of another Mac doesn't move it.
     @ObservationIgnored private(set) var readAt: [String: Double] = [:]
 
-    /// Whether the popover shows this Mac's sections: it's selected, and the land servers aren't picked over it.
+    /// Whether the popover shows this Mac's sections: it's selected, and nothing else is picked over it.
     func shows(_ key: String) -> Bool {
         return selected == key
     }
@@ -549,7 +550,7 @@ final class MacsStore {
             if let groups = r.macs.first(where: { $0.here == true })?.energy_groups {
                 onHereEnergy?(groups.map { ($0.label, $0.watts) })
             }
-            if selected == nil { selected = r.macs.first?.key }
+            selectFirst()
             for (mac, name) in MacsReading.alertNames(r) {
                 alerts.memory(mac, name: name)
                 alerts.disk(mac, name: name, now: Date().timeIntervalSince1970)
@@ -560,8 +561,8 @@ final class MacsStore {
         }
     }
 
-    /// The popover opens on this Mac, whichever Mac it showed last, and samples the Mac it shows every 2 seconds
-    /// while it's open.
+    /// The popover opens on All Macs, whatever it showed last, and samples the Mac it shows every 2 seconds while it's
+    /// open. The public build has no All Macs and opens on this Mac.
     func popoverOpened() {
         guard !remote else { return }
         selected = here?.key ?? reading?.macs.first?.key
@@ -1022,7 +1023,13 @@ extension MacsStore {
         }
         problem = s.problem
         if screenFailures != s.screenFailures { screenFailures = s.screenFailures }
-        if selected == nil { selected = reading?.macs.first?.key }
+        selectFirst()
+    }
+
+    /// Gives the first reading's first Mac to `selected`, and leaves All Macs picked when it is.
+    private func selectFirst() {
+        guard selected == nil, let first = reading?.macs.first?.key else { return }
+        selected = first
     }
 
     func apply(_ h: History) {

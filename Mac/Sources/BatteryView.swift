@@ -41,6 +41,7 @@ struct BatteryView: View {
         }
         .padding(14)
         .frame(width: 360 * widen)
+        .popoverKeys { keys }
         // The 7d tile's average needs the week, so it reads whenever the popover opens (at most every 5 minutes).
         .onAppear { store.readWeek(); store.readDays() }
         .rollsNumbers()
@@ -96,24 +97,64 @@ struct BatteryView: View {
                     .tip(state)
             }
             if store.saver?.mode == "out" {
-                let low = store.saver?.low_power
                 OutBanner(saver: store.saver, ending: store.saverRunning != nil, failed: store.saverTrouble,
-                          power: store.canSetLowPower && low != nil ? {
-                              Task {
-                                  guard let macs else { await store.setLowPower(low != true); return }
-                                  await macs.withLowPower(low != true) { await store.setLowPower(low != true) }
-                              }
-                          } : nil) {
-                    Task {
-                        guard let macs else { await store.endCheckIn(); return }
-                        await macs.withOut(false) { await store.endCheckIn() }
-                    }
-                }
-                .disabled(!controlsOn)
+                          power: switchesPower ? { switchPower() } : nil) { endOut() }
+                    .disabled(!controlsOn)
             }
             rangeTiles(r.adapter?.watts)
         }
     }
+
+    // MARK: presses
+
+    /// Whether the Out banner has Full power or Low power.
+    private var switchesPower: Bool { store.canSetLowPower && store.saver?.low_power != nil }
+
+    private func switchPower() {
+        let low = store.saver?.low_power != true
+        Task {
+            guard let macs else { await store.setLowPower(low); return }
+            await macs.withLowPower(low) { await store.setLowPower(low) }
+        }
+    }
+
+    private func endOut() {
+        Task {
+            guard let macs else { await store.endCheckIn(); return }
+            await macs.withOut(false) { await store.endCheckIn() }
+        }
+    }
+
+    private func setPower(_ macs: MacsStore, _ mac: MacsReading.Mac, _ power: PowerMode, _ mode: String) {
+        Task {
+            // The Out banner says Low Power Mode too, so it changes with the picker.
+            let press = store.expectLow(mode == "low")
+            store.settleLow(press, ran: await macs.setPowerMode(mac, mode, source: power.source))
+        }
+    }
+
+    /// The popover's keys, each only while a click on its button would do something. Go out, End out, Check in and End
+    /// check-in take two presses.
+    var keys: [PopoverKey] {
+        guard controlsOn, store.reading != nil else { return [] }
+        var out: [PopoverKey] = []
+        if let macs, let mac = macs.own, let power = PowerMode.of(mac) {
+            out += PowerPicker.keys(power, picked: macs.shownPower(mac.key, power), section: "Power mode") { setPower(macs, mac, power, $0) }
+        }
+        if store.saver?.mode == "out", store.saverRunning == nil {
+            if switchesPower { out.append(PopoverKey(key: "p", name: "Out's power", action: switchPower)) }
+            out.append(PopoverKey(key: "o", name: "End out", twice: true, action: endOut))
+        }
+        if let limit = store.limit, let r = store.reading {
+            if store.toppingUp {
+                out.append(PopoverKey(key: "t", name: "Cancel top-up", section: "Details") { store.endTopUp() })
+            } else if limit < 100, r.external {
+                out.append(PopoverKey(key: "t", name: "Top up", section: "Details") { store.startTopUp() })
+            }
+        }
+        return out
+    }
+
 
     // MARK: graphs
 
@@ -422,13 +463,7 @@ struct BatteryView: View {
                 fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
                     if let power {
                         HStack(spacing: 8) {
-                            PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { mode in
-                                Task {
-                                    // The Out banner says Low Power Mode too, so it changes with the picker.
-                                    let press = store.expectLow(mode == "low")
-                                    store.settleLow(press, ran: await macs.setPowerMode(mac, mode, source: power.source))
-                                }
-                            }
+                            PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { setPower(macs, mac, power, $0) }
                                 .disabled(!controlsOn)
                         }
                     }
@@ -506,9 +541,9 @@ struct BatteryView: View {
                     .foregroundStyle(store.toppingUp || limit >= 100 ? .secondary : .primary)
                 Group {
                     if store.toppingUp {
-                        Button("Cancel top-up") { store.endTopUp() }.buttonStyle(.link)
+                        Button { store.endTopUp() } label: { KeyLabel("Cancel top-up", "t") }.buttonStyle(.link)
                     } else if limit < 100 {
-                        if r.external { Button("Top up to 100%") { store.startTopUp() }.buttonStyle(.link) }
+                        if r.external { Button { store.startTopUp() } label: { KeyLabel("Top up to 100%", "t") }.buttonStyle(.link) }
                     } else {
                         Button("Limit to \(ChargeLimit.standard)%") { store.limitCharge() }.buttonStyle(.link)
                     }
@@ -574,13 +609,16 @@ struct BatteryView: View {
 
     // MARK: pieces
 
+    /// Each section's number key, by its place in the popover.
+    static let numbers: [String: Character] = ["Power": "1", "Charge": "2", "Power mode": "3", "Details": "4", "Energy": "5"]
+
     private func color(_ level: Int) -> Color { level >= 2 ? Theme.red : Theme.amber }
 
     /// A section that folds to its title and a one-line summary, open until clicked closed.
     private func fold(_ name: String, summary: String = "", lines: [Text] = [], note: String = "", level: Int = 0, spacing: CGFloat,
                       @ViewBuilder _ content: @escaping () -> some View) -> some View {
         let open = !closeAll && folds.isOpen(name, true)
-        return Fold(name: name, summary: summary, lines: lines, level: level, open: open, note: note, toggle: {
+        return Fold(name: name, summary: summary, lines: lines, level: level, open: open, note: note, number: Self.numbers[name], toggle: {
             folds.click(name, from: open)
         }) {
             VStack(alignment: .leading, spacing: spacing) { content() }
@@ -642,9 +680,9 @@ struct OutBanner: View {
                 Text(Self.title(saver)).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if let power {
-                    pill(saver?.low_power == true ? "Full power" : "Low power", action: power)
+                    pill(saver?.low_power == true ? "Full power" : "Low power", "p", action: power)
                 }
-                pill("End out", action: end)
+                pill("End out", "o", action: end)
             }
             Text(failed ?? Self.detail(saver)).font(.caption).opacity(failed == nil ? 0.8 : 1)
                 .fixedSize(horizontal: false, vertical: true)
@@ -660,12 +698,27 @@ struct OutBanner: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Theme.saverOut))
     }
 
-    private func pill(_ label: String, action: @escaping () -> Void) -> some View {
+    private func pill(_ label: String, _ key: Character, action: @escaping () -> Void) -> some View {
+        #if os(macOS)
+        // The banner is yellow already, so the pill waiting for its second press turns dark.
+        let armed = PopoverKeys.shared.armed == label
+        // Tighter with keys drawn, so the title beside the pills keeps its one line and nothing under it moves.
+        let tight = PopoverKeys.shared.held || PopoverKeys.shared.armed != nil
+        #else
+        let armed = false, tight = false
+        #endif
         // Not `.disabled` while a press runs: that fades both labels until saver answers, and the press reads as slow.
-        Button { if !ending { action() } } label: {
-            Text(label).font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
-                .padding(.horizontal, 9).padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.ink.opacity(0.12)))
+        return Button {
+            #if os(macOS)
+            PopoverKeys.shared.disarm()
+            #endif
+            if !ending { action() }
+        } label: {
+            Group { if armed { PressAgain(key: key) } else { KeyLabel(label, key, gap: 4) } }
+                .font(.caption.weight(.semibold)).lineLimit(1).fixedSize()
+                .foregroundStyle(armed ? Theme.saverOut : Theme.ink.opacity(0.88))
+                .padding(.horizontal, tight ? 6 : 9).padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Theme.ink.opacity(armed ? 0.88 : 0.12)))
         }
         .buttonStyle(.plain)
     }

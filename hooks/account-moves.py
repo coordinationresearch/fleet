@@ -67,6 +67,8 @@ DROPPED = ()
 # written only under that config's lock, so a value the user changes afterwards stays.
 ONCE = {}
 ONCE_RECORDS = os.path.expanduser("~/.local/state/account-moves/once")
+# Keys every config must hold, set again whenever one lacks them.
+ALWAYS = {}
 
 
 
@@ -106,6 +108,10 @@ def missing(config, ids):
 
 def dropped(config):
     return [k for k in DROPPED if k in config]
+
+
+def lacking(config):
+    return {k: v for k, v in ALWAYS.items() if config.get(k) != v}
 
 
 def once_record(path):
@@ -225,8 +231,8 @@ def held(lock, ident, within):
 
 
 def approve(path, ids, folder=None):
-    """Add the missing pairs to one config, take out its DROPPED keys and set the ONCE keys it hasn't had, under its
-    lock. How many pairs it added, or None when a live writer holds the lock or this run lost it while holding it."""
+    """Add the missing pairs to one config, take out its DROPPED keys, set the ONCE keys it hasn't had and the ALWAYS
+    keys it lacks, under its lock. How many pairs it added, or None when a live writer holds the lock or this run lost it while holding it."""
     lock = path + ".lock"
     ident = take(lock)
     if ident is None:
@@ -237,13 +243,14 @@ def approve(path, ids, folder=None):
             return 0
         once = unset(path)  # under the lock too: another run may have set them, and the user changed one, since main looked
         gaps = missing(config, ids)
-        if not gaps and not dropped(config) and all(config.get(k) == v for k, v in once.items()):
+        if not gaps and not dropped(config) and not lacking(config) and all(config.get(k) == v for k, v in once.items()):
             if once:
                 record_once(path, once)
             return 0
         for key in dropped(config):
             del config[key]
         config.update(once)
+        config.update(lacking(config))
         if config.get("approvedAccountMoves") is None:  # missing, or null: missing() read both as empty
             config["approvedAccountMoves"] = {}
         config["approvedAccountMoves"].update({k: True for k in gaps})
@@ -293,7 +300,7 @@ def main(argv):
     gaps, failed = [], list(unread)
     for label, folder, path, data in targets:
         try:
-            gaps.append((label, folder, path, len(missing(data, ids)), dropped(data)))
+            gaps.append((label, folder, path, len(missing(data, ids)), dropped(data) or lacking(data)))
         except Malformed as e:
             failed.append((label, str(e)))
     if "--check" in argv:

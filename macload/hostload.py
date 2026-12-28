@@ -13,7 +13,8 @@ compiles at once that night, load 110). Reading the higher one sends that work
 to another Mac or the cloud lane instead (user, 2026-12-08).
 
 Workers count as overloaded at BUSY even with idle cores. Disk waits can make remote sessions unusable
-while CPU usage stays below SATURATED. The daily Mac still needs saturated cores at BUSY, or RUNAWAY
+while CPU usage stays below SATURATED. One whose burst is over (SETTLED_LOAD on the one-minute load, under
+SETTLED_CPU in use) opens before its five-minute load falls, for one new job each RECENT seconds. The daily Mac still needs saturated cores at BUSY, or RUNAWAY
 at any CPU usage. Saturation persists until usage falls below UNSATURATED.
 
 Memory gates (user, 2026-12-10, after Atlas sat at 24 to 37 GB of swap all day): heavy
@@ -86,6 +87,8 @@ import time
 BUSY = 4.0          # load per core at which a Mac whose cores are saturated counts as overloaded
 SATURATED = 0.9     # share of CPU time in use at which a Mac's cores count as saturated (cpu_busy)
 UNSATURATED = 0.8   # share under which saturated cores stop counting as saturated (cpu_saturated's hysteresis)
+SETTLED_LOAD = 2.0  # one-minute load per core under which a worker's burst counts as over (slot_math's settled)
+SETTLED_CPU = 0.5   # and the share of CPU time in use it must be under too
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
 RENTED_FLOOR = 1.0  # load per core from which a worker with room still sends a run to a clear rented Mac (rented())
@@ -650,7 +653,9 @@ def worker_cap(mac):
 def overloaded(r):
     """Whether a reading's Mac takes no new heavy work while any runs: it reached its worker cap, or BUSY with
     its cores saturated, or at RUNAWAY. Free memory needs no rule here: slot_math gives a Mac no more room than
-    one job per JOB_GB free, and none at critical pressure."""
+    one job per JOB_GB free, and none at critical pressure. A worker whose burst is over (settled) isn't."""
+    if r.get("settled"):
+        return False
     load = r["per_core"]
     return bool(r.get("worker_capped")) or load >= RUNAWAY or (load >= BUSY and saturated(r))
 
@@ -1611,10 +1616,19 @@ def slot_math(r, mac=None):
     # CPU: on 2026-11-21 Laptop sat at 11 per core with 7 heavy jobs on 5 cores and still showed room for 1
     # more. Workers also protect remote sessions from queues of processes waiting on disk at low CPU use.
     limit = worker_cap(mac)
-    r["worker_capped"] = limit is not None and r.get("per_core") is not None and r["per_core"] >= limit
+    high = limit is not None and r.get("per_core") is not None and r["per_core"] >= limit
+    # The five-minute load outlasts its burst: on 2026-12-27 and 28 it alone kept VForge closed for 117 minutes with
+    # the one-minute load under 2 per core and over half the CPU idle, while runs waited 5 to 40 minutes for a slot.
+    # A settled worker takes one new job each RECENT seconds, so the next builds don't all land on it at once, which is
+    # why the higher of the two loads is read.
+    now, cpu = r.get("one_per_core"), r.get("cpu_busy")
+    r["settled"] = high and now is not None and now < SETTLED_LOAD and cpu is not None and cpu < SETTLED_CPU
+    r["worker_capped"] = high and not r["settled"]
     over = r.get("per_core") is not None and overloaded(r)
     if over:
         room = 0 if count else min(room, 1)
+    elif r["settled"]:
+        room = 0 if fresh else min(room, 1)
     r["overloaded"] = over
     if count == 0:
         room = max(room, 1)
@@ -1689,7 +1703,7 @@ def resources(mac=None, slot_dir=None, power=True):
             saving = found["mode"]
     out["cores"] = cores
     one, five, _ = os.getloadavg()
-    out["per_core"] = round(per_core(one, five, cores), 2)
+    out["per_core"], out["one_per_core"] = round(per_core(one, five, cores), 2), round(one / cores, 2)
     slot_math(out, mac)
     del out["cores"]
     if saving:
