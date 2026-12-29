@@ -27,6 +27,8 @@ enum MacsItem {
         level >= 2 ? (.barRed, 0.34) : level == 1 ? (.barAmber, 0.30) : nil
     }
     static let tilePlain: CGFloat = 0.09
+    /// All Macs' tile while a build starts within a minute.
+    static let tileQuick: (color: PlatformColor, alpha: CGFloat) = (.barGreen, 0.30)
 
     /// hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
     static func hostColor(_ name: String?) -> PlatformColor { .named(name) }

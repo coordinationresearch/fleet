@@ -896,6 +896,33 @@ class LandQueue(Alone):
         self.assertIsNone(regular.take(), "the hold ended, and the land job that waited through it goes first")
         self.assertEqual(land.take(), 1)
 
+    def test_a_ui_checks_own_run_passes_a_land_job_its_hold_stops(self):
+        # 2026-12-29: Notes's screen checks held Atlas, their own run yielded to a waiting land job, and the land
+        # job waited for the hold.
+        hold = [{"pid": os.getpid(), "what": "Screen checks", "exclusive": True}]
+        land = heavy.Slots(1, self.folder, held=lambda: hold, saver=lambda: None, out=self.said.append, land=True)
+        self.assertIsNone(land.take())
+        own = self.slots()  # its held leaves its own hold out, as local_load does
+        with mock.patch.object(heavy.hostload, "holds", return_value=[dict(hold[0], pid=1)]), \
+                mock.patch.object(heavy.hostload, "ancestors", return_value={os.getpid()}):
+            self.assertIsNone(own.take(), "another's hold changes nothing")
+        with mock.patch.object(heavy.hostload, "holds", return_value=hold):
+            self.assertEqual(own.take(), 1)
+            own.release()
+            hold.clear()
+        self.assertEqual(land.take(), 1)
+
+    def test_a_ui_checks_own_run_yields_to_a_land_job_no_hold_stops(self):
+        busy, reserved = self.slots(), self.slots(land=True)
+        busy.take()
+        reserved.take()
+        land = self.slots(land=True)
+        self.assertIsNone(land.take())
+        busy.release()
+        with mock.patch.object(heavy.hostload, "holds", return_value=[{"pid": os.getpid(), "what": "mac:smoke"}]):
+            self.assertIsNone(self.slots().take())
+        self.assertEqual(land.take(), 1)
+
     def test_a_memory_gate_keeps_the_land_slot_shut(self):
         self.slots().take()
         count = lambda: 1  # noqa: E731
@@ -2131,9 +2158,30 @@ class Groups(unittest.TestCase):
     def test_the_limit_passes_the_longest_run_that_passed_and_skips_land_jobs(self):
         self.assertGreater(heavy.RUN_LIMIT, 173 * 60)
         with mock.patch.object(heavy.hostload, "LAND", [False]):
-            self.assertEqual(heavy.run_limit(), heavy.RUN_LIMIT)
+            self.assertEqual(heavy.run_limit(["npm", "test"]), heavy.RUN_LIMIT)
         with mock.patch.object(heavy.hostload, "LAND", [True]):
-            self.assertIsNone(heavy.run_limit())
+            self.assertIsNone(heavy.run_limit(["npm", "test"]))
+
+    def test_remote_command_keeps_its_own_limit(self):
+        watch = mock.Mock(lost=threading.Event())
+        with mock.patch.object(heavy, "run_child", return_value=7) as child, mock.patch.object(heavy, "LONG_RUNS", ("film",)):
+            for command, land, expected in [(["npm", "run", "film"], False, heavy.LONG_LIMIT),
+                                            (["npm", "run", "film:changed"], False, heavy.RUN_LIMIT),
+                                            (["npm", "run", "film"], True, None)]:
+                with self.subTest(command=command, land=land), mock.patch.object(heavy.hostload, "LAND", [land]):
+                    self.assertEqual(heavy.run_sent({}, command, ".", watch, {}, {"TEST": "1"}), 7)
+                    self.assertEqual(child.call_args.kwargs["limit"], expected)
+
+    def test_a_long_run_gets_its_own_limit(self):
+        with mock.patch.object(heavy.hostload, "LAND", [False]), mock.patch.object(heavy, "LONG_RUNS", ("film",)):
+            for command in (["npm", "run", "film", "--", "--jobs", "2"], ["npm", "run", "-s", "film"],
+                            ["env", "LABEL=nightly run", "npm", "run", "film"]):
+                self.assertEqual(heavy.run_limit(command), heavy.LONG_LIMIT, command)
+            for command in (["npm", "run", "film:changed"], ["npm", "run", "film again"], ["pytest", "-k", "film"], ["npm", "run"],
+                            ["npm", "test", "--", "npm", "run", "film"], ["npm", "run", "test", "film"], ["env"]):
+                self.assertEqual(heavy.run_limit(command), heavy.RUN_LIMIT, command)
+            with mock.patch.object(heavy, "RUN_LIMIT", float("inf")):
+                self.assertIsNone(heavy.run_limit(["npm", "run", "film"]))
 
     def test_a_child_adopted_after_the_link_dropped_is_killed(self):
         read, write = os.pipe()
@@ -2449,6 +2497,17 @@ class Prepare(unittest.TestCase):
     def test_a_checkout_without_the_script_gets_npm_ci(self):
         heavy.prepare({"npm_ci": ["."], "node_setup": "scripts/setup.mjs"}, self.mirror, FakeWatch())
         self.assertEqual([argv[3:5] for argv, _ in self.ran], [["npm", "ci"]])
+
+    def test_it_says_so_before_any_of_the_projects_scripts(self):
+        for serve in ({"npm_ci": ["."]}, {"npm_ci": ["."], "node_setup": "scripts/setup.mjs"}):
+            if "node_setup" in serve:
+                self.script()
+            self.ran.clear()
+            heavy.prepare(serve, self.mirror, FakeWatch(), lambda: self.ran.append("begin"))
+            self.assertEqual((self.ran[0], len(self.ran)), ("begin", 2))
+        self.ran.clear()
+        heavy.prepare({"npm_ci": []}, self.mirror, FakeWatch(), lambda: self.ran.append("begin"))
+        self.assertEqual(self.ran, [], "nothing to ready, so nothing began")
 
     def test_npm_ci_runs_inside_the_folder_without_prefix(self):
         heavy.prepare({"npm_ci": ["."]}, self.mirror, FakeWatch())
@@ -4759,7 +4818,7 @@ class GiveBack(Alone):
                 mock.patch.object(heavy.hostload, "process_table", return_value={"ssh": ssh}), \
                 mock.patch.object(heavy, "prune_mirrors", return_value=[]), \
                 mock.patch.object(heavy, "space_problem", return_value=None), \
-                mock.patch.object(heavy, "check_out"), mock.patch.object(heavy, "place_local_files"), \
+                mock.patch.multiple(heavy, check_out=mock.DEFAULT, place_local_files=mock.DEFAULT, own_main=mock.DEFAULT), \
                 mock.patch.object(heavy, "work_folder", return_value=folder), \
                 mock.patch.object(heavy, "prepare"), \
                 mock.patch.object(heavy, "GIVE_BACK_AFTER", 0), mock.patch.object(heavy, "GIVE_BACK_EVERY", 0), \

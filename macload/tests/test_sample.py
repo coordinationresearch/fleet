@@ -1,9 +1,13 @@
 """Tests for sample.py, the per-minute load record. Run: /usr/bin/python3 -m unittest discover -s ~/.local/share/fleet/mac-load/tests -p 'test_sample*.py'"""
+import base64
 import datetime
 import json
 import os
+import socket
+import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -146,14 +150,52 @@ class Lid(unittest.TestCase):
     def test_unread_lid_and_no_adrafinil_are_left_out(self):
         self.assertEqual(sample.lid_fields({"ExternalConnected": True}, None, None), {"on_battery": False})
 
-    def test_holds_from_adrafinil_status_and_none_without_it(self):
+    def test_holds_from_adrafinils_socket_and_none_without_it(self):
         with tempfile.TemporaryDirectory() as d:
-            cli = os.path.join(d, "adrafinil")
-            with open(cli, "w") as f:
-                f.write("#!/bin/sh\necho '{\"assertions\":[{},{}],\"helperConnected\":true}'\n")
-            os.chmod(cli, 0o755)
-            self.assertEqual(sample.adrafinil_holds(cli), {"held": 2, "awake_helper": True})
-            self.assertIsNone(sample.adrafinil_holds(os.path.join(d, "missing")))
+            sock = os.path.join(d, "s")
+            self.assertIsNone(sample.adrafinil_holds(sys.executable, sock), "no socket")
+            status = base64.b64encode(b'{"assertions":[{},{}],"helperConnected":true}').decode()
+            body = json.dumps({"ok": True, "statusJSON": status}).encode()
+            asked = []
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(sock)
+                s.listen(1)
+
+                def answer():
+                    c, _ = s.accept()
+                    with c:
+                        asked.append(c.recv(100))
+                        c.sendall(struct.pack(">I", len(body)) + body[:20])
+                        time.sleep(0.1)
+                        c.sendall(body[20:])
+                t = threading.Thread(target=answer, daemon=True)
+                t.start()
+                self.assertEqual(sample.adrafinil_holds(sys.executable, sock), {"held": 2, "awake_helper": True})
+                t.join(5)
+            self.assertEqual(asked, [b'\x00\x00\x00\x0f{"op":"status"}'])
+            self.assertIsNone(sample.adrafinil_holds(os.path.join(d, "missing"), sock))
+        with mock.patch.object(sample.socket, "socket") as made, mock.patch.object(sample, "ADRAFINIL_WAIT", 0.12), \
+                mock.patch.object(sample, "adrafinil_linger") as linger:
+            recv = made.return_value.__enter__.return_value.recv
+            recv.side_effect = lambda n: time.sleep(0.05) or b"\x00"
+            sent = time.monotonic()
+            self.assertIsNone(sample.adrafinil_holds(sys.executable, "/x"))
+            self.assertLess(time.monotonic() - sent, 5, "an answer that trickles in ends too")
+            recv.side_effect = [struct.pack(">I", 1 << 21) + body]
+            self.assertIsNone(sample.adrafinil_holds(sys.executable, "/x"), "a frame too big to be a status")
+            self.assertEqual(linger.call_count, 2)
+
+    def test_a_read_that_gives_up_leaves_a_reader_on_the_connection(self):
+        with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_UNIX) as s:
+            s.bind(os.path.join(d, "s"))
+            s.listen(1)
+            with mock.patch.object(sample, "ADRAFINIL_WAIT", 0.2):
+                self.assertIsNone(sample.adrafinil_holds(sys.executable, os.path.join(d, "s")))
+            c, _ = s.accept()
+            with c:
+                c.recv(100)
+                time.sleep(0.3)
+                c.sendall(b"late" * 1000)  # raises BrokenPipeError where the reader hung up
 
     def test_closed_stretches_split_on_a_sleep_and_skip_open_minutes(self):
         t = 1_800_000_000

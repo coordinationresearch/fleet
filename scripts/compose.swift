@@ -9,9 +9,10 @@
 import AppKit
 import CoreImage
 
-let args = CommandLine.arguments
+var args = CommandLine.arguments
 let full = args.contains("--full")
-guard args.count == (full ? 5 : 4) else {
+args.removeAll { $0 == "--full" }
+guard args.count == 4 else {
     FileHandle.standardError.write(Data("usage: compose.swift <renders> <wallpaper> <out> [--full]\n".utf8))
     exit(2)
 }
@@ -69,8 +70,8 @@ func drawBar(active: Set<String>) -> [String: NSRect] {
         apple.draw(in: NSRect(x: x, y: mid - 9, width: 15, height: 18))
         x += 36
     }
-    x += text("Finder", at: NSPoint(x: x, y: mid), bold: true) + 22
-    for menu in ["File", "Edit", "View", "Go", "Window", "Help"] {
+    x += text("Fleet", at: NSPoint(x: x, y: mid), bold: true) + 22
+    for menu in ["File", "Edit", "View", "Window", "Help"] {
         x += text(menu, at: NSPoint(x: x, y: mid)) + 22
     }
 

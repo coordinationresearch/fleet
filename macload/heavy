@@ -43,17 +43,26 @@ can take a slot here (LinePlace). A run bound for
 another Mac asks that Mac for a slot before anything is copied (Ask), and waits in the same line there. A
 file named order-off in the slot folder puts back the order they started waiting.
 
+A run bound for another Mac holds a slot there before anything is copied (serve_claim), and that Mac checks
+its UI holds and memory again before the start. When the connection drops, heavy asks that Mac how the
+command ended (Attempt). Only a command the project's retries approves in projects.json, with the bytes of
+its files, may run a second time, once, on another Mac with the same tools, when ssh says that the first Mac is
+off. It runs alone both times, with those files and a fixed environment (lay_out). A file named claims-off in
+the slot folder makes this Mac's runs copy first and wait there.
+
 Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
-link to the other Mac dropped mid-run.
+link to the other Mac dropped mid-run and nothing says how the command ended.
 """
 import base64
 import collections
 import fcntl
 import glob
 import hashlib
+import hmac
 import io
 import json
 import os
+import platform
 import pwd
 import random
 import re
@@ -97,7 +106,7 @@ import projects  # noqa: E402
 
 PROTOCOL = 2
 # Commands that open windows, drive a simulator, or capture the screen stay on this Mac.
-UI_PATTERNS = (r"\belectron\b", r"\bsimctl\b", r"\bscreencapture\b", r"\bosascript\b")
+UI_PATTERNS = (r"\belectron\b(?!-builder)", r"\bsimctl\b", r"\bscreencapture\b", r"\bosascript\b")
 LOCAL_COMMANDS = ()
 # Raw xcodebuild needs the generated .xcodeproj, which git ignores, so a mirror has none or a stale one.
 XCODEBUILD = r"\bxcodebuild\b"
@@ -155,6 +164,20 @@ PLACED = {}  # where the run went: "here", "there" (the other Mac, a UI check's 
 # it waited for a slot first. A cloud lane has none: its wait happens in the cloud.
 SILENCE = 120.0     # the other Mac stops the command after this long without a heartbeat
 LOST = 255
+# A run takes its slot and its folder on the other Mac before anything is copied there (Claims below).
+CLAIMS_OFF = "claims-off"  # a file by this name in the sender's slot folder: its runs copy first and wait there, as before
+CLAIM_ANSWER = 30.0     # seconds the sender waits for the other Mac's answer to a claim
+CLAIM_MAX = 10 * 60.0   # seconds a claimed slot is kept for its copy, whatever the heartbeats say: git push's own limit
+WITHDRAWN_MAX = 5       # times one run is placed again because a Mac that had given it a slot took it back before the start
+RECEIPT_WAIT = 60.0     # seconds the sender tries to ask a Mac whose link dropped what became of the run
+RECEIPT_AGAIN = 5.0     # and between those tries
+RECEIPT_LIVE = SILENCE + 30.0  # seconds it waits for a run that Mac still has, which ends once the heartbeats stop
+UNREAD_MAX = 5          # answers in a row that made no sense before a Mac counts as one that can't take the run at all
+RETRY_WAIT = 10 * 60.0  # seconds a second attempt looks for another worker
+RECEIPT_KEEP = 4 * 86400.0  # seconds a receipt and a run's record are kept
+LATE_KEEP = 3 * 86400.0  # seconds after which nobody asks any more what became of a lost attempt
+RECEIPTS = "attempts"  # in the slot folder of the Mac that runs it: one file per run, with each attempt (Attempt)
+SENT_RUNS = "sent"     # in the sender's: one file per run it claimed a slot for (Run)
 MARKER = b"heavy: started on "
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
        "-o", "ServerAliveCountMax=4"]
@@ -169,6 +192,15 @@ IDENTITY = {"GIT_AUTHOR_NAME": "heavy", "GIT_AUTHOR_EMAIL": "heavy@localhost",
 def say(text):
     sys.stderr.write(f"heavy: {text}\n")
     sys.stderr.flush()
+
+
+def tell(text):
+    """say, for what comes after a command may have begun: a caller that closed this heavy's stderr must not turn a run's end into
+    an error, which reads as a run that never started."""
+    try:
+        say(text)
+    except (OSError, ValueError):
+        pass
 
 
 class OffloadError(Exception):
@@ -191,7 +223,14 @@ class GaveBack(OffloadError):
 
 
 class NotStarted(OffloadError):
-    """The other Mac took the run and ended before the command began: main() places it again without that Mac."""
+    """The other Mac took the run and ended before the command began: main() places it again without that Mac. unsure: the link
+    dropped with no word from it, so nothing shows the command didn't begin."""
+    unsure = False
+
+
+class Withdrawn(NotStarted):
+    """The other Mac gave the run a slot and took it back before the command began: its safety checks changed, or the copy
+    outlasted the slot. That Mac may take it later, so main() doesn't leave it out."""
 
 
 class GivingBack(Exception):
@@ -222,6 +261,9 @@ def parse_args(argv):
             mode = arg[2:]
         elif arg == "--serve" and i + 1 < len(argv):
             serve = json.loads(argv[i + 1])
+            i += 1
+        elif arg == "--claim" and i + 1 < len(argv):
+            serve = dict(json.loads(argv[i + 1]), claim=True)
             i += 1
         elif arg in ("-h", "--help"):
             raise SystemExit(__doc__)
@@ -571,6 +613,8 @@ class WaitMarker:
 
     def on_signal(self, signum, frame):
         self.drop()
+        RUN.stop()
+        ASK.drop(stop=True)
         ASK.leave(ASK.where)  # a slot another Mac gave this run goes to the next one there
         taken, self.taken = self.taken, None
         if taken:
@@ -998,8 +1042,8 @@ def give_turn_back(folder, turn):
 # --ask`), before anything is copied, and it answers under its own take.lock from its own line and turns. So each run
 # elsewhere has a file here, ask-<ns>-<token>.json, ns when it started waiting: {"state": "waiting" (it has no slot yet),
 # "admitted" (a free slot is its own until it comes) or "coming" (it comes without one: a land job, or --there), "mac",
-# "project", "edit", "land", "n", "at" when it last asked, "kept" since when a free slot was kept for it, "turn"
-# (note_turn)}. No process here holds it, so it ends by its age.
+# "project", "edit", "land", "n", "at" when it last asked, "kept" since when a free slot is kept for it, "spent"
+# the seconds one was before that (kept_for), "turn" (note_turn)}. No process here holds it, so it ends by its age.
 #
 # These files and the places in line are together the runs that have not started here, and clear() reads them all at once: a
 # slot given to a run (admitted) is no start, so an older run with one still goes before a newer run of its project. A run
@@ -1038,15 +1082,24 @@ def asked(folder, mine=None, now=None):
         if not match or match.group(2) == mine:
             continue
         body = read_ask(path)
-        state, kept = body.get("state"), body.get("kept")
+        state = body.get("state")
         limit = ASK_AGE if state == "waiting" else COME_MAX
         land = body.get("land") is True
-        if not body or abs(now - body["at"]) > limit or state == "waiting" and kept and now - kept > ASK_KEPT:
+        if not body or abs(now - body["at"]) > limit or state == "waiting" and kept_for(body, now) > ASK_KEPT:
             drop_ask(folder, path)
             continue
         found.append(Asked(Place(int(match.group(1)), 0, body["project"], body.get("edit") is True, True, match.group(2),
                                  body["mac"]), land, state, path, body))
     return found
+
+
+def kept_for(body, now):
+    """The seconds a free slot has been kept for a waiting run since its last word, over every time one was free. The runs
+    here don't agree on whether one is: a closed memory gate leaves a slot to a run with nowhere else to go and none to the
+    next. Until 2026-12-29 each that saw none began the count again, so a run that had gone held Atlas's free slot for
+    20 minutes."""
+    kept = body.get("kept")
+    return (body.get("spent") or 0) + (max(0.0, now - kept) if kept else 0.0)
 
 
 def read_ask(path):
@@ -1056,7 +1109,7 @@ def read_ask(path):
             body = json.load(f)
         whole = body["state"] in ("waiting", "admitted", "coming") and isinstance(body["at"], (int, float)) \
             and isinstance(body["project"], str) and isinstance(body["mac"], str) and isinstance(body.get("kept") or 0, (int, float)) \
-            and type(body.get("n", 0)) is int
+            and isinstance(body.get("spent") or 0, (int, float)) and type(body.get("n", 0)) is int
         return body if whole else {}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
@@ -1082,6 +1135,11 @@ def drop_ask(folder, path):
             pass
 
 
+def asked_config(project):
+    """This Mac's own projects.py entry for an asking run's project, or None."""
+    return None
+
+
 def answer_ask(ask):
     """`heavy --ask <json>`: another Mac's run asks for a slot here ("ask"), says that it waits ("wait"), that it comes
     whatever the answer ("come"), or that it doesn't want one any more ("leave"). n numbers its words. Prints {"go",
@@ -1091,11 +1149,12 @@ def answer_ask(ask):
         sys.exit("no such run")
     project, command = short_name(str(ask["project"])), ask["command"]
     GATE_OPEN[0] = ask.get("open") is True  # the sender's word that no Mac is free, as when it kept the run itself
-    slots = Slots(slot_count(here), out=lambda _text: None, ui=bool(drives_ui(command)),
+    slots = Slots(slot_count(here), out=lambda _text: None, ui=holds_stop(command, asked_config(project)),
                   land=sent_landing({"land": ask.get("land"), "cache": f"{project}.git"}, command))
     claim = valid_edit(ask.get("edit"), project)
     slots.who, slots.token, slots.arrived = Who(project, lambda _project: claim), token, sent_arrival(since) or time.time_ns()
     receipt = None
+    slots.needs = ask["mirror"] if projects.safe_name(str(ask.get("mirror") or "")) else None
     go, why = slots.admit(str(ask.get("mac"))[:60], ask["how"], n, receipt)
     print(json.dumps({"go": go, "why": why, "mixed": PLACED.get("order") == "old waiter", "since": slots.arrived}))
 
@@ -1116,6 +1175,11 @@ class Ask:
         self.armed, self.command, self.token, self.since = False, command, secrets.token_hex(8), None
         self.where, self.claim, self.old, self.mixed, self.leaving = {}, None, set(), set(), []
         self.arrivals, self.said, self.coming = {}, 0, None
+        self.mirror = None  # the folder on the other Mac this run's copy goes to: one that another run holds gives it no slot
+        self.plain, self.link = set(), None  # the Macs whose heavy knows no --claim, and the claimed slot's connection (Link)
+        # {mac: why} for each that can't take this run whatever it waits for, and what counts toward it: {mac: asks in a row that
+        # came to nothing}, {mac: claims since its last slot that did}
+        self.never, self.unread, self.broken = {}, {}, {}
         self.guard = threading.RLock()  # a landing's reminders (remind) ask from a thread of their own
 
     def ask(self, mac, how, slots, wait=ASK_TIMEOUT, unless=None):
@@ -1123,7 +1187,7 @@ class Ask:
         edit = None if slots.land or how == "leave" else slots.who.edit()
         body = {"how": how, "token": self.token, "since": self.arrivals.get(mac) or slots.arrived or self.since or 1,
                 "mac": mac_name(hostload.this_mac()), "project": slots.who.project(), "command": self.command,
-                "land": bool(slots.land), "edit": edit, "open": GATE_OPEN[0]}
+                "land": bool(slots.land), "edit": edit, "open": GATE_OPEN[0], **({"mirror": self.mirror} if self.mirror else {})}
         if self.armed:
             WAIT.catch()  # a heavy stopped from here on takes its file there back (on_signal)
         with self.guard:
@@ -1147,9 +1211,14 @@ class Ask:
             if done.returncode == 2 and "unknown option --ask" in done.stderr:
                 self.old.add(mac)
                 return None
-            answer = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
-            return answer if isinstance(answer, dict) and isinstance(answer.get("go"), bool) else None
-        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            try:
+                answer = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
+            except (ValueError, IndexError):
+                answer = None
+            answer = answer if isinstance(answer, dict) and isinstance(answer.get("go"), bool) else None
+            self.answered(mac, answer, nonsense=0 <= done.returncode < LOST)
+            return answer
+        except (OSError, subprocess.SubprocessError):
             return None
 
     def call(self, mac, body):
@@ -1219,13 +1288,44 @@ class Ask:
         self.where.pop(self.claim, None)
         self.claim = None
 
+    def answered(self, mac, answer, nonsense=False, claim=False):
+        """Notes what mac said to an ask or a claim. One that says it never can (its heavy can't read a claim), or whose heavy ends
+        UNREAD_MAX times in a row with nothing anybody can read (nonsense), is no Mac to wait for: until 2026-12-29 a --there run
+        waited for one for ever. A claim that reached its answer deadline counts. A failed connection by itself does not.
+        Claims count by themselves, since a Mac whose every claim fails can still answer each ask before it. One that finds no place
+        for its receipt counts too, and only a slot given ends the count. A Mac whose slots are held is waited for, however long."""
+        if answer and answer.get("never") is True:
+            self.never[mac] = str(answer.get("why") or "it can't take this run")
+        count = self.broken if claim else self.unread
+        failed = claim and answer.get("receipt") is False if answer else nonsense
+        if failed:
+            count[mac] = count.get(mac, 0) + 1
+            if count[mac] >= UNREAD_MAX:
+                why = str(answer.get("why") or "it can't keep a receipt") if answer else "its heavy gave no answer"
+                self.never[mac] = f"{why}, after {UNREAD_MAX} claims like it" if claim else f"{why} {UNREAD_MAX} times in a row"
+        elif answer and (not claim or answer.get("go") is True):
+            count.pop(mac, None)
+
+    def know(self, info):
+        """The run's repository (repo_info), which names its folder on every other Mac."""
+        if info and info.get("config"):
+            self.mirror = f"{CACHE_ROOT}/{info['project']}/{info['slug']}"
+
+    def drop(self, stop=False):
+        """Lets go of a claimed slot: that Mac gives it to the next run once the connection closes. stop: a signal ended the run."""
+        link, self.link = self.link, None
+        if link:
+            link.close(stop)
+
 
 ASK = Ask()  # one per heavy process
 
 
 def move_targets(snap):
     """{mac: how many more runs it takes} for each Mac snap would send this run to, best first: its target, then what
-    hostload.choose_among picks without that one, and so on."""
+    hostload.choose_among picks without that one, and so on. A --there run's snapshot lists its own (place_there's order)."""
+    if snap.get("order"):
+        return {mac: 1 for mac in snap["order"]}
     macs, over = dict(snap.get("macs") or {}), bool(snap.get("all_over"))
     mac, found = snap["other"], {}
     while mac is not None:
@@ -1252,7 +1352,8 @@ class Slots:
     heavies starting together see each other's slot.
 
     A land-queue job (land, hostload.LAND unless given) goes first: while it waits it keeps a marker in the slot
-    folder (land_waiting), and no other job takes the free slots the live markers cover. Land jobs start in the order
+    folder (land_waiting), and no other job takes the free slots the live markers cover, but a UI check's own run
+    passes the ones a hold stops (under_own_hold). Land jobs start in the order
     they started waiting, one still on its way from another Mac included (asked): the next waits for it however many
     slots are free, unless it can't start whatever the slots, for a UI hold this one passes or a run in its folder.
     When every numbered slot is held, a land job may take the land slot (hostload.LAND_SLOT), which only one land job holds at a
@@ -1299,6 +1400,9 @@ class Slots:
         self.sender = None  # the name of the Mac it came from
         self.wanted = []  # the tokens of the runs this one waits for that need its folder, at the last try (step_aside)
         self.passing = False  # a UI hold is on that this run passes, so one it stops doesn't hold this one
+        self.needs = None  # the folder a run that isn't here yet needs (admit, claim)
+        self.word = None  # claim(): the number of the word it claims with. A try that fails keeps an ask file, no place in line
+        self.gone = lambda: False  # serve_claim: whether its sender's connection ended
         self.stopped = False  # the last try never came to the slots: a hold or a saver mode stops this run
 
     def take(self):
@@ -1337,6 +1441,9 @@ class Slots:
         turn = self.take_turn()
         try:
             mine = self.own_ask()  # first: it says when this run started waiting
+            if self.stale(mine):
+                self.why = "that Mac heard a later word from this run"
+                return None
             me = self.place()
             busy, top, ahead = self.clear(me, mine)
             if ahead is None and me.edit and self.confirm and not self.confirm():
@@ -1393,6 +1500,10 @@ class Slots:
             if strict:
                 raise
             asks = []
+        # A run that waits elsewhere for a folder another run holds can't start here, so it holds nobody back, whether or not that
+        # one's command runs yet: a free slot went unused while it did. The run that holds the folder still sees it (step_aside).
+        asks = [ask for ask in asks if ask.land or ask.body.get("stuck") is not True and ask.state != "waiting"
+                or ask.body.get("mirror") == self.mirror or self.folder_note(ask.body.get("mirror")) is None]
         if self.own_turn(mine) and mine["edit"] and not me.edit:
             self.disown(mine)
         given = [ask for ask in asks if ask.state == "admitted"]
@@ -1406,6 +1517,9 @@ class Slots:
                  for name, pid, _since in land_waiting(self.folder, marker) if name != marker]
         landing = [ask for ask in asks if ask.land]
         lands = sorted(lands + [(ask.place.ns, ask.place.token, f"on {ask.place.mac}", ask.body.get("stuck") is True) for ask in landing])
+        if lands and not self.land and self.under_own_hold():
+            # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29).
+            lands = [land for land in lands if not land[3] and lock_note(os.path.join(self.folder, land[1])) != "held"]
         self.spare = spare = self.free - len(lands)
         # Every run elsewhere that could go now has ASK_KEPT to come or ask again, all at once and not one after another.
         if landing and (self.free > 0 or not is_locked(os.path.join(self.folder, hostload.LAND_SLOT))):
@@ -1465,6 +1579,11 @@ class Slots:
         if ahead:
             self.why = yield_text(ahead, me)
         return busy, top, ahead or None
+
+    def under_own_hold(self):
+        """Whether this process or one above it holds this Mac for a UI check, which its own runs go through."""
+        held = {hold["pid"] for hold in hostload.holds()}
+        return bool(held) and not held.isdisjoint(hostload.ancestors())
 
     def wanting(self, asks):
         """The tokens of those asks, runs that go before this one, that need the folder this run holds."""
@@ -1565,7 +1684,10 @@ class Slots:
         if self.token and os.path.exists(self.ask_path()):
             turn = self.take_turn()
             try:
-                self.here_now()
+                if self.word is not None:
+                    self.note_wait()  # it waits on its own Mac, where it asks again
+                else:
+                    self.here_now()
             finally:
                 turn.release()
 
@@ -1599,9 +1721,10 @@ class Slots:
                 write_ask(ask.path, dict(ask.body, kept=time.time()))
 
     def unkeep(self, asks):
+        """Stops that clock, which goes on from there when a slot is free again (kept_for). The run's next word starts it over."""
         for ask in asks:
             if ask.body.get("kept"):
-                write_ask(ask.path, dict(ask.body, kept=None))
+                write_ask(ask.path, dict(ask.body, kept=None, spent=kept_for(ask.body, time.time())))
 
     def admit(self, mac, how, n, receipt=None):
         """answer_ask's decision: (whether a slot here is this run's own until it comes, why not). n is the word's number."""
@@ -1632,6 +1755,10 @@ class Slots:
                 return self.land and how in ("ask", "hand"), ""
             if hold:
                 return False, hold
+            note = self.folder_note(self.needs)
+            if note is not None:
+                write_ask(path, dict(body, mirror=self.needs, stuck=note != "waiting"))
+                return False, f"another run holds ~/{self.needs}"
             _busy, _top, ahead = self.clear(me, strict=True)
             if ahead is not None:
                 return False, self.why or f"all {self.count} of its slots are held"
@@ -1644,6 +1771,90 @@ class Slots:
             return True, ""
         finally:
             turn.release()
+
+    @staticmethod
+    def folder_note(name):
+        """What the run that holds the folder name here says of itself (lock_note), "" when it says nothing, or None when nobody
+        holds it."""
+        if not isinstance(name, str) or not projects.safe_name(name):
+            return None
+        path = os.path.join(os.path.expanduser("~"), name + ".flock")
+        return (lock_note(path) or "") if held_elsewhere(path) else None
+
+    def claim(self, n, name, lock):
+        """serve_claim: takes lock, the flock of the folder name, and a slot, both for a run whose copy isn't here yet: (whether
+        it has them, why not). It is take()'s decision, so the run goes in its turn, by when it started waiting. A run that gets
+        none holds neither, and keeps its place as a run that waits on its own Mac does: an ask file."""
+        self.arrive()
+        self.who.project()
+        turn = self.take_turn(ASK_LOCK_WAIT)
+        if turn is None:
+            return False, "another heavy there holds take.lock"
+        try:
+            mine = self.own_ask()
+            if n <= self.heard() or n < mine.get("n", 0):
+                return False, "that Mac heard a later word from this run"
+            self.word, note = n, None
+            if not lock.take("waiting"):
+                note = self.folder_note(name) or ""
+                self.disown_turn(mine)
+                self.note_wait(mirror=name, stuck=note != "waiting")
+                return False, f"another run holds ~/{name}"
+        finally:
+            turn.release()
+        self.mirror = name
+        if self.take() is None:
+            lock.release()
+            self.mirror = None
+            return False, self.why or f"all {self.count} of its slots are held"
+        self.claimed(n)
+        return True, ""
+
+    def stale(self, mine):
+        """Under take.lock, for a claim: whether this Mac heard a later word from the run since, or its connection ended. The
+        first look (claim) let go of the lock before the slot was taken, so a claim its sender had given up could still get it."""
+        return self.word is not None and (self.gone() or self.word <= self.heard() or self.word < mine.get("n", 0))
+
+    def refused(self, n):
+        """serve_claim says no to a run that may have been promised a slot (admit). The promise ends now, its turn goes back, and
+        the run waits from when it first came. Kept, the slot stood empty while the run went to another Mac."""
+        self.arrive()
+        self.who.project()
+        turn = self.take_turn(ASK_LOCK_WAIT)
+        if turn is None:
+            return  # the promise ends by its age (COME_MAX)
+        try:
+            self.word, mine = n, self.own_ask()
+            if self.own_turn(mine) and not self.stale(mine):
+                self.disown(mine)
+                self.note_wait()
+        finally:
+            turn.release()
+
+    def claimed(self, n):
+        """The run has what it needs here, so no word it said before counts any more."""
+        turn = self.take_turn()
+        try:
+            self.hear_no_more(n)
+        finally:
+            turn.release()
+
+    def disown_turn(self, mine):
+        if self.own_turn(mine):
+            self.disown(mine)
+
+    def note_wait(self, **changes):
+        """Under take.lock: the ask file of a run that claimed a slot here and got none. A slot it was promised stays its own, and a
+        run that has left since gets no file back."""
+        mine = self.own_ask()
+        if self.stale(mine):
+            return
+        if self.own_turn(mine):
+            write_ask(self.ask_path(), dict(mine, n=self.word, at=time.time()))
+            return
+        write_ask(self.ask_path(), {
+            "state": "waiting", "mac": mac_name(self.sender or "another Mac"), "project": self.who.project(), "n": self.word,
+            "edit": bool(not self.land and self.who.edit()), "land": bool(self.land), "at": time.time(), "kept": None, **changes})
 
     def shut(self):
         """Why this Mac starts nothing of this kind now, whatever its slots: a saver mode or a UI hold, as take() reads them."""
@@ -1691,6 +1902,9 @@ class Slots:
         """This run's place in line, made or refreshed, under take.lock. A land job has its own line, and a run a closed
         memory gate keeps out (slot_count's shut) can't take a slot another run may. A slot given to it (mine) stays its own
         while it tries."""
+        if self.word is not None:
+            self.note_wait()
+            return
         if self.land:
             self.queue()
             return
@@ -1739,8 +1953,61 @@ class Slots:
 
     def unsent(self):
         """This run is placed again: the Mac it was sent to never started it."""
+        ASK.drop()
         if ASK.claim:
             ASK.leave([ASK.claim])
+
+    def reserve(self, snap, info=None, command=None, tools=None):
+        """Takes this run's slot and folder on the Mac snap sends it to, before anything is copied: None once that Mac holds them
+        for it (ASK.link), or when its heavy is from before claims, which waits there as before. Else why it gave none. info and
+        command are the run's when they aren't this process's own."""
+        mac = snap["other"]
+        ASK.drop()
+        if ASK.command is None:
+            return None
+        if mac in ASK.never:
+            return ASK.never[mac]
+        PLACED["claim"] = "none"
+        if mac in ASK.old or mac in ASK.plain or os.path.exists(os.path.join(self.folder, CLAIMS_OFF)):
+            return None
+        self.arrive()
+        try:
+            info = info or repo_info(os.getcwd())
+        except (OffloadError, OSError, subprocess.SubprocessError):
+            return None  # offload says what is wrong with the repository
+        command = ASK.command if command is None else command
+        if stays(info, command):
+            return None  # and why the command stays
+        edit = None if self.land else self.who.edit()
+        with ASK.guard:
+            ASK.arriving()
+            ASK.said += 1
+            n = ASK.said
+        before = ASK.where.get(mac)
+        ASK.where[mac] = (bool(edit), time.monotonic())  # a claim that gets no slot leaves the run's file there
+        if ASK.armed:
+            WAIT.catch()
+        link = Link(claim_command(mac, info, command, self, n, edit, tools), mac_name(mac), claim=n)
+        answer = link.wait_answer(CLAIM_ANSWER)
+        if answer is None and link.old:
+            ASK.plain.add(mac)
+            ASK.where.pop(mac)
+            if before:
+                ASK.where[mac] = before
+            return None
+        ASK.answered(mac, answer, nonsense=link.nonsense, claim=True)
+        if answer:
+            RUN.late(mac, answer.get("late"))
+        if not answer or answer.get("go") is not True:
+            link.close()
+            return str(answer.get("why") or "it has no slot") if answer else "it didn't say whether a slot is free"
+        ASK.where.pop(mac, None)
+        if type(answer.get("since")) is int:
+            ASK.arrivals[mac] = answer["since"]
+        ASK.claim, ASK.link, link.mac = mac, link, mac
+        link.tools = answer.get("tools") if isinstance(answer.get("tools"), dict) else {}
+        PLACED["claim"] = "held"
+        return None
 
     def take_land(self, top):
         """take() for a land job when every numbered slot is held: the land slot, or None (queued) when another land
@@ -1799,6 +2066,9 @@ class Slots:
     def queue(self, note=""):
         """This land job's marker in the slot folder (land_waiting), made once, under take.lock, and named for when the job
         started waiting, on whichever Mac. Its note is "held" while a UI hold stops the job."""
+        if self.word is not None:
+            self.note_wait(stuck=note == "held")
+            return
         if self.marker:
             self.marker.note(note)
             return
@@ -1990,10 +2260,36 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
         return moves[0]
 
     def its_turn(snap):
-        """snap, its target the Mac whose free slot is this run's turn, or None when it must wait (Slots.offer)."""
-        offer = getattr(slots, "offer", None)
-        return snap if offer is None or getattr(slots, "slotless", False) or not can_go() else offer(snap)
+        """snap, its target the Mac whose free slot is this run's (Slots.offer) and holds it for the copy (Slots.reserve), or None
+        when it must wait here. A Mac that won't hold it leaves the next one that has room."""
+        offer, reserve = getattr(slots, "offer", None), getattr(slots, "reserve", None)
+        if offer is None or not can_go():
+            return snap
+        if ASK.command is None:
+            return snap if getattr(slots, "slotless", False) else offer(snap)
+        left, first = [mac for mac in move_targets(snap) if mac not in ASK.never], None
+        if not left:
+            slots.offer_why = next((f"no slot on {mac_name(mac)}: {no}" for mac, no in ASK.never.items()), "no other Mac takes it now")
+            return None
+        if snap["other"] in ASK.never:
+            snap = dict(snap, other=left[0], theirs=(snap.get("macs") or {}).get(left[0]))
+        while left:
+            turn = snap if getattr(slots, "slotless", False) else offer(dict(snap, order=left, other=left[0], theirs=(
+                snap.get("macs") or {}).get(left[0]) or snap.get("theirs")))
+            if turn is None:
+                break
+            why = reserve(turn) if reserve else None
+            if why is None:
+                turn.pop("order", None)
+                return turn
+            slots.offer_why = f"no slot on {mac_name(turn['other'])} yet: {why}"
+            first, left = first or slots.offer_why, left[left.index(turn["other"]) + 1:]
+            snap = dict(snap, other=left[0], theirs=(snap.get("macs") or {}).get(left[0])) if left else snap
+        slots.offer_why = first or slots.offer_why
+        return None
     snap = snapshot(True)
+    if mode == "there" and ASK.command is not None and can_go():
+        return place_there(snap, snapshot, slots, its_turn, sleep, clock, out, announce, give_up)
     if mode == "there":
         snap = hostload.forced_target(snap)
     GATE_OPEN[0] = bool(snap.get("all_over", True))
@@ -2090,6 +2386,63 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             out("; ".join(parts) + ".")
 
 
+def there_order(snap):
+    """The Macs that take a --there run now, best first (hostload.forced_target's order), and whether to go on waiting when there is
+    none. A Mac that a UI hold holds, or that is full, takes none now however low its load, and is worth the wait. One on battery or
+    failing a health check is asked itself, with no better one to wait for: it decides by its own checks. Until 2026-12-29 the run
+    was copied to the least loaded Mac and waited there: one spent 9 minutes behind another Mac's screen checks, held for over an
+    hour, and was copied again to a Mac where it took 90 seconds."""
+    over = snap.get("all_over", False)
+    macs = {mac: r for mac, r in (snap.get("macs") or {}).items() if r and hostload.takes_builds(mac) and mac not in ASK.never}
+    order = sorted((mac for mac, r in macs.items() if hostload.takes_now(mac, r, over)),
+                   key=lambda mac: hostload.rank(mac, macs[mac]), reverse=True)
+    if snap.get("choice") == "there" and snap.get("other") and snap["other"] not in ASK.never:
+        order = [snap["other"]] + [mac for mac in order if mac != snap["other"]]
+    waits = any(hostload.worth_waiting(mac, r) for mac, r in macs.items())
+    if not order and not waits:
+        order = sorted((mac for mac, r in macs.items() if r.get("saver") not in hostload.SAVER_MODES and not r.get("burn")
+                        and not hostload.reading_held(r)), key=lambda mac: (hostload.is_daily(mac), macs[mac]["per_core"]))
+    return order, waits or bool(order)
+
+
+def place_there(snap, snapshot, slots, its_turn, sleep, clock, out, announce, give_up):
+    """place_slot for --there: ("there", snap) once a Mac holds a slot for the run, so nothing is copied to one that can't start it.
+    Until then the run waits here, with its place in line on each Mac that could take it (Slots.seek), and reads them all again at each
+    try. ("gave up", why) once no Mac could take it at all, twice running, or give_up says so."""
+    started = last = clock()
+    waited, missed = False, 0
+    while True:
+        GATE_OPEN[0] = bool(snap.get("all_over", True))
+        order, more = there_order(snap)
+        turn, why = None, None
+        if order:
+            slots.offer_why = None
+            turn = its_turn(dict(snap, order=order, other=order[0], theirs=(snap.get("macs") or {}).get(order[0])))
+            why = slots.offer_why
+        if turn is not None:
+            if announce or waited:
+                out(first_line("there", turn))
+            return "there", turn
+        missed = 0 if more else missed + 1
+        if missed >= 2:
+            return "gave up", "no other Mac could take it"
+        note_refusals(snap)
+        said = why or refused_part(snap) or next((f"{mac_name(mac)}: {no}" for mac, no in ASK.never.items()), "no other Mac takes it now")
+        if not waited:
+            out(f"--there, and {said}; waiting here, with nothing copied.")
+            waited = True
+        elif clock() - last >= SAY_EVERY:
+            last = clock()
+            out(f"still waiting for another Mac after {int(last - started)} s; {said}.")
+        WAIT.begin("another Mac")
+        slots.seek(snap)
+        sleep(POLL)
+        why_not = give_up(snap, clock() - started) if give_up else None
+        if why_not:
+            return "gave up", why_not
+        snap = snapshot(True)
+
+
 def wait_where(slots, holding, snap):
     """What a waiting run waits for, for its WaitMarker: "a slot on Atlas: <why>", "a worker", or "another Mac:
     <battery saver line>"."""
@@ -2141,17 +2494,45 @@ def local_snapshot(_cache=True):
 # ---------------------------------------------------------------- running a child
 
 # A command still running after this many seconds is hung, so heavy stops it and frees its slot, whether or not the
-# session that started it is alive (reap.py stops only a run whose session is gone). Of 99,253 runs on the Macs from
-# November 24 to December 28, 2026, the longest that passed took 173 minutes, and the 5 over 3 hours all failed: one held
-# a slot on Atlas for 9 hours. The clock starts with the command, never its wait. float("inf") turns it off.
+# session that started it is alive (reap.py stops only a run whose session is gone). On the Macs from November 24 to
+# December 29, 2026, the only runs over 2.5 hours that passed were LONG_RUNS, and one hung run held a slot on Atlas for
+# 9 hours. The clock starts with the command, never its wait. float("inf") turns it off.
 RUN_LIMIT = 3.5 * 3600
+LONG_RUNS = ()  # your own npm scripts that take longer and do finish
+LONG_LIMIT = 8 * 3600.0  # what one of LONG_RUNS gets instead
 RUN_LIMIT_GRACE = 10.0  # seconds between TERM and KILL for a command stopped at the limit
 TIMED_OUT = 124  # its exit code, timeout(1)'s
 
 
-def run_limit():
+def npm_script(command):
+    """The script a command runs when it is exactly `npm run <script> ...`, by its arguments: env's assignments and npm's -s may
+    come first. None for anything else, a shell line included."""
+    words = [] if isinstance(command, str) else list(command or ())
+    if words[:1] == ["env"]:
+        words = words[1:]
+        while words and re.match(r"\w+=", words[0]):
+            words.pop(0)
+    if words[:2] != ["npm", "run"]:
+        return None
+    return next((word for word in words[2:] if word not in ("-s", "--silent")), None)
+
+
+def long_run(command):
+    return npm_script(command) in LONG_RUNS
+
+
+def holds_stop(command, config=None):
+    """Whether a plain UI hold stops the command (Slots' ui), as an exclusive one stops everything: a UI check, by its name or
+    its project's ui_moves. Not one that only draws pictures (draws_pictures; with no config, nobody knows that it does), which runs beside the hold as a build does. Holds overlap, so
+    until 2026-12-29 the pictures were the one thing waiting for a Mac with none: the daily run waited over 3 hours that day."""
+    return bool(drives_ui(command))
+
+
+def run_limit(command):
     """The seconds a session's command may run, or None for a land-queue job, which has limits of its own."""
-    return None if hostload.LAND[0] or RUN_LIMIT == float("inf") else RUN_LIMIT
+    if hostload.LAND[0] or RUN_LIMIT == float("inf"):
+        return None
+    return max(RUN_LIMIT, LONG_LIMIT) if long_run(command) else RUN_LIMIT
 
 
 def wait_child(child, limit):
@@ -2161,7 +2542,7 @@ def wait_child(child, limit):
         return child.wait(timeout=limit)
     except subprocess.TimeoutExpired:
         pass
-    say(f"stopped after {duration(limit)}: no run this long has ever passed, so it counts as hung. "
+    say(f"stopped after {duration(limit)}, the longest a run like this may take, so it counts as hung. "
         "Find what it waits on, or split it into shorter runs, before you run it again.")
     try:
         os.killpg(child.pid, signal.SIGTERM)
@@ -2230,7 +2611,24 @@ def never_started(slots):
     slots.release()
 
 
+def edited(what):
+    """Whether the worktree, or the origin/main it is compared with, is another one than the run froze for its copies (Run.freeze),
+    said when it is. A run that got as far as a copy and comes back here must not run an edit made since in its place."""
+    if RUN.unchanged():
+        return False
+    say(f"the worktree or its origin/main changed since this run was first sent, so {what}; run it again for what is there now.")
+    return True
+
+
 def run_here(command, slot, slots, here_mac):
+    if edited("it doesn't run here (exit 3)"):
+        never_started(slots)
+        WAIT.end()
+        return 3
+    if edited("it doesn't run here (exit 3)"):  # the wait at the cap can take 15 minutes
+        never_started(slots)
+        WAIT.end()
+        return 3
     WAIT.end()  # before run_child puts its own signal handlers in
     PLACED.update(where="here", at=time.monotonic())
     say(f"slot {slot} of {shown_count(slots)} on {mac_name(here_mac)}, at nice 10.")
@@ -2238,7 +2636,7 @@ def run_here(command, slot, slots, here_mac):
     done, stopped = threading.Event(), []
     on_start = None
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit())
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit(command))
     except OSError:
         code = 127
     finally:
@@ -2738,6 +3136,11 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
 def run_express(command, express, slots, here_mac):
     """run_here for a command that holds the express slot: the started line, the command at nice 10 with
     express_watch beside it, then its outcome into the history and every slot given back."""
+    if edited("it doesn't run here (exit 3)"):
+        express.drop()
+        never_started(slots)
+        WAIT.end()
+        return 3
     PLACED.update(where="here", at=time.monotonic(), lane="express")
     PLACED.setdefault("why", "express")
     try:
@@ -2759,7 +3162,7 @@ def run_express(command, express, slots, here_mac):
         watchers.append(watcher)
     code = 127
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit())
+        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit(command))
     except OSError:
         pass
     finally:
@@ -2909,6 +3312,539 @@ def snapshot_commit(top, message="heavy snapshot"):
         return commit, changed
 
 
+# ---------------------------------------------------------------- claims: what each side keeps of a run
+
+# A run bound for another Mac claims a slot and its folder there first (Slots.reserve, serve_claim), and only then is anything
+# copied: a Mac that can't start it is never sent it. That Mac owns the slot, which its live slot lock holds, and gives it to the
+# next run when the sender's connection goes, no heartbeat comes for SILENCE, or CLAIM_MAX passes with the copy unfinished. It
+# checks its own safety again just before the start. The sender owns the rest: the run's name (Ask.token), what it runs
+# (Run.freeze), whether it was stopped and which result counts. Each claim is a numbered attempt. That Mac writes a receipt before
+# it runs anything of the project's and once the command ends (Attempt), so a sender that didn't see how it ended asks what became
+# of it before anything else. No exit code, lost line, timeout or silence says that a command didn't run: only that receipt does.
+#
+# A second attempt is for one case (Run.may_again): the first worker is off, by ssh's own words on every way to it, and the command
+# is one projects.retries approves by the bytes of every file it needs. Such a command runs alone on either Mac (lay_out): those
+# files, a fixed environment and no repository, so both attempts are given the same and neither leaves anything behind. The first
+# worker is asked once more just before the second is told to run (look_back), and one result counts (Run.accept).
+
+RUN_ID = re.compile(r"[0-9a-f]{16}")
+
+
+class Kept:
+    """`with Kept(path) as body`: the JSON object in the file at path, {} for a new one, read and written back under its folder's
+    lock. A change is on the disk before the lock goes, so a Mac that restarts finds the old one or the new one whole. A file
+    that holds anything else raises ValueError."""
+
+    def __init__(self, path, wait=5.0):
+        self.path, self.wait, self.fd, self.body, self.before = path, wait, None, None, None
+
+    def __enter__(self):
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.fd = os.open(os.path.join(folder, "kept.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        until = time.monotonic() + self.wait
+        try:
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(0.02)
+            self.body = self.read(self.path)
+            self.before = json.dumps(self.body)
+            return self.body
+        except BaseException:
+            os.close(self.fd)
+            raise
+
+    @staticmethod
+    def read(path):
+        try:
+            with open(path) as f:
+                body = json.load(f)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(body, dict):
+            raise ValueError(f"{path} holds no object")
+        return body
+
+    def __exit__(self, failed, *_rest):
+        try:
+            if failed is None and json.dumps(self.body) != self.before:
+                with open(self.path + ".tmp", "w") as f:
+                    json.dump(self.body, f)
+                    f.flush()
+                    try:
+                        fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+                    except (AttributeError, OSError):
+                        os.fsync(f.fileno())
+                os.replace(self.path + ".tmp", self.path)
+                folder = os.open(os.path.dirname(self.path), os.O_RDONLY)  # or a crash could bring the old file back
+                try:
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
+        finally:
+            os.close(self.fd)
+
+
+def prune_kept(folder, now=None):
+    now = time.time() if now is None else now
+    for name in os.listdir(folder):
+        path = os.path.join(folder, name)
+        try:
+            if name != "kept.lock" and now - os.stat(path).st_mtime > RECEIPT_KEEP:
+                os.unlink(path)
+        except OSError:
+            pass
+
+
+class Attempt:
+    """The receipt this Mac keeps of one attempt at a run another Mac sent: "claimed" once it has its slot, "preparing" just before
+    the first script that readies its copy (prepare), "running" just before its command starts, and then "done" with its exit code,
+    "cut" when the link went while either ran or the command didn't start after a setup script did ("setup"), "stopped" when its
+    sender said to, or "never" when none of the project's code ran. Its lock (live) is held as long as this process lives, so one that says preparing or running with nobody there was killed, and nothing
+    knows how that ended."""
+
+    def __init__(self, run, gen):
+        self.gen, self.path = gen, os.path.join(SLOT_DIR, RECEIPTS, run + ".json")
+        self.live = FileLock(f"{self.path}.{gen}.live")
+
+    def open(self, **facts):
+        """False when this Mac has heard of this attempt, or of a later one: a word that arrives late starts nothing."""
+        with Kept(self.path) as body:
+            tries = body.setdefault("tries", {})
+            if any(int(gen) >= self.gen for gen in tries) or not self.live.take():
+                return False
+            tries[str(self.gen)] = dict(facts, state="claimed", at=round(time.time(), 3))
+        prune_kept(os.path.dirname(self.path))
+        return True
+
+    def move(self, state, was, newest=False, **facts):
+        """The receipt says state from now on, if it said one of was, and with newest if no later attempt is known here."""
+        with Kept(self.path) as body:
+            tries = body.get("tries") or {}
+            mine = tries.get(str(self.gen)) or {}
+            if mine.get("state") not in was or newest and max(map(int, tries)) != self.gen:
+                return False
+            mine.update(facts, state=state, at=round(time.time(), 3))
+        return True
+
+    def close(self):
+        if self.live.held:
+            try:
+                os.unlink(self.live.path)
+            except OSError:
+                pass
+            self.live.release()
+
+
+def attempt_receipt(run, gen, end=False):
+    """What this Mac knows of an attempt: {"state", "live", ...}, "none" for one it never heard of. end: its sender gives it up, so
+    one that hasn't started never will."""
+    path = os.path.join(SLOT_DIR, RECEIPTS, run + ".json")
+    if not os.path.exists(path):
+        return {"state": "none"}
+    with Kept(path) as body:
+        mine = (body.get("tries") or {}).get(str(gen))
+        if not mine:
+            return {"state": "none"}
+        live = is_locked(f"{path}.{gen}.live")
+        if mine.get("state") == "claimed" and (end or not live):
+            mine.update(state="never", at=round(time.time(), 3))
+        return dict(mine, live=live, run=run, gen=gen)
+
+
+def said_receipts(asked):
+    """The receipts another Mac's claim asks for, [[run, attempt], ...]: a few of its lost runs (Run.unsettled)."""
+    found = []
+    for item in (asked if isinstance(asked, list) else [])[:LATE_MOST]:
+        try:
+            run, gen = item
+            if RUN_ID.fullmatch(run) and type(gen) is int:
+                found.append(dict(attempt_receipt(run, gen, end=True), run=run, gen=gen))
+        except (OSError, ValueError, TypeError):
+            pass
+    return found
+
+
+LATE_MOST = 5  # lost attempts one claim asks after
+SETTLED = ("done", "cut", "stopped", "never")  # what a receipt says once nothing about it changes any more
+BEGUN = ("done", "cut", "stopped")  # and of these, the ones after the project's own code ran
+OPEN = ("sent", "preparing", "running", "unsure", "unreachable")  # what a sender's record says of an attempt it lost sight of
+
+
+class Run:
+    """The sender's side of this process's run: what it runs, its attempts, the decision to stop it, and the one result that counts.
+    What it can't write down it never sends, and never tries again."""
+
+    def __init__(self):
+        self.frozen, self.gen, self.tools = None, None, {}
+        self.prints, self.pins = {}, None  # what its last attempt is known by there (sent), and its files, when it runs alone
+        self.lost, self.first, self.again = [], None, False  # the Macs that lost it, the first lost attempt, whether it may be tried again
+        self.stopping, self.kept, self.result, self.why_not = False, True, None, ""
+        self.parent = os.getppid()
+
+    @staticmethod
+    def path(run=None, end=".json"):
+        return os.path.join(SLOT_DIR, SENT_RUNS, (run or ASK.token) + end)
+
+    def called(self):
+        """Whether whatever started this heavy still waits for it."""
+        return os.getppid() == self.parent
+
+    def stop(self):
+        """A signal ended this run, so no result counts and nothing is tried again. It takes no lock: a signal comes at any time."""
+        self.stopping = True
+        if self.gen is not None:
+            try:
+                os.close(os.open(self.path(end=".stop"), os.O_WRONLY | os.O_CREAT, 0o600))
+            except OSError:
+                pass
+
+    @staticmethod
+    def local_bytes(top, names):
+        files = {}
+        for name in names:
+            path = os.path.join(top, name)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    files[name] = f.read()
+        return files
+
+    def freeze(self, info):
+        """What every attempt of this run is sent, read once: the worktree as a commit, the main it is compared with, where the
+        branch left it, and the local files' own bytes. An edit made since changes nothing that is sent."""
+        if self.frozen and ASK.command is not None and self.frozen["top"] == info["top"]:
+            return self.frozen
+        top, said = info["top"], f"heavy snapshot of {info['branch']}"
+        commit, changed = snapshot_commit(top, said)
+        self.frozen = {"top": top, "commit": commit, "changed": changed, "said": said, "names": list(info["local_files"]),
+                       "files": self.local_bytes(top, info["local_files"]),
+                       "main": main_of(top)}
+        return self.frozen
+
+    def unchanged(self):
+        """Whether the worktree and its origin/main are still what freeze() read, or it read nothing. One it can't read again counts
+        as another."""
+        if self.frozen is None or ASK.command is None:
+            return True
+        top = self.frozen["top"]
+        try:
+            main = main_of(top)
+            if not main:
+                # None, or one git can't read: only for the second does this say something.
+                seen = subprocess.run(["git", "-C", top, "for-each-ref", MAIN_REF], capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+                if seen.returncode or seen.stdout or seen.stderr:
+                    return False
+            return main == self.frozen["main"] and snapshot_commit(top, self.frozen["said"])[0] == self.frozen["commit"] and \
+                self.local_bytes(top, self.frozen["names"]) == self.frozen["files"]
+        except (OffloadError, OSError, subprocess.SubprocessError):
+            return False
+
+    def alone(self, info, command, tools):
+        """{file: sha256} of an approved command's files, when a worker with these tools can run it alone: each has its approved
+        bytes in the frozen commit. None for any other command, and for an approved one whose files were edited since: an ordinary run."""
+        pins = approved(info, command)
+        if not pins or not tools or not all(tools.values()):
+            return None
+        try:
+            for name, digest in pins.items():
+                if hashlib.sha256(blob(self.frozen["top"], self.frozen["commit"], name)).hexdigest() != digest:
+                    return None
+        except (OffloadError, OSError, subprocess.SubprocessError):
+            return None
+        return pins
+
+    def sent(self, gen, mac, info, command):
+        """On the disk before that Mac hears what to run: without it nothing could tell later which result counts, so a run that
+        can't be written down isn't sent."""
+        try:
+            with Kept(self.path()) as body:
+                body.update(pid=os.getpid(), project=info["project"], command=as_text(command)[:200])
+                body.setdefault("attempts", {})[str(gen)] = dict(self.prints, mac=mac, state="sent", at=round(time.time(), 3))
+        except (OSError, ValueError, TypeError, AttributeError) as error:
+            raise OffloadError(f"{mac_name(hostload.this_mac())} couldn't write down what it was about to send: {error}")
+        self.gen = gen
+
+    def settle(self, gen, found):
+        try:
+            known = {k: found[k] for k in ("state", "code") if found.get(k) is not None}
+            with Kept(self.path()) as body:
+                body["attempts"][str(gen)].update(known)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.kept = False
+
+    def accept(self, gen, code):
+        """Whether attempt gen's exit code is this run's result: once, for an attempt on record that no later one could have run
+        after, unless the run was stopped. When that can't be read or written down it is no, with why (why_not)."""
+        if self.stopping or self.result is not None:
+            self.why_not = "this run was over already"
+            return False
+        if self.lost and not self.called():
+            self.why_not = "whatever started this run has ended"
+            return False
+        try:
+            with Kept(self.path()) as body:
+                tries = body["attempts"]
+                if str(gen) not in tries or body.get("accepted") or os.path.exists(self.path(end=".stop")) \
+                        or any(int(other) > gen and one["state"] != "never" for other, one in tries.items()):
+                    self.why_not = "this run was over already"
+                    return False
+                body["accepted"] = {"gen": gen, "code": code, "at": round(time.time(), 3)}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            self.why_not = f"its record here couldn't be written ({error})"
+            return False
+        self.result = code
+        return True
+
+    def may_again(self, state):
+        """Whether the attempt that just got lost, as state, may be tried once more on another Mac: its worker is off, it ran alone,
+        and whatever started this run still waits for it."""
+        return (state == "unreachable" and bool(self.pins) and len(self.lost) == 1 and self.kept and not self.stopping
+                and self.result is None and self.called())
+
+    def unsettled(self, mac):
+        """[[run, attempt], ...] for up to LATE_MOST attempts of this Mac's runs that got lost on mac and nobody has heard of since:
+        this run's, and those of heavies that are gone."""
+        found, folder = [], os.path.join(SLOT_DIR, SENT_RUNS)
+        try:
+            names = [n[:-5] for n in os.listdir(folder) if n.endswith(".json") and RUN_ID.fullmatch(n[:-5])]
+        except OSError:
+            return []
+        for run in names:
+            try:
+                if time.time() - os.stat(self.path(run)).st_mtime > LATE_KEEP:
+                    continue
+                body = Kept.read(self.path(run))
+                if run != ASK.token and pid_alive(body.get("pid")):
+                    continue
+                found += [[run, int(gen)] for gen, one in (body.get("attempts") or {}).items()
+                          if one.get("mac") == mac and one.get("state") in OPEN
+                          and not (run == ASK.token and int(gen) == self.gen)]
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return found[:LATE_MOST]
+
+    def late(self, mac, receipts):
+        """What mac says of the attempts unsettled() named. Each goes on its run's record and in late.jsonl, beside the result that
+        counted, which stays as it is."""
+        for one in receipts if isinstance(receipts, list) else []:
+            try:
+                run, gen, state = one["run"], one["gen"], one["state"]
+                if not RUN_ID.fullmatch(run) or type(gen) is not int:
+                    continue
+                if state in ("unreachable", "unsure") or state in ("preparing", "running") and one.get("live"):
+                    continue  # nothing new
+                with Kept(self.path(run)) as body:
+                    mine = body["attempts"][str(gen)]
+                    if mine["mac"] != mac:
+                        continue
+                    # One of another run's, or of something else than this run was, says nothing of this one.
+                    ours = state not in BEGUN or all(one.get(k) == mine.get(k) for k in ("inputs", "fingerprint"))
+                    mine["state"] = state if state in SETTLED and ours and (state != "done" or type(one.get("code")) is int) else "unknown"
+                    row = {"run": run, "gen": gen, "mac": mac, "state": mine["state"], "code": one.get("code"), "at": one.get("at")}
+                    body.setdefault("late", []).append(row)
+                    accepted = body.get("accepted")
+                with open(os.path.join(SLOT_DIR, SENT_RUNS, "late.jsonl"), "a") as f:
+                    f.write(json.dumps(dict(row, t=round(time.time()), accepted=accepted)) + "\n")
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+    def close(self):
+        """run_main's end: a run with nothing left to hear of needs no record."""
+        if self.gen is None:
+            return
+        try:
+            body = Kept.read(self.path())
+            prune_kept(os.path.join(SLOT_DIR, SENT_RUNS))
+            settled = all(one.get("state") in ("done", "never") for one in (body.get("attempts") or {}).values())
+            if settled and not body.get("late") and not self.stopping:
+                os.unlink(self.path())
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+RUN = Run()  # one per heavy process
+
+
+def approved(info, command):
+    """{file: sha256} of the files command needs, when it may run a second time after its first Mac went off: projects.retries has
+    that very command, run from the repository's top. Else None: never a landing's check, a UI run, or one that signs."""
+    if hostload.LAND[0] or drives_ui(command) or os.environ.get("HEAVY_SIGNS") or info.get("pictures") or info.get("cwd") not in (None, "", "."):
+        return None
+    return projects.retries(info.get("config"), shell_text(command))
+
+
+def blob(repo, commit, name):
+    """A file's bytes in a commit, as git keeps them."""
+    done = subprocess.run(["git", "-C", repo, "cat-file", "blob", f"{commit}:{name}"], capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        raise OffloadError(f"{name} isn't in {commit[:10]}")
+    return done.stdout
+
+
+# What an approved command runs with on any Mac, and nothing else of the Mac's own: no login shell's settings, no Homebrew, no
+# git identity, no module of the user's. alone_env adds a home and a temporary folder that are its own.
+ALONE_ENV = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8", "TZ": "UTC",
+             "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONHASHSEED": "0"}
+
+
+def alone_env(folder):
+    return dict(ALONE_ENV, HOME=os.path.join(folder, "home"), TMPDIR=os.path.join(folder, "tmp"))
+
+
+def lay_out(serve):
+    """A new folder for an approved command, with work, the files it needs and nothing else: read from the frozen commit, not from
+    the branch's own copy here, and checked against the approved bytes once more. The caller removes it."""
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="heavy-alone-"))
+    try:
+        for name in ("work", "home", "tmp"):
+            os.mkdir(os.path.join(folder, name))
+        for name, digest in serve["pins"].items():
+            data = blob(os.path.join(os.path.expanduser("~"), serve["cache"]), serve["commit"], name) if projects.safe_name(name) else b""
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise OffloadError(f"{name} isn't the approved one")
+            path = os.path.join(folder, "work", name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "xb") as f:
+                f.write(data)
+        return folder
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+
+
+def alone_print(serve, command):
+    """One name for everything a command that runs alone is given. Its tools are in run_print."""
+    return hashlib.sha256(json.dumps(["alone", serve.get("commit"), command, sorted(serve["pins"].items()), sorted(ALONE_ENV.items())])
+                          .encode()).hexdigest()
+
+
+def file_digest(run, data):
+    """A local file's bytes, named without telling them: keyed by the run, so no two runs name one secret alike."""
+    return hmac.new(run.encode(), data, hashlib.sha256).hexdigest()
+
+
+def inputs_print(serve, command, digests):
+    """One name for what an ordinary run is sent: what is in serve, its command, and digests, {local file: file_digest or ""}. It ties
+    a receipt to its attempt and says nothing of what else the worker's copy holds, such as its node_modules or a main that another
+    run's push moved since, so it never allows a second attempt. alone_print's does."""
+    named = [serve.get(key) for key in ("commit", "main", "base", "cwd", "node", "npm_ci", "node_setup")]
+    return hashlib.sha256(json.dumps([named, command, sorted(digests.items())]).encode()).hexdigest()
+
+
+def run_print(inputs, tools):
+    return hashlib.sha256(json.dumps([inputs, sorted(tools.items())]).encode()).hexdigest()
+
+
+def tools_here(command, run=subprocess.run):
+    """What this Mac would run an approved command with, exactly: two workers whose answers differ in anything never share a run. ""
+    for what it couldn't read, and for a program this doesn't know how to name."""
+    def said(*argv):
+        try:
+            done = run(argv, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL, env=dict(ALONE_ENV, HOME="/var/empty"))
+            return " ".join(done.stdout.split()) if done.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    program = (shell_text(command).split() or [""])[0]
+    return {"arch": platform.machine(), "macos": said("sw_vers"),
+            "python": said("python3", "-c", "import sys; print(sys.version, sys.executable, sys.prefix)") if program == "python3" else ""}
+
+
+def claim_command(mac, info, command, slots, n, edit, tools=None):
+    """The ssh command of a claim (serve_claim): everything mac needs to say whether it has a slot for this run now, and nothing
+    of what the run is sent."""
+    body = {"proto": PROTOCOL, "run": ASK.token, "gen": n, "token": ASK.token, "cache": f"{CACHE_ROOT}/{info['project']}.git",
+            "mirror": f"{CACHE_ROOT}/{info['project']}/{info['slug']}", "from": mac_name(hostload.this_mac()),
+            "land": bool(slots.land), "open": GATE_OPEN[0], "waiting_since_ns": ASK.arrivals.get(mac) or slots.arrived}
+    if edit:
+        body["edit"] = edit
+    if getattr(slots, "slotless", False):
+        body["slotless"] = True
+    if getattr(slots, "offscreen", None):
+        body["offscreen"] = slots.offscreen
+    if approved(info, command) and not getattr(slots, "slotless", False):
+        body["alone"] = True  # what would it run this with (tools_here)? An answer without tools runs it as any other
+    if RUN.lost:
+        body.update(again=True, tools=tools or {})
+    late = RUN.unsettled(mac)
+    if late:
+        body["late"] = late
+    script = (node_prefix(info["node"]) + "export MAC_LOAD_OFFLOADED=1\nexec /usr/bin/python3 " + REMOTE_HEAVY + " --claim "
+              + " ".join(shlex.quote(p) for p in [json.dumps(body, separators=(",", ":")), "--", *command]))
+    return ssh_command(hostload.MACS[mac]["ssh"], script, shared=False)
+
+
+# ssh's own words for a Mac that is off or not on the network. A refused connection, a handshake that stalls, a connection that
+# breaks and a name that doesn't resolve are none of these: that Mac may well be running the command.
+SILENT = re.compile(r"(?m)^ssh: connect to host \S+ port \d+: (?:Operation timed out|No route to host|Host is down)\s*$")
+
+
+def read_receipt(argv, wait):
+    """(what heavy --attempt printed, None when nothing came back, whether ssh says that Mac is off)."""
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=wait, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    if done.returncode == LOST or done.returncode < 0:
+        return None, done.returncode == LOST and not done.stdout.strip() and bool(SILENT.search(done.stderr))
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else {}, False
+    except (ValueError, IndexError):
+        return {}, False
+
+
+def is_ours(found, run, gen, prints):
+    """Whether a receipt is of this very attempt and says something sure. prints is what the attempt is known by (Run.prints)."""
+    if not isinstance(found, dict) or found.get("run") != run or type(found.get("gen")) is not int or found["gen"] != gen:
+        return False
+    state = found.get("state")
+    if state == "never":
+        return True
+    if not prints or any(not prints.get(k) or found.get(k) != prints[k] for k in ("inputs", "fingerprint")):
+        return False
+    if state in ("preparing", "running"):
+        return found.get("live") is True
+    return state in SETTLED and (state != "done" or type(found.get("code")) is int)
+
+
+def receipt_from(mac, run, gen, end=False, wait=ASK_TIMEOUT, prints=None):
+    """mac's receipt for an attempt. {"state": "unreachable"} when ssh says it is off, "unsure" when no answer came and nothing says
+    why, "unknown" for an answer that says nothing sure of this attempt."""
+    ask, facts = {"run": run, "gen": gen, "end": end}, hostload.MACS[mac]
+    argv = ssh_command(facts["ssh"], "exec /usr/bin/python3 " + REMOTE_HEAVY + " --attempt "
+                       + shlex.quote(json.dumps(ask, separators=(",", ":"))), shared=False)
+    found, silent = read_receipt(argv, wait)
+    if found is None and facts.get("tailscale"):
+        # An ssh config's ProxyCommand hides why it failed (docs/facts.md), so the Mac's own address decides, and it may answer.
+        found, silent = read_receipt([*argv[:-2], "-o", "ProxyCommand=none", "-o", "HostName=" + facts["tailscale"], *argv[-2:]], wait)
+    if found is None:
+        return {"state": "unreachable" if silent else "unsure"}
+    return found if is_ours(found, run, gen, prints) else {"state": "unknown"}
+
+
+def ask_receipt(mac, gen, prints, sleep=time.sleep, clock=time.monotonic):
+    """What became of this run's attempt on a Mac when its link didn't say: asked until it answers, for RECEIPT_WAIT, and until the
+    command there ends, for RECEIPT_LIVE. A slot it still held for the attempt goes. "unreachable" takes two reads in a row that say
+    so, and none that said the attempt was going: a Mac that goes silent after that may still be running it."""
+    until, live, silent = clock() + RECEIPT_WAIT, None, 0
+    while True:
+        found = receipt_from(mac, ASK.token, gen, end=True, prints=prints)
+        state = found["state"]
+        going = state in ("preparing", "running")
+        if going:
+            live = live or clock() + RECEIPT_LIVE
+        elif state not in ("unreachable", "unsure"):
+            return found
+        silent = silent + 1 if state == "unreachable" else 0
+        if clock() >= (live or until) and (live or silent != 1):
+            return found if going or not live else {"state": "unsure"}
+        sleep(RECEIPT_AGAIN)
+
+
 # ---------------------------------------------------------------- the offload
 
 def node_prefix(major):
@@ -2965,15 +3901,15 @@ PUSH_RACE = re.compile(r"cannot lock ref|incorrect old value|reference already e
 PUSH_TRIES = 6
 
 
-def push_snapshot(argv, env):
+def push_snapshot(argv, env, run=None):
     """git push, tried again after a short random pause when it lost a ref lock to another run's push. A retry
     leaves the forced refs/remotes/origin/main out: the run that won has just set it, and forcing ours again could
     put an older main back over a newer one. The snapshot's own ref still goes."""
     for attempt in range(PUSH_TRIES):
-        push = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=600, stdin=subprocess.DEVNULL)
+        push = (run or subprocess.run)(argv, capture_output=True, text=True, env=env, timeout=600, stdin=subprocess.DEVNULL)
         if push.returncode == 0 or attempt == PUSH_TRIES - 1 or not PUSH_RACE.search(push.stderr or ""):
             return push
-        argv = [a for a in argv if not a.startswith("+refs/remotes/origin/main:")]
+        argv = [a for a in argv if not a.endswith(":refs/remotes/origin/main")]
         time.sleep(0.5 + random.random() * 1.5)
     return push
 
@@ -2989,32 +3925,210 @@ def stays(info, command):
 
 
 def offload(info, there_mac, command):
-    """Runs command on the other Mac. Returns its exit code. Raises OffloadError when the command
-    never started there, so the caller can run it here instead."""
-    alias = hostload.MACS[there_mac]["ssh"]
-    name = mac_name(there_mac)
-    project, slug = info["project"], info["slug"]
-    PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=slug)
+    """Runs command on the other Mac. Returns its exit code, or LOST when nothing says how it ended. Raises OffloadError when the
+    command never started there, so the caller can run it here instead."""
+    PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=info["slug"])
     PLACED.pop("started_there", None)
     PLACED.pop("class", None)
     why = stays(info, command)
     if why:
         raise StayHere(why)
-    # From here until its started line there (stream), the run waits on that Mac: the copy, the prepare step and its
+    # From here until its started line there (Link), the run waits on that Mac: the copy, the prepare step and, without a claim, its
     # slot, which the placement log's queued counts.
-    WAIT.begin(f"{name}, sent there")
-    commit, changed = snapshot_commit(info["top"], f"heavy snapshot of {info['branch']}")
-    say(f"sending {info['branch']} at {commit[:10]}" + (" (with uncommitted changes)" if changed else "")
+    WAIT.begin(f"{mac_name(there_mac)}, sent there")
+    link = ASK.link if ASK.link and ASK.link.mac == there_mac else None
+    try:
+        serve, sent = copied(info, there_mac, command, link)
+        name, mirror = mac_name(there_mac), serve["mirror"]
+        if link is None:
+            try:
+                script = remote_script(command, serve, info["node"])
+                return stream(ssh_command(hostload.MACS[there_mac]["ssh"], script, shared=False),
+                              json.dumps({"files": sent}).encode() + b"\n", name, mirror)
+            except NotStarted as error:
+                if error.unsure:
+                    # Its heavy keeps no receipt, and the link says nothing of whether the command began.
+                    tell(f"the link to {name} dropped before {name} said whether the command began, so nothing runs it again "
+                        f"(exit {LOST}).")
+                    return LOST
+                raise
+        if RUN.lost:
+            why = look_back()
+            if why or not RUN.called():
+                raise NotStarted(why or "whatever started this run has ended")
+        RUN.sent(link.claim, there_mac, info, command)
+        PLACED["copied"] = time.monotonic() - PLACED["at"]
+        try:
+            link.send(GO + json.dumps({"serve": serve, "files": sent}).encode() + b"\n")
+        except (OSError, ValueError):
+            pass  # finish() says how the connection ended
+        try:
+            return settled(link, link.finish(), mirror)
+        except OffloadError:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # It was told what to run, so whatever broke here, such as a closed stderr, never makes it one that didn't start.
+            tell(f"this heavy failed as it read how the run on {name} ended ({error}), so nothing runs it again (exit {LOST}).")
+            return LOST
+    finally:
+        if link is not None:
+            ASK.drop()
+
+
+class Answered(Exception):
+    """The first worker told how the run ended while a second attempt was still being readied: code is this run's exit code."""
+
+    def __init__(self, code):
+        super().__init__(f"exit {code}")
+        self.code = code
+
+
+def by_receipt(gen, code, name, seen, where):
+    """The run's exit code from a receipt, once it counts (Run.accept): LOST when it can't."""
+    if not seen:
+        # mac.sh and other callers take an exit code for the command's own only after this line.
+        tell(f"started on {name} in {where}, by its receipt.")
+    if not RUN.accept(gen, code):
+        tell(f"{name} finished with exit {code}, but {RUN.why_not}, so that changes nothing (exit {LOST}).")
+        return LOST
+    tell(f"exit {code} on {name}, by its receipt. The link dropped, so the last lines it printed may be missing here.")
+    return code
+
+
+def settled(link, code, mirror):
+    """A claimed run's exit code, once its connection ended with code. That is the command's own only when its started line came
+    first; anything else, a worker's "I didn't start it" too, is settled by the receipt. LOST when that says nothing sure, with
+    RUN.again set when the run may be tried once more elsewhere."""
+    name, mac, gen, seen = link.name, link.mac, link.claim, link.scan.started
+    where = "a folder of its own" if RUN.pins else f"~/{mirror}"
+    if seen and 0 <= code < LOST:
+        RUN.settle(gen, {"state": "done", "code": code})
+        if not RUN.accept(gen, code):
+            tell(f"{name} finished with exit {code}, but {RUN.why_not}, so that changes nothing (exit {LOST}).")
+            return LOST
+        ended(link, code, name, None if RUN.pins else mirror)
+        return code
+    if code not in (4, GIVE_BACK):
+        tell(f"the link to {name} dropped after {duration(time.monotonic() - link.began)}, so this asks {name} what became of "
+            "the run.")
+    found = ask_receipt(mac, gen, RUN.prints)
+    state = found["state"]
+    RUN.settle(gen, found)
+    if state == "never":
+        if code == GIVE_BACK:
+            raise Withdrawn(f"{name} took its slot back before the command began")
+        raise NotStarted(f"{name} didn't start the command (exit {code})" if code == 4 else
+                         f"the link to {name} dropped before the command began")
+    if state == "done":
+        return by_receipt(gen, found["code"], name, seen, where)
+    RUN.lost.append(mac)
+    RUN.first = RUN.first or {"mac": mac, "gen": gen, "prints": dict(RUN.prints), "tools": dict(link.tools), "where": where, "seen": seen}
+    PLACED["lost"] = [hostload.mac_id(m) for m in RUN.lost]
+    RUN.again = RUN.may_again(state)
+    tell({"cut": f"setup began there and the command didn't, says {name}" if found.get("setup") else
+          f"{name} stopped the command when the link dropped", "unreachable": f"{name} can't be reached",
+         "unsure": f"{name} didn't answer, and nothing shows that it is off",
+         "preparing": f"{name} says it still readies the run", "running": f"{name} says the command still runs",
+         "stopped": f"{name} says this run was stopped"}.get(state, f"{name} can't say how the command ended")
+        + ("" if RUN.again else ", so nothing runs it again") + f" (exit {LOST}).")
+    return LOST
+
+
+def look_back():
+    """The first worker, asked once more what became of the run, since it may be back: None when a second attempt may go, because
+    it is still off or never began the command. Else why not now. Raises Answered when its receipt settles the run."""
+    first = RUN.first
+    mac, gen, name = first["mac"], first["gen"], mac_name(first["mac"])
+    found = receipt_from(mac, ASK.token, gen, end=True, prints=first["prints"])
+    if found["state"] in ("preparing", "running"):
+        found = ask_receipt(mac, gen, first["prints"])
+        if found["state"] in ("unsure", "unreachable"):
+            found = {"state": "unknown"}  # it was running it, so silence says nothing
+    state = found["state"]
+    if state == "unsure":
+        return f"{name} didn't answer, and nothing shows that it is still off"
+    RUN.settle(gen, found)
+    if state in ("never", "unreachable"):
+        return None
+    if state == "done":
+        raise Answered(by_receipt(gen, found["code"], name, first["seen"], first["where"]))
+    tell(f"{name} is back and " + {"cut": "says it stopped the command when the link dropped", "stopped": "says this run was stopped",
+                                  "running": "says the command still runs"}.get(state, "can't say how the command ended")
+        + f", so nothing runs it again (exit {LOST}).")
+    raise Answered(LOST)
+
+
+def send_run(info, mac, command, slots):
+    """offload, and one more attempt on another Mac when the first got lost and may be repeated (Run.may_again): the same files on
+    the same tools, claimed as any run is. An attempt that never started there leaves the one still to have."""
+    code = offload(info, mac, command)
+    if code != LOST or not RUN.again:
+        return code
+    RUN.again, first = False, RUN.first["mac"]
+    WAIT.arm(command)
+    tell("this command needs only the files its project approved for it and leaves nothing behind, so it runs once more on another "
+        f"Mac, from the same ones: up to {duration(RETRY_WAIT)} to find one.")
+    until, why = time.monotonic() + RETRY_WAIT, "no other Mac had room"
+    try:
+        while time.monotonic() < until:
+            if not RUN.called():
+                why = "whatever started this run has ended"
+                break
+            held = look_back()
+            if held:
+                why = held
+            else:
+                snap = hostload.snapshot(False, skip=(first,))  # a cached one can be from before a Mac went on battery
+                for other in there_order(snap)[0]:
+                    if other == first or not hostload.takes_now(other, (snap.get("macs") or {}).get(other)):
+                        continue
+                    refused = slots.reserve(dict(snap, other=other), info, command, RUN.first["tools"])
+                    if refused or ASK.link is None:
+                        why = f"{mac_name(other)}: {refused or 'its heavy keeps no receipts'}"
+                        continue
+                    try:
+                        code = offload(info, other, command)
+                    except (OffloadError, OSError, subprocess.SubprocessError) as error:
+                        why = f"{mac_name(other)}: {error}"
+                        continue
+                    gen = RUN.first["gen"]
+                    RUN.late(first, [dict(receipt_from(first, ASK.token, gen, end=True, wait=5, prints=RUN.first["prints"]),
+                                          run=ASK.token, gen=gen)])
+                    return code
+            WAIT.begin("another Mac, for its second attempt")
+            time.sleep(POLL)
+    except Answered as answer:
+        return answer.code
+    tell(f"no second attempt ran ({why}), so this ends as lost (exit {LOST}).")
+    return LOST
+
+
+def copied(info, there_mac, command, link=None):
+    """Sends the run's worktree to the other Mac's cache: (what to run there, the local files to put in the copy). With link, the
+    claim that holds its slot there, it ends as soon as that slot is gone."""
+    alias = hostload.MACS[there_mac]["ssh"]
+    name = mac_name(there_mac)
+    project, slug = info["project"], info["slug"]
+    run = link.run if link else subprocess.run
+    frozen = RUN.freeze(info)
+    commit = frozen["commit"]
+    say(f"sending {info['branch']} at {commit[:10]}" + (" (with uncommitted changes)" if frozen["changed"] else "")
         + f" to {name}.")
     cache = f"{CACHE_ROOT}/{project}.git"
     mirror = f"{CACHE_ROOT}/{project}/{slug}"
     main_clone = info["config"].get("main_clone", "")
+    # An approved command runs alone there, with its own files and no copy of the repository (lay_out). Only such a run can have
+    # a second attempt.
+    pins = RUN.alone(info, command, link.tools) if link else None
+    if RUN.lost and not pins:
+        raise NotStarted(f"{name} can't run it alone")
+    local_files = [] if pins else info["local_files"]
     ask = {"proto": PROTOCOL, "cache": cache, "main_clone": main_clone,
-           "origin": projects.clone_url(info["origin"]), "local_files": info["local_files"]}
+           "origin": projects.clone_url(info["origin"]), "local_files": local_files, **({"run": ASK.token} if link else {})}
     try:
-        probe = subprocess.run(ssh_command(alias, "exec /usr/bin/python3 " + REMOTE_HEAVY + " --cache "
-                                           + shlex.quote(json.dumps(ask)), shared=True),
-                               capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        probe = run(ssh_command(alias, "exec /usr/bin/python3 " + REMOTE_HEAVY + " --cache "
+                                + shlex.quote(json.dumps(ask)), shared=True),
+                    capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise OffloadError(f"{name} took over 10 minutes to set up its cache")
     if probe.returncode != 0:
@@ -3026,45 +4140,56 @@ def offload(info, there_mac, command):
         raise OffloadError(f"{name} answered the cache setup with something heavy can't read")
     if found.get("proto") != PROTOCOL:
         raise OffloadError(f"{name}'s heavy speaks version {found.get('proto')}, this one {PROTOCOL}; copy it over")
+    # Local files the other Mac's main clone lacks go over the link on stdin, never on a command line.
+    has = set(found.get("has", []))
+    if "base" not in frozen and not pins:
+        frozen["base"] = sender_base(info["top"], commit, project)
+    serve = {"proto": PROTOCOL, "cache": cache, "mirror": mirror, "commit": commit, "main_clone": main_clone,
+             "local_files": local_files, "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
+             "node_setup": info["config"].get("node_setup", ""),
+             "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
+             "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
+             "base": frozen.get("base", "")}
+    if link:
+        serve.update(main=frozen["main"], node=info["node"])
+        if pins:
+            serve["pins"] = pins
+            inputs = alone_print(serve, command)
+        else:
+            theirs = found.get("digests") if isinstance(found.get("digests"), dict) else {}
+            inputs = inputs_print(serve, command, {n: str(theirs.get(n)) if n in has else file_digest(ASK.token, frozen["files"][n])
+                                                   if n in frozen["files"] else "" for n in local_files})
+        prints = {"inputs": inputs, "fingerprint": run_print(inputs, link.tools)}
+        if RUN.lost and prints != RUN.first["prints"]:
+            raise NotStarted(f"{name} wouldn't be given what the first attempt was")
+        RUN.pins, RUN.prints, serve["inputs"] = pins, prints, inputs
     env = dict(os.environ, GIT_SSH_COMMAND=" ".join(shlex.quote(p) for p in [*SSH, *SSH_SHARED]))
     # The branch's Mac's origin/main goes too: the cache's own is from its clone, and a check that diffs against
     # origin/main (Notes's typecheck) failed or read a stale main on a worker.
     refs = [f"{commit}:refs/offload/{slug}"]
-    if git(info["top"], "rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}", check=False):
-        refs.append("+refs/remotes/origin/main:refs/remotes/origin/main")
-    push = push_snapshot(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}", *refs], env)
+    if frozen["main"] and not pins:
+        # A claimed run's goes to a ref of its own, and the worker sets it for that run's folder alone (own_main).
+        refs.append(f"+{frozen['main']}:" + (f"{KEPT_MAIN}/{slug}" if link else MAIN_REF))
+    push = push_snapshot(["git", "-C", info["top"], "push", "--force", "--quiet", f"{alias}:{cache}", *refs], env,
+                         run if link else None)
     if push.returncode != 0:
         last = (push.stderr.strip().splitlines() or [f"exit {push.returncode}"])[-1]
         raise OffloadError(f"pushing to {name} failed: {last}")
-    # Local files the other Mac's main clone lacks go over the link on stdin, never on a command line.
-    has = set(found.get("has", []))
-    sent = {}
-    for file in info["local_files"]:
-        path = os.path.join(info["top"], file)
-        if file not in has and os.path.isfile(path):
-            with open(path, "rb") as f:
-                sent[file] = base64.b64encode(f.read()).decode()
-    serve = {"proto": PROTOCOL, "cache": cache, "mirror": mirror, "commit": commit, "main_clone": main_clone,
-             "local_files": info["local_files"], "has": sorted(has), "npm_ci": list(info["config"].get("npm_ci", ())),
-             "node_setup": info["config"].get("node_setup", ""),
-             "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
-             "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
-             "base": sender_base(info["top"], commit, project)}
+    sent = {n: base64.b64encode(data).decode() for n, data in frozen["files"].items() if n not in has and n in local_files}
     # Its place in line there, a land job's too: when it started waiting, as it told that Mac when it asked (Ask).
     since = ASK.arrivals.get(there_mac) or ASK.since or (int(WAIT.since * 1e9) if WAIT.live and WAIT.since else None)
     if since:
         serve["waiting_since_ns"] = since
-    if ASK.command is not None:
+    if ASK.command is not None and not link:
         serve["token"], serve["asked"] = ASK.token, ASK.arriving()
     claim = None if hostload.LAND[0] else WHO.edit()
     PLACED["edit"] = claim
     if claim:
         serve["edit"] = claim  # its turn there as an active edit, if it still is one then; an older worker ignores it
-    if info.get("give_back"):
+    if info.get("give_back") and not link:
         # main()'s say that the worker may give this run back (give_back_check); an older worker ignores it.
         serve["give_back"] = info["give_back"]
-    return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
-                  json.dumps({"files": sent}).encode() + b"\n", name, mirror)
+    return serve, sent
 
 
 # The heartbeat of a run sent as an active edit that isn't one any more (Watch). Older copies read any byte.
@@ -3072,6 +4197,13 @@ NOT_AN_EDIT = b"o"
 # What the other Mac asks on stderr as it gives such a run a slot, and the answer on its stdin (Watch.still_edit).
 EDIT_ASKED = re.compile(rb"\x05edit\? (\d+)\n")
 EDIT_ANSWER = 2.0  # seconds it waits for the answer, with take.lock held, so under ASK_LOCK_WAIT
+# A claim's answer (serve_claim), one JSON line, and the words a sender ends with: what to run (GO, one JSON line), and that a
+# person or a program stopped it (STOPPED). Heartbeats are other bytes, so neither can be one.
+CLAIM_SAID = re.compile(rb"\x05claim ([^\n]*)\n")
+CLAIM_SAID_MAX = 65536
+GO = b"\x02"
+STOPPED = b"x"
+SSH_FAILED = re.compile(rb"ssh: connect to host|ssh: Could not resolve hostname|banner exchange|kex_exchange_identification")
 TOOK = {"land": b"as a land job", "edit": b"as an active edit", "ordinary": b"as an ordinary run"}
 
 
@@ -3114,110 +4246,253 @@ def started_as(line):
     PLACED["class"] = said
 
 
-def stream(argv, first, name, mirror):
-    """Runs the ssh command with live output and a heartbeat on its stdin. Closing that stdin, as
-    when heavy is stopped, is what stops the command on the other Mac."""
-    started = time.monotonic()
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-    scan = StartedScan()
-    done = threading.Event()
-    writing = threading.Lock()
+class Link:
+    """The ssh command that runs heavy on another Mac, with live output and a heartbeat on its stdin. Closing that stdin, as when
+    this heavy is stopped, is what stops the command there. claim is the number of the word this run claims a slot with: that Mac
+    answers it first (wait_answer), and what it said before goes nowhere unless it gave one."""
 
-    def send(data):
-        with writing:
-            process.stdin.write(data)
-            process.stdin.flush()
+    def __init__(self, argv, name, claim=None):
+        self.name, self.began, self.claim, self.mac, self.tools = name, time.monotonic(), claim, None, {}
+        self.scan, self.done, self.writing = StartedScan(), threading.Event(), threading.Lock()
+        self.asking, self.answer, self.old, self.answered = claim is not None, None, False, threading.Event()
+        self.early = b""  # the other Mac's last words before its started line
+        self.nonsense = False  # whether the other Mac's heavy answered the claim with nothing anybody can read (wait_answer)
+        self.whole = True  # whether finish() saw all it said: without that, no started line proves nothing
+        self.step = None  # the copy's command that runs now (run)
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.reader = threading.Thread(target=self.pump, daemon=True)
+        self.reader.start()
+        if claim is not None:
+            self.beating()
 
-    def pump():
-        out, held = sys.stderr.buffer, b""
+    def beating(self):
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def send(self, data):
+        with self.writing:
+            self.process.stdin.write(data)
+            self.process.stdin.flush()
+
+    def answer_edits(self, chunk):
+        """chunk without the other Mac's questions (EDIT_ASKED), each answered."""
+        for number in EDIT_ASKED.findall(chunk):
+            still = WHO.claim is not None and WHO.edit() is not None
+            try:
+                self.send(b"y%s;" % number if still else NOT_AN_EDIT)
+            except (OSError, ValueError):
+                pass
+        return EDIT_ASKED.sub(b"", chunk)
+
+    def pump(self):
+        try:
+            self.read()
+        finally:
+            self.answered.set()
+
+    def read(self):
+        held, scan, noted = b"", self.scan, False
+
+        def show(data):
+            """To this heavy's stderr. A caller that closed it still needs the exit code, so the reading goes on."""
+            try:
+                sys.stderr.buffer.write(data)
+                sys.stderr.buffer.flush()
+            except (OSError, ValueError):
+                pass
         while True:
-            chunk = os.read(process.stderr.fileno(), 65536)
+            chunk = os.read(self.process.stderr.fileno(), 65536)
             if not chunk:
-                out.write(held)
-                out.flush()
+                if self.asking:
+                    self.old = b"unknown option --claim" in held
+                    self.early = held[-StartedScan.KEEP:]
+                    return
+                show(held)
                 return
             if not scan.started:
-                # Its questions (EDIT_ASKED) are for this heavy alone, and one can arrive in two reads.
-                chunk, held = held + chunk, b""
-                for number in EDIT_ASKED.findall(chunk):
-                    still = WHO.claim is not None and WHO.edit() is not None
+                # Its questions and its answer are for this heavy alone, and one can arrive in two reads.
+                chunk, held = self.answer_edits(held + chunk), b""
+                if self.asking:
+                    found = CLAIM_SAID.search(chunk)
+                    if not found:
+                        held = chunk[-CLAIM_SAID_MAX:]
+                        continue
                     try:
-                        send(b"y%s;" % number if still else NOT_AN_EDIT)
-                    except (OSError, ValueError):
-                        pass
-                chunk = EDIT_ASKED.sub(b"", chunk)
+                        self.answer = json.loads(found.group(1))
+                    except ValueError:
+                        self.answer = None
+                    if not isinstance(self.answer, dict) or not isinstance(self.answer.get("go"), bool):
+                        self.answer, self.nonsense = None, True
+                    self.asking = False
+                    self.answered.set()
+                    chunk = (chunk[:found.start()] if self.answer and self.answer.get("go") is True else b"") + chunk[found.end():]
                 at = chunk.rfind(b"\x05")
                 if at >= 0 and len(chunk) - at < 32 and b"\n" not in chunk[at:]:
                     chunk, held = chunk[:at], chunk[at:]
-            out.write(chunk)
-            out.flush()
-            if scan.line is None:
-                if scan.feed(chunk) and "started_there" not in PLACED:
+                self.early = (self.early + chunk)[-StartedScan.KEEP:]
+            fresh = scan.line is None and scan.feed(chunk)  # first, so nothing about showing it can lose it
+            show(chunk)
+            if fresh or scan.started and not noted:
+                if fresh and "started_there" not in PLACED:
                     PLACED["started_there"] = time.monotonic()
                     WAIT.end()
                     ASK.started()
                 if scan.line is not None:
+                    noted = True
                     started_as(scan.line)
                     state = started_mirror(scan.line)
                     if state:
                         PLACED["mirror"] = state
 
-    def beat():
-        while not done.wait(HEARTBEAT):
-            lapsed = not scan.started and WHO.claim is not None and WHO.edit() is None
+    def beat(self):
+        while not self.done.wait(HEARTBEAT):
+            lapsed = not self.scan.started and WHO.claim is not None and WHO.edit() is None
             if lapsed:
                 PLACED["edit"] = None
             try:
-                send(NOT_AN_EDIT if lapsed else b".")
+                self.send(NOT_AN_EDIT if lapsed else b".")
             except (OSError, ValueError):
                 return
 
-    def stop(signum, _frame):
+    def wait_answer(self, limit):
+        """What the other Mac said to the claim, or None when it said nothing it could read within limit seconds."""
+        if not self.answered.wait(limit):
+            # An ask can succeed every time while the worker never replies to a claim. No copy has begun.
+            self.nonsense = True
+        if self.answer is None:
+            if self.answered.is_set():
+                try:
+                    # Its heavy ran, and ended without a word of sense.
+                    self.nonsense = 0 <= self.process.wait(timeout=1.0) < LOST or self.nonsense
+                except subprocess.TimeoutExpired:
+                    pass
+            self.close()
+            self.reader.join(timeout=5)
+        return self.answer
+
+    @property
+    def gone(self):
+        return self.process.poll() is not None
+
+    def run(self, argv, timeout=None, **kwargs):
+        """subprocess.run for a step of the copy, ended as soon as the claimed slot is gone: there is nothing left to copy for."""
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            text = kwargs.pop("text", False)
+            kwargs.pop("capture_output", None)
+            child = self.step = subprocess.Popen(argv, stdout=out, stderr=err, **kwargs)
+            until = time.monotonic() + (timeout or CLAIM_MAX)
+            try:
+                while child.poll() is None:
+                    if self.gone:
+                        raise Withdrawn(f"the connection to {self.name} ended during the copy" if self.process.returncode == LOST
+                                        else f"{self.name} took its slot back during the copy")
+                    if time.monotonic() >= until:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    try:
+                        child.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            finally:
+                self.step = None
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+            out.seek(0)
+            err.seek(0)
+            said, failed = out.read(), err.read()
+            return subprocess.CompletedProcess(argv, child.returncode, said.decode(errors="replace") if text else said,
+                                               failed.decode(errors="replace") if text else failed)
+
+    def close(self, stop=False):
+        """Ends the connection, and with it the claim there. stop says a person or a program ended this run, which that Mac keeps in
+        its receipt. The heartbeat's thread may hold the pipe, and a signal can come in the middle of a write, so it waits a moment
+        for it only."""
+        self.done.set()
+        step = self.step
+        if step is not None:
+            try:
+                step.kill()
+            except OSError:
+                pass
+        if self.writing.acquire(timeout=0.5):
+            try:
+                if stop and self.claim is not None:
+                    self.process.stdin.write(STOPPED)
+                self.process.stdin.close()
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.writing.release()
+        if stop and self.claim is not None:
+            # So the word gets there before the connection goes. finish() may be in its own wait() on this process, under this very
+            # signal, and Python 3.15's wait(timeout=) then never returns: poll() takes no lock it can't have.
+            until = time.monotonic() + 1.0
+            while self.process.poll() is None and time.monotonic() < until:
+                time.sleep(0.02)
         try:
-            process.stdin.close()
-        except (OSError, ValueError):
-            pass
-        try:
-            process.terminate()
+            self.process.terminate()
         except OSError:
             pass
-        say(f"stopped; {name} stops the command when the link closes.")
-        WAIT.drop()  # os._exit runs no cleanup
-        ASK.leave(ASK.where)
-        os._exit(128 + signum)
 
-    reader = threading.Thread(target=pump, daemon=True)
-    reader.start()
-    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    def finish(self):
+        """The command's exit code, once the connection ends."""
+        def stop(signum, _frame):
+            RUN.stop()
+            self.close(stop=True)
+            say(f"stopped; {self.name} stops the command when the link closes.")
+            WAIT.drop()  # os._exit runs no cleanup
+            ASK.leave(ASK.where)
+            os._exit(128 + signum)
+
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        try:
+            code = self.process.wait()
+        finally:
+            self.done.set()
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            try:
+                self.process.stdin.close()
+            except (OSError, ValueError):
+                pass
+        self.reader.join(timeout=5)
+        self.whole = not self.reader.is_alive()
+        return code
+
+    @property
+    def never_there(self):
+        """Whether ssh itself failed before that Mac's heavy could run: its own words say so, and heavy said nothing."""
+        return bool(SSH_FAILED.search(self.early)) and b"heavy: " not in self.early
+
+
+def stream(argv, first, name, mirror):
+    """Runs the ssh command of an offload that waits for its slot on the other Mac, first on its stdin. Its exit code."""
+    link = Link(argv, name)
     try:
-        try:
-            send(first)
-        except (OSError, ValueError):
-            pass
-        threading.Thread(target=beat, daemon=True).start()
-        code = process.wait()
-    finally:
-        done.set()
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
-        try:
-            process.stdin.close()
-        except (OSError, ValueError):
-            pass
-    reader.join(timeout=5)
-    if not scan.started:
-        if code in (GIVE_BACK, GIVE_BACK_ACTIONS):
+        link.send(first)
+    except (OSError, ValueError):
+        pass
+    link.beating()
+    code = link.finish()
+    if not link.scan.started:
+        if link.whole and code in (GIVE_BACK, GIVE_BACK_ACTIONS):
             back = GaveBack(f"{name} gave it back before it started")
             back.actions = code == GIVE_BACK_ACTIONS
             raise back
-        raise NotStarted(f"{name} didn't start the command (exit {code})")
-    if code == LOST:
-        say(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
-            f"{duration(time.monotonic() - started)}.")
-    else:
-        say(f"exit {code} on {name}, after {duration(time.monotonic() - started)}. Build products stay on "
-            f"{name}, in ~/{mirror}.")
+        never = NotStarted(f"{name} didn't start the command (exit {code})")
+        never.unsure = not link.whole or code < 0 or code == LOST and not link.never_there
+        raise never
+    ended(link, code, name, mirror)
     return code
+
+
+def ended(link, code, name, mirror):
+    """mirror is None for a command that ran alone (lay_out), which leaves nothing there."""
+    if code == LOST:
+        tell(f"the link to {name} dropped, or {name} stopped the command (exit {LOST}), after "
+            f"{duration(time.monotonic() - link.began)}.")
+    else:
+        tell(f"exit {code} on {name}, after {duration(time.monotonic() - link.began)}. "
+            + (f"Build products stay on {name}, in ~/{mirror}." if mirror else "It ran alone there and left nothing behind."))
 
 
 # ---------------------------------------------------------------- the other Mac's side
@@ -3250,7 +4525,13 @@ def serve_cache(ask):
                            capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
     has = [n for n in ask.get("local_files", []) if has_main and projects.safe_name(n)
            and os.path.isfile(os.path.join(main, n))]
-    print(json.dumps({"proto": PROTOCOL, "has": has}))
+    answer = {"proto": PROTOCOL, "has": has}
+    if RUN_ID.fullmatch(str(ask.get("run") or "")):  # a claimed run names each input it is given (inputs_print)
+        answer["digests"] = {}
+        for name in has:
+            with open(os.path.join(main, name), "rb") as f:
+                answer["digests"][name] = file_digest(ask["run"], f.read())
+    print(json.dumps(answer))
 
 
 def read_line(fd, timeout=60.0, limit=16 << 20):
@@ -3275,19 +4556,41 @@ class Watch:
     A child adopted after the link was lost gets KILL at once. demoted: the sender said the run is an active edit no
     more (NOT_AN_EDIT)."""
 
-    def __init__(self, fd=0, silence=SILENCE, grace=5.0):
-        self.fd, self.silence, self.grace = fd, silence, grace
+    def __init__(self, fd=0, silence=None, grace=5.0):
+        self.fd, self.silence, self.grace = fd, SILENCE if silence is None else silence, grace
         self.demoted = False
         self.asked, self.heard, self.yes, self.answered = 0, b"", 0, threading.Event()
         self.lost = threading.Event()
+        # What a claimed run's sender says besides: GO and what to run (order, once go is set), and STOPPED.
+        self.letter, self.order, self.go, self.stopped = None, None, threading.Event(), False
+        self.hit = False  # a signal of stop()'s reached the child, so its exit code isn't the command's own
         self.child = None
         self.guard = threading.Lock()
         threading.Thread(target=self.watch, daemon=True).start()
 
+    def read_order(self, beat):
+        """beat without the order in it, which can take many reads. The sender writes it whole, so no heartbeat is inside it."""
+        if self.letter is None:
+            beat, mark, rest = beat.partition(GO)
+            if not mark:
+                return beat
+            self.letter = []
+        else:
+            beat, rest = b"", beat
+        rest, end, after = rest.partition(b"\n")
+        self.letter.append(rest)
+        if end:
+            self.order, self.letter = b"".join(self.letter), None
+            self.go.set()
+        return beat + after
+
     def watch(self):
         while True:
-            beat = os.read(self.fd, 512) if select.select([self.fd], [], [], self.silence)[0] else b""
+            read = os.read(self.fd, 65536) if select.select([self.fd], [], [], self.silence)[0] else b""
+            beat = self.read_order(read)
             self.heard = (self.heard + beat)[-64:]
+            if STOPPED in beat:
+                self.stopped = True
             answers = re.findall(rb"y(\d+);", self.heard)
             if NOT_AN_EDIT in beat:
                 self.demoted = True
@@ -3295,9 +4598,10 @@ class Watch:
                 self.yes = int(answers[-1])
             if self.demoted or answers:
                 self.answered.set()
-            if not beat:
+            if not read:
                 self.lost.set()
                 self.answered.set()
+                self.go.set()
                 self.stop(signal.SIGTERM)
                 time.sleep(self.grace)
                 self.stop(signal.SIGKILL)
@@ -3325,6 +4629,7 @@ class Watch:
         if child is not None:
             try:
                 os.killpg(child.pid, signum)
+                self.hit = True
             except OSError:
                 pass
 
@@ -3407,8 +4712,8 @@ def prune_mirrors(folder, cache, keep, now=None, max_age=MIRROR_MAX_AGE, most=MI
             for extra in (".used", ".kept"):
                 if os.path.exists(path + extra):
                     os.unlink(path + extra)
-            subprocess.run(["git", "-C", cache, "update-ref", "-d", f"refs/offload/{name}"],
-                           capture_output=True, stdin=subprocess.DEVNULL)
+            for ref in ("refs/offload", KEPT_MAIN):
+                subprocess.run(["git", "-C", cache, "update-ref", "-d", f"{ref}/{name}"], capture_output=True, stdin=subprocess.DEVNULL)
             removed.append(name)
         finally:
             lock.release()
@@ -3479,6 +4784,81 @@ def check_out(serve, mirror):
     return "new"
 
 
+# Each folder's own origin/main. The folders of a project are worktrees of one cache, where refs/remotes/origin/main is one ref for
+# all of them: until 2026-12-29 every copy moved it under the runs already going there. It is now a symbolic ref to OWN_MAIN, which
+# git keeps for each worktree by itself, and the bare cache's own takes an older sender's push. git's cleanup doesn't look at
+# another worktree's, so KEPT_MAIN/<folder> holds on to the commit.
+MAIN_REF, OWN_MAIN, KEPT_MAIN = "refs/remotes/origin/main", "refs/worktree/heavy-main", "refs/offload-main"
+MAIN_WAIT = 20.0  # seconds for another run's turn at it, or for pushes to let go of it
+
+
+def main_of(folder):
+    """The commit origin/main names in folder, or ""."""
+    return git(folder, "rev-parse", "-q", "--verify", MAIN_REF + "^{commit}", check=False)
+
+
+def split_main(cache):
+    """Makes the cache's one origin/main each worktree's own, every one with the commit it names now, so no run under way loses
+    its. OffloadError when a push moved it meanwhile: the caller tries again."""
+    main = main_of(cache)
+    if main:
+        folders = [cache]
+        for entry in glob.glob(os.path.join(glob.escape(cache), "worktrees", "*", "gitdir")):
+            try:
+                with open(entry) as f:
+                    folders.append(os.path.dirname(f.read().strip()))
+            except OSError:
+                pass  # pruned since
+        for folder in folders:
+            try:
+                # From the worktree itself: with reftable, one written through the cache as worktrees/<id>/... is lost without a word.
+                git(folder, "update-ref", OWN_MAIN, main)
+            except OffloadError:
+                if git(folder, "rev-parse", "--git-dir", check=False):
+                    raise
+                # a folder that is gone or broken, which its next run makes again
+    step = f"symref-update {MAIN_REF} {OWN_MAIN} oid {main}" if main else f"symref-create {MAIN_REF} {OWN_MAIN}"
+    done = subprocess.run(["git", "-C", cache, "update-ref", "--no-deref", "--stdin"], input=step + "\n", capture_output=True, text=True,
+                          timeout=120)
+    if done.returncode and ("unknown command" in done.stderr or not main and not main_of(cache)):
+        # git before 2.46, or a ref that names nothing any more: this asks for no old value, so an older sender's push in this very
+        # instant is lost.
+        git(cache, "symbolic-ref", MAIN_REF, OWN_MAIN)
+    elif done.returncode:
+        raise OffloadError("its cache's origin/main couldn't be split: " + (done.stderr.strip().splitlines() or [""])[-1])
+
+
+def own_main(serve, mirror):
+    """Sets origin/main in this run's folder, and in no other, to the commit its sender froze, and returns it. A sender from before
+    claims names none: its folder gets what the cache has now, which that sender just pushed. OffloadError when it can't, so the
+    run never starts with another run's."""
+    cache = os.path.join(os.path.expanduser("~"), serve["cache"])
+    lock, until = FileLock(os.path.join(cache, "heavy-main.flock")), time.monotonic() + MAIN_WAIT
+    while not lock.take():
+        if time.monotonic() >= until:
+            raise OffloadError("another run holds its cache's origin/main")
+        time.sleep(0.05)
+    try:
+        while git(cache, "symbolic-ref", "-q", MAIN_REF, check=False) != OWN_MAIN:
+            try:
+                split_main(cache)
+            except OffloadError:
+                if time.monotonic() >= until:
+                    raise
+                time.sleep(0.05 + random.random() * 0.1)
+        main = str(serve["main"] or "") if "main" in serve else main_of(cache)
+        kept = f"{KEPT_MAIN}/{os.path.basename(mirror)}"
+        for folder, ref in ((cache, kept), (mirror, OWN_MAIN)):
+            git(folder, "update-ref", *([ref, main] if main else ["-d", ref]))
+        if main_of(mirror) != main:
+            raise OffloadError("its copy's origin/main isn't the one that was sent")
+        return main
+    except subprocess.SubprocessError as error:
+        raise OffloadError(f"its copy's origin/main couldn't be set ({error})")
+    finally:
+        lock.release()
+
+
 def place_local_files(serve, mirror, sent):
     """Each local file: this Mac's main clone copy, else the one sent, else none (git clean keeps ignored
     files, so one deleted on the sender would keep its old copy here). Never printed."""
@@ -3499,7 +4879,7 @@ def place_local_files(serve, mirror, sent):
             os.unlink(dest)
 
 
-def node_setup(serve, mirror, watch):
+def node_setup(serve, mirror, watch, begin=None):
     """Runs the repository's own setup script (projects.py's node_setup) when this checkout has it.
     True when it ran. It prints only when it fails or takes a few seconds, since a ready copy costs
     it a fraction of one."""
@@ -3507,6 +4887,8 @@ def node_setup(serve, mirror, watch):
     if not projects.safe_name(script) or not os.path.isfile(os.path.join(mirror, script)):
         return False
     watch.check()
+    if begin:
+        begin()
     started = time.monotonic()
     with tempfile.TemporaryFile() as out:
         try:
@@ -3529,10 +4911,11 @@ def node_setup(serve, mirror, watch):
     return True
 
 
-def prepare(serve, mirror, watch):
+def prepare(serve, mirror, watch, begin=None):
     """Readies node_modules: the repository's own setup script when the checkout has one, else
-    npm ci in each folder whose package-lock.json or Node version changed since the last one."""
-    if node_setup(serve, mirror, watch):
+    npm ci in each folder whose package-lock.json or Node version changed since the last one. begin is called just before each
+    script, all of which are the project's own code: a lost run that got that far may have done something."""
+    if node_setup(serve, mirror, watch, begin):
         return
     for folder in serve.get("npm_ci", []):
         lock = os.path.join(mirror, folder, "package-lock.json")
@@ -3550,6 +4933,8 @@ def prepare(serve, mirror, watch):
             pass
         say(f"installing npm packages in {folder} (Node {node or 'missing'}).")
         watch.check()
+        if begin:
+            begin()
         # The copy's root runs in place, not with --prefix: Node 24's npm 11.19 read a --prefix root as a missing
         # package named after its folder ("Missing: <folder>@ from lock file") and failed a Planner land's
         # check on Ember, while the same npm ci run inside the folder passed. A nested folder keeps
@@ -3668,8 +5053,223 @@ def take_mirror(lock, slots, name, told):
     return False
 
 
+def settle_in(serve, mirror, sent, slots, command, here):
+    """Moves this run's folder, which it holds, to its commit, with its local files: (check_out's word, the folder the command runs
+    in). OffloadError when this Mac can't run it there."""
+    cache = os.path.join(os.path.expanduser("~"), serve["cache"])
+    with open(mirror + ".used", "w"):
+        pass
+    if serve.get("kept"):
+        # A mirror projects.py's kept_mirrors names: the newest-8 limit passes it by (prune_mirrors).
+        with open(mirror + ".kept", "w"):
+            pass
+    try:
+        removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
+        if removed:
+            say(f"removed {len(removed)} unused mirror{'s' if len(removed) > 1 else ''}: {', '.join(removed)}.")
+    except OSError as error:
+        say(f"couldn't prune old mirrors: {error}.")
+    problem = space_problem(os.path.expanduser("~"))
+    if problem:
+        raise OffloadError(problem)
+    state = check_out(serve, mirror)
+    serve["main"] = own_main(serve, mirror)  # the same one if this run lets another have the folder and comes back
+    place_local_files(serve, mirror, sent)
+    folder = work_folder(mirror, serve.get("cwd", "."))
+    return state, folder
+
+
+def start_line(serve, slots, here, mirror, folder, state, slotless):
+    """The sender reads this line as "the command started": a failure before it runs the command there."""
+    alone = bool(serve.get("pins"))
+    shown = "a folder of its own" if alone else "~/" + (serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}")
+    took = "land" if slotless else getattr(slots, "took", None) or "ordinary"
+    say(f"started on {mac_name(here)} in {shown}, {'without a slot' if slotless else f'slot {slots.number} of {shown_count(slots)}'}, "
+        f"{TOOK[took].decode()}, at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
+        + ("with only its approved files." if alone else "in a new mirror." if state == "new" else "in its mirror from before."))
+
+
+def run_sent(serve, command, folder, watch, here, env=None):
+    """Runs the command another Mac sent. Its exit code, or LOST when the link is gone: whatever is left of it is killed. env is
+    all the environment a command that runs alone gets (alone_env)."""
+    try:
+        code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env or offloaded_env(serve), stdin=subprocess.DEVNULL,
+                         on_start=watch.adopt, limit=run_limit(command))
+    except FileNotFoundError:
+        code = 127
+    if watch.lost.is_set():
+        return LOST if getattr(watch, "hit", True) else code if code != LOST else 1
+    return code if code != LOST else 1
+
+
+def unsafe_now(slots, command, here, folder=None):
+    """Why this Mac may not start a claimed run now, whatever slot it holds: a saver mode, a UI hold, the UI kill switch, a full
+    disk, or memory. The run's slot was given minutes ago, before its copy."""
+    stops = "" if slots.offscreen else slots.shut()
+    if stops:
+        return stops
+    slots.counter()
+    if getattr(slots.counter, "shut", False):
+        return f"its memory gate is closed ({slots.counter.gate})"
+    return space_problem(os.path.expanduser("~"))
+
+
+def serve_claim(serve, command):
+    """The other Mac's side of a claim: a slot and the run's folder, or an answer that says why not, then the copy, and the command
+    in that slot. Until the sender says what to run (GO) nothing is copied here and the slot is held by this process alone."""
+    here, run, gen = hostload.this_mac(), serve.get("run"), serve.get("gen")
+
+    def answer(go, why="", **more):
+        sys.stderr.flush()
+        os.write(sys.stderr.fileno(), b"\x05claim " + json.dumps({"go": go, "why": why, **more}).encode() + b"\n")
+    if serve.get("proto") != PROTOCOL or not RUN_ID.fullmatch(str(run)) or type(gen) is not int or gen < 1 \
+            or not projects.safe_name(str(serve.get("mirror") or "")) or not projects.safe_name(str(serve.get("cache") or "")):
+        try:
+            if RUN_ID.fullmatch(str(run)) and type(gen) is int and gen > 0:
+                receiving_slots(serve, here).refused(gen)  # it may have been promised a slot when it asked
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        answer(False, f"its heavy speaks version {PROTOCOL} and can't read this claim", never=True)
+        return 4
+    project, late = sent_project(serve), said_receipts(serve.get("late"))
+    hostload.LAND[0] = sent_landing(serve, command)  # a landing's check goes first here too (Slots)
+    GATE_OPEN[0] = serve.get("open") is True  # the sender's word that no Mac is free, as when it asks
+    watch = Watch()
+    slots, attempt = receiving_slots(serve, here, watch), Attempt(run, gen)
+    slots.gone = watch.lost.is_set
+    slots.ui = holds_stop(command)
+    mirror = os.path.join(os.path.expanduser("~"), serve["mirror"])
+    os.makedirs(os.path.dirname(mirror), exist_ok=True)
+    mirror_lock, lane, opened, began = FileLock(mirror + ".flock"), None, False, False
+    prints, prepared, alone, kept, folder = {}, [], None, {}, None
+
+    def begin():
+        """Before each of prepare's scripts: the receipt says that the project's code runs here from now on. Before the first, this
+        Mac's safety is read again, since after it the run can't go elsewhere."""
+        why = None if prepared else unsafe_now(slots, command, here, folder)
+        if why:
+            raise GivingBack(why)
+        if not attempt.move("preparing", ("claimed", "preparing"), newest=True, **prints):
+            raise GivingBack("its sender gave this attempt up")
+        prepared.append(True)
+    try:
+        tools = tools_here(command) if serve.get("alone") is True else {}
+        why = space_problem(os.path.expanduser("~"))
+        if not why and serve.get("again") is True:
+            if not tools or not all(tools.values()) or serve.get("tools") != tools:
+                why = "its tools aren't those of the first attempt"
+            else:  # the sender's reading of this Mac can be a minute old, and it has one more attempt to spend
+                now = hostload.local_load()
+                why = hostload.power_busy(now) or ", ".join(hostload.health_stops(now, "builds")) or None
+        if not why and not hostload.LAND[0]:
+            # This claim's own connection is in the count, so of a burst of senders the ones past the limit each see it.
+            open_now = hostload.process_table(max_age=0).get("ssh")
+            if open_now is not None and open_now > hostload.SSH_TURN_BACK:
+                why = f"it has {open_now} SSH connections open (it stops at {hostload.SSH_CAP})"
+        go = bool(lane)
+        if not why and not go:
+            go, why = slots.claim(gen, serve["mirror"], mirror_lock)
+        if go:
+            try:
+                opened = attempt.open(command=as_text(command)[:200], **{"from": slots.sender})
+                why = "" if opened else "that Mac heard a later word from this run"
+            except (OSError, ValueError) as error:
+                why, kept = f"it can't keep a receipt ({error})", {"receipt": False}  # the sender stops asking after a few (Ask.answered)
+        if not opened:
+            if not go:
+                slots.refused(gen)
+            answer(False, str(why or "it has no slot"), late=late, **kept)
+            return GIVE_BACK
+        if lane:
+            slots.claimed(gen)
+            slots.unstarted()  # it needs no slot, so it holds no place either
+        mirror_lock.note("started")
+        answer(True, tools=tools, since=slots.arrived, late=late)
+        until = time.monotonic() + CLAIM_MAX
+        while not watch.go.wait(min(POLL, max(0.0, until - time.monotonic()))):
+            if time.monotonic() >= until:
+                raise GivingBack(f"its copy took over {duration(CLAIM_MAX)}")
+            why = unsafe_now(slots, command, here)
+            if why:
+                raise GivingBack(why)
+        watch.check()
+        try:
+            order = json.loads(watch.order)
+            serve = {**order["serve"], **serve}  # what it claimed with stays
+            sent = {str(name): data for name, data in order["files"].items()}
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise OffloadError(f"it couldn't read what the sender sent ({error})")
+        env = None
+        if serve.get("pins"):
+            alone = lay_out(serve)
+            state, folder, env = None, os.path.join(alone, "work"), alone_env(alone)
+            placed = alone_print(serve, command)
+        else:
+            state, folder = settle_in(serve, mirror, sent, slots, command, here)
+            placed = placed_print(serve, command, mirror)
+        if placed != serve.get("inputs"):
+            raise OffloadError("the copy isn't what the sender froze")
+        prints.update(inputs=placed, fingerprint=run_print(placed, tools))
+        if not alone:
+            prepare(serve, mirror, watch, begin)
+        if prepared:  # a setup script can fetch, or move the copy
+            own_main(serve, mirror)
+            if git(mirror, "rev-parse", "HEAD") != serve["commit"]:
+                raise OffloadError("its setup moved the copy to another commit")
+        watch.check()
+        why = unsafe_now(slots, command, here, folder)
+        if why:
+            raise GivingBack(why)
+        if not attempt.move("running", ("claimed", "preparing"), newest=True, **prints):
+            raise GivingBack("its sender gave this attempt up")
+        start_line(serve, slots, here, mirror, folder, state, lane)
+        began, slots.turn = True, None
+        code = run_sent(serve, command, folder, watch, here, env)
+        hit = watch.hit
+        if watch.lost.is_set():
+            watch.stop(signal.SIGKILL)
+        attempt.move("stopped" if hit and watch.stopped else "cut" if hit else "done", ("running",), code=None if hit else code)
+        return LOST if watch.lost.is_set() else code
+    except GivingBack as why_not:
+        say(f"{mac_name(here)} takes its slot back before the start: {why_not}.")
+        return GIVE_BACK
+    except (OffloadError, OSError, ValueError, subprocess.SubprocessError) as error:
+        say(f"{mac_name(here)} couldn't run it: {error}.")
+        return 4 if not began else LOST  # after the start, the receipt says all there is to know
+    finally:
+        if opened and not began:
+            # Once a setup script began, its effects are as unknown as the command's, whether it failed, the link went or this Mac
+            # turned unsafe: only a run that got to none of them can go elsewhere.
+            try:
+                attempt.move(("stopped" if watch.stopped else "cut") if prepared else "never", ("claimed", "preparing", "running"),
+                             **({"setup": True} if prepared else {}))
+            except (OSError, ValueError):
+                pass
+        if alone:
+            shutil.rmtree(alone, ignore_errors=True)
+        attempt.close()
+        if not began and (opened or slots.mine):
+            slots.unstarted()  # a run that got no slot keeps its place: it waits on its own Mac
+        slots.release()
+        mirror_lock.release()
+
+
+def placed_print(serve, command, mirror):
+    """inputs_print of what is in the mirror now: its commit, its origin/main, and the local files as they landed."""
+    digests = {}
+    for name in serve.get("local_files", []):
+        path = os.path.join(mirror, name)
+        digests[name] = ""
+        if projects.safe_name(name) and os.path.isfile(path):
+            with open(path, "rb") as f:
+                digests[name] = file_digest(serve["run"], f.read())
+    return inputs_print(dict(serve, commit=git(mirror, "rev-parse", "HEAD"), main=main_of(mirror)), command, digests)
+
+
 def serve_run(serve, command):
     """The other Mac's side of an offload: the mirror, its local files, a slot, then the command."""
+    if serve.get("claim"):
+        return serve_claim(serve, command)
     if serve.get("proto") != PROTOCOL:
         say(f"this Mac's heavy speaks version {PROTOCOL}, the sender's {serve.get('proto')}.")
         return 4
@@ -3680,8 +5280,7 @@ def serve_run(serve, command):
         say(f"couldn't read what the sender sent: {error}.")
         return LOST
     watch = Watch()
-    mirror = os.path.join(os.path.expanduser("~"), serve["mirror"])
-    cache = os.path.join(os.path.expanduser("~"), serve["cache"])
+    mirror, project = os.path.join(os.path.expanduser("~"), serve["mirror"]), sent_project(serve)
     mirror_lock = FileLock(mirror + ".flock")
     hostload.LAND[0] = sent_landing(serve, command)  # a landing's check goes first here too (Slots)
     slots, started, inside = receiving_slots(serve, here, watch), False, threading.Event()
@@ -3713,25 +5312,8 @@ def serve_run(serve, command):
                 if state is None:
                     say(f"another run holds ~/{serve['mirror']}; waiting for it.")
                 wait_for(lambda: take_mirror(mirror_lock, slots, serve["mirror"], told), "the mirror", watch, serve.get("deadline"), give_back)
-            with open(mirror + ".used", "w"):
-                pass
-            if serve.get("kept"):
-                # A mirror projects.py's kept_mirrors names: the newest-8 limit passes it by (prune_mirrors).
-                with open(mirror + ".kept", "w"):
-                    pass
-            try:
-                removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
-                if removed:
-                    say(f"removed {len(removed)} unused mirror{'s' if len(removed) > 1 else ''}: {', '.join(removed)}.")
-            except OSError as error:
-                say(f"couldn't prune old mirrors: {error}.")
-            problem = space_problem(os.path.expanduser("~"))
-            if problem:
-                raise OffloadError(problem)
-            moved = check_out(serve, mirror)
+            moved, folder = settle_in(serve, mirror, sent, slots, command, here)
             state = state or moved  # a folder this run made is a cold build, also after it let another run have it
-            place_local_files(serve, mirror, sent)
-            folder = work_folder(mirror, serve.get("cwd", "."))
             slotless = None
             if not slotless and not a_slot():
                 say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
@@ -3748,23 +5330,13 @@ def serve_run(serve, command):
         mirror_lock.note("started")
         prepare(serve, mirror, watch)
         watch.check()
-        # The sender reads this line as "the command started": a failure before it runs the command there.
-        shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
-        took = "land" if slotless else getattr(slots, "took", None) or "ordinary"
-        say(f"started on {mac_name(here)} in ~/{shown}, {'without a slot' if slotless else f'slot {slots.number} of {shown_count(slots)}'}, "
-            f"{TOOK[took].decode()}, at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
-            + ("in a new mirror." if state == "new" else "in its mirror from before."))
+        start_line(serve, slots, here, mirror, folder, state, slotless)
         started, slots.turn = True, None
-        env = offloaded_env(serve)
-        try:
-            code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
-                             on_start=watch.adopt, limit=run_limit())
-        except FileNotFoundError:
-            code = 127
+        code = run_sent(serve, command, folder, watch, here)
         if watch.lost.is_set():
             watch.stop(signal.SIGKILL)
             return LOST
-        return code if code != LOST else 1
+        return code
     except GivingBack as why:
         # Before the started line, with no slot taken: the sender places it again without this Mac (main()).
         actions = bool(why.args) and isinstance(why.args[0], ForActions)
@@ -3792,6 +5364,12 @@ def main(argv):
         return 0
     if argv[:1] == ["--ask"] and len(argv) == 2:
         answer_ask(json.loads(argv[1]))
+        return 0
+    if argv[:1] == ["--attempt"] and len(argv) == 2:
+        ask = json.loads(argv[1])
+        if not RUN_ID.fullmatch(str(ask.get("run"))) or type(ask.get("gen")) is not int:
+            sys.exit("no such run")
+        print(json.dumps(attempt_receipt(ask["run"], ask["gen"], end=ask.get("end") is True)))
         return 0
     try:
         mode, serve, command = parse_args(argv)
@@ -3845,7 +5423,7 @@ def main(argv):
         say(reason)
         PLACED["why"] = "local: " + local_kind(command)
         mode, announce = "here", False
-    slots = Slots(slot_count(here_mac), ui=bool(drives_ui(command)))
+    slots = Slots(slot_count(here_mac), ui=holds_stop(command))
     slots.elsewhere = elsewhere or None
     # The express slot first: a command proven short reads no other Mac and takes no take.lock.
     express = express_for(command, mode, serve, offloaded, slots, here_mac)
@@ -3870,6 +5448,8 @@ def main(argv):
         info = safe_repo_info(os.getcwd()) or {}
         config = info.get("config")
         return bool(config)
+    if ASK.command is not None and mode != "here":
+        ASK.know(safe_repo_info(os.getcwd()))
     try:
         # A pin the run needs (an offload, a land's own suite, a command that only runs here, a UI run) gets no hint.
         needs_pin = mode == "here" and (offloaded or reason or for_land or drives_ui(command))
@@ -3882,14 +5462,20 @@ def main(argv):
         return 2
     if where == "express":
         return run_express(command, express, slots, here_mac)
+    if where == "gave up" and mode == "there":
+        say(f"{found}; --there exits 3.")
+        return 3
     if where == "here":
         return run_here(command, found, slots, here_mac)
     gave_back = []  # the Macs that gave this run back before it started there (GIVE_BACK), in order
     left_out, resends = [], 0  # the Macs that never started it, and the times it was placed again after a failed send
+    withdrawn = 0  # the times a Mac took back a slot it had given (Withdrawn)
     while True:
-        # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too.
+        # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too. A run that claims
+        # its slot first tries only the one that gave it, and is placed again when that fails.
         targets = [found["other"]] + ([m for m in hostload.others(here_mac) if m != found["other"]
-                                       and not hostload.off_list(m) and m not in gave_back] if mode == "there" else [])
+                                       and hostload.takes_builds(m) and m not in gave_back]
+                                      if mode == "there" and ASK.command is None else [])
         PLACED.setdefault("why", "a worker had room")
         for target in targets:
             try:
@@ -3900,7 +5486,7 @@ def main(argv):
                                                  "signs": bool(os.environ.get("HEAVY_SIGNS"))})
                 if not stays(info, command):
                     ASK.come(target, slots)
-                return offload(info, target, command)
+                return send_run(info, target, command, slots)
             except GaveBack as back:
                 gave_back.append(target)
                 PLACED["gave_back"] = [hostload.mac_id(m) for m in gave_back]
@@ -3914,9 +5500,17 @@ def main(argv):
                 PLACED["why"] = "can't move"
                 return run_here_after_wait()
             except (OffloadError, OSError, subprocess.SubprocessError) as error:
-                if mode == "there":
+                if isinstance(error, Withdrawn) and withdrawn < WITHDRAWN_MAX:
+                    withdrawn += 1
+                    say(f"{error}, so it's placed again.")
+                    break
+                if mode == "there" and ASK.command is None:
                     say(f"couldn't run it on {mac_name(target)}: {error}.")
                     continue
+                if mode == "there" and target not in left_out:
+                    left_out.append(target)
+                    say(f"couldn't run it on {mac_name(target)} ({error}), so it's placed again without that Mac.")
+                    break
                 # A slow disk here or a Mac that dropped the run says nothing about the others. Until 2026-12-24 one such
                 # failure kept the run here for good, and two waited over an hour on Atlas while ForgeB had room.
                 if isinstance(error, (NotStarted, subprocess.TimeoutExpired)) and resends < RESENDS:
@@ -3944,6 +5538,9 @@ def main(argv):
             return 2
         if where == "express":
             return run_express(command, express, slots, here_mac)
+        if where == "gave up" and mode == "there":
+            say(f"{found}; --there exits 3.")
+            return 3
         if where == "here":
             return run_here(command, found, slots, here_mac)
         if found.get("other") is None or found["other"] in skip:
@@ -4001,6 +5598,11 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             **({"to": hostload.mac_id(PLACED["to"])} if where == "there" and PLACED.get("to") else {}),
             **({"queued": round(PLACED["started_there"] - PLACED["at"])}
                if where == "there" and PLACED.get("started_there") and PLACED.get("at") else {}),
+            # Whether the Mac it went to held a slot for it before the copy ("held") or its heavy knows no claims ("none"), the
+            # seconds from sending it to the end of its copy, and the Macs an attempt of it got lost on.
+            **({"claim": PLACED["claim"]} if where == "there" and PLACED.get("claim") else {}),
+            **({"copied": round(PLACED["copied"], 1)} if where == "there" and PLACED.get("copied") is not None else {}),
+            **({"lost": PLACED["lost"], "run": ASK.token} if PLACED.get("lost") else {}),
             # Each other Mac's reasons for refusing the run while it waited, in polls (note_refusals).
             **({"refused": PLACED["refusals"]} if PLACED.get("refusals") else {}),
             # The Macs that gave the run back before it started there, in order (GIVE_BACK, 2026-12-22).
@@ -4049,8 +5651,10 @@ def run_main(argv):
     try:
         code = main(argv)
     finally:
+        ASK.drop()
         ASK.leave(ASK.where)
         ASK.armed, ASK.command = False, None
+        RUN.close()
         WAIT.end()  # a run that waited and never started (an error, a refusal, a give-up, an interrupt)
     try:
         if PLACED.get("where"):

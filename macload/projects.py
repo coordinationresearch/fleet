@@ -13,6 +13,11 @@ main clone (folders). heavy runs a repository that matches none on this Mac.
                  each command in place of npm_ci.
     kept_mirrors a pattern for the sending worktree's path whose mirror on the other Mac the newest-8
                  limit never removes, so its builds stay warm; only 3 days unused removes it.
+    retries      {command: {file: its sha256}}: each command, word for word, that heavy may run a second time,
+                 on another Mac, when the first one went off, with the bytes of every file it needs. heavy runs
+                 it alone on either Mac: those files, a fixed environment and none of the repository. List one
+                 only after reading every line it runs and finding that it reaches no network, no other process
+                 and no file but its own. Without it, nothing of the project's ever runs twice.
     lands, color the Pipeline item's merge bars, which heavy ignores.
 """
 import ast
@@ -43,8 +48,11 @@ def load_projects(path=None):
             continue
         clean = {key: config.get(key, []) for key in LIST_KEYS}
         clean.update({key: config[key] for key in TEXT_KEYS if key in config})
-        unknown = sorted(set(config) - set(LIST_KEYS) - set(TEXT_KEYS))
+        clean["retries"] = config.get("retries", {})
+        unknown = sorted(set(config) - set(LIST_KEYS) - set(TEXT_KEYS) - {"retries"})
         bad = [key for key in LIST_KEYS if not isinstance(clean[key], list)]
+        if not isinstance(clean["retries"], dict) or not all(isinstance(pins, dict) for pins in clean["retries"].values()):
+            bad.append("retries")
         if unknown or bad:
             raise SystemExit(f"{path}: {name} has a wrong setting: {', '.join(unknown + bad)}")
         clean["origins"] = [o.lower() for o in clean["origins"]]
@@ -120,5 +128,17 @@ def clone_url(origin_url):
     HTTPS credentials there, while that Mac's GitHub key works."""
     github = re.fullmatch(r"https://github\.com/([^/]+/[^/]+?)(?:\.git)?/?", (origin_url or "").strip())
     return f"git@github.com:{github.group(1)}.git" if github else (origin_url or "").strip()
+
+
+def retries(config, command):
+    """{file: sha256} of what command (a string) needs, when it is one the project approved to run a second time after its first Mac
+    went off, or None. Word for word: another flag, folder or file is another command, and one badly listed is none."""
+    listed = (config or {}).get("retries")
+    pins = listed.get(command) if isinstance(listed, dict) else None
+    if not isinstance(pins, dict) or not pins:
+        return None
+    if not all(safe_name(name) and isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) for name, digest in pins.items()):
+        return None
+    return dict(pins)
 
 

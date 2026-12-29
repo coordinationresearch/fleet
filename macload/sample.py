@@ -30,19 +30,21 @@ max, two lower steps and automatic by a 0.3 s macmon temperature sample and macO
 pinned forces max again if anything released them. The reading then records fan_mode, fans_up,
 fans_level (percent of max while follow holds the fans) and cpu_temp.
 After the reading, each tick runs catchup.tick(): on the daily Mac, a deploy that waited on a battery saver mode
-runs once the mode is off (catchup.py). Then checkin.build_tick(): on the "ui" worker, a Fleet land on checkin-main
-gets a Release build kept for the daily Mac's catch-up (checkin.py). Last, checkin.follow_tick() starts this Mac's
-follow of Fleet's main where hosts.json gives an always-on Mac the line (docs/plans/always-on-main.md).
+runs once the mode is off (catchup.py). Last, checkin.follow_tick() starts this Mac's follow of Fleet's main, which an
+always-on Mac holds (docs/plans/always-on-main.md), and checkin.owed_tick() a deploy some Mac is still owed.
 
 Added 2026-11-20 so a review of a night's load reads a record instead of piecing it together from the
 routing and renice logs.
 """
+import base64
 import datetime
 import json
 import os
 import re
 import shutil
+import socket
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -146,6 +148,9 @@ def macmon_sample(macmon="/opt/homebrew/bin/macmon"):
 
 
 ADRAFINIL = "/Applications/Adrafinil.app/Contents/Helpers/adrafinil"
+ADRAFINIL_SOCK = os.path.expanduser("~/Library/Application Support/Adrafinil/cli.sock")
+ADRAFINIL_WAIT = 20  # seconds, in all
+ADRAFINIL_LINGER = 900  # seconds a read that gave up leaves its connection open
 _CLAMSHELL = re.compile(r'"AppleClamshellState" = (Yes|No)')
 
 
@@ -160,16 +165,51 @@ def clamshell():
     return None if m is None else m.group(1) == "Yes"
 
 
-def adrafinil_holds(cli=ADRAFINIL):
+def adrafinil_linger(s):
+    """Leave a reader on a connection the daemon still owes an answer, since closing it is what kills the daemon. It ends
+    when the daemon answers, which closes its side, or stops, or after ADRAFINIL_LINGER s."""
+    try:
+        s.setblocking(True)  # the reader shares the socket's flags, and would give up at once on a nonblocking one
+        subprocess.Popen(["/usr/bin/perl", "-e", "alarm shift; 1 while sysread STDIN, $_, 65536", str(ADRAFINIL_LINGER)],
+                         stdin=s, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
+def adrafinil_holds(cli=ADRAFINIL, sock=ADRAFINIL_SOCK):
     """How many holds Adrafinil keeps on this Mac, or None where it isn't installed or its daemon doesn't answer.
-    About 30 ms with the daemon up, 0.2 s with it down."""
+    It asks over the CLI's own socket and waits ADRAFINIL_WAIT: the CLI hangs up after 2 s, and the daemon dies
+    answering a closed connection (docs/facts.md, 2026-12-29). A few ms with the daemon up."""
     if not os.path.exists(cli):
         return None
+    ask = b'{"op":"status"}'
     try:
-        r = subprocess.run([cli, "status", "--json"], capture_output=True, text=True, timeout=3,
-                           stdin=subprocess.DEVNULL)
-        d = json.loads(r.stdout)
-    except (subprocess.SubprocessError, OSError, ValueError):
+        with socket.socket(socket.AF_UNIX) as s:
+            deadline, got, size = time.monotonic() + ADRAFINIL_WAIT, b"", None
+            s.settimeout(ADRAFINIL_WAIT)
+            s.connect(sock)
+            try:
+                s.sendall(struct.pack(">I", len(ask)) + ask)
+                while size is None or len(got) < 4 + size:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise socket.timeout("out of time")
+                    s.settimeout(left)
+                    more = s.recv(65536)
+                    if not more:
+                        return None
+                    got += more
+                    if size is None and len(got) >= 4:
+                        size = struct.unpack(">I", got[:4])[0]
+                        if size > 1 << 20:
+                            raise ValueError("%d bytes is no status" % size)
+            except ConnectionError:
+                return None
+            except (OSError, ValueError):
+                adrafinil_linger(s)
+                return None
+        d = json.loads(base64.b64decode(json.loads(got[4:])["statusJSON"]))
+    except (OSError, ValueError, KeyError, TypeError, struct.error):
         return None
     if not isinstance(d, dict):
         return None

@@ -22,7 +22,6 @@ struct MacsView: View {
     @Environment(\.popoverWiden) private var widen
     @Environment(\.controlsOn) private var controlsOn
     @Environment(\.demoPanel) private var demoPanel
-
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
 
     var body: some View {

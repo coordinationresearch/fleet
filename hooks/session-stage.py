@@ -27,6 +27,8 @@ Commands:
       workspace stuck 10 minutes on a dialog or an API error until it runs again.
   `session-stage.py priority <urgent|important|normal> [--workspace <id>] [--json]`: puts 🚨 or ⭐ before the name, as
       in "🚨 👀 🚀 Launch post", and pins a foldered workspace. The name is the setting: a mark typed by hand counts.
+  `session-stage.py name "<emoji and title>" [--workspace <id>]`: a session renames its own workspace when its subject
+      changes. The mark, stage and clock stay, and search still finds the old name.
 
 A long run gets a check-in: a "Running until" stop goes back for a four-line summary when the user last wrote to
 the workspace 6 hours ago, or a "done ~H:MM" it gave passed an hour ago, while he's around (he wrote to any
@@ -652,6 +654,21 @@ def shortened(name, first):
     return clipped(name), True
 
 
+FORMER_MAX = 10
+
+
+def note_former(st, name):
+    """Keeps a name the workspace just lost, the newest last, for search (prompts_command)."""
+    if name and not placeholder(name):
+        st["history"] = ([n for n in st.get("history", []) if n != name] + [name])[-FORMER_MAX:]
+
+
+def former_names(st):
+    """The names search also finds the workspace by, oldest first."""
+    history = st.get("history")
+    return [n for n in history if isinstance(n, str) and n and n != st.get("last_set")] if isinstance(history, list) else []
+
+
 def renamed(base, first, last, manual, history, before=""):
     held = ("The user picked this name himself, so the bar is higher still. ") if manual else ""
     earlier = (f"Earlier names: {', '.join(history)}. " if history else "")
@@ -1067,7 +1084,7 @@ def shape_problem(line, text):
         return (f"its Quick line runs past {QUICK_MAX} sentences. Keep the Quick line to the one "
                 "question and how to answer it (\"Say yes or no.\"). Move the context, reasons and "
                 "recommendation above it, as short bullets.")
-    if low.startswith("quick") and CHOICE.search(ANSWER_OR.sub("", low)) and not YES_NO.search(low) and not RECOMMEND.search(text):
+    if low.startswith("quick") and CHOICE.search(OR_TELL.sub("", QUOTED.sub("<said>", ANSWER_OR.sub("", low)))) and not YES_NO.search(low) and not RECOMMEND.search(text):
         return ("its Quick line offers a choice (\"X or Y\") and the reply never says which one you'd "
                 "pick. Add a short bullet above the Quick line with your recommendation and why, such as "
                 "\"- I'd land it now: the fix is tested and Devin passed it.\"")
@@ -1082,6 +1099,8 @@ NAMED_QS = re.compile(r"\bQ(\d+)(?:\s*(?:to|-|–|through)\s*Q?(\d+))?\b")
 # An open question named instead of restated: 7 of 70 Grills, and Quicks and Reviews too.
 POINTER = re.compile(r"\b(my|the) (last|previous|earlier|first|other) (message|reply|turn)\b|\bfrom (my )?earlier\b|"
                      r"\basked (you )?(earlier|before)\b|\b(two|three|\d+) messages? (back|ago)\b|\bfrom before\b")
+# A post's own first reply, on X: "post this now, with the table as the first reply?" went back twice.
+POST_REPLY = re.compile(r"\b(?:add|with (?:the|a|its) \w+(?: \w+){0,3} as) the first reply\b")
 ASKS = re.compile(r"\?|\b(questions?|answer|decide|decision|say|reply|q\d+)\b")
 # A Quick that hands him a step the rules say the agent runs: 13 of 70 Quicks.
 DIY = re.compile(r"\brun (the|these|this|those|both|two|three) (\w+ )?(commands?|steps?)\b|\bpaste (what|the output|its "
@@ -1144,6 +1163,9 @@ CHECK_FILLER = {"that", "this", "with", "from", "your", "real", "needs", "need",
                 "before", "screen", "page"}
 
 
+PAGE_TITLE = re.compile(r"\bpages?,? [\"“][^\"”]+[\"”]|[\"“][^\"”]+[\"”] page\b", re.I)
+
+
 def hands_him_the_check(line, text):
     """True when a Review asks him to run the check an `Unverified:` line in the same reply names: the two share at
     least two words of their own. Over 12-14 to 12-17 five of the six real pairs did."""
@@ -1152,7 +1174,8 @@ def hands_him_the_check(line, text):
     low = line.lower()
     if not HIS_CHECK.search(low) or HIS_DEVICE.search(low):
         return False
-    return any(len(words(l) & words(line)) >= 2 for l in (text or "").splitlines() if UNVERIFIED.search(l))
+    asked = PAGE_TITLE.sub("page", line)  # A page's title says what it shows, not what he should check.
+    return any(len(words(l) & words(asked)) >= 2 for l in (text or "").splitlines() if UNVERIFIED.search(l))
 
 
 def asked_numbers(line):
@@ -1248,7 +1271,7 @@ def ending_problem(line, text):
         # A long closing line carries its question itself ("Grill: answer Q1, how the window uses its width: A, B...").
         missing = asked_numbers(line) - asked if stage == GRILL and len(line) <= 140 else set()
         # A pointer defers a question only on a line that asks one ("the layout from my last message is live" doesn't).
-        if (POINTER.search(low) and ASKS.search(low)) or missing:
+        if (POINTER.search(POST_REPLY.sub("", low)) and ASKS.search(low)) or missing:
             what = f"Q{min(missing)}" if missing else "a question"
             return ("pointer", f"your ending points at {what} from an earlier message instead of asking it here. The "
                     "user reads only this reply. Restate each open question in this reply, in the round format "
@@ -1359,6 +1382,10 @@ ANSWER_OR = re.compile(r"\b(?:say|reply|answer) [\"“][^\"”]{1,30}[\"”](?:(
                        r"(?:send|give)(?: me)? (?:your|any) (?:edits?|changes?|corrections?|fixes|wording)\b)|"
                        r"\b\d[\d.:,]* or (?:higher|lower|later|newer|older|earlier|above|below|more|fewer|less)\b"
                        r"(?! (?:the|a|an|it|its|that|this|these|those|my|your|our)\b)")  # not "178 or lower the target"
+# The same with no quoted answer before it, read once quoted words are out: "…, or tell me which account it shows", "then tell me "got
+# it" or what went wrong". Four Quicks went back over these on 2026-12-28.
+OR_TELL = re.compile(r", or (?:tell me|say) (?:(?:what|which|who|when|where|why|how)\b|<said>)|"
+                     r"\btell me <said> or (?:what|which|who|when|where|why|how)\b")
 YES_NO = re.compile(r"\b(yes|no|ok|okay|go|go ahead)\b|\bor not\b")
 RECOMMEND = re.compile(r"recommend|\bmy pick\b|\bi'd\b|\bi would\b|\bi lean\b|\bi suggest\b|\bi'll go with\b|"
                        r"\bgo with\b|\bmy rec\b|\brec:|➡️|\bbetter\b|\bbest\b|\bprefer\b|\bdefault\b", re.I)
@@ -2429,6 +2456,52 @@ def priority_command(args):
         print(f"{said.capitalize()}: {name}" + (f", moved to {PINNED}" if pinned else ""))
 
 
+def name_command(args):
+    """`session-stage.py name "<emoji and title>" [--workspace <id>]`: the session's own rename. The name it had goes to
+    `history`, where search still finds it. Refused or failed, it exits 1 with the reason on stderr."""
+    usage = 'usage: session-stage.py name "<emoji and title>" [--workspace <id>]'
+    ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
+    if len(args) == 3 and args[1] == "--workspace":
+        ws_id = args[2]
+    elif len(args) != 1:
+        sys.exit(usage)
+    new = " ".join(args[0].split())
+    if not new or new.startswith("-") or not ws_id or not SAFE_ID.fullmatch(ws_id):
+        sys.exit(usage)
+    if not own_emoji(new) or placeholder(new):
+        sys.exit("name refused: start it with one emoji of its own and a space, like \"⚡ Scroll perf\"")
+    if len(new) > NAME_MAX:
+        sys.exit(f"name refused: {NAME_MAX} characters at most with the emoji, and this is {len(new)}")
+    try:
+        os.makedirs(STATE, exist_ok=True)
+        with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            ws, st = cli("ws", "get", ws_id, "--local"), load_names(ws_id)
+            if ws.get("type") == "main" or in_workstreams(ws):
+                raise Refused("this workspace keeps its name")
+            if split_mark(new)[0] or split_name(new, st.get("icon")) != ("", new, ""):
+                raise Refused("leave out the stage, the mark and the clock, which the hook writes")
+            mark, bare = split_mark(ws["name"])
+            head, base, suffix = split_name(bare, st.get("icon"))
+            name = compose(mark, head, new, suffix.strip())
+            if new != base:  # The name it has already may be his, so it changes nothing.
+                cli("ws", "update", ws_id, "--local", "--name", name)
+                for old in (st.get("last_set"), base):
+                    if old != new:
+                        note_former(st, old)
+                for k in ("clipped", "asked"):
+                    st.pop(k, None)
+                now = time.time()
+                st.update(seen_at=st.get("seen_at", now), last_set=new, renamed_at=now, manual=False, replies=0, shift=False)
+                save_names(ws_id, st)
+                log(f"{ws_id[:8]} renamed by its session: {base} -> {new}")
+    except Refused as e:
+        sys.exit(f"name refused: {e}")
+    except Exception as e:
+        sys.exit(f"name failed: {e}")
+    print(name)
+
+
 
 
 def replied(ws_id, st):
@@ -2691,6 +2764,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             if transcript and os.path.exists(transcript) and typed(ws, st["last_set"], base, owner_prompts(transcript)[0]):
                 st.update(manual=True, renamed_at=now)
         else:  # He renamed it by hand.
+            note_former(st, st["last_set"])
             st.update(manual=True, replies=0, shift=False, renamed_at=now)
             log(f"{ws_id[:8]} renamed by hand: {st['last_set']} -> {base}")
         if not has_emoji(base) and transcript:
@@ -2792,7 +2866,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         new = asked_name(base, owner_prompts(transcript, says_the_work)[1], agent_before(transcript))
         log(f"{ws_id[:8]} rename asked: {base} -> {new or 'keep'}")
         if new:
-            st["history"] = (st.get("history", []) + [base])[-5:]
+            note_former(st, base)
             base, st["manual"], st["renamed_at"] = new, False, now
             st.update(replies=0, shift=False)
     if (kind == "stop" and transcript and st.get("shift") and st.get("replies", 0) >= CHECK_EVERY
@@ -2802,7 +2876,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         log(f"{ws_id[:8]} rename check: {base} -> {new or 'keep'}")
         st.update(replies=0, shift=False)
         if new:
-            st["history"] = (st.get("history", []) + [base])[-5:]
+            note_former(st, base)
             base, st["manual"], st["renamed_at"] = new, False, now
     # A name written from the first prompt alone gets one look once the agent has answered. ParaDev's own second try is
     # lost when this hook writes a countdown into the name, which it takes for a rename by hand. Only a branch ParaDev
@@ -2817,7 +2891,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             st["fit"] = FIT_TRIES if new else st.get("fit", 0) + 1
             log(f"{ws_id[:8]} name check: {base} -> {'keep' if new == base else new or 'none'}")
             if new and new != base:
-                st["history"] = (st.get("history", []) + [base])[-5:]
+                note_former(st, base)
                 base, st["renamed_at"] = new, now
     folder = target
     last_set = base
@@ -3049,6 +3123,8 @@ def main():
         return sweep()
     if kind == "priority":
         return priority_command(sys.argv[2:])
+    if kind == "name":
+        return name_command(sys.argv[2:])
     event = json.loads(sys.stdin.read() or "{}")
     ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
     if kind not in ("submit", "stop", "blocked", "resume", "page", "failed") or not ws_id \

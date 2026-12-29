@@ -99,16 +99,27 @@ def land_wait(line):
     return bool(LAND_WAIT.fullmatch(first)) and all(AFTER_WAIT.fullmatch(part) for part in rest)
 
 
+def clock(stamp, minutes):
+    """The epoch of a stage line's local "2026-12-29 08:23:50", or ValueError. `minutes` keeps each minute's epoch across
+    one read's lines. The logs held 298,000 lines on 2026-12-29 and strptime took most of this read's time."""
+    if len(stamp) != 19 or stamp[16] != ":" or not stamp[17:].isdecimal() or stamp[17:] > "59":
+        raise ValueError(stamp)
+    at = minutes.get(stamp[:16])
+    if at is None:
+        at = minutes[stamp[:16]] = dt.datetime.fromisoformat(stamp[:16]).timestamp()
+    return at + int(stamp[17:])
+
+
 def stage_events(lines):
     """({workspace: [(epoch, event, state)]} from the stage log's transition lines, {workspace: epoch of its
     last line of any kind})."""
-    out, seen = collections.defaultdict(list), {}
+    out, seen, minutes = collections.defaultdict(list), {}, {}
     for line in lines:
         m = ANY.match(line)
         if not m:
             continue
         try:
-            t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").timestamp()
+            t = clock(m[1], minutes)
         except ValueError:
             continue
         seen[m[2]] = max(t, seen.get(m[2], t))
@@ -168,14 +179,19 @@ def local_clock(lines, zone, here=None):
     if zone == here:
         return lines
     there, local = ZoneInfo(zone), ZoneInfo(here) if here else None
-    out = []
+    out, minutes = [], {}  # a zone's offset is whole minutes, so one minute's lines all move alike and keep their seconds
     for line in lines:
-        m = ANY.match(line)
-        try:
-            t = dt.datetime.strptime(m[1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=there).astimezone(local) if m else None
-        except ValueError:
-            t = None
-        out.append(t.strftime("%Y-%m-%d %H:%M:%S") + line[len(m[1]):] if t else line)
+        if ANY.match(line):
+            minute = line[:16]
+            moved = minutes.get(minute)
+            if moved is None:
+                try:
+                    moved = dt.datetime.fromisoformat(minute).replace(tzinfo=there).astimezone(local).strftime("%Y-%m-%d %H:%M")
+                except ValueError:
+                    moved = minute
+                minutes[minute] = moved
+            line = moved + line[16:]
+        out.append(line)
     return out
 
 

@@ -1,19 +1,52 @@
 # Fleet
 
-A macOS menu bar app for people who run AI coding agents across one or more Macs. It adds four items:
+A macOS menu bar app for people who run AI coding agents across one or more Macs.
 
-- **Macs**: a tile per Mac with its load per core. This Mac's tile is larger, with bars for CPU and memory in use. The popover opens any Mac for its cores, memory, GPU, sensors, disk, network and the process groups using the most of each.
-- **Quotas**: how much of each Claude, Codex and Devin subscription is left, how fast you're spending it, and how many Claude accounts your last 24 hours of use would need.
-- **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
-- **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
+### Fleet and [ParaFleet](https://github.com/coordinationresearch/parafleet) work best as a duo
 
-**Download for Apple silicon:** [Fleet](https://github.com/coordinationresearch/fleet/releases/latest/download/Fleet.dmg), and [ParaFleet](https://github.com/coordinationresearch/parafleet/releases/latest/download/ParaFleet-arm64.dmg), a ParaDev build whose [sidebar](#stage-hook-see-what-each-session-waits-on) sorts your sessions by what they wait on. See both at [fleet.coordination.inc](https://fleet.coordination.inc).
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Fleet, in your menu bar**
+
+Shows how your Macs, quotas and battery are doing, and which agents wait on you.
+
+[**Download Fleet**](https://github.com/coordinationresearch/fleet/releases/latest/download/Fleet.dmg)
+
+</td>
+<td width="50%" valign="top">
+
+**[ParaFleet](https://github.com/coordinationresearch/parafleet), where your agents run**
+
+Our build of ParaDev. Its sidebar sorts every session by what it waits on, using Fleet's [stage hook](#stage-hook-see-what-each-session-waits-on).
+
+[**Download ParaFleet**](https://github.com/coordinationresearch/parafleet/releases/latest/download/ParaFleet-arm64.dmg) · [See the repo](https://github.com/coordinationresearch/parafleet)
+
+</td>
+</tr>
+</table>
+
+Both are free, for Apple silicon Macs. See them at [fleet.coordination.inc](https://fleet.coordination.inc).
 
 <img src="docs/images/fleet.jpg" alt="Fleet's four menu bar items with their popovers open: Pipeline (merges per hour, sessions working and the workspaces waiting on you), Macs (four Macs' load and each section's numbers), Quotas (pace, runway and spend by day) and Battery (power, charge, power mode and energy use)">
 
-The numbers in this picture are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws it again.
+Fleet adds four items to the menu bar:
 
-Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery, ⌃⌘I for Pipeline.
+- **Macs**: a tile per Mac with its load per core. This Mac's tile is larger, with bars for CPU and memory in use. The popover opens any Mac for its cores, memory, GPU, sensors, disk, network and the process groups using the most of each.
+- **Quotas**: how much of each Claude, Codex and Devin subscription is left, how fast you're spending it, and how many Claude accounts your last 24 hours of use would need. History charts every account since Fleet's first reading, and the week ahead. When a Claude login expires, its account says so and how to log in again.
+- **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
+- **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
+
+Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery, ⌃⌘I for Pipeline. With a popover open, its buttons have single keys, such as [ and ] for the time range and F for fans. Hold ⌘ to see them.
+
+And this is ParaFleet:
+
+<a href="https://github.com/coordinationresearch/parafleet"><img src="https://raw.githubusercontent.com/coordinationresearch/parafleet/fleet/docs/images/parafleet-window.png" alt="ParaFleet's window. Its sidebar lists marked and recent sessions, then each project's sessions by stage. An agent's chat is open beside it."></a>
+
+The numbers, projects and sessions in these pictures are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws Fleet's again.
+
+[CHANGELOG.md](CHANGELOG.md) says what each release changed.
 
 How I run my own agents around it – the turn-ending rules, the hooks that enforce them, how I measure what my agents wait on, and the code: [Chappy's Dev Fleet](https://chappyasel.notion.site/fleet).
 
@@ -43,7 +76,7 @@ For Quotas and Battery alone, download Fleet from [Releases](https://github.com/
 
 The build is signed ad hoc. To sign with your own team, set `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY` in `Mac/project.yml`.
 
-To see your sessions by stage inside ParaDev, add [ParaFleet](https://github.com/coordinationresearch/parafleet), a ParaDev build with a sidebar for Fleet's stages. It installs beside the official app. The stage hook below fills the sidebar.
+To see your sessions by stage where your agents run, [download ParaFleet](https://github.com/coordinationresearch/parafleet/releases/latest/download/ParaFleet-arm64.dmg) too. It installs beside the official ParaDev app and needs a ParaDev account. The [stage hook](#stage-hook-see-what-each-session-waits-on) below fills its sidebar.
 
 ## heavy: run builds where there's room
 
@@ -156,7 +189,7 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 - `~/.local/share/fleet/mac-load/logs/load/`: one JSON line per minute per Mac, kept until you delete it.
 - `~/.local/state/session-stage/`: the stage hook's state and log.
 - `~/.local/state/fleet/`: Pipeline's last reading and its caches of merges, land times and session starts.
-- `~/Library/Application Support/Fleet/`: Quotas' spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
+- `~/Library/Application Support/Fleet/`: Quotas' readings and spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
 Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
 

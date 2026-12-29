@@ -575,6 +575,25 @@ class Macs(unittest.TestCase):
         self.assertEqual(moved[2], "junk\n")
         self.assertIs(blockers.local_clock(lines, "America/Los_Angeles", here="America/Los_Angeles"), lines)
 
+    def test_the_quick_clock_reads_as_strptime_did(self):
+        import os
+        import time
+        was = os.environ.get("TZ")
+        self.addCleanup(time.tzset)
+        self.addCleanup(lambda: os.environ.pop("TZ", None) if was is None else os.environ.update(TZ=was))
+        for zone in ("America/Los_Angeles", "America/Phoenix", "Australia/Lord_Howe", "Asia/Kolkata"):
+            os.environ["TZ"] = zone
+            time.tzset()
+            minutes = {}
+            for day in ("2026-03-08", "2026-04-05", "2026-10-04", "2026-11-01", "2026-12-29"):
+                for at in range(0, 86400, 397):  # both sides of each change, and the hour it skips or repeats
+                    stamp = f"{day} {at // 3600:02}:{at // 60 % 60:02}:{at % 60:02}"
+                    slow = dt.datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").timestamp()
+                    self.assertEqual(blockers.clock(stamp, minutes), slow, (zone, stamp))
+        for bad in ("2026-13-01 10:00:00", "2026-12-01 10:00:60", "2026-12-01 10:00", "2026-12-01 10:00:0x", "2026-12-01 10:00.00"):
+            with self.assertRaises(ValueError, msg=bad):
+                blockers.clock(bad, {})
+
     def test_without_hosts_json(self):
         orig = blockers.HOSTS
         try:
