@@ -38,7 +38,7 @@ Fleet adds four items to the menu bar:
 - **Battery**: percent and time left, draw against the adapter, macOS's charge limit, and the processes using the most energy.
 - **Pipeline**: how fast your agents' work lands, how many sessions are working, and which ones wait on you.
 
-Each item has a shortcut: ⌃⌘[ for Macs, ⌃⌘] for Quotas, ⌃⌘- for Battery, ⌃⌘I for Pipeline. With a popover open, its buttons have single keys, such as [ and ] for the time range and F for fans. Hold ⌘ to see them.
+Each item has a shortcut: <kbd>⌃</kbd><kbd>⌘</kbd><kbd>[</kbd> for Macs, <kbd>⌃</kbd><kbd>⌘</kbd><kbd>]</kbd> for Quotas, <kbd>⌃</kbd><kbd>⌘</kbd><kbd>-</kbd> for Battery, <kbd>⌃</kbd><kbd>⌘</kbd><kbd>I</kbd> for Pipeline. With a popover open, its buttons have single keys, such as <kbd>[</kbd> and <kbd>]</kbd> for the time range and <kbd>F</kbd> for fans. Hold <kbd>⌘</kbd> to see them.
 
 And this is ParaFleet:
 
