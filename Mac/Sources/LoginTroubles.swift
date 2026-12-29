@@ -136,13 +136,8 @@ struct LoginNotice: Equatable {
 
     /// How the newest try went, naming its Mac when the title has several.
     static func line(_ troubles: [LoginTrouble], now: Date) -> String {
-        guard let last = troubles.filter({ $0.tried != nil }).max(by: { $0.tried! < $1.tried! }), let at = last.tried else { return "No login tried yet" }
-        let when = past(at, now: now), on = troubles.count > 1 ? " on \(last.mac)" : ""
-        switch last.ok {
-        case true?: return "Logged in\(on) \(when), not seen yet"
-        case false?: return "Last try\(on) \(when): \(last.why ?? "it didn't finish")"
-        case nil: return now.timeIntervalSince(at) < LoginWatch.tryLimit ? "Logging it in\(on) now" : "Last try\(on) \(when): it didn't finish"
-        }
+        // Nothing here logs an account back in by itself, so the box says how.
+        return "Log in with Claude Code \(troubles.count > 1 ? "on each" : "there"), then run cswap add"
     }
 
     /// "7:40pm" today, "yesterday 7:40pm", "Wed 7:40pm" within the week, else "Dec 15".

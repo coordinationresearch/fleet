@@ -80,5 +80,17 @@ final class FlowTests: XCTestCase {
         XCTAssertEqual(PipelineView.slowRepos(f.slow!), "Skiff lands in 12m, usually 2m")
         XCTAssertEqual(PipelineView.slowRepos(f.slow! + f.slow!), "Skiff lands in 12m, usually 2m, 1 more slow")
         XCTAssertNil(PipelineView.slowRepos([]))
+        XCTAssertEqual(FlowPanel.slowLine(f.slow! + [.init(repo: "Lantern", now: 41, usual: 17, n: 8)]),
+                       "Skiff 12m, usually 2m · Lantern 41m, usually 17m")
+        XCTAssertNil(FlowPanel.slowLine([]))
+    }
+
+    /// Landing looks back from its reading while readings come, and from now once they've stopped or before the first.
+    func testRangesEndAtAFreshReading() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        XCTAssertEqual(FlowReading.end(read: now - 600, now: now), now - 600)
+        XCTAssertEqual(FlowReading.end(read: now - 1800, now: now), now)
+        XCTAssertEqual(FlowReading.end(read: now + 5, now: now), now)
+        XCTAssertEqual(FlowReading.end(read: nil, now: now), now)
     }
 }

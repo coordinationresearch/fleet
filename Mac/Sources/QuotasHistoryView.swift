@@ -411,28 +411,41 @@ struct HistoryLanes: View {
         capacity(c, next, y)
         let ahead = WorthLine.at(model.forecast.map { .init(h: Double($0.hour), points: $0.left) }, zero: model.now)
         c.stroke(WorthLine.path(ahead, axis: axis, y: y), with: .color(.primary), style: StrokeStyle(lineWidth: 2, lineJoin: .round, dash: [5, 4]))
+        func width(_ s: String) -> Double { c.resolve(Text(s).font(.caption2.weight(.semibold))).measure(in: CGSize(width: 400, height: 40)).width }
         // What the accounts held, at the left edge and from now on.
-        if let i = h.accounts.indices.first(where: { model.hour(h.date($0)) >= axis.start && h.accounts[$0] != nil }), let n = h.accounts[i], axis.x(0) > 160 {
-            let v = QuotasHistory.worth(Double(n * 100), at: h.date(i)), x = max(2, axis.x(model.hour(h.date(i))))
+        var taken = axis.left
+        func reading(from x: Double) -> Int? { h.accounts.indices.first { axis.x(model.hour(h.date($0))) >= x && h.accounts[$0] != nil } }
+        if let first = reading(from: axis.left), axis.x(0) > 160 {
+            var x = max(2, axis.x(model.hour(h.date(first))))
+            // After the label of an offer already running there.
+            for s in Offer.spans where axis.x(model.hour(s.start)) <= x && axis.x(model.hour(s.end)) > x {
+                let from = max(axis.left, axis.x(model.hour(s.start))), text = width(Self.offerText(s))
+                if OfferBand.fits(text, in: min(axis.left + axis.width, axis.x(model.hour(s.end))) - from) { x = max(x, from + 5 + text + 6) }
+            }
+            // What they held where the words stand.
+            let i = reading(from: x) ?? first, v = QuotasHistory.worth(Double((h.accounts[i] ?? 0) * 100), at: h.date(i))
             // Above every step the words reach.
             let over = h.accounts.indices.filter { (x...x + 48).contains(axis.x(model.hour(h.date($0)))) }
                 .map { QuotasHistory.worth(Double((h.accounts[$0] ?? 0) * 100), at: h.date($0)) }.max() ?? v
             // Where an offer doubles the line under the words, they'd name the wrong one.
-            if over < v * 1.5 { small("\(Format.count(v)) pts", .primary, CGPoint(x: x, y: y(max(v, over)) - 3)) }
+            if over < v * 1.5 {
+                let words = "\(Format.count(v)) pts"
+                small(words, .primary, CGPoint(x: x, y: y(max(v, over)) - 3))
+                taken = x + width(words) + 6
+            }
         }
         if model.subs > 0, axis.end > 40 {
             let v = Double(model.subs * 100) / model.cost(1)
             // At the far end, clear of the offer's own label, before the drop where it runs out.
             let offer = Offer.spans.first { $0.start <= model.now && $0.end > model.now }
             let x = min(offer.map { axis.x(model.hour($0.end)) } ?? .infinity, axis.left + axis.width) - 4
-            func width(_ s: String) -> Double { c.resolve(Text(s).font(.caption2.weight(.semibold))).measure(in: CGSize(width: 400, height: 40)).width }
             let words = "\(Format.count(v)) pts"
             // A band too narrow for both keeps its own; the header has the points.
             let clear = offer.map { s in
                 let from = max(axis.left, axis.x(model.hour(s.start))), text = width(Self.offerText(s))
                 return OfferBand.fits(text, in: x + 4 - from) ? from + 5 + text + 6 : from
             } ?? axis.left
-            if x - width(words) >= clear { small(words, .primary, CGPoint(x: x, y: y(v) - 3), .bottomTrailing) }
+            if x - width(words) >= max(clear, taken) { small(words, .primary, CGPoint(x: x, y: y(v) - 3), .bottomTrailing) }
         }
         // Points that expired at a weekly reset, those close together under one number.
         var lost: [(x: Double, end: Double, sum: Double)] = []
@@ -448,7 +461,8 @@ struct HistoryLanes: View {
         for m in RunwayLines.marks(h.events.filter { $0.kind == .free }.map(\.at), apart: max(14, 26 / axis.perHour), now: model.now) where shows(m.h) {
             let i = min(h.count - 1, h.column(model.date(m.h)) + 1)
             guard h.left.indices.contains(i), let v = h.left[i] else { continue }
-            FreeMark.draw(c, at: CGPoint(x: axis.x(m.h), y: y(QuotasHistory.worth(v, at: model.date(m.h)))), count: m.count, floor: r.minY + 8)
+            FreeMark.draw(c, at: CGPoint(x: axis.x(m.h), y: y(QuotasHistory.worth(v, at: model.date(m.h)))), count: m.count, floor: r.minY + 8, axis: axis,
+                          edges: Offer.spans.flatMap { [$0.start, $0.end] }.map { axis.x(model.hour($0)) })
         }
         for m in RunwayLines.marks(h.events.filter { $0.kind == .added }.map(\.at), apart: max(40, 22 / axis.perHour), now: model.now) where shows(m.h) {
             let i = min(h.count - 1, h.column(model.date(m.h)) + 2)

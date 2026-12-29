@@ -30,6 +30,7 @@ struct InsightsSections: View, Equatable {
     @State private var historyShown = false
     #endif
     @Environment(\.runwayBack) private var runwayBack
+    @Environment(\.runwayMinutes) private var runwayMinutes
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.part == b.part && a.extra == b.extra && a.day == b.day && a.version == b.version
@@ -89,7 +90,7 @@ struct InsightsSections: View, Equatable {
         }
         // The picker is a control, so it stays open or closed.
         return Card(title: "Runway at the last \(window)'s rate", key: "Runway", summary: { picker }, note: { picker }) {
-            RunwayChart(lines: lines, back: runwayBack, openHistory: store.hourly == nil ? nil : { openHistory() })
+            RunwayChart(lines: lines, minutes: runwayMinutes ?? rateMinutes, back: runwayBack, openHistory: store.hourly == nil ? nil : { openHistory() })
                 #if !os(macOS)
                 .sheet(isPresented: $historyShown) { QuotasHistoryPage(store: store) }
                 #endif
@@ -114,7 +115,8 @@ struct InsightsSections: View, Equatable {
     }
 
 
-    /// Hours of history before now: enough to see the recent trend, so the week ahead gets most of the width.
+    /// The fewest hours before now the Runway shows, at 2h and 24h: enough to see the recent trend, so the week ahead gets
+    /// most of the width.
     static let pastHours = 3 * 24
 
     /// The y-axis top: the highest line plus a little headroom, never above every sub full.
@@ -347,6 +349,8 @@ extension EnvironmentValues {
     @Entry var cardsOpen = false
     /// Hours the Runway starts scrolled back, for a snapshot of it.
     @Entry var runwayBack = 0.0
+    /// The range a snapshot of the Runway shows, in place of the picked one.
+    @Entry var runwayMinutes: Int? = nil
 }
 
 extension Card where Note == EmptyView {

@@ -24,8 +24,8 @@ struct RunwayLines: Equatable {
     /// What it says under the chart while it shows the week ahead.
     var line = AttributedString()
 
-    /// How far back it goes from where it rests, in hours.
-    var most: Double { max(0, -(past.first?.h ?? 0) - Double(InsightsSections.pastHours)) }
+    /// How far back it goes from where it rests with `shown` hours before now, in hours.
+    func most(_ shown: Double) -> Double { max(0, -(past.first?.h ?? 0) - shown) }
 
     /// The history's clock hours, whose points and accounts were read together, then `pastLeft` (`week`) for now and any
     /// hour the history doesn't have: it counts today's accounts alone, so it's only right for one that has them all.
@@ -51,6 +51,13 @@ struct RunwayLines: Equatable {
             if let last = out.last, h - last.h < apart { out[out.count - 1] = Mark(h: h, count: last.count + 1) } else { out.append(Mark(h: h, count: 1)) }
         }
         return out
+    }
+
+    /// Marks whose counts would be drawn over each other as one, at the first of them, so none covers more than `within`.
+    static func together(_ marks: [Mark], within: Double, x: (Double) -> Double) -> [Mark] {
+        marks.reduce(into: []) { out, m in
+            if let last = out.last, x(m.h) - x(last.h) < within { out[out.count - 1] = Mark(h: last.h, count: last.count + m.count) } else { out.append(m) }
+        }
     }
 
     /// The lowest the visible past went, against the accounts there were.
@@ -82,16 +89,31 @@ struct RunwayChart: View {
     @State private var back: Double
     /// The scale's top while a swipe is under way, so nothing rescales under his fingers.
     @State private var held: Double?
-    /// Set as the popover closes, so the way back to the week ahead isn't drawn when it next opens.
+    /// Set as it goes back to the week ahead by itself, when the popover closes or the range changes, so the way isn't drawn.
     @State private var closing = false
     @Environment(\.popoverWiden) private var widen
 
     static let height = 128.0
     private static let labels = 34.0
-    static let span = Double(InsightsSections.pastHours + Runway.hours)
+    /// The picked range. Its forecast's rate can be from a longer one while reads fail, which moves nothing here.
+    private let minutes: Int
+    private let pastShown: Double
 
-    init(lines: RunwayLines, back: Double = 0, openHistory: (() -> Void)? = nil) {
+    /// Hours before now that show at rest: the picked range, at least 3 days and at most what there is.
+    static func pastShown(minutes: Int, lines: RunwayLines) -> Double {
+        max(Double(InsightsSections.pastHours), min(Double(minutes) / 60, -(lines.past.first?.h ?? 0)))
+    }
+    /// The week ahead keeps half the width however far back it goes: past a week, the hours before now are drawn narrower.
+    static func axis(pastShown: Double, width: Double, left: Double = 0) -> HourAxis {
+        let week = Double(Runway.hours), stretch = max(1, pastShown / week)
+        return HourAxis(end: week, perHour: width / (pastShown + week * stretch), width: width, left: left, ahead: stretch)
+    }
+    private var most: Double { lines.most(pastShown) }
+
+    init(lines: RunwayLines, minutes: Int, back: Double = 0, openHistory: (() -> Void)? = nil) {
         self.lines = lines
+        self.minutes = minutes
+        pastShown = Self.pastShown(minutes: minutes, lines: lines)
         self.openHistory = openHistory
         _back = State(initialValue: back)
     }
@@ -99,8 +121,7 @@ struct RunwayChart: View {
     private var labelWidth: Double { Self.labels * widen }
     /// The hours that show are the same at every width; only the drawing needs its own.
     private func axis(_ back: Double, width: Double = 0) -> HourAxis {
-        let plot = max(1, width - labelWidth)
-        return HourAxis(end: Double(Runway.hours) - back, perHour: plot / Self.span, width: plot, left: labelWidth)
+        Self.axis(pastShown: pastShown, width: max(1, width - labelWidth), left: labelWidth).scrolled(back)
     }
     private func top(_ back: Double) -> Double { lines.top(axis(back), resting: back < 1) }
 
@@ -111,7 +132,9 @@ struct RunwayChart: View {
                 let axis = axis(back, width: g.size.width)
                 RunwayCanvas(lines: lines, axis: axis, top: held ?? top(back), resting: back < 1)
                     .overlay {
-                        SidewaysScroll(back: Binding(get: { back * axis.perHour }, set: { back = $0 / axis.perHour }), most: lines.most * axis.perHour, closed: rest)
+                        SidewaysScroll(back: Binding(get: { back * axis.perHour }, set: { back = $0 / axis.perHour }), most: most * axis.perHour, closed: rest)
+                            // A new one for each range, whose length differs, so it starts at its end.
+                            .id(minutes)
                             .padding(.leading, labelWidth)
                     }
             }
@@ -120,7 +143,7 @@ struct RunwayChart: View {
                 .accessibilityLabel("Points left over time")
                 .accessibilityValue(said(shown))
                 .accessibilityAdjustableAction { way in
-                    withAnimation(.easeOut(duration: 0.2)) { back = min(lines.most, max(0, back + (way == .decrement ? 48 : -48))) }
+                    withAnimation(.easeOut(duration: 0.2)) { back = min(most, max(0, back + (way == .decrement ? 48 : -48))) }
                 }
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Text(back < 1 ? lines.line : pastLine(shown)).font(.callout).monospacedDigit()
@@ -142,6 +165,8 @@ struct RunwayChart: View {
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.2)) { held = nil }
         }
+        // Another range starts on the week ahead.
+        .onChange(of: minutes) { rest() }
         // The popover opens on the week ahead, wherever it was left; closing it comes through SidewaysScroll.
         .onDisappear { rest() }
     }
@@ -213,11 +238,14 @@ struct RunwayCanvas: View, Animatable {
         // A line a day and a label every other, counted from now.
         let first = Int((axis.start / 24).rounded(.up)), last = Int((axis.end / 24).rounded(.down))
         guard first <= last else { return }
-        for d in first...last {
+        // Days between lines, wide enough apart for a label on every other.
+        func step(_ perHour: Double) -> Int { [1, 2, 4, 7, 14].first { Double($0) * 24 * perHour >= 19 } ?? 14 }
+        let behind = step(axis.perHour), onward = step(axis.perHour * axis.ahead)
+        for d in first...last where d.isMultiple(of: d < 0 ? behind : onward) {
             let h = Double(d) * 24, x = axis.x(h)
             c.stroke(Path { $0.move(to: CGPoint(x: x, y: Self.head)); $0.addLine(to: CGPoint(x: x, y: bottom)) },
                      with: .color(.secondary.opacity(0.25)), lineWidth: 0.5)
-            guard d.isMultiple(of: 2), x > axis.left + 8, x < size.width - 12 else { continue }
+            guard d.isMultiple(of: 2 * (d < 0 ? behind : onward)), x > axis.left + 8, x < size.width - 12 else { continue }
             c.draw(text(d == 0 ? "now" : abs(d) <= 7 ? Format.weekday(when(h)) : Format.day(when(h))), at: CGPoint(x: x, y: size.height), anchor: .bottom)
         }
     }
@@ -238,7 +266,7 @@ struct RunwayCanvas: View, Animatable {
         // subs picked, the hours they still leave empty turn the dashed line's blue.
         for (h, need) in lines.needs where shows(Double(h)) {
             let short = lines.extra > 0 && need > lines.extra
-            c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour + 0.3, height: bottom - Self.head), cornerRadius: 1),
+            c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour * axis.ahead + 0.3, height: bottom - Self.head), cornerRadius: 1),
                    with: .color(short ? Theme.session.opacity(0.5) : Theme.red.opacity(InsightsSections.shade(need))))
         }
         let past = lines.past.filter { shows($0.h) }
@@ -265,9 +293,14 @@ struct RunwayCanvas: View, Animatable {
                      with: .color(.secondary.opacity(0.7)), lineWidth: 1)
         }
         // Each sub's reset as a short tick on the baseline, so only day lines cross the chart.
-        for h in lines.resets where shows(h) {
-            c.stroke(Path { $0.move(to: CGPoint(x: axis.x(h), y: bottom)); $0.addLine(to: CGPoint(x: axis.x(h), y: bottom - 11)) },
-                     with: .color(.secondary.opacity(0.8)), lineWidth: 1.5)
+        // Weeks of them in the narrow days would be one gray strip over the line, so there they're short, faint and apart.
+        var last = -Double.infinity
+        for h in lines.resets.sorted() where shows(h) && h >= axis.start {
+            let x = axis.x(h), narrow = axis.ahead > 1 && h < 0
+            if narrow, x - last < 4 { continue }
+            last = x
+            c.stroke(Path { $0.move(to: CGPoint(x: x, y: bottom)); $0.addLine(to: CGPoint(x: x, y: bottom - (narrow ? 5 : 11))) },
+                     with: .color(.secondary.opacity(narrow ? 0.5 : 0.8)), lineWidth: narrow ? 1 : 1.5)
         }
         if axis.end > 0 {
             // Every account full, on through the week ahead: it halves where an offer ends.
@@ -282,10 +315,11 @@ struct RunwayCanvas: View, Animatable {
                 c.fill(Path(ellipseIn: CGRect(x: at.x - 3.5, y: at.y - 3.5, width: 7, height: 7)), with: .color(.primary))
             }
         }
-        for m in lines.free where shows(m.h) {
+        for m in RunwayLines.together(lines.free.filter { $0.h >= axis.start && $0.h <= axis.end }, within: 34, x: axis.x) {
             // The hour after the reset, which holds what it gave back, so the mark sits on top of the jump.
             guard let p = past.first(where: { $0.h >= m.h }) ?? past.last else { continue }
-            FreeMark.draw(c, at: CGPoint(x: axis.x(m.h), y: y(p.left / Offer.cost(when(p.h)))), count: m.count, floor: Self.head, left: axis.left)
+            FreeMark.draw(c, at: CGPoint(x: axis.x(m.h), y: y(p.left / Offer.cost(when(p.h)))), count: m.count, floor: Self.head, axis: axis,
+                          edges: Offer.spans.flatMap { [$0.start, $0.end] }.map { axis.x($0.timeIntervalSince(lines.now) / 3600) })
         }
     }
 }
@@ -311,8 +345,22 @@ enum OfferBand {
 
 /// Free resets on the line of points left: a green dot and how many.
 enum FreeMark {
-    static func draw(_ c: GraphicsContext, at p: CGPoint, count: Int, floor: Double, left: Double = 0) {
+    /// Where a label over `dot` is centered: the nearest place inside the plot with no offer's edge running through it.
+    static func center(dot: Double, width: Double, edges: [Double], in plot: ClosedRange<Double>) -> Double {
+        let half = width / 2, x = max(plot.lowerBound + half, min(plot.upperBound - half, dot))
+        func clear(_ x: Double) -> Bool { edges.allSatisfy { abs($0 - x) >= half + 2 } }
+        if clear(x) { return x }
+        let beside: [Double] = edges.map { $0 - half - 3 } + edges.map { $0 + half + 3 }
+        let free: [Double] = beside.filter { at in
+            at - half >= plot.lowerBound && at + half <= plot.upperBound && clear(at)
+        }
+        return free.min { abs($0 - dot) < abs($1 - dot) } ?? x
+    }
+
+    static func draw(_ c: GraphicsContext, at p: CGPoint, count: Int, floor: Double, axis: HourAxis, edges: [Double]) {
         c.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(Theme.green))
-        c.draw(Text("↻\(count)").font(.caption2.weight(.semibold)).foregroundStyle(Theme.green), at: CGPoint(x: max(left + 11, p.x), y: max(floor + 6, p.y - 11)))
+        let label = c.resolve(Text("↻\(count)").font(.caption2.weight(.semibold)).foregroundStyle(Theme.green))
+        let x = center(dot: p.x, width: label.measure(in: CGSize(width: 100, height: 40)).width, edges: edges, in: axis.left...(axis.left + max(0, axis.width)))
+        c.draw(label, at: CGPoint(x: x, y: max(floor + 6, p.y - 11)))
     }
 }

@@ -43,7 +43,7 @@ struct FlowReading: Codable, Equatable {
         return order.filter { repos[$0] != nil } + rest.sorted { ($0.value.count, $1.key) > ($1.value.count, $0.key) }.map(\.key)
     }
 
-    /// One repo's row in the open section: its last day, its median and slowest 10% over the range, and its changes there.
+    /// One repo's row in the hover table: its last day, its median and slowest 10% over the range, and its changes there.
     struct RepoRow: Equatable, Identifiable {
         var repo: String
         var day: Double?
@@ -53,6 +53,14 @@ struct FlowReading: Codable, Equatable {
         /// What the last day's median usually is, for a repo flow.py calls slow.
         var usual: Double?
         var id: String { repo }
+    }
+
+    /// What Landing's ranges look back from: the reading, so its day is the one the slow repos were judged on and every
+    /// number agrees as the reading ages (one comes every 10 minutes). Past half an hour the readings have stopped, and
+    /// it's now, so an old reading's last changes never pass for the latest.
+    static func end(read: Date?, now: Date = .now) -> Date {
+        guard let read, read <= now, now.timeIntervalSince(read) < 1800 else { return now }
+        return read
     }
 
     /// The repos that landed anything since `from`, a slow one first, then as shown.
@@ -161,56 +169,37 @@ struct FlowPanel: View {
         VStack(alignment: .leading, spacing: 8) {
             stageRow
             chart
-            repoRows
         }
     }
 
-    /// Every repo's own time for the picked stage, always in view. The stages by repo stay in the hover table.
-    /// Nothing where the range has no change, so no heading stands over no rows.
-    @ViewBuilder private var repoRows: some View {
-        let rows = flow.rows(stage, from: from, now: to)
-        if !rows.isEmpty { grid(rows) }
-    }
-
-    private func grid(_ rows: [FlowReading.RepoRow]) -> some View {
-        // Up to a day the last day is the range, or longer than it.
-        let day = range > .d1
-        return Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 4) {
-            GridRow {
-                Text("\(stageName) by repo").gridColumnAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
-                if day { Text("24h") }
-                Text(range == .d182 ? TimeRange.d90.label : range.label)
-                Text("p90")
-                Text("changes")
-            }
-            .font(.caption2).foregroundStyle(.tertiary)
-            ForEach(rows) { row in
-                GridRow {
-                    HStack(spacing: 5) {
-                        Circle().fill(colors[row.repo] ?? .secondary).frame(width: 6, height: 6)
-                        ProjectIcon(project: row.repo, initial: true)
-                        Text(ProjectName.title(row.repo)).lineLimit(1)
-                        if let usual = row.usual {
-                            Text(range >= .d1 ? "usually \(FlowReading.duration(usual))" : "24h \(FlowReading.duration(row.day ?? 0)), usually \(FlowReading.duration(usual))")
-                                .foregroundStyle(Theme.amber).lineLimit(1)
-                        }
-                    }
-                    if day { time(row.day).foregroundStyle(row.usual != nil ? Theme.amber : .primary) }
-                    time(row.median).foregroundStyle(range == .d1 && row.usual != nil ? Theme.amber : .primary)
-                    time(row.p90).foregroundStyle(.secondary)
-                    Text(Format.short(row.changes)).foregroundStyle(.secondary)
-                }
-                .font(.caption)
-            }
-        }
-        .monospacedDigit()
-    }
-
-    private func time(_ minutes: Double?) -> Text { Text(minutes.map(FlowReading.duration) ?? "–") }
-
-    /// Every repo's median per stage in one row; hovering it opens the table by repo, with each slowest 10%, beside
+    /// Every repo's median per stage in one row, over the slow repos by name; hovering either opens the table by repo beside
     /// the popover, so the chart gets the room.
     private var stageRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            stageTimes
+            if let slow = Self.slowLine(flow.slow ?? []) {
+                Text(slow).font(.caption2).foregroundStyle(Theme.amber).monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .contentShape(Rectangle())
+        .linger { tableOpen = $0 && !flow.changes(from: from).isEmpty }
+        .panel(isPresented: $tableOpen, arrowEdge: .leading) { table.frame(width: tableWidth * widen).padding(14) }
+        .task {
+            // A demo screenshot on the phone opens the table once the screen has laid out.
+            guard demoPanel == "flow" else { return }
+            try? await Task.sleep(for: .seconds(2))
+            tableOpen = true
+        }
+    }
+
+    /// "Fleet 10m, usually 3m · Safari 41m, usually 17m", nil when no repo is slow.
+    static func slowLine(_ slow: [FlowReading.Slow]) -> String? {
+        slow.isEmpty ? nil : slow.map { "\(ProjectName.title($0.repo)) \(FlowReading.duration($0.now)), usually \(FlowReading.duration($0.usual))" }
+            .joined(separator: " · ")
+    }
+
+    private var stageTimes: some View {
         let rows = flow.changes(from: from)
         let medians = FlowReading.stages.map { key, label in
             (label, FlowReading.stats(FlowReading.values(rows, key)).map { FlowReading.duration($0.median) } ?? "–")
@@ -234,18 +223,10 @@ struct FlowPanel: View {
             Image(systemName: "tablecells").foregroundStyle(.tertiary)
         }
         .font(.caption2).monospacedDigit()
-        .contentShape(Rectangle())
-        .linger { tableOpen = $0 }
-        .panel(isPresented: $tableOpen, arrowEdge: .leading) { table.frame(width: 400 * widen).padding(14) }
-        .task {
-            // A demo screenshot on the phone opens the table once the screen has laid out.
-            guard demoPanel == "flow" else { return }
-            try? await Task.sleep(for: .seconds(2))
-            tableOpen = true
-        }
     }
 
-    /// The table by repo and stage, each cell a median over its slowest 10%.
+    /// The table by repo and stage, each cell a median over its slowest 10%: every repo that landed anything in the range
+    ///, a slow one first with its usual under its name.
     var table: some View {
         VStack(alignment: .leading, spacing: 4) {
             grid
@@ -257,23 +238,53 @@ struct FlowPanel: View {
         }
     }
 
+    /// The stages, with Lead before Landing while the chart shows it.
+    private var tableStages: [(String, String)] {
+        FlowReading.stages.flatMap { $0.0 == "landing" && stage == "lead" ? [("lead", "Lead"), $0] : [$0] }
+    }
+
+    /// Past a day, the picked stage's last day has its own column.
+    private var showsDay: Bool { range > .d1 }
+    var tableWidth: CGFloat { 416 + (stage == "lead" ? 46 : 0) + (showsDay ? 42 : 0) }
+
     private var grid: some View {
         Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 6) {
             GridRow {
                 Text(range == .d182 ? TimeRange.d90.label : range.label).gridColumnAlignment(.leading)
-                ForEach(FlowReading.stages, id: \.0) { Text($0.1) }
+                ForEach(tableStages, id: \.0) { key, label in
+                    Text(label)
+                    if showsDay, key == stage { Text("24h") }
+                }
+                Text("Changes")
             }
             .font(.caption2).foregroundStyle(.tertiary)
-            ForEach(flow.shownRepos, id: \.self) { name in
-                let rows = flow.changes(name, from: from)
+            ForEach(flow.rows("landing", from: from, now: to)) { row in  // a slow repo is marked whichever stage the chart shows
+                let rows = flow.changes(row.repo, from: from)
                 GridRow {
                     HStack(spacing: 5) {
-                        Circle().fill(colors[name] ?? .secondary).frame(width: 6, height: 6)
-                        ProjectIcon(project: name)
-                        Text(ProjectName.title(name)).font(.caption)
+                        Circle().fill(colors[row.repo] ?? .secondary).frame(width: 6, height: 6)
+                        ProjectIcon(project: row.repo, initial: true)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(ProjectName.title(row.repo)).font(.caption)
+                            if let usual = row.usual {
+                                // Named here when no column has the last day's Landing.
+                                Text(range == .d1 || range > .d1 && stage == "landing" ? "usually \(FlowReading.duration(usual))" : "24h \(FlowReading.duration(row.day ?? 0)), usually \(FlowReading.duration(usual))")
+                                    .font(.caption2).foregroundStyle(Theme.amber)
+                            }
+                        }
+                        .lineLimit(1)
                     }
                     .gridColumnAlignment(.leading)
-                    ForEach(FlowReading.stages, id: \.0) { key, _ in cell(FlowReading.stats(FlowReading.values(rows, key))) }
+                    ForEach(tableStages, id: \.0) { key, _ in
+                        cell(FlowReading.stats(FlowReading.values(rows, key)), slow: key == "landing" && range == .d1 && row.usual != nil)
+                        if showsDay, key == stage {
+                            let landing = stage == "landing"
+                            let day = landing ? row.day : flow.stats(stage, repo: row.repo, from: to - 86_400)?.median
+                            Text(day.map(FlowReading.duration) ?? "–").font(.caption)
+                                .foregroundStyle(landing && row.usual != nil ? Theme.amber : .primary)
+                        }
+                    }
+                    Text(Format.short(row.changes)).font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -281,10 +292,10 @@ struct FlowPanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder private func cell(_ s: FlowReading.Stats?) -> some View {
+    @ViewBuilder private func cell(_ s: FlowReading.Stats?, slow: Bool) -> some View {
         if let s {
             VStack(alignment: .trailing, spacing: 0) {
-                Text(FlowReading.duration(s.median)).font(.caption)
+                Text(FlowReading.duration(s.median)).font(.caption).foregroundStyle(slow ? Theme.amber : .primary)
                 Text(FlowReading.duration(s.p90)).font(.caption2).foregroundStyle(.tertiary)
             }
             .tip("\(s.n) changes")

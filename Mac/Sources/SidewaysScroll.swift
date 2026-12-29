@@ -123,10 +123,18 @@ struct HourAxis: Equatable {
     var width: Double
     /// The plot's left edge.
     var left = 0.0
+    /// How many times wider an hour after 0 is than one before it.
+    var ahead = 1.0
 
-    var start: Double { end - width / perHour }
-    func x(_ h: Double) -> Double { left + width - (end - h) * perHour }
-    func hour(_ x: Double) -> Double { end - (left + width - x) / perHour }
+    /// Hours counted in widths of a past one.
+    private func wide(_ h: Double) -> Double { h > 0 ? h * ahead : h }
+    private func narrow(_ w: Double) -> Double { w > 0 ? w / ahead : w }
+
+    var start: Double { narrow(wide(end) - width / perHour) }
+    func x(_ h: Double) -> Double { left + width - (wide(end) - wide(h)) * perHour }
+    func hour(_ x: Double) -> Double { narrow(wide(end) - (left + width - x) / perHour) }
+    /// The right edge once it's scrolled `back` past hours from here.
+    func scrolled(_ back: Double) -> HourAxis { var a = self; a.end = narrow(wide(end) - back); return a }
 
     /// The hour `by` away from `from`, kept within `all`, and the right edge that keeps it showing.
     func stepped(from: Double, by: Double, in all: ClosedRange<Double>) -> (at: Double, end: Double) {

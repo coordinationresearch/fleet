@@ -183,7 +183,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
         if logins.own {
             for sub in claude {
                 let text = elsewhere.map { (Self.loginTitle(sub, on: $0), Self.loginBody(on: $0)) }
-                    ?? ("\(sub.label)'s Claude login expired", "Fleet can't read it until it's logged in again. Its details in Quotas say why the last try failed.")
+                    ?? ("\(sub.label)'s Claude login expired", Self.ownLoginBody)
                 login(ownLoginKey(sub), sub, dead: sub.needsLogin && sub.disabled != true, own: true, text: text, now: now)
             }
         }
@@ -387,7 +387,11 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
 
     nonisolated static func loginTitle(_ sub: Sub, on mac: String) -> String { "\(sub.label)'s Claude login expired on \(mac)" }
     nonisolated static func loginBody(on mac: String) -> String {
-        "Sessions on \(mac) can't use it until it's logged in again. Its details in Quotas say why the last try failed."
+        "Sessions there can't use it. On \(mac), log in with Claude Code, then run cswap add."
+    }
+    /// This Mac's own expired login.
+    nonisolated static var ownLoginBody: String {
+        "Fleet can't read it until it's logged in again. Log in with Claude Code, then run cswap add."
     }
 
     /// A category's button by its short name (Raised.action).

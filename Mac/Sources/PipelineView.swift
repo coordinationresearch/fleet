@@ -143,7 +143,7 @@ struct PipelineView: View {
     /// range's median time to land with bars of it, the lands waiting and the longest of those waits. It follows the picked
     /// range and the stage picked in the open chart (Landing or Lead).
     @ViewBuilder private func landingSection(_ r: PipelineReading) -> some View {
-        let flow = store.flow.map { f in (reading: f, head: FlowHead(f, stage: flowStage, range: range)) }
+        let flow = store.flow.map { f in (reading: f, head: FlowHead(f, stage: flowStage, range: range, now: FlowReading.end(read: store.flowAt))) }
         let unreadLands = Self.unreadRepos(store.flow?.missing ?? [])
         let slower = Self.slowRepos(store.flow?.slow ?? []).map { [Text($0).foregroundStyle(Theme.amber)] } ?? []
         if let flow {
@@ -158,9 +158,10 @@ struct PipelineView: View {
     /// The open section's times: what each stage took, then the picked stage over the range.
     private func timeToLand(_ f: FlowReading) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            let n = f.changes(from: Date.now.timeIntervalSince1970 - min(range.seconds, TimeRange.d90.seconds)).count
+            let end = FlowReading.end(read: store.flowAt)
+            let n = f.changes(from: end.timeIntervalSince1970 - min(range.seconds, TimeRange.d90.seconds)).count
             Text("Time to land, \(Format.short(n)) changes").font(.caption2).foregroundStyle(.secondary)
-            FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))))
+            FlowPanel(flow: f, range: range, colors: Dictionary(uniqueKeysWithValues: zip(f.shownRepos, Self.colors(f.shownRepos))), now: end)
         }
     }
 
