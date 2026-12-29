@@ -484,6 +484,24 @@ def background_match(args):
     return None
 
 
+# heavy's copies of a checkout on another Mac (projects.py): the project's folder, then the worktree's.
+_OFFLOAD = re.compile(r"/Library/Caches/mac-load/offload(?:\.noindex)?/([^/\s]+)/([^/\s]+)")
+
+_BUILD_PROJECT = re.compile(r"\s-(?:project|workspace)\s+(\S+)")
+
+
+def xcode_label(label, p):
+    """An xcodebuild's label with the folder of the project it builds, else the one it runs in. The pattern matches any
+    project's build, and until 2026-12-29 the report named them all after the project that listed it."""
+    project = _BUILD_PROJECT.search(p.args or "")
+    for text in (project and os.path.normpath(os.path.join(p.cwd or "/", project.group(1))), p.cwd):
+        m = _OFFLOAD.search(text or "")
+        loc = "%s/%s" % m.groups() if m else (location(text) or (None, None))[1]
+        if loc:
+            return "%s (%s)" % (label, loc)
+    return label
+
+
 def in_worktree(text):
     return any(d in text for d in WORKTREE_DIRS) or any(rx.search(text) for _, _, rx in TEMP_TREES)
 
@@ -648,6 +666,8 @@ class Grouper(object):
         if p.uid == ME and p.base in GENERIC_BASES and p.args:
             m = background_match(p.args)
             if m:
+                if m[1] == "Xcode build":
+                    return ("bg:%d" % p.pid, xcode_label(m[1], p))
                 loc = location(p.args) or location(p.cwd)
                 return ("bg:%d" % p.pid, "%s %s%s" % (m[0], m[1], " (%s)" % loc[1] if loc else ""))
             m = priority_match(p.args)

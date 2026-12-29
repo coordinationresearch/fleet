@@ -1307,8 +1307,8 @@ FILED = re.compile(r"\.scratch/\S|\bissues/\S|\b(?:ran|used|via|with|through)\s+
 def said_since_prompt(path):
     """The agent's own words since his last prompt, oldest first. It reads as far back as ship_running does, since a
     long build's output can sit between a `Still open:` and the Done."""
-    out = []
-    for l in tail_rows(path, RUNNING_TAIL):
+    out, lines = [], tail_rows(path, RUNNING_TAIL)
+    for l in lines:
         if l is None:
             return []
         if '"tool_result"' in l or ('"assistant"' not in l and '"user"' not in l):
@@ -1453,7 +1453,8 @@ def last_owner_prompt(transcript):
     time (a session another agent started counts from its start), else None."""
     last = first = None
     with open(transcript, "rb") as f:
-        for raw in f:
+        lines = f
+        for raw in lines:
             if first is None and b'"timestamp"' in raw:
                 try:
                     first = stamp_of(json.loads(raw).get("timestamp"))
@@ -2949,10 +2950,10 @@ def between_turns(path, now):
     try:
         with open(path, "rb") as f:
             f.seek(max(0, f.seek(0, 2) - 1_000_000))
-            rows = f.read().splitlines()
+            rows = f.read().splitlines()[::-1]
     except (OSError, TypeError):
         return False
-    for raw in reversed(rows):
+    for raw in rows:
         try:
             o = json.loads(raw)
         except ValueError:
@@ -3011,11 +3012,11 @@ def usage_row(event, now):
     try:
         with open(event["transcript_path"], "rb") as f:
             f.seek(max(0, f.seek(0, 2) - 65536))
-            rows = f.read().splitlines(keepends=True)
+            rows = f.read().splitlines(keepends=True)[::-1]
     except (KeyError, OSError, TypeError):
         return False
     turn = []
-    for raw in reversed(rows):
+    for raw in rows:
         if not raw.endswith(b"\n"):
             continue
         try:
@@ -3098,7 +3099,8 @@ def main():
         except OSError as e:
             log(f"{ws_id[:8]} mine mark error: {e}")
     # A test chat an agent types into isn't him at his desk, whatever it says. nested() last: it walks the tree.
-    if kind == "submit" and owner_wrote(event.get("prompt")) and not nested(parent):
+    asked = kind == "submit" and owner_wrote(event.get("prompt")) and not nested(parent)
+    if asked:
         try:  # Now, not in the child: a quick stop must see it (the check-in, the sticky Review).
             note_owner(ws_id, stamp)
         except OSError as e:
@@ -3462,9 +3464,9 @@ def missed_stop(path, since, now):
     with open(path, "rb") as f:
         f.seek(0, 2)
         f.seek(max(0, f.tell() - 1_000_000))
-        lines = f.read().decode(errors="ignore").splitlines()
+        lines = f.read().decode(errors="ignore").splitlines()[::-1]
     end, went_on = None, False
-    for raw in reversed(lines):
+    for raw in lines:
         try:
             o = json.loads(raw)
         except ValueError:

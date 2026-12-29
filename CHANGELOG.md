@@ -1,0 +1,119 @@
+# Changelog
+
+What each release of Fleet changed, newest first.
+
+## 0.6.0, 2026-12-28
+
+### What you'll notice
+
+Fleet 0.6.0 adds a history of your quota, and single keys for the buttons in every popover.
+
+- History, under Runway, opens a window with your quota since Fleet's first reading and the week ahead.
+- Buttons in the popovers have single keys, such as F for fans. Hold ⌘ to see them.
+- Pace band charts your last 24 hours against the pace that lets no quota expire and doesn't run dry.
+
+### All changes
+
+#### New
+
+- **Quotas history.** History, under Runway, opens a window with your quota since Fleet's first reading and the week ahead. Runway scrolls back too.
+- **Single keys.** Buttons in the popovers have single keys, such as F for fans and [ or ] for the time range. Hold ⌘ to see them.
+- **Expired logins.** An account whose Claude login expired gets a red triangle, and its details say on which Mac and how to log in again.
+
+#### Improved
+
+- **Pace band.** It charts your last 24 hours against the pace that lets no quota expire and doesn't run dry.
+- **7-day averages.** Spend, Lands and Sessions draw a 7-day average over 30 and 90 days. Lands and Sessions also show where today should end.
+- **Landing's stage times.** They open into a table by repo when you hover over them.
+- **The Macs list.** It shows each Mac's load in the menu bar's colors, with CPU over memory.
+
+#### Fixed
+
+- **Closing a popover.** Clicking an open item closes its popover instead of reopening it.
+- **7-day charts.** They put each weekday under its own day.
+- **Quiet nights.** A quiet night no longer turns the accounts' bars orange.
+
+## 0.5.0, 2026-12-23
+
+### What you'll notice
+
+Fleet 0.5.0 gives every Mac its own tile in the menu bar.
+
+- The Macs item shows a tile for each Mac with its load. Your own Mac's tile is larger, with bars for CPU and memory.
+- Quotas forecasts count the holiday half-cost offer (Dec 21 to Jan 3) and show the free weekly resets you have left.
+- Sections stay open or closed when you relaunch Fleet.
+
+### All changes
+
+#### New
+
+- **Mac tiles.** The Macs item shows a tile for each Mac with its load. Your own Mac's tile is larger, with bars for CPU and memory.
+
+#### Improved
+
+- **Quotas forecasts.** They count the holiday half-cost offer (Dec 21 to Jan 3) and show the free weekly resets you have left.
+- **Sections.** They stay open or closed when you relaunch Fleet.
+
+## 0.4.0, 2026-12-19
+
+### What you'll notice
+
+Fleet 0.4.0 shows how fast your agents' work lands and which sessions wait on you.
+
+- The new Pipeline item shows merges in the last hour, and the sessions working beside the ones waiting on you.
+- The stage hook files each ParaDev workspace by what its agent waits on.
+
+### All changes
+
+#### New
+
+- **Pipeline.** A fourth menu bar item shows merges in the last hour, and the sessions working beside the ones waiting on you.
+- **Stage hook.** It files each ParaDev workspace by what its agent waits on. The README says how to install it.
+
+## 0.3.0, 2026-12-18
+
+### What you'll notice
+
+Fleet 0.3.0 stops a crash at launch on Macs with no charge limit, and makes the Macs and Quotas popovers easier to read.
+
+- Fleet no longer crashes at launch on a Mac that has no battery charge limit.
+- Each account in Quotas starts with its service's logo.
+- Memory, GPU, temperatures, power and free disk change color as they near their warnings, as CPU does.
+
+### All changes
+
+#### Improved
+
+- **Service logos.** Each account in Quotas starts with its service's logo.
+- **Warning colors.** Memory, GPU, temperatures, power and free disk change color as they near their warnings, as CPU does.
+- **Load charts.** Load per core uses a log scale, so the busy and overloaded marks stay readable under a spike.
+
+#### Fixed
+
+- **Launch crash.** Fleet no longer crashes at launch on a Mac that has no battery charge limit.
+
+## 0.2.0, 2026-12-12
+
+### What you'll notice
+
+Fleet 0.2.0 adds Wi-Fi signal and a speed test for each Mac.
+
+- A Mac's Network section shows its Wi-Fi signal, and runs a speed test when you ask for one.
+
+### All changes
+
+#### New
+
+- **Speed test.** A Mac's Network section shows its Wi-Fi signal and runs a speed test. Both are charted over time.
+
+#### Improved
+
+- **Power charts.** Battery's power charts top out at your adapter's wattage, so a short spike no longer flattens them.
+
+## 0.1.0, 2026-12-06
+
+### What you'll notice
+
+The first release of Fleet puts Macs, Quotas and Battery in your menu bar.
+
+- Macs shows the load on each of your Macs, Quotas what's left of your Claude, Codex and Devin subscriptions, and Battery the time you have left.

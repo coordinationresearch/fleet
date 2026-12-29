@@ -402,7 +402,9 @@ final class QuotasStore {
         guard Self.spendDue(lastStart: last, now: .now) else { return }
         // Never two at once on this Mac, whichever Fleet started the other. One a quit Fleet left running still
         // fills CodexBar's scan cache, so it finishes rather than being stopped and started again.
-        if await Readers.run("/usr/bin/pgrep", ["-f", "codexbar cost --json"], timeout: 10) != nil { return }
+        // A made-up CodexBar (FLEET_CODEXBAR) scans nothing, so the README's pictures don't lose their spend to a real read.
+        if ProcessInfo.processInfo.environment["FLEET_CODEXBAR"] == nil,
+           await Readers.run("/usr/bin/pgrep", ["-f", "codexbar cost --json"], timeout: 10) != nil { return }
         spendLoading = true
         defer { spendLoading = false }
         try? FileManager.default.createDirectory(at: Self.spendStarted.deletingLastPathComponent(), withIntermediateDirectories: true)

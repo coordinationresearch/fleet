@@ -36,20 +36,28 @@ numbered slot like any job and gives express back once it holds one. Histories l
 While a run waits to start, it keeps a run-<ns>-<pid>.wait marker in the slot folder, removed when the
 command starts or heavy exits (WaitMarker). hostload.waiting_runs lists the live ones.
 
-Runs waiting for a numbered slot here take the free ones in the order they started waiting. Each keeps a
-line-<ns>-<pid>.wait file in the slot folder while it can take a slot here (LinePlace).
+Runs waiting for a numbered slot here take turns at the free ones, by project in rotation, each project's
+oldest first (turns), and none starts before an older one of its own project that could, one still being
+copied here from another Mac included. Each keeps a line-<ns>-<pid>.wait file in the slot folder while it
+can take a slot here (LinePlace). A run bound for
+another Mac asks that Mac for a slot before anything is copied (Ask), and waits in the same line there. A
+file named order-off in the slot folder puts back the order they started waiting.
 
 Status lines go to stderr and start with "heavy:". The exit code is the command's, 255 when the
 link to the other Mac dropped mid-run.
 """
 import base64
+import collections
 import fcntl
+import glob
 import hashlib
 import io
 import json
 import os
+import pwd
 import random
 import re
+import secrets
 import select
 import shlex
 import shutil
@@ -290,9 +298,26 @@ def local_reason(command):
 
 
 
-def land_job(command, cwd=None, env=None, tmp=None):
-    """Why the command is a land queue's check, which goes first in line for a slot (Slots), as a few words, or None."""
+
+
+def land_job(command, cwd=None, env=None, parents=None):
+    """Why the command is a landing's check, which goes first in line for a slot (Slots), as a few words, or None. The mark
+    alone never makes one: a marked run also has to be a check its project's landing runs, started by that landing."""
     return None
+
+
+
+
+def sent_landing(serve, command):
+    """Whether a run another Mac sent as a landing's check is one here too: the sender says so (serve["land"], by its own
+    land_job) and the command is one that project's landing runs. A copy of heavy from before 2026-12-28 says so for any
+    marked command, and the command is all this Mac can check of it: its landing script runs on the other Mac."""
+    return False
+
+
+def sent_project(serve):
+    """The project of a run another Mac sent, from its cache's name (offload's CACHE_ROOT/<project>.git)."""
+    return os.path.basename(str(serve.get("cache", ""))).removesuffix(".git")
 
 
 # ---------------------------------------------------------------- slots
@@ -307,7 +332,8 @@ class FileLock:
         self.path = path
         self.fd = None
 
-    def take(self):
+    def take(self, note=""):
+        """note goes after the pid (lock_note)."""
         if self.fd is not None:
             return True
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)  # never truncate a link's target
@@ -318,12 +344,20 @@ class FileLock:
             return False
         try:
             os.ftruncate(fd, 0)
-            os.write(fd, str(os.getpid()).encode())
+            os.write(fd, f"{os.getpid()} {note}".strip().encode())
         except BaseException:
             os.close(fd)  # a lock nobody stores would be held until the process exits
             raise
         self.fd = fd
         return True
+
+    def note(self, note):
+        """Changes the note of a held lock, in one write, so a reader sees the old one or the new one."""
+        try:
+            data = f"{os.getpid()} {note}".strip().encode()
+            os.pwrite(self.fd, data.ljust(os.fstat(self.fd).st_size), 0)
+        except (OSError, TypeError):
+            pass  # the old one stays
 
     def release(self):
         if self.fd is not None:
@@ -333,6 +367,17 @@ class FileLock:
     @property
     def held(self):
         return self.fd is not None
+
+
+def lock_note(path):
+    """What the FileLock at path says after its holder's pid: "" from an older heavy, which says nothing, and None while the
+    file is being written or can't be read."""
+    try:
+        with open(path) as f:
+            words = f.read(200).split()
+        return " ".join(words[1:]) if words else None
+    except (OSError, ValueError):
+        return None
 
 
 def is_locked(path):
@@ -443,6 +488,7 @@ class WaitMarker:
         self.ended = False
         self.lock, self.since, self.where = None, None, None
         self.previous = {}
+        self.taken = None  # Slots.take: gives back the turn of a run that has its slot, until its command starts (end)
         self.guard = threading.RLock()
 
     def arm(self, command, pinned=False):
@@ -525,6 +571,10 @@ class WaitMarker:
 
     def on_signal(self, signum, frame):
         self.drop()
+        ASK.leave(ASK.where)  # a slot another Mac gave this run goes to the next one there
+        taken, self.taken = self.taken, None
+        if taken:
+            taken()
         handler = self.previous.get(signum, signal.SIG_DFL)
         if callable(handler):
             return handler(signum, frame)
@@ -533,6 +583,12 @@ class WaitMarker:
         signal.signal(signum, signal.SIG_DFL)  # as before: the signal ends heavy
         os.kill(os.getpid(), signum)
         return None
+
+    def hold(self, give_back):
+        """The run has a slot, and its command starts later (end): a signal until then calls give_back."""
+        if self.command is not None and not self.ended:
+            self.taken = give_back
+            self.catch()
 
     def drop(self):
         """Removes the file while its flock is held, so no reader or pruner sees it free in between."""
@@ -550,7 +606,7 @@ class WaitMarker:
                 pass
 
     def end(self):
-        self.ended = True
+        self.ended, self.taken = True, None
         self.drop()
         try:
             self.uncatch()
@@ -569,8 +625,15 @@ WAIT = WaitMarker()
 LINE_WAIT = re.compile(r"line-(\d+)-(\d+)\.wait")
 
 
+# One run waiting: when it started waiting, its heavy's pid, its project, whether it is an active edit (Who), and whether
+# its file says so (known): a copy of heavy from before 2026-12-28 writes neither. A run on another Mac has a token and
+# that Mac's name in place of a pid (asked).
+Place = collections.namedtuple("Place", "ns pid project edit known token mac", defaults=("", ""))
+LINE_BODY = 256  # bytes read of a place's file. A longer body would reach a copy of heavy from before cut short.
+
+
 def line_waiting(folder, busy, fixed=False, now=None):
-    """[(ns, pid)] for each other process's run in line for a numbered slot in folder, oldest first (LinePlace): a
+    """[Place] for each other process's run in line for a numbered slot in folder, oldest first (LinePlace): a
     line-<ns>-<pid>.wait file whose flock its run holds and whose run tried within LINE_FRESH. A file whose flock is free
     is a dead run's and is removed. busy is how many slots are held: a run whose own fixed count (HEAVY_SLOTS)
     is that full can't take the free one, so it doesn't count, and for a caller with a fixed count (fixed) neither does
@@ -601,14 +664,15 @@ def line_waiting(folder, busy, fixed=False, now=None):
                 continue
             if abs(now - info.st_mtime) > LINE_FRESH:
                 continue
+            body = None
             try:
-                body = json.loads(os.read(fd, 256))
+                body = json.loads(os.read(fd, LINE_BODY))
                 count = body["count"] if fixed or body["fixed"] else None
                 if count is not None and count <= busy:
                     continue
             except (ValueError, TypeError, KeyError):
                 pass  # not whole: it counts, for LINE_FRESH at most
-            found.append((int(match.group(1)), int(match.group(2))))
+            found.append(read_place(match, body))
         except OSError:
             continue
         finally:
@@ -616,10 +680,18 @@ def line_waiting(folder, busy, fixed=False, now=None):
     return sorted(found)
 
 
+def read_place(match, body):
+    """The Place a waiting run's file names: match is its name's (ns, pid), body what it holds."""
+    known = isinstance(body, dict) and body.get("v") == 2 and isinstance(body.get("project"), str)
+    return Place(int(match.group(1)), int(match.group(2)), body["project"] if known else "",
+                 known and body.get("edit") is True, known)
+
+
 class LinePlace(WaitMarker):
     """This run's place in line for a numbered slot here: line-<ns>-<pid>.wait in the slot folder, under this process's
     flock, where ns is when the run started waiting. Its mtime is the run's last try, and it holds {"count", "fixed"},
-    the slot count that try saw and whether that count is fixed. The run markers (run-*.wait) can't be the line: they
+    the slot count that try saw and whether that count is fixed, and {"v": 2, "project", "edit"}, whose run it is
+    (Who), for its turn (turns). The run markers (run-*.wait) can't be the line: they
     also cover waits for a worker, the load cap or another Mac. Copies of heavy from before 2026-12-23 read neither
     name nor file, so they race as they did and nothing here holds them back.
 
@@ -627,7 +699,7 @@ class LinePlace(WaitMarker):
     does a run marker. Nothing here ever fails a run: without its file a run waits as before, and only the runs that
     came later stop seeing it."""
 
-    def keep(self, since, count, fixed):
+    def keep(self, since, body):
         """Under take.lock, after a try that took no slot."""
         with self.guard:
             if self.ended:
@@ -639,7 +711,7 @@ class LinePlace(WaitMarker):
                     if not self.lock.take():
                         raise OSError(f"{self.lock.path} is held")
                 # Padded over the old body, the pid FileLock wrote included.
-                os.pwrite(self.lock.fd, json.dumps({"count": count, "fixed": fixed}).encode().ljust(64), 0)
+                os.pwrite(self.lock.fd, json.dumps(body).encode().ljust(LINE_BODY - 1), 0)
                 self.touch()
             except Exception:  # noqa: BLE001 - the line never stops a run
                 self.leave()
@@ -661,6 +733,512 @@ class LinePlace(WaitMarker):
             pass
 
 
+# ---------------------------------------------------------------- whose turn it is
+
+TURN_FILE = "turn.json"   # in the slot folder (turn_state): who had the last turns there, and who is owed one
+ORDER_OFF = "order-off"   # a file by this name in the slot folder puts every run back in the order it started waiting
+TURNS_KEPT = 50           # projects TURN_FILE remembers, the newest
+RUNS_KEPT = 200           # and runs passed, and turns given back
+RUNS_AGE = 86400 * 10**9  # for this long, in ns
+
+
+def same_project(claimed, project):
+    """Whether claimed names project: its own name here, or its repository's folder or origin name (projects.find)."""
+    config = projects.PROJECTS.get(project) or {}
+    names = {project, *config.get("folders", ()), *(origin.split("/")[-1] for origin in config.get("origins", ()))}
+    return isinstance(claimed, str) and bool(project) and claimed.lower() in {name.lower() for name in names}
+
+
+def valid_edit(claim, project):
+    """{"request", "revision", "project"} from an edit's claim, or None unless every part reads and names project."""
+    if not isinstance(claim, dict) or not same_project(claim.get("project"), project):
+        return None
+    request, revision = claim.get("request"), claim.get("revision")
+    if not isinstance(request, str) or not re.fullmatch(r"[\w.:-]{1,128}", request) or type(revision) is not int or revision < 1:
+        return None
+    return {"request": request, "revision": revision, "project": project}
+
+
+def edit_claim(project):
+    """The active edit this run belongs to (valid_edit), or None: no runtime, no edit, or anything it can't read. project()
+    names the run's project, asked only once there is an edit."""
+    return None
+
+
+def short_name(project):
+    """project as a place's file holds it: ASCII, and short enough that the file stays within LINE_BODY."""
+    return project.encode("ascii", "replace").decode()[:60]
+
+
+class Who:
+    """Whose run this is: its project, from the repository and never the worktree's or branch's name, and the active edit
+    it belongs to. The edit is read again at each try and holds only while it is the same request at the same revision:
+    once it is gone or another, the run is ordinary for good. Inert (no project, no edit) until run_main arms it."""
+
+    def __init__(self, project="", read=None):
+        self.cwd, self.name, self.read = None, None if project is None else short_name(project), read
+        self.claim, self.asked, self.lapsed = None, False, False
+        self.guard = threading.RLock()  # stream()'s heartbeat asks too
+
+    def arm(self, cwd):
+        self.__init__(None, edit_claim)
+        self.cwd = cwd
+
+    def project(self):
+        with self.guard:
+            if self.name is None:
+                self.name = short_name(project_of(self.cwd))
+            return self.name
+
+    def edit(self):
+        with self.guard:
+            if self.lapsed or self.read is None:
+                return None
+            try:
+                now = self.read(self.project)
+            except Exception:  # noqa: BLE001 - as edit_claim
+                now = None
+            if not self.asked:
+                self.asked, self.claim = True, now
+            if now is None or now != self.claim:
+                self.lapsed = True
+                return None
+            return now
+
+
+def project_of(cwd):
+    """The project's name for the repository cwd is in, as repo_info gives it and a sent run's cache is named, or "" outside
+    one. One git process."""
+    try:
+        top, common = git_folders(cwd)
+        if not top:
+            return ""
+        folder = os.path.basename(os.path.dirname(common)) if os.path.basename(common) == ".git" else \
+            os.path.basename(common).removesuffix(".git")
+        return projects.find(git(top, "remote", "get-url", "origin", check=False, timeout=10), folder)[0]
+    except Exception:  # noqa: BLE001 - it shares the turn of the runs with no project
+        return ""
+
+
+WHO = Who()  # one per heavy process
+
+
+def place_body(me):
+    return {"v": 2, "project": me.project, "edit": me.edit}
+
+
+def turns(places, served, owed, now=None):
+    """The waiting runs in the order free slots go to them, land jobs apart: an active edit first, the oldest edit first,
+    and after each edit that passed an ordinary run (owed), one ordinary run. Ordinary runs go by project, each project's
+    oldest first, and the project that has waited longest for a turn goes next: since its last turn (served), or since
+    its oldest run started waiting when that is later. So a project that just came waits behind those already here,
+    however many new ones come, and every run's turn comes after a bounded number of others.
+
+    A run of a heavy from before this order (not known) starts only once every run that came before it has, whatever its
+    turn, so it is a project of its own with no turn until it is the oldest here. The others then never wait for a run
+    that waits for them, and as the older ones go, its turn comes."""
+    now = time.time_ns() if now is None else now
+    left, served = sorted(places), dict(served)
+    while left:
+        edits, oldest = [p for p in left if p.edit], {}
+        for p in left:
+            if not p.edit and (p.known or p is left[0]):
+                oldest.setdefault((p.known, p.project), p)
+        if edits and not (owed and oldest):
+            pick, owed = edits[0], bool(oldest)
+        else:
+            pick = min(oldest.values(), key=lambda p: (max(served.get(p.project, 0) if p.known else 0, p.ns), p))
+            owed = False
+            if pick.known:
+                now += 1
+                served[pick.project] = max(now, *(p.ns + 1 for p in left))
+        left.remove(pick)
+        yield pick
+
+
+def turned_off(folder):
+    return os.path.exists(os.path.join(folder, ORDER_OFF))
+
+
+def runs_before(folder, others, me):
+    """The runs whose turns come before mine, in order."""
+    if turned_off(folder):
+        return sorted(p for p in others if p[:2] < me[:2])
+    before = []
+    for place in turns(others + [me], *read_turn(folder)):
+        if place is me:
+            break
+        before.append(place)
+    return before
+
+
+def runs_ahead(folder, before, me, spare):
+    """The runs of before (runs_before) that keep me from one of the spare free slots, or []. Each run before me has one of
+    them, which stays its own until it starts or is gone, and I may take one past those. But never past an older run of my
+    own project and class (a run outside a repository has no project). Any other is passed so once at most, and one an edit
+    passed by turn (owed) by no other edit: whoever tries most often would otherwise go first each time a slot frees, for
+    as long as two are free."""
+    if len(before) >= spare:
+        return before[:max(1, spare)]
+    if turned_off(folder):
+        return []
+    state = turn_state(folder)
+    passed = {ns for _at, ns in state["passed"]}
+    return [p for p in before if p.ns in passed or me.project and (p.project, p.edit) == (me.project, me.edit)
+            or me.edit and state["owed"] and not p.edit]
+
+
+def yield_text(ahead, me):
+    """"yielding to an earlier run (pid 12 and 1 more) waiting for 5 min, which go first"."""
+    first = ahead[0]
+    more = f" and {len(ahead) - 1} more" if len(ahead) > 1 else ""
+    what = "an active edit" if first.edit and not me.edit else "an earlier run" if first[:2] < me[:2] else \
+        "another project's turn"
+    who = f"on {first.mac}" if first.token else f"pid {first.pid}"
+    return (f"yielding to {what} ({who}{more}) waiting for {hold_age(time.time() - first.ns / 1e9)}, "
+            f"which go{'' if more else 'es'} first")
+
+
+def turn_state(folder):
+    """TURN_FILE as {"served": {project: ns of its last turn}, "owed": whether an edit passed an ordinary run that has had no
+    turn since, "owes": when each such edit did, "passed": (the turn that went past it, when it started waiting) for each run
+    another went past, "undone": {ns of a turn that was given back: its project's turn before it}, "n": how often it was
+    written}. Each turn is named by its ns, so what it did can be undone. Anything it can't read is no turn yet, and so is a
+    turn in the future."""
+    try:
+        with open(os.path.join(folder, TURN_FILE)) as f:
+            found = json.load(f)
+        now = time.time_ns()
+        if found["v"] == 1:
+            owes = [at for at in found.get("owes", []) if type(at) is int]
+            return {"served": {str(k): v for k, v in found["served"].items() if type(v) is int and 0 < v <= now},
+                    "owed": found["owed"] is True, "owes": owes or [0] * (found["owed"] is True),
+                    "passed": read_passed(found.get("passed", [])),
+                    "undone": {int(k): v for k, v in found.get("undone", {}).items() if type(v) is int},
+                    "n": found["n"] if type(found.get("n")) is int else 0}
+    except Exception:  # noqa: BLE001 - whatever the file holds
+        pass
+    return {"served": {}, "owed": False, "owes": [], "passed": [], "undone": {}, "n": 0}
+
+
+def read_passed(found):
+    """"passed" as its file holds it, without what doesn't read. The first copy of this order wrote only when the run started
+    waiting, which reads as passed by turn 0."""
+    passed = [(0, int(p)) if isinstance(p, str) and p.isdigit() else tuple(p) if isinstance(p, (list, tuple)) else () for p in found]
+    return [p for p in passed if len(p) == 2 and all(type(ns) is int for ns in p)]
+
+
+def read_turn(folder):
+    """(served, owed) from TURN_FILE."""
+    state = turn_state(folder)
+    return state["served"], state["owed"]
+
+
+def newest(times):
+    """The newest RUNS_KEPT of times (ns), without those over RUNS_AGE old."""
+    return sorted(at for at in times if time.time_ns() - at < RUNS_AGE)[-RUNS_KEPT:]
+
+
+def write_turn(folder, served, owes, passed=(), n=0, undone=None):
+    """owes is turn_state's, or whether a turn is owed at all, and passed is turn_state's too."""
+    path, undone = os.path.join(folder, TURN_FILE), undone or {}
+    kept = dict(sorted(served.items(), key=lambda kv: kv[1])[-TURNS_KEPT:])
+    owes = [0] if owes is True else sorted(owes or [])[-RUNS_KEPT:]
+    waited = set(newest({ns for _at, ns in passed}))
+    try:
+        with open(path + ".tmp", "w") as f:
+            json.dump({"v": 1, "served": kept, "owed": bool(owes), "owes": owes,
+                       "passed": sorted((at, ns) for at, ns in set(passed) if ns in waited),
+                       "undone": {str(at): undone[at] for at in newest(undone)}, "n": n + 1}, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass  # the turn is lost, and the next one goes by the last that was written
+
+
+def note_turn(folder, me, others, before=()):
+    """Records under take.lock that a slot here is me's, past the others waiting and the runs whose turns came before.
+    Returns what give_turn_back needs. An edit uses up no project's turn. A run stays passed until it gets a slot, also
+    while it is in no line here, on its way from another Mac or waiting for something else."""
+    state, now = turn_state(folder), time.time_ns()
+    passed = [p for p in state["passed"] if p[1] != me.ns] + [(now, p.ns) for p in before]
+    turn = {"project": None if me.edit else me.project, "was": 0 if me.edit else state["served"].get(me.project, 0), "at": now,
+            "passed": [p for p in state["passed"] if p[1] == me.ns], "owes": state["owes"]}
+    if me.edit:
+        owes = []
+        if any(not p.edit for p in others):
+            owes, turn["owes"] = [*state["owes"], now], []  # nothing was used up
+    else:
+        owes, state["served"][me.project] = [], now
+    write_turn(folder, state["served"], owes, passed, state["n"], state["undone"])
+    return turn
+
+
+def give_turn_back(folder, turn):
+    """Undoes note_turn for a run that never started: its project's last turn, unless it has had another since, the turns
+    ordinary runs were owed, which this one used up, and its passes: the runs it went past are passed no more, and it is
+    itself again by each run that did go past it. An edit's own debt goes. Turns given back in any order leave what was
+    there without them: undone says which turns never happened, so none of them comes back."""
+    state = turn_state(folder)
+    served, project, undone, was = state["served"], turn["project"], dict(state["undone"]), turn["was"]
+    undone[turn["at"]] = was
+    if project is not None and served.get(project) == turn["at"]:
+        while undone.get(was, was) < was:
+            was = undone[was]
+        del served[project]
+        if was:
+            served[project] = was
+    owes = {*state["owes"], *turn["owes"]} - set(undone)
+    passed = [p for p in state["passed"] + read_passed(turn["passed"]) if p[0] not in undone]
+    write_turn(folder, served, owes, passed, state["n"], undone)
+
+
+# ---------------------------------------------------------------- runs on other Macs that want a slot here
+
+# The Mac that runs a job decides when it starts, and is the only one that does. A run elsewhere asks it first (Ask, `heavy
+# --ask`), before anything is copied, and it answers under its own take.lock from its own line and turns. So each run
+# elsewhere has a file here, ask-<ns>-<token>.json, ns when it started waiting: {"state": "waiting" (it has no slot yet),
+# "admitted" (a free slot is its own until it comes) or "coming" (it comes without one: a land job, or --there), "mac",
+# "project", "edit", "land", "n", "at" when it last asked, "kept" since when a free slot was kept for it, "turn"
+# (note_turn)}. No process here holds it, so it ends by its age.
+#
+# These files and the places in line are together the runs that have not started here, and clear() reads them all at once: a
+# slot given to a run (admitted) is no start, so an older run with one still goes before a newer run of its project. A run
+# leaves the list only when it takes its slot, leaves or runs out of time. So one that is here but not in line yet (its copy,
+# another run in its folder) has a file too, made on arrival when it brought none (came) and kept fresh until then
+# (keep_coming). "mirror" is the folder it needs while another run holds that, and "stuck" says the holder's command runs
+# (at_mirror).
+#
+# What a run says can arrive late or out of order: an ask that timed out there may run here after the run left, or after
+# it started. So each word of a run's has a number, one more than the last, and one that isn't newer than what this Mac
+# heard already does nothing. When the run leaves, or is here, gone-<token>.json keeps that number for COME_MAX, so no
+# late word brings its file back and holds a slot for nobody.
+#
+# ns stays what the first word gave it: a sender whose clock is ahead has no arrival this Mac can use (sent_arrival), and
+# a new one at each word would send its run to the back of the line. The answer says it, and the run brings it along.
+ASK_FILE = re.compile(r"ask-(\d{20})-([0-9a-f]{16})\.json")
+GONE_FILE = re.compile(r"gone-[0-9a-f]{16}\.json")
+ASK_LOCK_WAIT = 5.0     # seconds an ask waits for take.lock before it answers that it can't say
+ASK_TIMEOUT = 20.0      # seconds the run that asks waits for the answer
+ASK_KEPT = hostload.CACHE_TTL + 2 * POLL  # seconds a free slot is kept for a run that must first see it from another Mac
+ASK_AGE = 30 * 60.0     # seconds a waiting run that never asked again counts
+ASK_AGAIN = ASK_AGE / 3  # seconds after which it says again that it waits
+COME_MAX = 3 * 60.0     # seconds a run on its way counts, the copy included
+COME_AGAIN = 60.0       # seconds after which a landing on its way says so again, so a copy of any length keeps its place
+Asked = collections.namedtuple("Asked", "place land state path body")
+
+
+def asked(folder, mine=None, now=None):
+    """[Asked] for each run on another Mac that waits for a slot here or is on its way, oldest first, without the one whose
+    token is mine. Under take.lock: a file past its age goes, and with it the turn of a run that never came."""
+    now, found = time.time() if now is None else now, []
+    for name in sorted(os.listdir(folder)):
+        match, path = ASK_FILE.fullmatch(name), os.path.join(folder, name)
+        if GONE_FILE.fullmatch(name) and abs(now - os.stat(path).st_mtime) > COME_MAX:
+            os.unlink(path)
+        if not match or match.group(2) == mine:
+            continue
+        body = read_ask(path)
+        state, kept = body.get("state"), body.get("kept")
+        limit = ASK_AGE if state == "waiting" else COME_MAX
+        land = body.get("land") is True
+        if not body or abs(now - body["at"]) > limit or state == "waiting" and kept and now - kept > ASK_KEPT:
+            drop_ask(folder, path)
+            continue
+        found.append(Asked(Place(int(match.group(1)), 0, body["project"], body.get("edit") is True, True, match.group(2),
+                                 body["mac"]), land, state, path, body))
+    return found
+
+
+def read_ask(path):
+    """An ask file's body, or {} for one that isn't whole."""
+    try:
+        with open(path) as f:
+            body = json.load(f)
+        whole = body["state"] in ("waiting", "admitted", "coming") and isinstance(body["at"], (int, float)) \
+            and isinstance(body["project"], str) and isinstance(body["mac"], str) and isinstance(body.get("kept") or 0, (int, float)) \
+            and type(body.get("n", 0)) is int
+        return body if whole else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def write_ask(path, body):
+    with open(path + ".tmp", "w") as f:
+        json.dump(body, f)
+    os.replace(path + ".tmp", path)
+
+
+def drop_ask(folder, path):
+    """Removes an ask file, and gives back the turn of a run that was admitted and never took its slot."""
+    body = read_ask(path)
+    try:
+        os.unlink(path)
+    except OSError:
+        return
+    if body.get("state") == "admitted":
+        try:
+            give_turn_back(folder, body["turn"])
+        except (KeyError, TypeError, ValueError):
+            pass
+
+
+def answer_ask(ask):
+    """`heavy --ask <json>`: another Mac's run asks for a slot here ("ask"), says that it waits ("wait"), that it comes
+    whatever the answer ("come"), or that it doesn't want one any more ("leave"). n numbers its words. Prints {"go",
+    "why", "mixed", "since"}: mixed for a heavy from before the turns in its line, since the run's arrival here."""
+    here, token, since, n = hostload.this_mac(), ask["token"], ask["since"], ask["n"]
+    if not re.fullmatch(r"[0-9a-f]{16}", token) or type(since) is not int or not 0 < since < 10**20 or type(n) is not int or n < 1:
+        sys.exit("no such run")
+    project, command = short_name(str(ask["project"])), ask["command"]
+    GATE_OPEN[0] = ask.get("open") is True  # the sender's word that no Mac is free, as when it kept the run itself
+    slots = Slots(slot_count(here), out=lambda _text: None, ui=bool(drives_ui(command)),
+                  land=sent_landing({"land": ask.get("land"), "cache": f"{project}.git"}, command))
+    claim = valid_edit(ask.get("edit"), project)
+    slots.who, slots.token, slots.arrived = Who(project, lambda _project: claim), token, sent_arrival(since) or time.time_ns()
+    receipt = None
+    go, why = slots.admit(str(ask.get("mac"))[:60], ask["how"], n, receipt)
+    print(json.dumps({"go": go, "why": why, "mixed": PLACED.get("order") == "old waiter", "since": slots.arrived}))
+
+
+def sent_arrival(since):
+    """When a run another Mac sent started waiting, as that Mac says, or None for an implausible time. Its clock may run a
+    little ahead."""
+    return since if type(since) is int and -10**9 <= time.time_ns() - since <= 86400 * 10**9 else None
+
+
+class Ask:
+    """This run's side of the asks. where is {mac: (whether it asked as an edit, when)} for each Mac that has its file,
+    claim the Mac whose slot is its own, old the Macs whose heavy knows no --ask, which take a run as it comes, mixed those
+    where such a heavy waited in line when it last answered, since when it started waiting, and arrivals what each Mac
+    that answered makes of that. Inert until run_main arms it and main() names its command."""
+
+    def __init__(self, command=None):
+        self.armed, self.command, self.token, self.since = False, command, secrets.token_hex(8), None
+        self.where, self.claim, self.old, self.mixed, self.leaving = {}, None, set(), set(), []
+        self.arrivals, self.said, self.coming = {}, 0, None
+        self.guard = threading.RLock()  # a landing's reminders (remind) ask from a thread of their own
+
+    def ask(self, mac, how, slots, wait=ASK_TIMEOUT, unless=None):
+        """The Mac's answer, {"go", "why"}, or None when it gave none, or when unless was set first."""
+        edit = None if slots.land or how == "leave" else slots.who.edit()
+        body = {"how": how, "token": self.token, "since": self.arrivals.get(mac) or slots.arrived or self.since or 1,
+                "mac": mac_name(hostload.this_mac()), "project": slots.who.project(), "command": self.command,
+                "land": bool(slots.land), "edit": edit, "open": GATE_OPEN[0]}
+        if self.armed:
+            WAIT.catch()  # a heavy stopped from here on takes its file there back (on_signal)
+        with self.guard:
+            if unless is not None and unless.is_set():
+                return None
+            self.said += 1
+            body["n"], self.since = self.said, slots.arrived or self.since or 1
+            self.where[mac] = (bool(edit), time.monotonic())  # before it answers: an answer that got lost left its file there
+        answer = self.send(mac, body, wait)
+        if answer:
+            (self.mixed.add if answer.get("mixed") else self.mixed.discard)(mac)
+            if type(answer.get("since")) is int:
+                self.arrivals[mac] = answer["since"]
+        elif mac in self.old:
+            self.where.pop(mac, None)
+        return answer
+
+    def send(self, mac, body, wait=ASK_TIMEOUT):
+        try:
+            done = subprocess.run(self.call(mac, body), capture_output=True, text=True, timeout=wait, stdin=subprocess.DEVNULL)
+            if done.returncode == 2 and "unknown option --ask" in done.stderr:
+                self.old.add(mac)
+                return None
+            answer = json.loads(done.stdout.strip().splitlines()[-1]) if done.returncode == 0 else None
+            return answer if isinstance(answer, dict) and isinstance(answer.get("go"), bool) else None
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
+
+    def call(self, mac, body):
+        return ssh_command(hostload.MACS[mac]["ssh"], "exec /usr/bin/python3 " + REMOTE_HEAVY + " --ask " +
+                           shlex.quote(json.dumps(body, separators=(",", ":"))))
+
+    def wait(self, macs, slots):
+        """Tells each Mac that could take this run that it waits, once, and again when it is no edit any more or the Mac is
+        about to forget it, so its turn there comes before a later run's from any Mac."""
+        edit, now = bool(not slots.land and slots.who.edit()), time.monotonic()
+        due = [mac for mac in macs if mac not in self.old and mac != self.claim
+               and (mac not in self.where or self.where[mac][0] != edit or now - self.where[mac][1] > ASK_AGAIN)]
+        askers = [threading.Thread(target=self.ask, args=(mac, "wait", slots), daemon=True) for mac in due]
+        for asker in askers:
+            asker.start()
+        for asker in askers:
+            asker.join(ASK_TIMEOUT)
+
+    def come(self, mac, slots):
+        """Tells a Mac this run is on its way without a slot there, unless it needs none (a Python-only gate). A landing says
+        so again until it is there (arriving), so a slow copy never costs it its place."""
+        if self.command is not None and not getattr(slots, "slotless", False) and mac != self.claim and mac not in self.old:
+            slots.arrive()
+            self.ask(mac, "come", slots)
+            self.claim = None if mac in self.old else mac
+            if self.claim and slots.land:
+                self.arriving()
+                self.coming = threading.Event()
+                threading.Thread(target=self.remind, args=(mac, slots, self.coming), daemon=True).start()
+        if mac in self.old:
+            PLACED["order"] = "old receiver"
+        elif mac in self.mixed:
+            PLACED["order"] = "old waiter"
+        else:
+            PLACED.pop("order", None)
+
+    def remind(self, mac, slots, over):
+        while not over.wait(COME_AGAIN):
+            self.ask(mac, "come", slots, unless=over)
+
+    def arriving(self):
+        """The run's own connection to that Mac opens now, so it says no more here. The number of its last word."""
+        with self.guard:
+            if self.coming:
+                self.coming.set()
+            return self.said
+
+    def leave(self, macs):
+        """Takes this run's file off each Mac, without waiting for it: a file that stays ends by its age."""
+        for mac in list(macs):
+            with self.guard:
+                if mac == self.claim:
+                    self.arriving()
+                    self.claim = None
+                if not self.where.pop(mac, None):
+                    continue
+                self.said += 1
+                body = {"how": "leave", "token": self.token, "since": self.since, "n": self.said, "project": "", "command": []}
+            try:
+                self.leaving.append(subprocess.Popen(self.call(mac, body), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                                     stderr=subprocess.DEVNULL, start_new_session=True))
+            except OSError:
+                pass
+
+    def started(self):
+        """Its command runs on the Mac it was sent to, which took the file off itself."""
+        self.where.pop(self.claim, None)
+        self.claim = None
+
+
+ASK = Ask()  # one per heavy process
+
+
+def move_targets(snap):
+    """{mac: how many more runs it takes} for each Mac snap would send this run to, best first: its target, then what
+    hostload.choose_among picks without that one, and so on."""
+    macs, over = dict(snap.get("macs") or {}), bool(snap.get("all_over"))
+    mac, found = snap["other"], {}
+    while mac is not None:
+        found[mac] = max(1, hostload.room(macs.pop(mac, None) or snap.get("theirs"), over))
+        if not macs:
+            break
+        choice, mac = hostload.choose_among(snap["mine"], macs, hostload.is_daily(snap["here"]))
+        # choose_among sees only the Macs left, so when they all fail a memory gate it would open one: only snap's own say does.
+        if choice != "there" or not hostload.takes_now(mac, macs[mac], over):
+            break
+    return found
+
+
 class Slots:
     """This Mac's slots. A plain UI hold leaves them as they are: builds run beside it at nice 10 (user,
     2026-12-08). While an exclusive hold (a pixel or timing capture, hostload.exclusive) holds the Mac, every slot
@@ -674,14 +1252,21 @@ class Slots:
     heavies starting together see each other's slot.
 
     A land-queue job (land, hostload.LAND unless given) goes first: while it waits it keeps a marker in the slot
-    folder (land_waiting), and no other job takes a free slot while a live marker exists. Land jobs go among
-    themselves in marker order. When every numbered slot is held, a land job may take the land slot
-    (hostload.LAND_SLOT), which only one land job holds at a time and no other job ever takes.
+    folder (land_waiting), and no other job takes the free slots the live markers cover. Land jobs start in the order
+    they started waiting, one still on its way from another Mac included (asked): the next waits for it however many
+    slots are free, unless it can't start whatever the slots, for a UI hold this one passes or a run in its folder.
+    When every numbered slot is held, a land job may take the land slot (hostload.LAND_SLOT), which only one land job holds at a
+    time and no other job ever takes.
 
-    The other jobs go in the order they started waiting (2026-12-23): one that could take a slot here keeps a place
-    (LinePlace), and a run takes a free slot only when more are free than earlier runs wait for (line_waiting). A run
-    that can't take one now, for a hold, a saver mode, a memory gate or elsewhere, keeps none, and gets its old place
-    back once it can."""
+    The other jobs take turns (turns, 2026-12-28; before that, the order they started waiting): one that could take a
+    slot here keeps a place (LinePlace), and a run takes a free slot only when its turn is among the free ones
+    (runs_ahead). None starts before an older one of its project and class, one that has a slot but isn't here yet
+    included. A run that can't take one now, for a hold, a saver mode, a memory gate or elsewhere, keeps none, and
+    gets its old place back once it can.
+
+    Every start in a numbered slot here is decided in one place, clear(), under take.lock: for a run on this Mac or one
+    that arrived (take), and for one that asks from another Mac before it is copied (admit). offer and seek are the
+    asking side."""
 
     def __init__(self, count, folder=SLOT_DIR, held=None, offscreen=None, out=say, saver=None, ui=False, land=None):
         self.counter = count if callable(count) else (lambda: count)
@@ -700,14 +1285,28 @@ class Slots:
         self.fixed = not callable(count)
         self.line = LinePlace(folder)
         self.arrived = None  # when this run started waiting, in ns: its place in line
+        self.who = WHO  # whose run it is; serve_run gives the sender's
+        self.running = False  # express_watch: the command runs already, so its edit asks for no turn ahead of others
+        self.others = []  # the other runs in line at the last try
+        self.token = None  # the name of this run's ask file here, when it came from another Mac (Ask)
+        self.turn = None  # note_turn's, for a start that may still fail
+        self.confirm = None  # serve_run: asks the sender whether this is still the active edit
+        self.took = None  # "land", "edit" or "ordinary": what it took its slot as
+        self.offer_why = None
+        self.slotless = False  # main(): a Python-only gate, which needs no numbered slot on the Mac it goes to
+        # serve_run: the folder this run's copy is in, while it holds that, and whether it is still getting there (came).
+        self.mirror, self.preparing = None, False
+        self.sender = None  # the name of the Mac it came from
+        self.wanted = []  # the tokens of the runs this one waits for that need its folder, at the last try (step_aside)
+        self.passing = False  # a UI hold is on that this run passes, so one it stops doesn't hold this one
+        self.stopped = False  # the last try never came to the slots: a hold or a saver mode stops this run
 
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
         whatever the command), or a hold stops this command (an exclusive one, or any for a UI run), unless the
         command is an offscreen check, or this Mac is rented and the command off its list (elsewhere)."""
-        if self.arrived is None:
-            # A run that waited for a worker or the UI Mac first has waited since then.
-            self.arrived = int(WAIT.since * 1e9) if WAIT.live and WAIT.since else time.time_ns()
+        self.arrive()
+        self.preparing, self.wanted, self.stopped = False, [], True
         if self.elsewhere:
             self.why = self.elsewhere
             self.unqueue()
@@ -723,50 +1322,31 @@ class Slots:
             if not self.offscreen and blocking:
                 self.why = hold_why  # Notes's land reads this line as written
                 if self.land:
-                    self.queue_in_turn()  # its place in line holds through the hold
+                    self.queue_in_turn("held")  # its place in line holds through the hold
                 else:
                     self.line.leave()  # a run the hold doesn't stop may go first
+                    self.leave_line_there()
                 return None
             beside = not self.offscreen
             if not beside and not self.told:
                 self.told = True
                 self.out(f"{hold_why}, but {self.offscreen} renders offscreen, so it takes a slot when there is room.")
-        self.why = None
+        self.why, self.passing, self.stopped = None, bool(held), False
+        if not self.land:
+            self.who.project()  # before the lock: it may run git
         turn = self.take_turn()
         try:
-            self.count = self.counter()
-            files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
-            top = max([self.count] + [int(n[4:-5]) for n in files])
-            busy = [i for i in range(1, top + 1) if held_elsewhere(os.path.join(self.folder, f"slot{i}.lock"))]
-            mine = os.path.basename(self.marker.path) if self.marker else None
-            waiting = land_waiting(self.folder, mine)
-            free = self.count - len(busy)
-            ahead = [] if self.land else self.earlier(len(busy))
-            if self.land:
-                # Earlier land jobs get the free slots first, and the land slot.
-                ahead = [w for w in waiting if mine is None or w[0] < mine]
-                if ahead and free <= len(ahead):
-                    self.why = f"{len(ahead)} earlier land-queue job{'s' if len(ahead) > 1 else ''} go first"
-                    self.queue()
-                    return None
-                if free <= 0:
+            mine = self.own_ask()  # first: it says when this run started waiting
+            me = self.place()
+            busy, top, ahead = self.clear(me, mine)
+            if ahead is None and me.edit and self.confirm and not self.confirm():
+                # The sender's edit was revised or ended since its last word, or it didn't answer: this try is an ordinary run's.
+                me = me._replace(edit=False)
+                busy, top, ahead = self.clear(me, mine)
+            if ahead is not None:
+                if self.land and self.free <= 0 and not self.why:
                     return self.take_land(max(self.count, len(busy)))
-            elif waiting and free <= len(waiting):
-                _name, pid, since = waiting[0]
-                more = f" and {len(waiting) - 1} more" if len(waiting) > 1 else ""
-                self.why = (f"yielding to a land-queue job (pid {pid}{more}) waiting here for "
-                            f"{hold_age(time.time() - since)}, which goes first")
-                self.keep_place()
-                return None
-            elif ahead and 0 < free <= len(waiting) + len(ahead):
-                since, pid = ahead[0]
-                more = f" and {len(ahead) - 1} more" if len(ahead) > 1 else ""
-                self.why = (f"yielding to an earlier run (pid {pid}{more}) waiting for "
-                            f"{hold_age(time.time() - since / 1e9)}, which go{'' if more else 'es'} first")
-                self.keep_place()
-                return None
-            if len(busy) >= self.count:
-                self.keep_place()
+                self.keep_place(me, mine)
                 return None
             if beside and not self.told:
                 self.told = True
@@ -777,31 +1357,390 @@ class Slots:
                 lock = FileLock(os.path.join(self.folder, f"slot{i}.lock"))
                 if lock.take():
                     self.mine, self.number = lock, i
+                    if not self.land:
+                        self.turn = self.own_turn(mine) or note_turn(self.folder, me, self.others, self.before)
+                    self.took = PLACED["class"] = "land" if self.land else "edit" if me.edit else "ordinary"
+                    if PLACED.get("order") == "old receiver":
+                        del PLACED["order"]  # it was sent to one, which never started it
                     if self.marker:
                         self.out(f"this land-queue job goes ahead of every other job waiting here, into slot {i}.")
                     self.unqueue()
+                    WAIT.hold(self.unstarted_soon)
                     return i
-            self.keep_place()
+            self.keep_place(me, mine)
             return None
         finally:
             turn.release()
 
-    def earlier(self, busy):
-        """The runs ahead of this one in line (line_waiting), or none after any error: then it races, as before."""
-        try:
-            return [run for run in line_waiting(self.folder, busy, self.fixed) if run < (self.arrived, os.getpid())]
-        except Exception:  # noqa: BLE001 - the line never stops a run
-            return []
+    def clear(self, me, mine=None, strict=False):
+        """Whether a free slot here is this run's, under take.lock: (the numbered slots held, the highest number in use, None
+        when one is, else the runs it yields to, with why). free is how many slots are free of a run that holds one or
+        was admitted to one, before is the runs whose turns come before this one's. mine is this run's own ask, whose slot
+        is its own once admitted. strict is admit()'s: the run asks from another Mac, and nothing here may go unread.
 
-    def keep_place(self):
-        """This run's place in line, made or refreshed, under take.lock. A land job has its own line, and a run a closed
-        memory gate keeps out (slot_count's shut) can't take a slot another run may."""
+        Who waits for whom, so that two never wait for each other: a landing for the landings before it. A run with a slot
+        of its own (admitted) for the older ones with one, when they are of its project and class or no slot is left past
+        theirs. Any other run for the landings, for every slot already given and for its turn, and it never starts before an
+        older run of its project and class. But one that only asks from another Mac may be given a slot while an older one
+        has one, so both are copied at once."""
+        self.count, self.why = self.counter(), None
+        files = [n for n in os.listdir(self.folder) if re.fullmatch(r"slot\d+\.lock", n)]
+        top = max([self.count] + [int(n[4:-5]) for n in files])
+        busy = [i for i in range(1, top + 1) if held_elsewhere(os.path.join(self.folder, f"slot{i}.lock"))]
+        try:
+            asks = asked(self.folder, self.token)
+        except Exception:  # noqa: BLE001 - a run here goes by those it can read
+            if strict:
+                raise
+            asks = []
+        if self.own_turn(mine) and mine["edit"] and not me.edit:
+            self.disown(mine)
+        given = [ask for ask in asks if ask.state == "admitted"]
+        if self.land and self.mirror:
+            # A run whose slot waits for the folder this landing holds can't use it first, so it holds none back from it.
+            given = [ask for ask in given if ask.body.get("mirror") != self.mirror]
+        coming = len(given)
+        self.free = self.count - len(busy) - coming
+        marker = os.path.basename(self.marker.path) if self.marker else None
+        lands = [(int(name.split("-")[1]), name, f"pid {pid}", self.passing and lock_note(os.path.join(self.folder, name)) == "held")
+                 for name, pid, _since in land_waiting(self.folder, marker) if name != marker]
+        landing = [ask for ask in asks if ask.land]
+        lands = sorted(lands + [(ask.place.ns, ask.place.token, f"on {ask.place.mac}", ask.body.get("stuck") is True) for ask in landing])
+        self.spare = spare = self.free - len(lands)
+        # Every run elsewhere that could go now has ASK_KEPT to come or ask again, all at once and not one after another.
+        if landing and (self.free > 0 or not is_locked(os.path.join(self.folder, hostload.LAND_SLOT))):
+            self.keep_for(landing)
+        else:
+            self.unkeep(landing)
+        if spare <= 0:
+            self.unkeep([ask for ask in asks if not ask.land])
+        self.others, self.before = [], []
+        older = [ask for ask in given if (ask.place.ns, ask.place.token) < (self.arrived, self.token or "")]
+        alike = [ask for ask in older if me.project and (ask.place.project, ask.place.edit) == (me.project, me.edit)]
+        if self.own_turn(mine):
+            self.wanted = self.wanting([*older, *landing])
+            if self.count - len(busy) - len(older) > 0 and not alike:
+                return busy, top, None  # admitted before it was sent
+            if alike:
+                self.why = yield_text([ask.place for ask in alike], me)
+            return busy, top, [ask.place for ask in alike]
         if self.land:
+            # Earlier land jobs go first, to the free slots and to the land slot, also while one is still being copied. One that
+            # can't start now, whatever the slots, keeps only a slot of its own.
+            own = (self.arrived, marker or self.token or "")
+            ahead = [land for land in lands if land[:2] < own]
+            due = [land for land in ahead if not land[3]] or (ahead if self.free <= len(ahead) else [])
+            self.wanted = self.wanting([ask for ask in landing if (ask.place.ns, ask.place.token) < own])
+            if due:
+                self.why = f"{len(due)} earlier land-queue job{'s' if len(due) > 1 else ''} go first"
+            return busy, top, None if self.free > 0 and not self.why else ahead
+        try:
+            # A run that has both a file and a place in line here is one run.
+            files = {ask.place.ns for ask in asks}
+            self.others = [place for place in line_waiting(self.folder, len(busy) + coming, self.fixed) if place.ns not in files] + \
+                [ask.place for ask in asks if ask.state != "admitted" and not ask.land]
+            self.before = runs_before(self.folder, self.others, me)
+            if not all(place.known for place in self.others):
+                PLACED["order"] = "old waiter"  # it goes by the old order, so this run's wait isn't all by turns
+        except Exception:  # noqa: BLE001 - the line never stops a run here
+            if strict:
+                raise
+        self.wanted = self.wanting([*landing, *given, *(ask for ask in asks if ask.place in self.before)])
+        if lands and spare <= 0:
+            since, _name, who, _stuck = lands[0]
+            more = f" and {len(lands) - 1} more" if len(lands) > 1 else ""
+            self.why = (f"yielding to a land-queue job ({who}{more}) waiting here for "
+                        f"{hold_age(time.time() - since / 1e9)}, which goes first")
+            return busy, top, []
+        if self.free <= 0:
+            if coming and self.count > len(busy):
+                self.why = f"{coming} run{'s' if coming > 1 else ''} from other Macs {'are' if coming > 1 else 'is'} on the way to the free " \
+                           f"slot{'s' if coming > 1 else ''} here"
+            return busy, top, []
+        ahead = runs_ahead(self.folder, self.before, me, spare)
+        if ahead:
+            self.keep_for([ask for ask in asks if ask.place in self.before])
+        elif not strict and not turned_off(self.folder):
+            ahead = [ask.place for ask in alike]
+        if ahead:
+            self.why = yield_text(ahead, me)
+        return busy, top, ahead or None
+
+    def wanting(self, asks):
+        """The tokens of those asks, runs that go before this one, that need the folder this run holds."""
+        return sorted({ask.place.token for ask in asks if self.mirror and ask.body.get("mirror") == self.mirror})
+
+    # This run's own ask file here (asked), and the ones it reads.
+
+    def ask_path(self):
+        """Found by its token: the arrival in its name is this Mac's (sent_arrival), and stays the run's from its first word."""
+        for name in os.listdir(self.folder):
+            match = ASK_FILE.fullmatch(name)
+            if match and match.group(2) == self.token:
+                self.arrived = int(match.group(1))
+                return os.path.join(self.folder, name)
+        return os.path.join(self.folder, f"ask-{self.arrived:020d}-{self.token}.json")
+
+    def own_ask(self):
+        """The file a run that came from another Mac left when it asked, while it still counts, else {}."""
+        mine = read_ask(self.ask_path()) if self.token else {}
+        if mine and abs(time.time() - mine["at"]) > COME_MAX:
+            drop_ask(self.folder, self.ask_path())
+            return {}
+        return mine
+
+    def heard(self):
+        """The number of the last word this Mac heard before the run left or came, or 0 (GONE_FILE)."""
+        try:
+            with open(os.path.join(self.folder, f"gone-{self.token}.json")) as f:
+                return int(json.load(f)["n"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+
+    def hear_no_more(self, n):
+        """Under take.lock: no word of this run's up to n does anything from now on."""
+        write_ask(os.path.join(self.folder, f"gone-{self.token}.json"), {"n": max(n, self.heard())})
+
+    def came(self, n):
+        """serve_run: the run itself is here, so what it said before counts for nothing when it arrives late. It has a file
+        until it takes its slot or a place in line, made now when it brought none: it came without a slot, its slot ran out
+        during the copy, or its sender's heavy knows no asks."""
+        self.token = self.token or secrets.token_hex(8)
+        self.arrive()
+        self.who.project()
+        turn = self.take_turn()
+        try:
+            self.hear_no_more(max(n if type(n) is int else 0, self.own_ask().get("n", 0)))
+            self.preparing = True
+            self.note_ask()
+        finally:
+            turn.release()
+
+    def note_ask(self, **changes):
+        """Under take.lock: this run's file here, made or refreshed, with changes."""
+        body = self.own_ask() or {"state": "coming", "mac": mac_name(self.sender or "another Mac"), "project": self.who.project(),
+                                  "edit": bool(not self.land and self.who.edit()), "land": bool(self.land), "n": self.heard(), "kept": None}
+        write_ask(self.ask_path(), dict(body, at=time.time(), **changes))
+
+    def at_mirror(self, name, note):
+        """serve_run, at a folder another run holds (name), whose lock says note, or once the folder is this run's (note "mine").
+        While the holder waits too, this run's file says which folder it needs, so a holder that goes after it makes way
+        (step_aside). While the holder's command runs, this run can't start however many slots are free, so it holds
+        nobody: a landing keeps its place and its file says "stuck", and any other run gives back its slot and has no file
+        until the folder is its own."""
+        self.preparing = self.land or note != "started"
+        turn = self.take_turn()
+        try:
+            if self.preparing:
+                self.note_ask(mirror=None if note == "mine" else name, stuck=note == "started")
+            else:
+                drop_ask(self.folder, self.ask_path())
+        finally:
+            turn.release()
+
+    def step_aside(self, name):
+        """This run holds the folder name, and one it waits for (wanted) needs it: it is out of line, and getting here again, until
+        the folder is its own once more (at_mirror)."""
+        turn = self.take_turn()
+        try:
+            self.mirror, self.preparing = None, True
+            self.unqueue()
+            self.note_ask(mirror=name, stuck=False)
+        finally:
+            turn.release()
+
+    def still_wanted(self, name):
+        """Whether one of the runs this one stepped aside for still needs the folder name: it isn't its own yet, and the run hasn't
+        left or run out of time."""
+        for file in os.listdir(self.folder):
+            match = ASK_FILE.fullmatch(file)
+            if match and match.group(2) in self.wanted:
+                body = read_ask(os.path.join(self.folder, file))
+                if body and body.get("mirror") == name and body.get("stuck") is not True and abs(time.time() - body["at"]) <= COME_MAX:
+                    return True
+        return False
+
+    def leave_line_there(self):
+        """A run from another Mac that a hold stops has no place in line, so no file either, unless a slot is its own."""
+        if self.token and os.path.exists(self.ask_path()):
+            turn = self.take_turn()
+            try:
+                self.here_now()
+            finally:
+                turn.release()
+
+    def still_coming(self):
+        """For a run that is here but not in line yet (its copy, another run in its folder): its file counts for another
+        COME_MAX. False once it has none."""
+        turn = self.take_turn(ASK_LOCK_WAIT)
+        if turn is None:
+            return True
+        try:
+            mine = self.own_ask()
+            if mine:
+                write_ask(self.ask_path(), dict(mine, at=time.time()))
+            return bool(mine)
+        finally:
+            turn.release()
+
+    @staticmethod
+    def own_turn(mine):
+        return mine["turn"] if mine and mine["state"] == "admitted" else None
+
+    def disown(self, mine):
+        """It was admitted as an edit and isn't one any more: that turn goes back, and it waits for an ordinary one."""
+        drop_ask(self.folder, self.ask_path())
+        mine.clear()
+
+    def keep_for(self, asks):
+        """Starts the clock (ASK_KEPT) of each run on another Mac that a slot is free for now. One on its way has COME_MAX."""
+        for ask in asks:
+            if ask.state == "waiting" and not ask.body.get("kept"):
+                write_ask(ask.path, dict(ask.body, kept=time.time()))
+
+    def unkeep(self, asks):
+        for ask in asks:
+            if ask.body.get("kept"):
+                write_ask(ask.path, dict(ask.body, kept=None))
+
+    def admit(self, mac, how, n, receipt=None):
+        """answer_ask's decision: (whether a slot here is this run's own until it comes, why not). n is the word's number."""
+        hold = "" if how != "ask" else self.shut()
+        turn = self.take_turn(ASK_LOCK_WAIT)
+        if turn is None:
+            return False, "another heavy there holds take.lock"
+        try:
+            mine = self.own_ask()
+            path = self.ask_path()
+            if n <= max(self.heard(), mine.get("n", 0)):
+                return False, "that Mac heard a later word from this run"
+            if how == "leave":
+                self.hear_no_more(n)
+                drop_ask(self.folder, path)
+                return False, ""
+            me = self.place()
+            if self.own_turn(mine):
+                if mine["edit"] == me.edit:
+                    write_ask(path, dict(mine, n=n, at=time.time()))
+                    return True, ""  # its answer got lost
+                self.disown(mine)
+            body = {"state": "coming" if how in ("come", "hand") else "waiting", "mac": mac, "project": me.project,
+                    "edit": me.edit, "land": bool(self.land), "n": n, "at": time.time(), "kept": None,
+                    **({"receipt": receipt} if receipt else {})}
+            write_ask(path, body)
+            if how != "ask" or self.land:
+                return self.land and how in ("ask", "hand"), ""
+            if hold:
+                return False, hold
+            _busy, _top, ahead = self.clear(me, strict=True)
+            if ahead is not None:
+                return False, self.why or f"all {self.count} of its slots are held"
+            # An older heavy in line here reads no ask, so it would take the slot this run is promised: each gets one first.
+            older = sum(not place.known for place in self.others)
+            if self.spare <= older:
+                return False, f"{older} run{'s' if older > 1 else ''} of an older heavy there {'take' if older > 1 else 'takes'} " \
+                              f"the free slot{'s' if older > 1 else ''} first"
+            write_ask(path, dict(body, state="admitted", turn=note_turn(self.folder, me, self.others, self.before)))
+            return True, ""
+        finally:
+            turn.release()
+
+    def shut(self):
+        """Why this Mac starts nothing of this kind now, whatever its slots: a saver mode or a UI hold, as take() reads them."""
+        held = self.held()
+        stops = [h for h in held if hostload.exclusive(h)] or (held if self.ui else [])
+        return f"{hostload.hold_text(stops)} holds it" if stops else ""
+
+    def unstarted(self, limit=None):
+        """Its command never started, so its turn, or the slot it was admitted to, goes back. Nothing else gives back a turn it
+        used, so it waits for take.lock as long as that takes, unless limit says how long."""
+        if not self.token and not self.turn:
             return
+        self.preparing = False
+        lock = self.take_turn(limit if self.turn else ASK_LOCK_WAIT)
+        if lock is None:
+            return  # its ask file ends by its age
+        try:
+            if self.turn:
+                give_turn_back(self.folder, self.turn)
+                self.turn = None
+            if self.token:
+                drop_ask(self.folder, self.ask_path())
+        finally:
+            lock.release()
+
+    def unstarted_soon(self):
+        """unstarted() from a signal (WaitMarker.on_signal), which may have come while this process holds take.lock itself."""
+        self.unstarted(ASK_LOCK_WAIT)
+
+    def arrive(self):
+        if self.arrived is None:
+            # A run that waited for a worker or the UI Mac first has waited since then.
+            self.arrived = int(WAIT.since * 1e9) if WAIT.live and WAIT.since else time.time_ns()
+
+    def place(self):
+        """This run's Place. PLACED["edit"] is the edit it takes its turn as, for the placement log."""
+        if self.land:
+            return Place(self.arrived, os.getpid(), "", False, True)
+        claim = None if self.running else self.who.edit()
+        if not self.running:
+            PLACED["edit"] = claim
+        return Place(self.arrived, os.getpid(), self.who.project(), bool(claim), True)
+
+    def keep_place(self, me, mine=None):
+        """This run's place in line, made or refreshed, under take.lock. A land job has its own line, and a run a closed
+        memory gate keeps out (slot_count's shut) can't take a slot another run may. A slot given to it (mine) stays its own
+        while it tries."""
+        if self.land:
+            self.queue()
+            return
+        if self.own_turn(mine):
+            self.note_ask()
         if getattr(self.counter, "shut", False):
             self.line.leave()
         else:
-            self.line.keep(self.arrived, self.count, self.fixed)
+            self.line.keep(self.arrived, dict(place_body(me), count=self.count, fixed=self.fixed))
+        self.here_now()
+
+    def here_now(self):
+        """A run that came from another Mac is in this one's own line now, so its ask file goes, unless a slot is its own."""
+        if self.token and read_ask(self.ask_path()).get("state") != "admitted":
+            drop_ask(self.folder, self.ask_path())
+
+    # Runs waiting for another Mac's slot ask that Mac for their turn, before anything is copied there.
+
+    def seek(self, snap):
+        """Tells the Macs that could take this run that it waits, so it keeps its place there too."""
+        if ASK.command is None:
+            return
+        self.arrive()
+        ASK.wait([mac for mac, r in (snap.get("macs") or {}).items() if r and hostload.takes_builds(mac)], self)
+
+    def unseek(self):
+        ASK.leave([mac for mac in ASK.where if mac != ASK.claim])
+
+    def offer(self, snap):
+        """For a run snap sends to another Mac: snap, its target the Mac that gave it a slot, or None when none did
+        (offer_why), so it waits here and asks again. A Mac that doesn't answer gives none, and one whose heavy is older
+        than the asks takes it as it comes, which the placement log says ("order"). A land job always goes, and its place
+        in line goes ahead of it (come)."""
+        self.offer_why = None
+        if ASK.command is None or self.land:
+            return snap
+        self.arrive()
+        for mac in move_targets(snap):
+            answer = ASK.ask(mac, "ask", self)
+            if mac in ASK.old or answer and answer["go"]:
+                ASK.claim = None if mac in ASK.old else mac
+                return snap if mac == snap["other"] else dict(snap, other=mac, theirs=snap["macs"][mac])
+            why = answer.get("why") if answer else "it didn't say whether a slot is free"
+            self.offer_why = self.offer_why or f"no slot on {mac_name(mac)} yet: {why}"
+        return None
+
+    def unsent(self):
+        """This run is placed again: the Mac it was sent to never started it."""
+        if ASK.claim:
+            ASK.leave([ASK.claim])
 
     def take_land(self, top):
         """take() for a land job when every numbered slot is held: the land slot, or None (queued) when another land
@@ -818,7 +1757,8 @@ class Slots:
             self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots and its land-queue slot are held"
             self.queue()
             return None
-        self.mine, self.number, self.reserved = lock, top + 1, True
+        self.mine, self.number, self.reserved, self.took = lock, top + 1, True, "land"
+        PLACED["class"] = "land"
         self.out(f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, so this land-queue job takes "
                  "its reserved land-queue slot.")
         self.unqueue()
@@ -829,40 +1769,56 @@ class Slots:
             self.here = hostload.this_mac() or ""
         return self.here or None
 
-    def take_turn(self):
+    def take_turn(self, limit=None):
         """take.lock, held. Every try takes it in turn, so a heavy stopped while it holds take.lock stalls every try
-        here: the first try that finds it held begins this run's WaitMarker, so the stall shows."""
+        here: the first try that finds it held begins this run's WaitMarker, so the stall shows. With limit, None after
+        that many seconds."""
         os.makedirs(self.folder, mode=0o700, exist_ok=True)
         turn = FileLock(os.path.join(self.folder, "take.lock"))
         if not turn.take():
             WAIT.begin(f"a slot on {mac_name(self.here_mac())}: another heavy holds take.lock")
+            since = time.monotonic()
             while not turn.take():
+                if limit is not None and time.monotonic() - since >= limit:
+                    return None
                 self.line.touch()
                 time.sleep(0.05)
         return turn
 
-    def queue_in_turn(self):
+    def queue_in_turn(self, note=""):
         """queue() from outside take()'s turn: it takes take.lock first."""
         if self.marker:
+            self.marker.note(note)
             return
         turn = self.take_turn()
         try:
-            self.queue()
+            self.queue(note)
         finally:
             turn.release()
 
-    def queue(self):
-        """This land job's marker in the slot folder (land_waiting), made once, under take.lock."""
+    def queue(self, note=""):
+        """This land job's marker in the slot folder (land_waiting), made once, under take.lock, and named for when the job
+        started waiting, on whichever Mac. Its note is "held" while a UI hold stops the job."""
         if self.marker:
+            self.marker.note(note)
             return
-        lock = FileLock(os.path.join(self.folder, f"land-{time.time_ns():020d}-{os.getpid()}.wait"))
-        if lock.take():
+        self.arrive()
+        lock = FileLock(os.path.join(self.folder, f"land-{self.arrived:020d}-{os.getpid()}.wait"))
+        if lock.take(note):
             self.marker = lock
+            self.here_now()
 
     def unqueue(self):
         """Removes this job's marker, while it still holds its flock, so no reader takes it for stale in between, and
-        its place in the other jobs' line."""
+        its place in the other jobs' line. Once it holds a slot, its ask file goes too."""
         self.line.leave()
+        if self.mine:
+            self.wanted = []
+        if self.token and self.mine:
+            try:
+                os.unlink(self.ask_path())  # not drop_ask: its turn is used
+            except OSError:
+                pass
         if self.marker:
             try:
                 os.unlink(self.marker.path)
@@ -1009,12 +1965,16 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     worker too, and before a move mid-wait: ("express", express) once it holds it. The tries and sleeps for a slot
     are the same with it as without it."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
-    unqueue = getattr(slots, "unqueue", lambda: None)
+    unqueue, unseek = getattr(slots, "unqueue", lambda: None), getattr(slots, "unseek", lambda: None)
+    getattr(slots, "unsent", lambda: None)()
     try:
         result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express)
     except BaseException:
         unqueue()
+        getattr(slots, "unstarted", lambda: None)()  # stopped between its slot and its command
         raise
+    finally:
+        unseek()
     if result[0] != "here":
         unqueue()  # a run that goes elsewhere keeps no place in line here
     return result
@@ -1022,6 +1982,17 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
 
 def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express=None):
     """place() without its cleanup."""
+    moves = []  # whether this command can move at all, asked once
+
+    def can_go():
+        if not moves:
+            moves.append(movable is None or bool(movable()))
+        return moves[0]
+
+    def its_turn(snap):
+        """snap, its target the Mac whose free slot is this run's turn, or None when it must wait (Slots.offer)."""
+        offer = getattr(slots, "offer", None)
+        return snap if offer is None or getattr(slots, "slotless", False) or not can_go() else offer(snap)
     snap = snapshot(True)
     if mode == "there":
         snap = hostload.forced_target(snap)
@@ -1033,12 +2004,19 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
     if mode == "there":
         return "there", snap
     can_move = mode == "auto" and snap["here"] is not None and snap["other"] is not None
+    yielding = None  # why the free slot on another Mac is another run's
     if can_move and snap["choice"] == "there":
-        return "there", snap
+        turn = its_turn(snap)
+        if turn is not None:
+            return "there", turn
+        yielding = slots.offer_why
+        out(f"{yielding}; waiting.")
     if can_move:
         note_refusals(snap)
     started = last = clock()
-    holding = can_move and snap["choice"] == "wait" and (movable is None or movable())
+    # The daily Mac's run whose turn hasn't come waits for a worker too, unless a saver mode keeps it from running here at all.
+    holding = can_move and (snap["choice"] == "wait" or bool(yielding) and hostload.is_daily(snap["here"])
+                            and snap["mine"].get("saver") not in hostload.SAVER_MODES) and can_go()
     stuck, expired = can_move and snap["choice"] == "wait" and not holding, False
     if stuck:
         out(f"this can't move to another Mac, so it runs on {mac_name(snap['here'])}.")
@@ -1069,7 +2047,10 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
                 out(PIN_HINT)
         waited = True
         WAIT.begin(wait_where(slots, holding, snap))
+        if can_move and hasattr(slots, "seek") and not getattr(slots, "slotless", False) and can_go():
+            slots.seek(snap)
         sleep(POLL)
+        yielding = None
         if can_move:
             snap = snapshot(True)
             GATE_OPEN[0] = bool(snap.get("all_over", True))
@@ -1081,8 +2062,11 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
                     if express is not None and express.take():
                         PLACED.setdefault("why", "express")
                         return "express", express
-                    out(f"{loads(snap)}, so this moves to {mac_name(snap['other'])}.")
-                    return "there", snap
+                    turn = its_turn(snap)
+                    if turn is not None:
+                        out(f"{loads(snap)}, so this moves to {mac_name(turn['other'])}.")
+                        return "there", turn
+                    yielding = slots.offer_why
             # Only room here ends the wait early. A worker that misses one 3-second SSH read or a health check
             # mid-wait makes the choice busy for a tick; on 2026-12-10 that ended waits at once and sent Swift
             # builds to Laptop at 5 to 6 per core (last resort, user 2026-12-10). The wait still ends at
@@ -1097,7 +2081,7 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             last = clock()
             # The hold again, with its age, since a caller reading only the latest line names
             # what it waits behind, and the holder can change while this waits.
-            why = None if holding else getattr(slots, "why", None)
+            why = yielding or (None if holding else getattr(slots, "why", None))
             refused_now = refused_part(snap) if can_move else ""
             waiting_for = "another Mac" if getattr(slots, "saving", None) else "a worker" if holding else "a slot"
             parts = [f"still waiting for {waiting_for} after {int(last - started)} s"] + ([why] if why else []) + \
@@ -1238,6 +2222,12 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
         for sig, handler in previous.items():
             signal.signal(sig, handler)
     return 128 - code if code < 0 else code
+
+
+def never_started(slots):
+    """Gives back a slot whose command never started, and the turn it was."""
+    getattr(slots, "unstarted", lambda: None)()
+    slots.release()
 
 
 def run_here(command, slot, slots, here_mac):
@@ -1711,7 +2701,8 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
     if done.wait(max(0.0, EXPRESS_LIMIT - (clock() - started))):
         return
     told = False
-    slots.arrived = None  # the command runs, so a wait before it started gives it no place ahead of runs that wait
+    # The command runs, so a wait before it started, or its edit, gives it no place ahead of runs that wait.
+    slots.arrived, slots.running = None, True
     while True:
         with express.guard:
             if done.is_set():
@@ -1726,7 +2717,7 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
         with express.guard:
             express.taking = False
             if done.is_set():
-                slots.release()
+                never_started(slots)  # the run ended without it
                 return
             if number is not None:
                 PLACED["moved"] = clock() - started
@@ -1987,6 +2978,16 @@ def push_snapshot(argv, env):
     return push
 
 
+def stays(info, command):
+    """Why offload can't send this command to another Mac (its StayHere), or None."""
+    project = info.get("project")
+    if not info.get("config"):
+        # With no prepare step, an offloaded npm test fails with 127 after the started line, which
+        # would read as the command's own result.
+        return f"{project} isn't in projects.json, so the other Mac can't prepare it"
+    return None
+
+
 def offload(info, there_mac, command):
     """Runs command on the other Mac. Returns its exit code. Raises OffloadError when the command
     never started there, so the caller can run it here instead."""
@@ -1995,10 +2996,10 @@ def offload(info, there_mac, command):
     project, slug = info["project"], info["slug"]
     PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=slug)
     PLACED.pop("started_there", None)
-    if not info["config"]:
-        # With no prepare step, an offloaded npm test fails with 127 after the started line, which
-        # would read as the command's own result.
-        raise StayHere(f"{project} isn't in projects.json, so the other Mac can't prepare it")
+    PLACED.pop("class", None)
+    why = stays(info, command)
+    if why:
+        raise StayHere(why)
     # From here until its started line there (stream), the run waits on that Mac: the copy, the prepare step and its
     # slot, which the placement log's queued counts.
     WAIT.begin(f"{name}, sent there")
@@ -2049,13 +3050,29 @@ def offload(info, there_mac, command):
              "from": mac_name(hostload.this_mac()), "cwd": info["cwd"], "deadline": info.get("deadline"),
              "kept": projects.kept_mirror(info["config"], info["top"]), "land": hostload.LAND[0],
              "base": sender_base(info["top"], commit, project)}
-    if WAIT.live and WAIT.since and not hostload.LAND[0]:
-        serve["waiting_since_ns"] = int(WAIT.since * 1e9)
+    # Its place in line there, a land job's too: when it started waiting, as it told that Mac when it asked (Ask).
+    since = ASK.arrivals.get(there_mac) or ASK.since or (int(WAIT.since * 1e9) if WAIT.live and WAIT.since else None)
+    if since:
+        serve["waiting_since_ns"] = since
+    if ASK.command is not None:
+        serve["token"], serve["asked"] = ASK.token, ASK.arriving()
+    claim = None if hostload.LAND[0] else WHO.edit()
+    PLACED["edit"] = claim
+    if claim:
+        serve["edit"] = claim  # its turn there as an active edit, if it still is one then; an older worker ignores it
     if info.get("give_back"):
         # main()'s say that the worker may give this run back (give_back_check); an older worker ignores it.
         serve["give_back"] = info["give_back"]
     return stream(ssh_command(alias, remote_script(command, serve, info["node"]), shared=False),
                   json.dumps({"files": sent}).encode() + b"\n", name, mirror)
+
+
+# The heartbeat of a run sent as an active edit that isn't one any more (Watch). Older copies read any byte.
+NOT_AN_EDIT = b"o"
+# What the other Mac asks on stderr as it gives such a run a slot, and the answer on its stdin (Watch.still_edit).
+EDIT_ASKED = re.compile(rb"\x05edit\? (\d+)\n")
+EDIT_ANSWER = 2.0  # seconds it waits for the answer, with take.lock held, so under ASK_LOCK_WAIT
+TOOK = {"land": b"as a land job", "edit": b"as an active edit", "ordinary": b"as an ordinary run"}
 
 
 class StartedScan:
@@ -2087,6 +3104,16 @@ class StartedScan:
         return first
 
 
+def started_as(line):
+    """Notes for the placement log what the other Mac started this run as, from its started line (TOOK): that Mac decides.
+    An older one says nothing, and it starts an active edit in the order it came, as any run."""
+    said = next((kind for kind, words in TOOK.items() if b", " + words + b", at nice" in line), None)
+    if said is None:
+        PLACED["order"] = "old receiver"
+        said = "land" if hostload.LAND[0] else "ordinary"
+    PLACED["class"] = said
+
+
 def stream(argv, first, name, mirror):
     """Runs the ssh command with live output and a heartbeat on its stdin. Closing that stdin, as
     when heavy is stopped, is what stops the command on the other Mac."""
@@ -2094,29 +3121,54 @@ def stream(argv, first, name, mirror):
     process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     scan = StartedScan()
     done = threading.Event()
+    writing = threading.Lock()
+
+    def send(data):
+        with writing:
+            process.stdin.write(data)
+            process.stdin.flush()
 
     def pump():
-        out = sys.stderr.buffer
+        out, held = sys.stderr.buffer, b""
         while True:
             chunk = os.read(process.stderr.fileno(), 65536)
             if not chunk:
+                out.write(held)
+                out.flush()
                 return
+            if not scan.started:
+                # Its questions (EDIT_ASKED) are for this heavy alone, and one can arrive in two reads.
+                chunk, held = held + chunk, b""
+                for number in EDIT_ASKED.findall(chunk):
+                    still = WHO.claim is not None and WHO.edit() is not None
+                    try:
+                        send(b"y%s;" % number if still else NOT_AN_EDIT)
+                    except (OSError, ValueError):
+                        pass
+                chunk = EDIT_ASKED.sub(b"", chunk)
+                at = chunk.rfind(b"\x05")
+                if at >= 0 and len(chunk) - at < 32 and b"\n" not in chunk[at:]:
+                    chunk, held = chunk[:at], chunk[at:]
             out.write(chunk)
             out.flush()
             if scan.line is None:
                 if scan.feed(chunk) and "started_there" not in PLACED:
                     PLACED["started_there"] = time.monotonic()
                     WAIT.end()
+                    ASK.started()
                 if scan.line is not None:
+                    started_as(scan.line)
                     state = started_mirror(scan.line)
                     if state:
                         PLACED["mirror"] = state
 
     def beat():
         while not done.wait(HEARTBEAT):
+            lapsed = not scan.started and WHO.claim is not None and WHO.edit() is None
+            if lapsed:
+                PLACED["edit"] = None
             try:
-                process.stdin.write(b".")
-                process.stdin.flush()
+                send(NOT_AN_EDIT if lapsed else b".")
             except (OSError, ValueError):
                 return
 
@@ -2131,6 +3183,7 @@ def stream(argv, first, name, mirror):
             pass
         say(f"stopped; {name} stops the command when the link closes.")
         WAIT.drop()  # os._exit runs no cleanup
+        ASK.leave(ASK.where)
         os._exit(128 + signum)
 
     reader = threading.Thread(target=pump, daemon=True)
@@ -2138,8 +3191,7 @@ def stream(argv, first, name, mirror):
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
     try:
         try:
-            process.stdin.write(first)
-            process.stdin.flush()
+            send(first)
         except (OSError, ValueError):
             pass
         threading.Thread(target=beat, daemon=True).start()
@@ -2220,10 +3272,13 @@ def read_line(fd, timeout=60.0, limit=16 << 20):
 class Watch:
     """Watches stdin. When it closes, or no heartbeat came for SILENCE, it stops the running child's
     process group, TERM and then KILL after a grace, so nothing outlives the heavy that asked for it.
-    A child adopted after the link was lost gets KILL at once."""
+    A child adopted after the link was lost gets KILL at once. demoted: the sender said the run is an active edit no
+    more (NOT_AN_EDIT)."""
 
     def __init__(self, fd=0, silence=SILENCE, grace=5.0):
         self.fd, self.silence, self.grace = fd, silence, grace
+        self.demoted = False
+        self.asked, self.heard, self.yes, self.answered = 0, b"", 0, threading.Event()
         self.lost = threading.Event()
         self.child = None
         self.guard = threading.Lock()
@@ -2231,12 +3286,38 @@ class Watch:
 
     def watch(self):
         while True:
-            if not select.select([self.fd], [], [], self.silence)[0] or not os.read(self.fd, 512):
+            beat = os.read(self.fd, 512) if select.select([self.fd], [], [], self.silence)[0] else b""
+            self.heard = (self.heard + beat)[-64:]
+            answers = re.findall(rb"y(\d+);", self.heard)
+            if NOT_AN_EDIT in beat:
+                self.demoted = True
+            if answers:
+                self.yes = int(answers[-1])
+            if self.demoted or answers:
+                self.answered.set()
+            if not beat:
                 self.lost.set()
+                self.answered.set()
                 self.stop(signal.SIGTERM)
                 time.sleep(self.grace)
                 self.stop(signal.SIGKILL)
                 return
+
+    def still_edit(self, wait=None):
+        """Whether the run is still its sender's active edit, asked now: the last heartbeat may be 15 s old. No answer is no."""
+        self.asked += 1
+        self.answered.clear()
+        until = time.monotonic() + (EDIT_ANSWER if wait is None else wait)
+        sys.stderr.flush()
+        try:
+            os.write(sys.stderr.fileno(), b"\x05edit? %d\n" % self.asked)
+        except (OSError, ValueError):
+            return False
+        while not self.demoted and not self.lost.is_set() and self.yes != self.asked:
+            if not self.answered.wait(max(0.0, until - time.monotonic())):
+                return False
+            self.answered.clear()
+        return not self.demoted and not self.lost.is_set()
 
     def stop(self, signum):
         with self.guard:
@@ -2317,7 +3398,7 @@ def prune_mirrors(folder, cache, keep, now=None, max_age=MIRROR_MAX_AGE, most=MI
             kept += 1
             continue
         lock = FileLock(path + ".flock")
-        if not lock.take():
+        if not lock.take("waiting"):
             kept += 1  # in use, so it stays
             continue
         try:
@@ -2535,24 +3616,56 @@ class GiveBackCheck:
 
 def give_back_check(serve, command, here, clock=time.monotonic, read=None):
     """serve_run's GiveBackCheck, or None when the sender didn't offer a give-back (serve["give_back"]: not a land
-    job, moves left) or the run is a land job by serve_run's own test too (hostload.LAND, land_job), so a land job
-    never goes back. A busy fleet, where no Mac takes it, never bounces runs: taker_now finds none."""
+    job, moves left) or the run is a land job here (hostload.LAND, sent_landing), so a land job never goes back. A busy
+    fleet, where no Mac takes it, never bounces runs: taker_now finds none."""
     back = serve.get("give_back")
-    if not isinstance(back, dict) or serve.get("land") or hostload.LAND[0] or land_job(command, cwd="/"):
+    if not isinstance(back, dict) or hostload.LAND[0] or sent_landing(serve, command):
         return None
-    project = os.path.basename(serve.get("cache", "")).removesuffix(".git")
+    project = sent_project(serve)
     return GiveBackCheck(here, back, project, command, clock, read)
 
 
-def receiving_slots(serve, here):
-    """Keep the original place in line across transfers. Only the sender has a live wait marker."""
+def receiving_slots(serve, here, watch=None):
+    """Keep the original place in line across transfers, a land job's too, and whose run it is: its project from the
+    cache's name, and the active edit the sender read, until watch says it isn't one. Only the sender has a live wait
+    marker. A sender that asked first (Ask) names its ask file here."""
     slots = Slots(slot_count(here))
-    arrived = serve.get("waiting_since_ns")
-    now = time.time_ns()
-    # An old sender or an implausible clock gets the worker's normal arrival time.
-    if not hostload.LAND[0] and type(arrived) is int and 0 <= now - arrived <= 86400 * 10**9:
-        slots.arrived = arrived
+    project, token = sent_project(serve), serve.get("token")
+    claim = valid_edit(serve.get("edit"), project)
+    slots.who = Who(project, lambda _project: None if getattr(watch, "demoted", False) else claim)
+    slots.confirm = getattr(watch, "still_edit", None)
+    slots.token = token if isinstance(token, str) and re.fullmatch(r"[0-9a-f]{16}", token) else None
+    slots.sender = str(serve.get("from") or "")[:60]
+    slots.arrived = sent_arrival(serve.get("waiting_since_ns"))  # None, from an old sender, is when it gets here
     return slots
+
+
+def keep_coming(slots, watch, over):
+    """Keeps a run's place here fresh while it is here and not in line (Slots.preparing), for as long as its sender's heartbeats
+    come. It may be in line and out again (step_aside)."""
+    while not over.wait(COME_AGAIN) and not watch.lost.is_set():
+        if slots.preparing:
+            slots.still_coming()
+
+
+def take_mirror(lock, slots, name, told):
+    """serve_run: takes lock, the flock of the folder name, unless a run this one stepped aside for still needs it. told holds what
+    this run last said about the holder (Slots.at_mirror), so it says each thing once."""
+    if not hasattr(slots, "at_mirror"):
+        return lock.take()
+    aside = slots.still_wanted(name)
+    if not aside and lock.take("waiting"):
+        if told:
+            slots.at_mirror(name, "mine")
+        slots.mirror = name
+        return True
+    # An older heavy's lock says nothing. It never makes way, and nor does a run a hold stops ("held"), so this one waits for
+    # them as for one whose command runs.
+    note = "waiting" if aside else {None: None, "waiting": "waiting"}.get(lock_note(lock.path), "started")
+    if note and told != [note]:
+        told[:] = [note]
+        slots.at_mirror(name, note)
+    return False
 
 
 def serve_run(serve, command):
@@ -2570,9 +3683,11 @@ def serve_run(serve, command):
     mirror = os.path.join(os.path.expanduser("~"), serve["mirror"])
     cache = os.path.join(os.path.expanduser("~"), serve["cache"])
     mirror_lock = FileLock(mirror + ".flock")
-    # A land-queue job the sender recognized goes first here too (Slots), and so does one its command marks.
-    hostload.LAND[0] = bool(serve.get("land") or land_job(command, cwd="/"))
-    slots = receiving_slots(serve, here)
+    hostload.LAND[0] = sent_landing(serve, command)  # a landing's check goes first here too (Slots)
+    slots, started, inside = receiving_slots(serve, here, watch), False, threading.Event()
+    if hasattr(slots, "came"):
+        slots.came(serve.get("asked"))
+        threading.Thread(target=keep_coming, args=(slots, watch, inside), daemon=True).start()
     GATE_OPEN[0] = True  # the sender chose this Mac; if a gate closed since, it runs one at a time, never stuck
     give_back = give_back_check(serve, command, here)
     if give_back and serve["give_back"].get("moves") is not False:
@@ -2585,38 +3700,61 @@ def serve_run(serve, command):
             return GIVE_BACK
     os.makedirs(os.path.dirname(mirror), exist_ok=True)
     try:
-        if not mirror_lock.take():
-            say(f"another run holds ~/{serve['mirror']}; waiting for it.")
-            wait_for(mirror_lock.take, "the mirror", watch, serve.get("deadline"), give_back)
-        with open(mirror + ".used", "w"):
-            pass
-        if serve.get("kept"):
-            # A mirror projects.py's kept_mirrors names: the newest-8 limit passes it by (prune_mirrors).
-            with open(mirror + ".kept", "w"):
+        state, told = None, []
+
+        def a_slot():
+            """Whether the wait is over: this run has its slot, or one that goes before it needs its folder (wanted)."""
+            if took_slot(slots) or getattr(slots, "wanted", None):
+                return True
+            mirror_lock.note("held" if getattr(slots, "stopped", False) else "waiting")
+            return False
+        while True:
+            if not take_mirror(mirror_lock, slots, serve["mirror"], told):
+                if state is None:
+                    say(f"another run holds ~/{serve['mirror']}; waiting for it.")
+                wait_for(lambda: take_mirror(mirror_lock, slots, serve["mirror"], told), "the mirror", watch, serve.get("deadline"), give_back)
+            with open(mirror + ".used", "w"):
                 pass
-        try:
-            removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
-            if removed:
-                say(f"removed {len(removed)} unused mirror{'s' if len(removed) > 1 else ''}: {', '.join(removed)}.")
-        except OSError as error:
-            say(f"couldn't prune old mirrors: {error}.")
-        problem = space_problem(os.path.expanduser("~"))
-        if problem:
-            raise OffloadError(problem)
-        state = check_out(serve, mirror)
-        place_local_files(serve, mirror, sent)
-        folder = work_folder(mirror, serve.get("cwd", "."))
-        slotless = None
-        if not slotless and slots.take() is None:
-            say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
-            wait_for(lambda: took_slot(slots), "a slot", watch, serve.get("deadline"), give_back)
+            if serve.get("kept"):
+                # A mirror projects.py's kept_mirrors names: the newest-8 limit passes it by (prune_mirrors).
+                with open(mirror + ".kept", "w"):
+                    pass
+            try:
+                removed = prune_mirrors(os.path.dirname(mirror), cache, os.path.basename(mirror))
+                if removed:
+                    say(f"removed {len(removed)} unused mirror{'s' if len(removed) > 1 else ''}: {', '.join(removed)}.")
+            except OSError as error:
+                say(f"couldn't prune old mirrors: {error}.")
+            problem = space_problem(os.path.expanduser("~"))
+            if problem:
+                raise OffloadError(problem)
+            moved = check_out(serve, mirror)
+            state = state or moved  # a folder this run made is a cold build, also after it let another run have it
+            place_local_files(serve, mirror, sent)
+            folder = work_folder(mirror, serve.get("cwd", "."))
+            slotless = None
+            if not slotless and not a_slot():
+                say(f"{slots.why}; waiting." if slots.why else f"all {slots.count} of {mac_name(here)}'s slots are held; waiting.")
+                wait_for(a_slot, "a slot", watch, serve.get("deadline"), give_back)
+            if slotless or not getattr(slots, "wanted", None):
+                break
+            # A run that goes before this one needs the folder this one holds, so neither would ever start.
+            told[:] = ["waiting"]
+            slots.step_aside(serve["mirror"])
+            mirror_lock.release()
+            say(f"a run that goes before this one needs ~/{serve['mirror']}, so this one lets it have that first; waiting.")
+        if slotless and hasattr(slots, "unstarted"):
+            slots.unstarted()  # it needs no slot, so it holds none and no place
+        mirror_lock.note("started")
         prepare(serve, mirror, watch)
         watch.check()
         # The sender reads this line as "the command started": a failure before it runs the command there.
         shown = serve["mirror"] if folder == mirror else f"{serve['mirror']}/{serve['cwd']}"
+        took = "land" if slotless else getattr(slots, "took", None) or "ordinary"
         say(f"started on {mac_name(here)} in ~/{shown}, {'without a slot' if slotless else f'slot {slots.number} of {shown_count(slots)}'}, "
-            f"at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
+            f"{TOOK[took].decode()}, at nice 10 ({mac_name(here)} is at {hostload.local_load(with_resources=False)['per_core']:.1f} per core), "
             + ("in a new mirror." if state == "new" else "in its mirror from before."))
+        started, slots.turn = True, None
         env = offloaded_env(serve)
         try:
             code = run_child(["nice", "-n", "10", *command], cwd=folder, env=env, stdin=subprocess.DEVNULL,
@@ -2636,8 +3774,14 @@ def serve_run(serve, command):
         say(f"{mac_name(here)} couldn't run it: {error}.")
         return 4
     finally:
+        inside.set()
+        if not started and hasattr(slots, "unstarted"):
+            slots.unstarted()
         slots.release()
         mirror_lock.release()
+
+
+# ---------------------------------------------------------------- a landing's check another tool sends
 
 
 # ---------------------------------------------------------------- main
@@ -2645,6 +3789,9 @@ def serve_run(serve, command):
 def main(argv):
     if argv[:1] == ["--cache"] and len(argv) == 2:
         serve_cache(json.loads(argv[1]))
+        return 0
+    if argv[:1] == ["--ask"] and len(argv) == 2:
+        answer_ask(json.loads(argv[1]))
         return 0
     try:
         mode, serve, command = parse_args(argv)
@@ -2657,6 +3804,7 @@ def main(argv):
     if serve is None:
         # The other Mac's side of an offload keeps no marker: the sender's covers its wait (WaitMarker).
         WAIT.arm(command, pinned=mode == "here")
+        ASK.command = command if ASK.armed else None
     if serve is None and not os.environ.get("MAC_LOAD_OFFLOADED") and mode != "here" \
             and any(hostload.rented(mac) for mac in hostload.MACS):
         # The rented Macs this command may go to (hostload.ALLOWED), this one too when it is rented.
@@ -2676,8 +3824,9 @@ def main(argv):
         PLACED["why"] = f"--{mode}"
     if serve is None:
         hostload.LAND[0] = bool(land_job(command))
-        if mode != "here":
-            hostload.CONNECT_WAIT[0] = hostload.CONNECT_SECS
+    for_land = hostload.LAND[0]  # whether a landing says it is its own: that keeps it on the Macs, and gives it no turn by itself
+    if serve is None and mode != "here":
+        hostload.CONNECT_WAIT[0] = hostload.CONNECT_SECS
     if serve is not None:
         return serve_run(serve, command)
     here_mac = hostload.this_mac()
@@ -2723,7 +3872,7 @@ def main(argv):
         return bool(config)
     try:
         # A pin the run needs (an offload, a land's own suite, a command that only runs here, a UI run) gets no hint.
-        needs_pin = mode == "here" and (offloaded or reason or hostload.LAND[0] or drives_ui(command))
+        needs_pin = mode == "here" and (offloaded or reason or for_land or drives_ui(command))
         give_up = wait_ends
         where, found = place(mode, snapshot, slots, announce=announce, give_up=give_up,
                              movable=None if needs_pin else movable, express=express)
@@ -2749,6 +3898,8 @@ def main(argv):
                     # The worker may give it back after GIVE_BACK_AFTER without a slot, while another Mac takes it now.
                     info = dict(info, give_back={"sender": here_mac, "skip": list(gave_back),
                                                  "signs": bool(os.environ.get("HEAVY_SIGNS"))})
+                if not stays(info, command):
+                    ASK.come(target, slots)
                 return offload(info, target, command)
             except GaveBack as back:
                 gave_back.append(target)
@@ -2804,6 +3955,18 @@ def main(argv):
 
 
 
+def start_age(waited):
+    """The placement log's "age", from waited, the seconds before the run started here or was sent."""
+    where, at, there = PLACED.get("where"), PLACED.get("at"), PLACED.get("started_there")
+    if waited is None or where not in ("here", "there") or (where == "there" and (not there or not at)):
+        return None
+    return round(waited + (there - at if where == "there" else 0), 1)
+
+
+def run_class():
+    return PLACED.get("class") or ("land" if hostload.LAND[0] else "edit" if PLACED.get("edit") else "ordinary")
+
+
 def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
     """The log line for one run main() placed, or None when it placed nothing (a refusal or a usage error), or
     when it is the other Mac's side of an offload, which the sending Mac logs. waited is the seconds before the
@@ -2821,6 +3984,15 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
             "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
             "waited": None if waited is None else round(waited), "why": PLACED.get("why"),
+            # Whose turn it took (land, an active edit, or ordinary) and the seconds from asking to its start, here or on
+            # another Mac: every path's, with a failed send's time in it. None when no Mac started it.
+            # The class is what the Mac that ran it says it took its slot as (started_as), and order why that wait wasn't
+            # all by turns: "old receiver", a Mac whose heavy is from before them, or "old waiter", such a run in line there.
+            "class": run_class(),
+            "age": start_age(waited),
+            **({"request": PLACED["edit"]["request"], "revision": PLACED["edit"]["revision"]}
+               if PLACED.get("edit") and run_class() == "edit" else {}),
+            **({"order": PLACED["order"]} if PLACED.get("order") else {}),
             **({"actions": PLACED["actions"]} if PLACED.get("actions") else {}),
             # The ParaDev workspace that ran it, so blockers.py counts its waits against that session.
             **({"workspace": os.environ["SUPERSET_WORKSPACE_ID"]} if os.environ.get("SUPERSET_WORKSPACE_ID") else {}),
@@ -2871,9 +4043,14 @@ def log_placement(entry, path=None, archive=None):
 def run_main(argv):
     import resource
     started = time.monotonic()
+    WHO.arm(os.getcwd())
+    ASK.armed = True
+    PLACED["edit"] = WHO.edit()
     try:
         code = main(argv)
     finally:
+        ASK.leave(ASK.where)
+        ASK.armed, ASK.command = False, None
         WAIT.end()  # a run that waited and never started (an error, a refusal, a give-up, an interrupt)
     try:
         if PLACED.get("where"):

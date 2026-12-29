@@ -57,7 +57,10 @@ enum Screenshots {
         if let first = reading.macs.first { await macs.readLong(first) }
         popover(MacsView(store: macs, scrolls: false).environment(\.folds, Self.macs), "macs")
 
-        let battery = demoBattery(now: .now)
+        guard let battery = demoBattery(now: .now) else {
+            FileHandle.standardError.write(Data("No battery.json in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
+            exit(1)
+        }
         popover(BatteryView(store: battery, macs: macs).environment(\.folds, Self.battery), "battery")
 
         guard let pipeline = demoPipeline(now: .now) else {
@@ -120,41 +123,20 @@ enum Screenshots {
         return store
     }
 
-    /// A laptop on battery at 62%, after a day mostly on the charger.
-    private static func demoBattery(now: Date) -> BatteryStore {
-        let r = BatteryReading(pct: 62, external: false, charging: false, full: false, remainingMAh: 4890, maxMAh: 7883, designMAh: 8579,
-                               cycles: 128, volts: 11.9, amps: -2.4, celsius: 30.2, macMinutes: 205, adapter: nil, telemetryW: nil,
-                               notChargingReason: nil)
-        let t = now.timeIntervalSince1970
-        let recent = (0...36).map { i -> BatterySample in
-            let wobble = Double(i % 3) - 1
-            return BatterySample(t: t - Double(36 - i) * 10, pct: r.pct, draw: r.drawW + wobble, batt: r.batteryW - wobble, ac: false)
+    /// The laptop's battery from the battery.json scripts/screenshots.py wrote. Nil without it.
+    private static func demoBattery(now: Date) -> BatteryStore? {
+        struct Demo: Decodable {
+            struct User: Decodable { var name: String; var power: Double }
+            var reading: BatteryReading
+            var recent: [BatterySample], day: [BatterySample], long: [BatterySample]
+            var users: [User]
         }
-        // Off the charger for the last 3 hours, from 100% down to 62%, so the 2-hour graph reads as one stretch.
-        var day: [BatterySample] = []
-        for m in stride(from: 1440, to: 0, by: -1) {
-            let x = Double(m)
-            let onBattery = m <= 180 || (m > 780 && m < 860)
-            let draw: Double = onBattery ? 30 + 5 * sin(x / 23) + 2 * sin(x / 5) : 40 + 25 * max(0, sin(x / 170)) + Double(m % 4)
-            let pct = m <= 180 ? 62 + 38 * x / 180 : 100
-            day.append(BatterySample(t: t - x * 60, pct: Int(pct), draw: draw, batt: onBattery ? -draw : 0, ac: !onBattery))
-        }
-        // 90 days at 10-minute steps for the week and the 30- and 90-day ranges: workdays heavier than weekends.
-        var long: [BatterySample] = []
-        for s in stride(from: 90 * 144, to: 144, by: -1) {
-            let at = t - Double(s) * 600
-            let hour = Calendar.current.component(.hour, from: Date(timeIntervalSince1970: at))
-            let weekday = Calendar.current.component(.weekday, from: Date(timeIntervalSince1970: at))
-            let work = (9...19).contains(hour) ? (weekday == 1 || weekday == 7 ? 0.4 : 1.0) : 0.15
-            let draw = 12 + 40 * work + 6 * sin(Double(s) / 7)
-            let off = work > 0.5 && hour % 5 == 0
-            long.append(BatterySample(t: at, pct: off ? 70 + hour % 3 * 8 : 96, draw: draw, batt: off ? -draw : 0, ac: !off))
-        }
-        let week = BatteryMath.hours(long.filter { $0.t > t - 7 * 86400 } + day)
-        let days = BatteryMath.hours(long + day, size: 86400)
-        let users = [("swift-frontend", 92.0), ("WindowServer", 41.0), ("node", 38.0), ("Safari", 17.0), ("Claude Code", 9.5)]
-            .enumerated().map { EnergyUser(pid: 1000 + $0.offset, command: $0.element.0, power: $0.element.1) }
-        return BatteryStore(reading: r, recent: recent, day: day, users: users, now: now, week: week, days: days)
+        guard let data = try? Data(contentsOf: Readers.home.appendingPathComponent("battery.json")),
+              let d = try? JSONDecoder().decode(Demo.self, from: data) else { return nil }
+        let week = BatteryMath.hours(d.long.filter { $0.t > now.timeIntervalSince1970 - 7 * 86400 } + d.day)
+        let days = BatteryMath.hours(d.long + d.day, size: 86400)
+        let users = d.users.enumerated().map { EnergyUser(pid: 1000 + $0.offset, command: $0.element.name, power: $0.element.power) }
+        return BatteryStore(reading: d.reading, recent: d.recent, day: d.day, users: users, now: now, week: week, days: days)
     }
 
     /// Draws the view in a window that never comes on screen, at 2x, so AppKit's controls draw too.

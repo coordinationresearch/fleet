@@ -95,7 +95,9 @@ struct MacsView: View {
         return order[((order.firstIndex(of: mode) ?? -1) + 1) % order.count]
     }
 
-    private func canTest(_ mac: MacsReading.Mac) -> Bool { !showsLast && !store.remote && store.actionHost(mac) != nil }
+    private func canTest(_ mac: MacsReading.Mac) -> Bool {
+        return !showsLast && !store.remote && store.actionHost(mac) != nil
+    }
 
     /// What can be picked: All Macs, a Mac by its key, a rented Mac by its builders.json key, or the land servers.
     private enum Row: Equatable { case all, mac(String), rented(String), land }
@@ -284,8 +286,10 @@ struct MacsView: View {
 
     // MARK: one Mac
 
+    private func detail(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View { shippedDetail(mac, m) }
+
     @ViewBuilder
-    private func detail(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
+    private func shippedDetail(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
         if mac.reachable {
             VStack(alignment: .leading, spacing: SectionTitle.gap) {
                 // Controls first, Away inside it: settings and moves in one place near the top.

@@ -264,7 +264,7 @@ struct RunwayCanvas: View, Animatable {
         }
         // Each empty hour is shaded by how many extra subs would fill it: light for +1, dark for more than +5. With extra
         // subs picked, the hours they still leave empty turn the dashed line's blue.
-        for (h, need) in lines.needs where shows(Double(h)) {
+        for (h, need) in lines.needs.sorted(by: { $0.key < $1.key }) where shows(Double(h)) {
             let short = lines.extra > 0 && need > lines.extra
             c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour * axis.ahead + 0.3, height: bottom - Self.head), cornerRadius: 1),
                    with: .color(short ? Theme.session.opacity(0.5) : Theme.red.opacity(InsightsSections.shade(need))))

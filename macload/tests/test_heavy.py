@@ -55,6 +55,22 @@ def snap(choice, mine=5.2, theirs=0.4, here="Server"):
             "mine": {"per_core": mine}, "theirs": None if theirs is None else {"per_core": theirs}}
 
 
+class Alone(unittest.TestCase):
+    """A test that takes a slot or calls main(), with its own wait marker and express history. Tests share a process, so one
+    that left the marker live gave the next one's runs its arrival and signal handler, and enough quick runs of a command
+    sent the next one's to the express slot, which ran it for real (2026-12-29)."""
+
+    def run(self, result=None):
+        own = tempfile.mkdtemp()
+        wait = heavy.WaitMarker(own)
+        with mock.patch.object(heavy, "WAIT", wait), mock.patch.object(heavy, "EXPRESS_DIR", os.path.join(own, "express")):
+            try:
+                return super().run(result)
+            finally:
+                wait.end()
+                shutil.rmtree(own, ignore_errors=True)
+
+
 class DiskShort(unittest.TestCase):
     """A Mac under 30 GB of free disk sends its builds away and takes none (2026-12-27, Atlas at 1 GiB)."""
 
@@ -175,7 +191,7 @@ def run_place(mode, snaps, slots):
     return where, found, said, clock, calls
 
 
-class Placing(unittest.TestCase):
+class Placing(Alone):
     def setUp(self):
         heavy.PLACED.clear()
 
@@ -548,7 +564,7 @@ class RealUse(unittest.TestCase):
 
 
 
-class Patched(unittest.TestCase):
+class Patched(Alone):
     """Runs heavy.main with the Mac, the load, placing, and running replaced, recording what it did."""
     mac = "Server"
     choice = "there"
@@ -715,7 +731,7 @@ class Pruning(unittest.TestCase):
         self.assertIn("29 GiB free", heavy.space_problem("/", usage=usage(29 << 30)))
 
 
-class Locks(unittest.TestCase):
+class Locks(Alone):
     def setUp(self):
         self.folder = tempfile.mkdtemp()
 
@@ -784,7 +800,7 @@ class Locks(unittest.TestCase):
         self.assertFalse(heavy.is_locked(lock.path))
 
 
-class LandQueue(unittest.TestCase):
+class LandQueue(Alone):
     """A land queue's check goes first in line, and may take one reserved slot."""
 
     def setUp(self):
@@ -972,7 +988,7 @@ def dead_pid():
     return child.pid
 
 
-class WaitMarkers(unittest.TestCase):
+class WaitMarkers(Alone):
     """A run that waits to start keeps a run-<ns>-<pid>.wait marker in the slot folder (WaitMarker), which
     hostload.waiting_runs reads for a watcher of long waits."""
 
@@ -1425,7 +1441,7 @@ sys.exit(heavy.run_main(sys.argv[5:]))
 """
 
 
-class SlotLine(unittest.TestCase):
+class SlotLine(Alone):
     """Runs waiting for a numbered slot here start in the order they came: each keeps a line-<ns>-<pid>.wait file."""
 
     def setUp(self):
@@ -1750,7 +1766,7 @@ class SlotLine(unittest.TestCase):
             self.assertEqual(slots.take(), 1)
 
 
-class SlotLineLive(unittest.TestCase):
+class SlotLineLive(Alone):
     """Real heavies in a temporary slot folder whose one slot is held, waiting side by side."""
 
     def setUp(self):
@@ -1856,6 +1872,40 @@ class SlotLineLive(unittest.TestCase):
                 runner.send_signal(sig)
                 self.assertEqual(runner.wait(timeout=20), code)
                 self.assertEqual(self.files(), [])
+
+
+class RunsFromOtherMacs(Alone):
+    """A run on another Mac asks this one for a slot before it is sent. What it says can arrive late or out of order."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.addCleanup(heavy.PLACED.pop, "edit", None)
+
+    def says(self, token, how, n, project="shop"):
+        slots = heavy.Slots(1, self.folder, held=list, saver=lambda: None, out=lambda _text: None, land=False)
+        slots.who, slots.token, slots.arrived = heavy.Who(project), token * 16, heavy.time.time_ns()
+        return slots.admit("Desk", how, n)[0]
+
+    def files(self):
+        return [name for name in os.listdir(self.folder) if name.startswith("ask-")]
+
+    def test_one_free_slot_is_one_runs(self):
+        self.assertEqual([self.says("a", "ask", 1), self.says("b", "ask", 1, "till")], [True, False])
+        self.says("a", "leave", 2)
+        self.assertTrue(self.says("b", "ask", 2, "till"))
+
+    def test_a_late_word_holds_no_slot(self):
+        self.assertTrue(self.says("a", "ask", 1))
+        self.says("a", "leave", 3)
+        self.assertEqual((self.says("a", "ask", 2), self.files()), (False, []))
+        self.assertTrue(self.says("b", "ask", 1, "till"))
+
+    def test_the_first_word_says_when_it_started_waiting(self):
+        self.assertTrue(self.says("a", "ask", 1))
+        first = self.files()
+        self.assertTrue(self.says("a", "ask", 2))
+        self.assertEqual(self.files(), first)
 
 
 
@@ -2473,7 +2523,7 @@ if __name__ == "__main__":
 
 
 
-class WhyRefused(unittest.TestCase):
+class WhyRefused(Alone):
     """hostload.refusal and the status lines that name it (Planner's factory-speed issue 09, 2026-11-23)."""
 
     def mac(self, per_core=1.0, room=2, **kw):
@@ -2731,7 +2781,7 @@ def math(mac, **kw):
     return heavy.hostload.slot_math(reading(**kw), mac)
 
 
-class MemoryGates(unittest.TestCase):
+class MemoryGates(Alone):
     """user, 2026-12-10: no new job on a Mac with swap over 25% of its RAM or free memory under 20% of it, unless every
     Mac is over. Atlas (64 GB) sat at 24 to 37 GB of swap that day while heavy kept sending it builds."""
     hostload = heavy.hostload
@@ -3251,7 +3301,7 @@ class SharedProcessTable(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path))
 
 
-class SharedSaver(unittest.TestCase):
+class SharedSaver(Alone):
     """The battery saver read on the daily Mac: heavy's polls reuse a clean read up to SAVER_SHARED old (D23), and
     this_mac's scutil runs once a process (D18)."""
     hostload = heavy.hostload
@@ -3790,7 +3840,7 @@ class HostileFiles(unittest.TestCase):
 
 
 
-class ExpressLock(unittest.TestCase):
+class ExpressLock(Alone):
     """One job at a time, outside the slot count, shut by the gates a slot honors."""
 
     def setUp(self):
@@ -3901,7 +3951,7 @@ def run_place_express(mode, snaps, slots, express):
     return result, said, clock
 
 
-class ExpressPlacing(unittest.TestCase):
+class ExpressPlacing(Alone):
     """A waiter stands in both lines: the slot tries go on exactly as before, and express is tried between them."""
 
     def setUp(self):
@@ -4177,7 +4227,7 @@ class ExpressNeverStopsARun(Patched):
         self.assertFalse(heavy.held_elsewhere(os.path.join(self.folder, "slot1.lock")))
 
 
-class ExpressRun(unittest.TestCase):
+class ExpressRun(Alone):
     """run_express with real sh -c children, EXPRESS_LIMIT at 0.5 s."""
     limit = 0.5
 
@@ -4565,7 +4615,7 @@ class PushSnapshotTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, heavy.PUSH_TRIES - 1)
 
 
-class GiveBack(unittest.TestCase):
+class GiveBack(Alone):
     """A sent run that waits GIVE_BACK_AFTER on its worker for a slot goes back to the sender while another Mac takes
     it now, and the sender places it again without that worker, at most GIVE_BACKS times (2026-12-22)."""
 
@@ -4590,8 +4640,11 @@ class GiveBack(unittest.TestCase):
 
     def test_no_offer_or_a_land_job_never_gives_back(self):
         self.assertIsNone(heavy.give_back_check({}, ["npm", "test"], "Server"))
-        self.assertIsNone(heavy.give_back_check({"give_back": {"sender": "Laptop"}, "land": True},
-                                                ["npm", "test"], "Server"))
+        # A worker's own test of the landing decides (hostload.LAND, sent_landing): until 2026-12-28 the sender's word did.
+        offer = {"give_back": {"sender": "Laptop"}, "land": True}
+        self.assertIsNotNone(heavy.give_back_check(offer, ["npm", "test"], "Server"))
+        heavy.hostload.LAND[0] = True
+        self.assertIsNone(heavy.give_back_check(offer, ["npm", "test"], "Server"))
 
     def test_it_gives_back_only_after_the_wait_and_only_when_another_mac_takes_it(self):
         clock, reads = Clock(), []

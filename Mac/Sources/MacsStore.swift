@@ -507,6 +507,7 @@ final class MacsStore {
         return s
     }
 
+
     /// The Macs as the phone knows them, from the glance: each one's tailnet name for its screen peek.
     func useHosts(_ hosts: [Host]) {
         self.hosts = hosts

@@ -47,6 +47,27 @@ final class FlowTests: XCTestCase {
         XCTAssertNil(f.trend("landing", from: 100, to: 300, window: 100, count: 3, least: 2)[0].stats)
     }
 
+    func testTrendLeavesOutAWindowFarThinnerThanUsual() {
+        let busy = (0..<600).map { [Double?(200 + Double($0) / 2), nil, nil, 3, nil, nil] }
+        let thin = (0..<6).map { [Double?(50 + Double($0)), nil, nil, 5000, nil, nil] }
+        let f = FlowReading(repos: ["Lantern": thin + busy], missing: [])
+        let t = f.trend("landing", from: 100, to: 500, window: 100, count: 5)
+        XCTAssertEqual(t.map { $0.stats?.median }, [nil, nil, 3, 3, 3], "6 changes where 200 is usual")
+        XCTAssertTrue(f.trend("landing", from: 100, to: 500, window: 100, count: 0).isEmpty)
+    }
+
+    func testAScaleEndsOnARoundTimeWithARoundHalf() {
+        XCTAssertEqual([0, 3, 7, 41, 61, 100, 300].map(FlowReading.top), [2, 4, 10, 60, 120, 120, 480])
+        XCTAssertEqual(FlowReading.duration(FlowReading.top(32_574)), "40d")
+        XCTAssertEqual(FlowReading.top(201 * 1440), 400 * 1440, "past the round times, whole 200 days")
+    }
+
+    func testATrendMostlyWithoutPointsIsSparse() {
+        let s = FlowReading.Stats(median: 1, p90: 2, n: 5)
+        XCTAssertTrue(FlowReading.sparse([(0, nil), (1, nil), (2, s)]))
+        XCTAssertFalse(FlowReading.sparse([(0, nil), (1, s)]))
+    }
+
     func testRowsReadWithAndWithoutTheReviewingColumn() throws {
         // Six-column rows come from flow.py before Reviewing; a seven-column row may still have no label (null).
         let json = """
