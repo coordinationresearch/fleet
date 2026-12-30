@@ -2,6 +2,34 @@
 
 What each release of Fleet changed, newest first.
 
+## 0.7.0, 2026-12-30
+
+### What you'll notice
+
+Fleet 0.7.0 can update itself. Download this version by hand, and get later ones from a button in each popover.
+
+- Once a day Fleet looks for a new version. Update shows what changed before anything installs, and Fleet reopens with your settings kept.
+- The check sends Fleet's version and Sparkle's, and nothing about you or your Mac. The README says how to turn it off.
+- In Pipeline, the bars under each range now match the Lands chart's projects and colors.
+
+### All changes
+
+#### New
+
+- **Updates.** Fleet looks for a new version once a day. Each popover then shows an Update button, and Fleet reopens as the new version.
+- **Scheduled sessions.** A session with nothing running that a timer or cron job will wake gets its own Scheduled folder with a countdown. The Later folder is now called Parked.
+
+#### Improved
+
+- **Forgotten worktrees go.** If you turned disk guard on, it removes ParaDev worktrees no workspace uses, once their commits are on main or pushed.
+- **Pipeline colors.** The bars under each range use the same projects and colors as the Lands chart's legend.
+- **Stacked bars.** Each stacked bar has rounded corners once, on the whole bar, and its colors meet in straight lines.
+
+#### Fixed
+
+- **Times with a day.** "Running until tomorrow, 5:41 PM" and "until Thursday 9 AM" now count down to the right time.
+- **Done means seen.** An agent that says Done while a page it published still waits for you is asked to say Review, so the chat and the sidebar agree.
+
 ## 0.6.1, 2026-12-29
 
 ### What you'll notice

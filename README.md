@@ -105,7 +105,7 @@ To have Claude Code use it, add a line to your `CLAUDE.md`: "Run builds, tests a
 
 ## Stage hook: see what each session waits on
 
-A Claude Code hook for [ParaDev](https://github.com/ParadevAI/Paradev) that files every workspace by what it waits on. Each agent ends its turn on a line that starts with one of seven openings, and the hook reads that line when the turn stops:
+A Claude Code hook for [ParaDev](https://github.com/ParadevAI/Paradev) that files every workspace by what it waits on. Each agent ends its turn on a line that starts with one of eight openings, and the hook reads that line when the turn stops:
 
 | Opening | The workspace |
 |---|---|
@@ -114,8 +114,9 @@ A Claude Code hook for [ParaDev](https://github.com/ParadevAI/Paradev) that file
 | `Review:` | 👀 finished work to look at |
 | `Peek until 2:10:` | 🔍 something to look at while the agent keeps working; counts down |
 | `Running until 2:10:` | 🏃 working, nothing needed; counts down, with `done ~3:30` when it can tell |
+| `Scheduled until tomorrow 9:00 AM:` | 🕒 nothing running; a timer or cron job wakes it, and the name counts down to that |
 | `Done:` | ✅ closable |
-| `Later:` | ✋ a park the agent proposes; only you park a workspace in 💤 Later |
+| `Parked:` | ✋ a park the agent proposes; only you park a workspace in 💤 Parked |
 
 This is the sidebar in [ParaFleet](https://github.com/coordinationresearch/parafleet), a ParaDev build made for these stages. The hook works in the official app too, without the Priority and Recent lists, the counts on closed projects, or the four-session grid.
 
@@ -181,7 +182,7 @@ diskguard/install.sh --enable     # turn it on: it runs every 30 minutes
 diskguard/install.sh --uninstall  # turn it off
 ```
 
-- **Always:** it removes subagent worktrees (`<repo>/.claude/worktrees/agent-*`) that nothing has touched for 24 hours, or 2 hours under 50 GiB free. Worktrees with other names there, and linked worktrees in `~/Library/Caches` untouched for 3 days, go only once their commits are on `main`, `master` or a pushed branch. It first saves uncommitted work as a commit: `git show refs/disk-guard/<name>` in that repo. Files git ignores aren't saved: once a worktree's commits are on `main` or `master`, they are deleted with it, `.env.local` and logs included. Before that, an ignored file that isn't build output keeps the worktree. It also clears tsx's temp cache past 50,000 files.
+- **Always:** it removes subagent worktrees (`<repo>/.claude/worktrees/agent-*`) that nothing has touched for 24 hours, or 2 hours under 50 GiB free. Worktrees with other names there, linked worktrees in `~/Library/Caches` untouched for 3 days, and ones in `~/.paradev/worktrees` that no ParaDev workspace uses, untouched for 24 hours, go only once their commits are on `main`, `master` or a pushed branch. It first saves uncommitted work as a commit: `git show refs/disk-guard/<name>` in that repo. Files git ignores aren't saved: once a worktree's commits are on `main` or `master`, they are deleted with it, `.env.local` and logs included. Before that, and always in `~/.paradev/worktrees`, an ignored file that isn't build output keeps the worktree. It also clears tsx's temp cache past 50,000 files.
 - **Under 50 GiB free:** it empties package manager and developer caches (Homebrew, npm, pip, uv, pnpm, bun and others listed in `disk-guard.py`), and removes temp folders and Xcode DerivedData untouched for 3 days, simulators whose runtime is gone, old iOS device support, and build output such as `node_modules` in idle Claude Code worktrees.
 
 It looks for repos in `~/Developer`, `~/Projects`, `~/Repos`, `~/Code`, `~/src`, `~/dev` and `~/.paradev/worktrees`. To change that or the 50 GiB line, write `~/.config/fleet/disk-guard.json`:

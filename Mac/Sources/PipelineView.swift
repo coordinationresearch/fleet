@@ -28,6 +28,7 @@ struct PipelineView: View {
     /// The stage Flow's header and chart show, picked in its chart.
     @AppStorage("flowStage") private var flowStage = "landing"
     @Environment(\.popoverWiden) private var widen
+    @Environment(\.popoverWidth) private var roomy
     @Environment(\.demoPanel) private var demoPanel
 
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
@@ -44,7 +45,7 @@ struct PipelineView: View {
                 content
             }
         }
-        .frame(width: 420 * widen)
+        .frame(width: roomy ?? 420 * widen)
         .rollsNumbers()
         .focusEffectDisabled()
         // Rows are links; without this the first one shows a focus ring when the popover opens.

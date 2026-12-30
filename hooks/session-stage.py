@@ -8,8 +8,10 @@ Claude Code runs it as a hook (wiring.json):
       wakes an agent waiting in Grill, Quick, Review or Peek leaves it there.
   Stop -> `session-stage.py stop`: the opening of the reply's last line picks the stage ("Quick: merge #412?" ->
       ✋ Quick). "Running until 2:10" (and Peek) counts down to 2:10 at the end of the name ("🟢 12m", 🟠 within 5
-      minutes, then "🔴 8m late"), with "· done ~3:30" when the line gives a finish. Every other stage shows how long
-      it has waited on the user ("⏳ 40m"). An ending that breaks one of the config's `rules` goes back to the agent
+      minutes, then "🔴 8m late"), with "· done ~3:30" when the line gives a finish. "Scheduled until tomorrow 5:41 PM"
+      counts down too: nothing of the session's own runs, and a timer or cron job wakes it. A Running line whose wake is
+      3 hours off or more, with nothing of its own running, files there as well (asleep_or_not). Every other stage shows
+      how long it has waited on the user ("⏳ 40m"). An ending that breaks one of the config's `rules` goes back to the agent
       once, with the reason, at most every 30 minutes (the "Ending a turn" rule the openings come from).
       A Done doesn't file while another session in the workspace is mid-turn or waits on a Running time still ahead.
   PermissionRequest, PreToolUse on AskUserQuestion or ExitPlanMode, and Elicitation -> `blocked`: a dialog waits on
@@ -18,7 +20,7 @@ Claude Code runs it as a hook (wiring.json):
       failed or was answered. After the turn ended it was a background subagent's, so the workspace goes back to
       what the turn ended on.
   PostToolUse on Bash running `pages publish` -> `page`: opens the page in the workspace's sidebar, and once the
-      agent stops as Done or Later the stage is Review until he replies.
+      agent stops as Done or Parked the stage is Review until he replies.
   StopFailure -> `failed`: an API error or a usage limit ended the turn ("⚠️ limit" for the second).
 
 Commands:
@@ -53,6 +55,7 @@ import math
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -155,23 +158,30 @@ def in_folders(ws):
     Any other folder is one he pinned it to."""
     tag = (ws.get("tags") or "").split()
     return foldered_project(ws) and (not tag or tag[0] in FOLDER_ICONS or tag == [AUTOMATION]
-                                     or [t.lower() for t in tag] == STANDBY.lower().split())
+                                     or " ".join(tag).lower() in EXACT_FOLDERS)
 
 
 def foldered_project(ws):
     """True when the workspace's project files into stage folders (the config's `folders`)."""
     return FOLDERED == ALL or ws.get("projectName") in FOLDERED
 
+# Parked was Later until 2026-12-30: only the user parks a workspace, and "later" read as a time (docs/adr/sessions-and-turns.md).
 GRILL, QUICK, REVIEW, RUN, DONE, LATER = (
-    "🔥 Grill", "✋ Quick", "👀 Review", "🏃 Running", "✅ Done", "💤 Later")
+    "🔥 Grill", "✋ Quick", "👀 Review", "🏃 Running", "✅ Done", "💤 Parked")
 # A stage no opening files in this copy: a `Standby:` line reads as one with no opening.
 STANDBY = "⏸ Standby"
 # A look while the agent keeps working: pages or a build ready for his feedback, nothing blocked on him. It counts
 # down like Running, so Review holds only finished work he can close after a look.
 PEEK = "🔍 Peek"
-# The stages whose line promises a time and whose agent keeps working.
-RUNS = (RUN, PEEK)
-STAGES = (GRILL, QUICK, REVIEW, RUN, PEEK, DONE, LATER)
+# Asleep until a time it names, with nothing of its own running: a timer, a cron job or a trigger wakes it.
+SCHEDULED = "🕒 Scheduled"
+# The stage folders that count only by their whole name, since he may name one of his own "🕒 Ideas".
+EXACT_FOLDERS = (SCHEDULED.lower(), STANDBY.lower())
+# A folder's older name and the stage it is. The sweep gives such a folder its new name (rename_folders).
+RENAMED = {"💤 later": LATER, STANDBY.lower(): SCHEDULED}
+# The stages whose line promises a time and whose agent goes on by itself. In Scheduled it sleeps until then.
+RUNS = (RUN, PEEK, SCHEDULED)
+STAGES = (GRILL, QUICK, REVIEW, RUN, PEEK, SCHEDULED, DONE, LATER)
 OPENINGS = [
     (re.compile(r"^grill"), GRILL),
     (re.compile(r"^(quick( yes)?\b|waiting on (you|your|the owner|him)\b)"), QUICK),
@@ -180,17 +190,18 @@ OPENINGS = [
     # "Running vs. waiting on a face: should..." is a question about a feature, not a state.
     (re.compile(r"^(status: )?(running|waiting)\b(?!\s+(vs\b|versus\b|or\b))"), RUN),
     (re.compile(r"^peek\b"), PEEK),
+    (re.compile(r"^scheduled(?=\s+until\b|:)"), SCHEDULED),
     (re.compile(r"^(done|closable)"), DONE),
-    # Only the user parks a workspace in Later. An agent's "Later: parked until you say" asks him, so it is Quick.
+    # Only the user parks a workspace. An agent's "Later: parked until you say" asks him, so it is Quick.
     (re.compile(r"^(later|parked)"), QUICK),
 ]
 # Running was ⚙️ until 2026-11-22 (user: "I like moving from gear to running emoji"); names
 # and tags that still carry it read as Running until the hook next files them.
 OLD_RUN = "⚙️"
 ICONS = [f.split()[0] for f in STAGES] + [OLD_RUN]
-# A folder whose first word is one of these is a stage folder. ⏸ isn't: a folder he named "⏸ Paused" stays his, so only
-# the exact ⏸ Standby folder is the stage (in_folders).
-FOLDER_ICONS = [i for i in ICONS if i != STANDBY.split()[0]]
+# A folder whose first word is one of these is a stage folder. 🕒 and ⏸ aren't: a folder he named "⏸ Paused" stays his, so
+# only the exact names are the stages (EXACT_FOLDERS).
+FOLDER_ICONS = [i for i in ICONS if i not in [f.split()[0] for f in EXACT_FOLDERS]]
 # Every move to another stage waits this long, so it doesn't yank the workspace out from
 # under his ⌘↑/⌘↓ right after he replies.
 MOVE_DELAY = 5
@@ -326,7 +337,7 @@ def nested(pid):
 def headless(event=None):
     """True in a `claude -p` run, which nobody types into. A detached one, such as a cloud-lane
     reader that a land job started, carries the workspace ID of whatever shell started the job, so
-    its prompts moved a workspace the user had parked in Later to Quick."""
+    its prompts moved a workspace the user had parked to Quick."""
     return os.environ.get("CLAUDE_CODE_ENTRYPOINT") == "sdk-cli"
 
 
@@ -862,7 +873,7 @@ def track_run(st, kind, line, mine, now):
             st.pop(k, None)
     elif kind == "stop" and stage_of(line) in RUNS:
         st.pop("waiting_since", None)
-        st["due_at"] = due_at(line, now)
+        st["due_at"] = due_at(line, said_from(st, line, now))
         done = DONE_AT.search(line or "")
         st["done"] = us_clock(CLOCK.search(done.group(1))) if done else None
     elif kind in ("stop", "failed"):
@@ -908,14 +919,15 @@ def span(minutes):
 
 def left(minutes):
     """Time to a due time: exact to 10 minutes, then in 5s, then tenths of an hour ("1.3h", never "1h15m": user,
-    2026-12-27) and whole hours from 10."""
+    2026-12-27), whole hours from 10 to 90, then the nearest day, as `span` writes a wait."""
     m = math.ceil(minutes)
     if 10 < m < 60:
         m = math.ceil(m / 5) * 5
     if m < 60:
         return f"{m}m"
     tenths = math.ceil(m / 6)
-    return f"{tenths / 10:g}h" if tenths < 100 else f"{math.ceil(m / 60)}h"
+    hours = math.ceil(m / 60)
+    return f"{tenths / 10:g}h" if tenths < 100 else f"{hours}h" if hours <= HOURS_MAX else f"{(m + 720) // 1440}d"
 
 
 # Each due time gets its own color.
@@ -1034,9 +1046,9 @@ SEND_BACK_GAP = 30 * 60
 
 
 def eta_problem(line, now=None):
-    """Why a Running line's time can't stand, else None."""
+    """Why a Running, Peek or Scheduled line's time can't stand, else None. A Scheduled one may be any time off."""
     try:
-        return duetime_py().problem(line, time.time() if now is None else now)
+        return duetime_py().problem(line, time.time() if now is None else now, far=stage_of(line or "") == SCHEDULED)
     except Exception as e:  # A hook must never break the session.
         log(f"duetime.py: {type(e).__name__}: {e}")
         return None
@@ -1135,6 +1147,9 @@ DONE_WAIT = re.compile(r"\bwaits? (on|for|in)\b|\b(still|now|is|are) waiting\b|\
                        r"\bwhen \w+ (wakes|is back|comes back|returns)\b|\bstill (queued|pending)\b")
 NEGATED = re.compile(r"\b(nothing|no one|none|not)\b[^.;:]*$")
 UNVERIFIED = re.compile(r"(?m)^\W*Unverified:")
+# The same line when it names something. "Unverified: none", or a blank one, leaves him nothing to
+# look at, so it doesn't file as Review, nor stand in for a Verify page.
+LEFT_UNVERIFIED = re.compile(r"(?mi)^\W*Unverified:(?!\W*(?:none|nothing)?\W*$)")
 # A Review that hands him the check its own `Unverified:` line names. A device no agent reaches is his to try.
 HIS_CHECK = re.compile(r"\b(send yourself|tell me if|open a few)\b")
 HIS_DEVICE = re.compile(r"\b(iphone|ipad|phone|watch)\b")
@@ -1144,6 +1159,10 @@ CHECK_FILLER = {"that", "this", "with", "from", "your", "real", "needs", "need",
                 "before", "screen", "page"}
 
 
+# Where the page is, and an ask that names nothing to check: a Review can share words such as "chat" and "look" with its
+# `Unverified:` line through these alone.
+NO_CHECK = re.compile(r"\bbeside (?:this|the) chat\b|\btell me if anything (?:looks|seems|is) (?:off|wrong)\b"
+                      r"(?=\s*(?:[.,;!?\n]|$))", re.I)
 PAGE_TITLE = re.compile(r"\bpages?,? [\"“][^\"”]+[\"”]|[\"“][^\"”]+[\"”] page\b", re.I)
 
 
@@ -1155,7 +1174,7 @@ def hands_him_the_check(line, text):
     low = line.lower()
     if not HIS_CHECK.search(low) or HIS_DEVICE.search(low):
         return False
-    asked = PAGE_TITLE.sub("page", line)  # A page's title says what it shows, not what he should check.
+    asked = NO_CHECK.sub("", PAGE_TITLE.sub("page", line))  # A page's title says what it shows, not what he should check.
     return any(len(words(l) & words(asked)) >= 2 for l in (text or "").splitlines() if UNVERIFIED.search(l))
 
 
@@ -1288,6 +1307,34 @@ def ending_problem(line, text):
     return None
 
 
+def unseen_look(ws_id, line, text, transcript=None):
+    """What a Done leaves for him to look at, which files it as Review (file_event), as words that finish "but", else
+    None. The chat shows the agent's own word, so a Done here reads Done in the chat and Review in the sidebar."""
+    if stage_of(line) != DONE:
+        return None
+    if LEFT_UNVERIFIED.search(text or ""):
+        return "your reply has an `Unverified:` line, which leaves him something to look at"
+    known = load_names(ws_id)
+    if known.get("automation") and not known.get("answered"):
+        return None  # A report he never wrote to: its page holds nothing.
+    up = known.get("page")
+    if up and known.get("page_seen") and page_open(ws_id) is False:
+        up = False  # He had it open and closed it, but a newer one may have gone up since.
+    if not up and transcript and os.path.exists(transcript):
+        # The page event's own child may still be running, or lost to this stop, so the state doesn't have it yet.
+        pages = shown_pages(transcript, last_owner_prompt(transcript) or 0, artifacts=False)
+        up = bool(pages) and pages[-1][0] > (known.get("page_at") or 0)
+    return "you published a page here that he hasn't answered or closed yet" if up else None
+
+
+def unseen_ask(why):
+    return (f"Your last line says Done, but {why}, so the sidebar files this session in Review while the chat says Done. "
+            "Done means he has nothing new to look at. End the turn again on `Review:` with what to judge, in one "
+            "sentence. If it needs no decision, say so there (`Review: the numbers behind the answer, nothing to "
+            "decide.`). Change nothing else, and don't redo any "
+            "work. (session-stage hook)")
+
+
 # A Done that names a defect it left open, with nothing filed or handed off, loses it when he closes the workspace.
 # Everything the agent said since his last prompt counts, so a defect named two replies before the Done does too.
 LEFT_OPEN = re.compile(r"\bstill open\s*[:—–]\s*(?:[-•]\s*)?(?!(?:nothing|none|no|n/?a)\b)\w|"
@@ -1377,17 +1424,29 @@ def held(known, line):
     woke the agent and it stopped without an opening, as in "I'm still waiting on builders 02 and
     03": it is still on the run its last Running line named, so that line and its time stand.
     A turn the user started still falls to Quick, and so does a Running line
-    older than RUN_HOLD."""
-    if not opened(line) and known.get("woke") and known.get("run_line") \
-            and time.time() - known.get("run_at", 0) < RUN_HOLD:
-        return known["run_line"]
+    older than RUN_HOLD. A Scheduled line stands until its own time, however near or far."""
+    if not opened(line) and known.get("woke") and known.get("run_line"):
+        ran, at, now = known["run_line"], known.get("run_at", 0), time.time()
+        due = due_at(ran, at) if stage_of(ran) == SCHEDULED else None
+        if due > now if due else now - at < RUN_HOLD:
+            return ran
     return line
+
+
+def said_from(known, line, now):
+    """When the time in `line` counts from. A turn that a wake started may end on the very line the one before it did, and
+    "tomorrow" said again after midnight is still the day it was first said for. His own prompt starts afresh."""
+    at, same = known.get("run_at"), lambda s: re.sub(r"^(status: )?(running|scheduled)\b", "", (s or "").strip(), flags=re.I)
+    if known.get("woke") and at and same(line) == same(known.get("run_line")) and (due_at(line, at) or 0) > now:
+        return at
+    return now
 
 
 CHECKIN_EVERY = 6 * 3600
 OWNER_AROUND = 30 * 60
 DONE_OVERRUN = 3600
 RUNNING_UNTIL = re.compile(r"^(status: )?(running|peek) until\b")
+ASLEEP_OR_RUNS = re.compile(r"^(?:status: )?(?:running|scheduled)(?= until\b)", re.I)
 # A Review that names the agent's own next check isn't finished work: "Review: this check-in; slice 7 is still
 # building, and I'll next check at 8:20.". "I'll check back when you reply" names no time.
 NEXT_CHECK = re.compile(rf"\bi(?:['’]ll| will)?(?: (?:next|then|also))? (?:check|confirm|act)\b[^.;]*?"
@@ -1405,10 +1464,10 @@ def as_peek(line, said=None, held=False):
     """A Review line that names the agent's next check, as the Peek line it should have been, while that time is
     still ahead; any other line as it is. `said` is when the line was said, if not now. The time is written in
     24 hours when the line gave AM or PM (10, 11 and 12 keep theirs), with its day; the rest of the line stays. With `held` (a check-in
-    holds the workspace for his look), a "Running until" line is that Peek too: its work still runs, and Peek names
+    holds the workspace for his look), a "Running until" or "Scheduled until" line is that Peek too: its work still runs, and Peek names
     what to look at."""
-    if held and RUNNING_UNTIL.search((line or "").lower()) and stage_of(line) == RUN:
-        return re.sub(r"^(status: )?running", "Peek", line, flags=re.I)
+    if held and ASLEEP_OR_RUNS.search(line or "") and stage_of(line) in (RUN, SCHEDULED):
+        return ASLEEP_OR_RUNS.sub("Peek", line)
     m = NEXT_CHECK.search(line or "") if stage_of(line or "") == REVIEW else None
     if not m or TURNS_ON_HIM.search(line):
         return line
@@ -2019,11 +2078,18 @@ def mock_due(text, transcript):
 
 
 # A Running time needs a timer that wakes the agent by then, and the work itself (a land, a
-# deploy, a `heavy` run) is never one, since a hung run never ends. A timer is a background Bash that waits on the clock, a Monitor, or a
+# deploy, a `heavy` run) is never one, since a hung run never ends. A timer is a background Bash that waits on the clock, a Monitor, a cron job, or a
 # ScheduleWakeup, still running: no completion notice and no TaskStop for it yet.
-TIMER = re.compile(r"date \+%s|^\s*sleep\s+\d")
+TIMER = re.compile(r"date \+%s|^\s*sleep\s+(?:\d|\$\(\()|\$\(date \+%H:?%M\)[\"']? (?:-g[et]|=)")
+# The same loop kept in a script file, which would read as no timer.
+# A script that times its work, or stops working at a deadline, reads the clock too, so the loop on it has to sleep.
+TIMER_FILE = re.compile(r"(?:^|[;&\n])\s*(?:(?:/bin/)?(?:zsh|bash|sh)\s+)?([\"']?)((?:/|~/|\$)[^\s\"';&|<>]*\.sh)\1(?=[\s;&|<>]|$)")
+TIMER_LOOP = re.compile(r"\b(?:until|while)\b[^\n]*\$\(date \+%s\)(?:(?!\bdone\b).)*?(?:[;&|\n]|\bdo\b)[ \t]*sleep[ \t]", re.S)
 BG_ID = re.compile(r"background with ID: (\w+)|moved to the background \(ID: (\w+)\)")
 BASH_BG = re.compile(r"\s*Command (?:running in background with ID: (\w+)|[^\n]*?moved to the background \(ID: (\w+)\))")
+CRON_BG = re.compile(r"\bScheduled (recurring|one-shot|one-time) (?:job|task) (\w+)")
+CRON_ENDS = re.compile(r"\bAuto-expires after (\d+) days?\b")
+FIRED = re.compile(r'"scheduledTaskId":\s*"(\w+)"')
 AGENT_BG = re.compile(r"Async agent launched successfully\.[^\n]*\nagentId: (\w+)")
 # One notice can name several tasks, as after a killed session: reading only the first kept a dead land "running" for a
 # day and sent two Reviews back. Each id looks ahead to its own notice's status.
@@ -2064,13 +2130,15 @@ def task_said(text):
 
 def running_tasks(transcript, ids=False):
     """What the session started in the background and hasn't ended, from the transcript's tail: a (tool, command)
-    pair for each, and ("ScheduleWakeup", "") once it scheduled one. None when the transcript can't be read.
-    With ids, a (tool, command, task id) triple for each, and ("ScheduleWakeup", "", "")."""
+    pair for each, ("Cron", "") for each cron job it still has, and ("ScheduleWakeup", "") once it scheduled one. None when
+    the transcript can't be read. With ids, a (tool, command, task id) triple for each, and ("ScheduleWakeup", "", "")."""
     started, ended, wakeup = {}, set(), False  # tool_use id -> [tool, command, task id (None until its result names one)]
+    lists = set()  # CronList calls
     for row in tail_rows(transcript, RUNNING_TAIL):
         if row is None:
             return None
         ended.update(ENDED.findall(row))
+        ended.update("once " + job for job in FIRED.findall(row))
         if '"tool_use"' not in row and '"tool_result"' not in row:
             continue
         try:
@@ -2095,15 +2163,34 @@ def running_tasks(transcript, ids=False):
                 # A background subagent: its notice names it by the agentId its result gives.
                 if name in ("Agent", "Task") and inp.get("run_in_background"):
                     started[part.get("id")] = ["Agent", str(inp.get("description") or ""), None]
+                if name == "CronCreate":
+                    started[part.get("id")] = ["Cron", "", None]
+                if name == "CronList":
+                    lists.add(part.get("id"))
+                if name == "CronDelete":
+                    ended.update(p + str(inp.get("id") or "") for p in ("", "once "))
                 if name == "TaskStop":
                     ended.add(str(inp.get("task_id") or inp.get("shell_id") or ""))
-            elif part.get("type") == "tool_result" and part.get("tool_use_id") in started:
+            elif part.get("type") == "tool_result" and part.get("tool_use_id") in lists | started.keys():
                 text = part.get("content")
                 if isinstance(text, list):
                     text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
                 text = str(text or "")
+                if part["tool_use_id"] in lists:  # What it names is alive now, and what it leaves out is gone.
+                    for job in started.values() if not part.get("is_error") else ():
+                        if job[0] == "Cron" and job[2]:
+                            named = re.search(rf"\b{job[2].split()[-1]}\b", text)
+                            job[1:] = [str(entry.get("timestamp") or ""), job[2]] if named else ["", ""]
+                    continue
                 # A Bash result names its task in the harness's opening words; output that echoes an old ID doesn't count.
                 kind = started[part["tool_use_id"]][0]
+                if kind == "Cron":  # One that runs once is over as soon as it fired.
+                    m, days, seen = CRON_BG.search(text), CRON_ENDS.search(text), str(entry.get("timestamp") or "")
+                    over = days and seen and time.time() - row_time(seen) > int(days.group(1)) * 86400
+                    # Its command is when it was last known to be alive (cron_lives).
+                    started[part["tool_use_id"]][1:] = [seen, ("" if m.group(1) == "recurring" else "once ") + m.group(2)
+                                                        if m and not over else ""]
+                    continue
                 if kind == "Agent":
                     m = AGENT_BG.search(text)
                     started[part["tool_use_id"]][2] = m.group(1) if m else ""
@@ -2116,13 +2203,68 @@ def running_tasks(transcript, ids=False):
     return tasks if ids else [t[:2] for t in tasks]
 
 
-def waker_running(transcript):
-    """Whether a timer the session started is still running, from the transcript's tail."""
+def row_time(stamp):
+    """The epoch of a transcript row's timestamp, or now when it has none that reads."""
+    try:
+        return datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return time.time()
+
+
+def claude_began(pid):
+    """When the Claude process at or above `pid` started, or None when ps can't say."""
+    for _ in range(30):
+        try:
+            out = subprocess.run(["/bin/ps", "-o", "ppid=,lstart=,comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10,
+                                 env=dict(os.environ, TZ="UTC", LC_ALL="C")).stdout.split(None, 6)
+            if len(out) < 7:
+                return None
+            # Claude only: Codex has no cron jobs.
+            if os.path.basename(out[6].strip()) == "claude":
+                return calendar.timegm(time.strptime(" ".join(out[1:6]), "%a %b %d %H:%M:%S %Y"))
+            pid = int(out[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def cron_lives(seen, began):
+    """Whether a cron job last known alive at `seen` can still be: it lives in the Claude process, so one from before this
+    process began counts only once CronList has named it since."""
+    return not seen or not began or row_time(seen) >= began
+
+
+def timed(command):
+    """Whether a background command is a timer: it waits on the clock itself, or runs a script on this Mac that does."""
+    if TIMER.search(command):
+        return True
+    for m in TIMER_FILE.finditer(command):
+        path = m.group(2)
+        for name, value in re.findall(r"(?:^|[;&\s])(\w+)=[\"']?(/[^\s\"';&|]+)", command[:m.start(2)]):
+            path = re.sub(r"\$(?:%s\b|\{%s\})" % (name, name), lambda _: value, path)
+        path = os.path.expanduser(path)
+        try:
+            # Nonblocking, and checked once open: a named pipe with no writer would hold the hook.
+            with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), errors="ignore") as f:
+                if stat.S_ISREG(os.fstat(f.fileno()).st_mode) and TIMER_LOOP.search(f.read(64_000)):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def waker_running(transcript, parent=None):
+    """Whether a timer the session started is still running, from the transcript's tail. `parent` is the hook's own."""
     tasks = running_tasks(transcript)
     if tasks is None:
         return True  # Nothing to judge by: let the stop stand.
-    return any(name in ("Monitor", "ScheduleWakeup", "Wake") or (name == "Bash" and TIMER.search(command))
-               for name, command in tasks)
+    if any(name in ("Monitor", "ScheduleWakeup", "Wake") or name == "Bash" and timed(command) for name, command in tasks):
+        return True
+    jobs = [seen for name, seen in tasks if name == "Cron"]
+    began = claude_began(parent) if jobs and parent else None
+    return any(cron_lives(seen, began) for seen in jobs)
 
 
 
@@ -2143,10 +2285,175 @@ def clock_only(command):
 def idle_timers(transcript):
     """The task ids of the clock-only timers still running when nothing else the session started is (no other
     background command, subagent, Monitor or ScheduleWakeup), else []. [] too when the transcript can't be read."""
-    tasks = running_tasks(transcript, ids=True) or []
+    tasks = [t for t in running_tasks(transcript, ids=True) or [] if t[0] != "Cron"]
     timers = [task for name, command, task in tasks if name == "Bash" and clock_only(command)
               or name == "Wake" and (not command or clock_only(command))]
     return timers if len(timers) == len(tasks) else []
+
+
+# What a session has going, for the question whether it sleeps (docs/plans/session-statuses.md). Anything only_waits can't
+# read counts as work, so its mistakes leave a session in Running.
+# The innermost loop: no other `do` inside it.
+LOOP = re.compile(r"\b(until|while|for)\b(?:(?!\bdo\b|\b(?:until|while|for)\b).)*\bdo\b(?:(?!\bdo\b).)*?[;\n]\s*done\b(?=\s*(?:[;&|<>)}\n]|2>|$))",
+                  re.S)
+CLOCK_SUM = re.compile(r"\$\(\(.*?\)\)")
+SLEEPS = re.compile(r"\bsleep\s+[\d.\"$]")
+# A build, a test run or an agent, where the shell runs it: "claude" in a log's path is none, and nor is a server, which never
+# ends (`npm run dev`, `npx vite`).
+WORKS = re.compile(r"(?:^|[;&|(\n]|\b(?:do|then|else|exec|time|env)\b)\s*(?:\w+=\S*\s+)*(?:\S*/)?"
+                   r"(?:heavy|ui-hold|pool\s+run|codex|claude|make|xcodebuild|swift|pytest"
+                   r"|(?:npm|npx|bun|bunx)(?!(?:\s+(?:--(?:prefix|cwd|filter)[ =]\S+|-\S+|run|x))*\s+(?:next\s+)?"
+                   r"(?:dev|start|serve|server|preview|watch|vite(?!\s+build)|http-server|storybook)\b))(?=\s|$)")
+# What may stand before and after the wait: words that read or print, and end at once.
+READS = {"date", "echo", "printf", "sleep", "cat", "tail", "head", "grep", "rg", "cut", "wc", "ls", "true", "exit", "cd", "[", "[[",
+         "test", ":", "sort", "uniq", "jq", "tr", "break"}
+# What a loop may also run each time round to look for its event.
+LOOKS = READS | {"git", "gh", "curl", "ps", "pgrep", "kill", "stat", "then", "else", "fi", "}", "continue", "set"}
+SHELL_QUOTED = re.compile(r"""'[^']*'|"(?:[^"$`\\]|\\.|\$(?!\())*\"""", re.S)
+SUBSHELL = re.compile(r"\$\(([^()]*)\)")
+
+
+def only_looks(said):
+    """Whether a piece of a loop only looks and sleeps: every command in it, a `$(…)` one too, is a word in LOOKS. Any other counts
+    as work, a script that may be the loop's own test among them."""
+    said, inner = SHELL_QUOTED.sub("x", said), True
+    while inner:
+        inner = SUBSHELL.search(said)
+        if inner:
+            if not only_looks(inner.group(1)):
+                return False
+            said = SHELL_QUOTED.sub("x", said[:inner.start()] + "x" + said[inner.end():])
+    for part in re.split(r"[;\n|&()`]+", re.sub(r"\d?>&\d|&>", ">", said)):
+        part = re.sub(r"^[\s!{]*(?:(?:then|else|do|if|elif)\s+[\s!{]*)*", "", part)
+        word = re.match(r"\S*", part).group()
+        if word and word not in LOOKS and not re.match(r"\w+=", word):
+            return False
+    return True
+
+
+def loop_stands_for(m):
+    """The word a loop turns into for only_waits: one that waits or only reads is the shell's no-op, and any other isn't in READS."""
+    test, body = re.split(r"\bdo\b", m.group(), maxsplit=1)
+    looks = only_looks(body.rsplit("done", 1)[0])
+    if m.group(1) == "for":
+        return ":" if looks and not SLEEPS.search(body) else "a-loop"
+    return ":" if looks and SLEEPS.search(m.group()) and only_looks(test.split(None, 1)[1]) else "a-loop"
+
+
+def only_waits(command):
+    """Whether a background command does nothing but wait: a `sleep`, or an `until` or `while` loop with one in it, which may
+    look for an event. Around it stand only assignments and words that read or print."""
+    command = re.sub(r"(?m)^\s*#.*$", "", command or "")
+    if not SLEEPS.search(command) or WORKS.search(command) or "`" in command:
+        return False
+    command, left = CLOCK_SUM.sub("0", command), None
+    while command != left:
+        left = command
+        command = LOOP.sub(loop_stands_for, command, count=1)
+    for line in command.splitlines():
+        try:
+            lex = shlex.shlex(line, posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            words = list(lex)
+        except ValueError:
+            return False
+        first = True  # The next word is a command's own.
+        aside = False  # The next word is a redirect's file.
+        for word in words:
+            if re.fullmatch(r"[();<>|&]+", word):
+                aside = bool(set(word) & set("<>"))
+                first = first if aside else True
+            elif aside:
+                aside = False
+            elif re.search(r"\$\((?!\(|date\b)", word):  # Another command inside quotes.
+                return False
+            elif first and not re.fullmatch(r"\w+=[^\n]*|[-+*/%\d]+|&&|!", word):
+                if word not in READS:
+                    return False
+                first = False
+    return True
+
+
+def own_work(transcript, parent=None):
+    """What of the session's own still runs: "none", "some" (a background command that isn't only a wait), "most" (a subagent,
+    a build, a land or a deploy), or None when that can't be read. Timers, Monitors and cron jobs only wait."""
+    tasks = running_tasks(transcript) if transcript else None
+    if tasks is None:
+        return None
+    left = [command for name, command in tasks if name in ("Bash", "Shell") and not only_waits(command)
+            or name == "Wake" and command and not only_waits(command)]
+    if any(name == "Agent" for name, _ in tasks) or any(WORKS.search(c) for c in left):
+        return "most"
+    return "some" if left else "none"
+
+
+SLEEP_AFTER = 3 * 3600  # A Running line with nothing running files as Scheduled when its time is at least this far off.
+
+
+def asleep_or_not(known, line, transcript, now, parent=None):
+    """The stop's line, or the one it stands on, opening on Scheduled when the session sleeps until its time and on Running
+    when work of its own goes on. The verdict is in the word, so whatever reads the saved line later agrees."""
+    stands = held(known, line)
+    said, low = stage_of(stands), stands.lower()
+    try:
+        if said == SCHEDULED:
+            if own_work(transcript, parent) == "most":
+                return re.sub(r"^scheduled", "Running", stands, flags=re.I)
+        elif said == RUN and ASLEEP_OR_RUNS.search(low):
+            start = said_from(known, stands, now)
+            again = start != now and stage_of(known.get("run_line") or "") == SCHEDULED
+            if (again or (due_at(stands, start) or 0) - now >= SLEEP_AFTER) and own_work(transcript, parent) == "none":
+                return ASLEEP_OR_RUNS.sub("Scheduled", stands)
+    except Exception as e:  # A hook must never break the session.
+        log(f"own work check error: {type(e).__name__}: {e}")
+    return line
+
+
+def by_timer(transcript, prompt):
+    """Whether a cron job or a ScheduleWakeup of this session's typed the prompt: its text is one they were given. The row
+    that says so in the transcript may not be written yet when the hook runs. Words under 20 letters are taken for his:
+    he types "continue" too, and his own reply must never pass for a timer's. So must words he adds on the same line, and
+    the text of a job that was deleted, failed, or came its one time already. A cron job's last run adds a note under its words."""
+    text = (prompt or "").strip()
+    if len(text) < 20 or not transcript:
+        return False
+    given, jobs, once, came = {}, {}, set(), set()  # tool_use id -> its prompt, a job's id -> its tool_use id, those that come once
+    said = lambda words: words == text or text.startswith(words + "\n")
+    for row in tail_rows(transcript, RUNNING_TAIL):
+        if row is None or not given and '"CronCreate"' not in row and '"ScheduleWakeup"' not in row:
+            continue
+        try:
+            entry = json.loads(row)
+            parts = (entry.get("message") or {}).get("content")
+        except (ValueError, AttributeError, RecursionError):
+            continue
+        if entry.get("type") == "assistant":  # It answered what came before, so that one came and won't again.
+            for tool in came:
+                given.pop(tool, None)
+            came = set()
+        if isinstance(parts, str):
+            parts = [{"type": "text", "text": parts}]
+        for part in parts if isinstance(parts, list) else []:
+            if not isinstance(part, dict):
+                continue
+            name, inp, tool = part.get("name"), part.get("input") or {}, part.get("tool_use_id")
+            if name in ("CronCreate", "ScheduleWakeup") and not inp.get("stop"):
+                words = str(inp.get("prompt") or "").strip()
+                if len(words) >= 20 and said(words):
+                    given[part.get("id")] = words
+                    if name == "ScheduleWakeup" or inp.get("recurring") is False:
+                        once.add(part.get("id"))
+            elif name == "CronDelete":
+                given.pop(jobs.get(str(inp.get("id") or "")), None)
+            elif part.get("type") == "tool_result" and tool in given:
+                m = CRON_BG.search(json.dumps(part.get("content")))
+                if m:
+                    jobs[m.group(2)] = tool
+                if part.get("is_error"):
+                    del given[tool]
+            elif part.get("type") == "text" and entry.get("type") == "user":
+                came |= {t for t in once & given.keys() if str(part.get("text") or "").strip().startswith(given[t])}
+    return bool(given)
 
 
 
@@ -2167,9 +2474,10 @@ def verify_page(command, cwd):
 
 
 def publish_target(command, cwd):
-    """The folder or file a `pages publish` command published, or None."""
-    m = re.search(r"\bpublish\s+(['\"]?)([^\s'\"]+)\1", command)
-    named = m and re.sub(r"^\$(?:PWD\b|\{PWD\})", lambda _: cwd or ".", m.group(2))
+    """The folder or file a `pages publish` command published, or None. What follows a bare `--publish` is a flag, a pipe or
+    a redirect, never a folder: "2>&1" read as one matches no receipt."""
+    m = re.search(r"\bpublish[ \t]+(?!-|\d*[<>|&;])(?:(['\"])([^'\"\n]+)\1|([^\s'\";|&<>]+))", command)
+    named = m and re.sub(r"^\$(?:PWD\b|\{PWD\})", lambda _: cwd or ".", m.group(2) or m.group(3))
     return os.path.normpath(os.path.join(cwd, os.path.expanduser(named))) if m else None
 
 
@@ -2179,21 +2487,21 @@ def stage_now(ws, icon):
     """The stage a workspace shows now: its folder, or the icon before its name."""
     if in_folders(ws):
         tag = (ws.get("tags") or "").lower()
-        return "" if tag == AUTOMATION else tag
+        return "" if tag == AUTOMATION else RENAMED.get(tag, tag).lower()
     head = split_name(split_mark(ws["name"])[1], icon)[0]
     return next((f.lower() for f in STAGES if f.startswith(head + " ")), "") if head else ""
 
 
 def target_of(kind, line, blocked, page):
     """Where the workspace goes. An open dialog outranks everything; an unseen page
-    outranks the agent's own Done or Later, not its Running."""
+    outranks the agent's own Done or Parked, not its Running."""
     if blocked:
         return QUICK
     if kind == "failed":
         return QUICK
     stage = stage_of(line) if kind == "stop" else RUN
     # A page published mid-run is often work in progress ("built, but I'm holding it back"):
-    # it holds Review only once the agent stops as Done or Later.
+    # it holds Review only once the agent stops as Done or Parked.
     parked = kind == "stop" and re.match(r"^(later|parked)", line.lower())
     return REVIEW if page and (stage == DONE or parked) else stage
 
@@ -2363,7 +2671,7 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None, change=None, mo
             mark = "high"
             st["auto"] = {"kind": auto[1], "since": auto[0], "at": time.time()}
         head, base, suffix = split_name(bare, st.get("icon"))
-        # The hook's ⭐ stays where the stage files it, and only he takes a workspace out of Later.
+        # The hook's ⭐ stays where the stage files it, and only he takes a workspace out of Parked.
         pinned = bool(mark) and in_folders(ws) and not st.get("auto") \
             and not (level is KEEP and stage_now(ws, st.get("icon")) == LATER.lower())
         args, tags = [], ws.get("tags") or ""
@@ -2540,9 +2848,9 @@ def close_dialogs(marker):
 
 def stalls(ws_id, st, ws, done=None):
     """What the workspace is stuck on now, oldest first: (since, "dialog") for each open dialog and (since, "failed")
-    for an API-error stop he hasn't answered. Nothing in Later or Standby, out of usage, or with a dead session. `done`
+    for an API-error stop he hasn't answered. Nothing in Parked or Scheduled, out of usage, or with a dead session. `done`
     is resolved()'s answer when the caller has it: each call reads the session's whole transcript."""
-    if st.get("limit") or st.get("dead") or stage_now(ws, st.get("icon")) in (LATER.lower(), STANDBY.lower()):
+    if st.get("limit") or st.get("dead") or stage_now(ws, st.get("icon")) in (LATER.lower(), SCHEDULED.lower()):
         return []
     try:
         with open(os.path.join(STATE, ws_id + ".blocked")) as f:
@@ -2573,7 +2881,7 @@ def his_mark(st, stuck, ws, mark, seen=None):
     hook's ⭐."""
     auto = st.pop("auto", None)
     ruled = [s[0] for s in stuck] + ([auto["since"]] if auto else [])
-    if stage_now(ws, st.get("icon")) == LATER.lower():  # stalls() lists nothing in Later, and what's there can still stand.
+    if stage_now(ws, st.get("icon")) == LATER.lower():  # stalls() lists nothing in Parked, and what's there can still stand.
         ruled.append(time.time())
     if ruled:
         st["auto_done"] = max(ruled + [st.get("auto_done") or 0])
@@ -2690,7 +2998,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     if kind == "submit" and not mine and not chap and not blocked and known.get("last_kind") == "stop" \
             and not answered_stop:
         waits = stage_of(known.get("line", ""))
-        # A Standby stop, accepted or refused, is no question to him, so it never holds a woken session.
+        # A Scheduled or Standby stop is no question to him, so it never holds a woken session.
         if waits in (GRILL, QUICK, REVIEW, PEEK):
             target = waits
     # A held check-in sits in Peek while its work goes on (a Running or Peek stop, or a turn woken after one), and in
@@ -2709,7 +3017,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
                 json.dump({"line": line, "at": stamp, "look": bool(look)}, f)
             os.replace(tmp, os.path.join(STATE, ws_id + ".held"))
             return RUN
-    # A workspace he parked in Later stays there until he writes to it himself.
+    # A workspace he parked stays there until he writes to it himself.
     if ws and not mine and stage_now(ws, known.get("icon")) == LATER.lower():
         log(f"{ws_id[:8]} {kind} -> kept in {LATER} | {ws['name']} | {line[:80]}")
         return
@@ -2834,17 +3142,20 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             st["waiting_since"] = waited or now
     if swept and target == PEEK and not st.get("due_at"):  # as_peek moved a line the sweep found in Review.
         st["due_at"] = due_at(line, st.get("said_at") or now)
-    if target in (RUN, PEEK, STANDBY):
+    if target in RUNS:
         # A page published mid-turn files the workspace in Running; the wait an earlier Grill or
         # Quick started is over, so the name stops counting it.
-        # Standby waits on the watcher, not on him, so it shows no wait either.
+        # The conductor's waits on its watcher, not on him, so it shows no wait either.
         st.pop("waiting_since", None)
     if kind == "submit":
         st["woke"] = not (mine or chap)
     elif kind == "stop" and stage_of(line) not in RUNS:
         st.pop("run_line", None)
-    elif kind == "stop" and line != st.get("run_line"):
-        st["run_line"], st["run_at"] = line, now
+    elif kind == "stop":
+        said = said_from(st, line, now)
+        # The same words again keep when they were first said, unless they now name a later time: "tomorrow 9 AM" once it came.
+        if line != st.get("run_line") or said == now < (due_at(line, now) or 0):
+            st["run_line"], st["run_at"] = line, said
     if rollout:  # Codex's: `transcript` is then a copy of it, and the key of that name stays Claude's.
         st["rollout"] = rollout
     elif transcript:
@@ -3121,6 +3432,10 @@ def main():
     if kind not in ("submit", "stop", "blocked", "resume", "page", "failed") or not ws_id \
             or not os.environ.get("SUPERSET_TERMINAL_ID") or headless(event):
         return
+    # Claude only: Codex has no cron jobs. In a tag, which every reader here takes for a machine's words.
+    if kind == "submit" and AGENT == "claude" and owners(event.get("prompt")) \
+            and by_timer(event.get("transcript_path"), event["prompt"]):
+        event["prompt"] = f"<scheduled-prompt>\n{event['prompt']}\n</scheduled-prompt>"
     if kind == "page" and not PAGE.search((event.get("tool_input") or {}).get("command") or ""):
         return
     # A stop this hook already sent back once (below) is applied as it stands.
@@ -3191,11 +3506,13 @@ def main():
     text = reply_text(event) if kind == "stop" else ""
     wrote = last_line(event, text) if kind == "stop" else ""
     line = as_peek(wrote)  # Before every check below, so a Review that files as Peek answers to Peek's rules.
-    if kind == "stop" and stage_of(line) == RUN:
+    if kind == "stop" and stage_of(line) in (RUN, SCHEDULED):
         try:
             line = as_peek(line, held=held_for_look(ws_id))  # A Running stop under a check-in's hold files as Peek.
         except Exception as e:  # A hook must never break the session.
             log(f"{ws_id[:8]} review hold error: {e}")
+    if kind == "stop":  # Before every check below too, and before anything saves the line.
+        line = asleep_or_not(load_names(ws_id), line, event.get("transcript_path"), stamp, parent)
     # Agents end Running turns on a time already past, a UTC clock, or none, and then the sidebar
     # shows a wrong time and session-watch can't tell when they're late. Send
     # the turn back once to fix its last line; Claude Code sets stop_hook_active on the retry.
@@ -3222,7 +3539,7 @@ def main():
             if form:
                 problem = "no opening"
                 reason = ("Your reply's last line starts with none of the openings in ~/.claude/CLAUDE.md "
-                          "(Grill:, Quick:, Review:, Peek until H:MM:, Running until H:MM:, Done:, Later:), so the "
+                          "(Grill:, Quick:, Review:, Peek until H:MM:, Running until H:MM:, Scheduled until H:MM:, Done:, Parked:), so the "
                           "sidebar can't file this workspace. Add one last line that starts with the opening "
                           f"that fits. It is {now} now. Don't redo any work. (session-stage hook)")
         elif shape:
@@ -3234,19 +3551,24 @@ def main():
             lead = "Your Done can't stand yet" if problem == "unfiled" else "Your last line files this turn in the wrong section"
             reason = f"{lead}: {why} It is {now} now. (session-stage hook)"
         elif "waker" in RULES:
-            says = "Peek" if stage_of(stands) == PEEK else "Running"
+            says = stage_of(stands).split()[-1] if stage_of(stands) in RUNS else "Running"
             problem = eta_problem(stands) if stage_of(stands) in RUNS else None
             meant = says if line == wrote else (
-                "Running under a check-in that waits on his look, so it files as Peek" if stage_of(wrote) == RUN
+                "Running, and nothing of yours is running, so it files as Scheduled" if says == "Scheduled"
+                else "Scheduled, and work of yours still runs, so it files as Running" if says == "Running"
+                else "Running under a check-in that waits on his look, so it files as Peek" if stage_of(wrote) in (RUN, SCHEDULED)
                 else "Review and names your next check, so it files as Peek")
             reason = (f"Your last line says {meant}, but {problem}. It is {now} now. End the turn "
-                      f"again with the last line `{says} until H:MM:` naming when the work should "
-                      f"be done, within the next few hours, with {waker_words()}. "
+                      + ("again with the last line `Scheduled until tomorrow 9:00 AM:` naming when you wake and what you'll "
+                         "check: AM or PM always, and the day when it isn't today. Keep a timer, cron job or background "
+                         "command that wakes you then. " if says == "Scheduled" else
+                         f"again with the last line `{says} until H:MM:` naming when the work should "
+                         f"be done, within the next few hours, with {waker_words()}. For a later time, name the day too. ") +
                       "Don't redo any work. (session-stage hook)")
             waits = False
             if not problem and not waits and line == stands and stage_of(stands) in RUNS and event.get("transcript_path"):
                 try:
-                    alarm = waker_running(event["transcript_path"])
+                    alarm = waker_running(event["transcript_path"], parent)
                 except Exception as e:  # A hook must never break the session.
                     log(f"{ws_id[:8]} waker check error: {e}")
                     alarm = True
@@ -3259,7 +3581,8 @@ def main():
                               "test so it also ends when the thing you wait on happens: `end=$(( $(date +%s) "
                               "+ <seconds> )); until [ $(date +%s) -ge $end ]; do <test> && break; sleep 30; "
                               "done`. Work you started in the background wakes you itself, so then the plain "
-                              "clock loop is enough. Then end the turn again. It is "
+                              "clock loop is enough. A cron job made before this session last restarted counts once CronList "
+                              "shows it. Then end the turn again. It is "
                               f"{now} now. Don't redo any work. (session-stage hook)")
         if problem:
             print(json.dumps({"decision": "block", "reason": reason + also}))
@@ -3313,7 +3636,7 @@ def main():
     if kind == "stop" and not retry and not waiting and not nested(parent) and event.get("transcript_path") \
             and "verify" in RULES:
         stands = held(load_names(ws_id), line)
-        if stage_of(stands) in (DONE, REVIEW) and "Unverified:" not in text:
+        if stage_of(stands) in (DONE, REVIEW) and not LEFT_UNVERIFIED.search(text):
             due = review = None
             try:
                 edit, page_ts, where = verify_scan(event["transcript_path"])
@@ -3331,8 +3654,31 @@ def main():
                     f"and the turn ends Done or Review. Publish a Verify page {how} Put \"verify\" in its --title, "
                     "open it in the sidebar, and end with `Review:` naming it. If nothing can show the "
                     "change, add a line `Unverified: <what>, needs <fixture>` above the last line "
-                    "instead. (session-stage hook)" + also)}))
+                    "instead, and end with `Review:`. (session-stage hook)" + also)}))
                 log(f"{ws_id[:8]} stop sent back: no verify page | {due[1]} | {stands[:80]}")
+                return
+    # A Done that files as Review goes back once per stop, a retry of another check's send-back included, so the chat and the
+    # sidebar say the same word (unseen_look above). After the Verify check, whose `Unverified:` line or page brings this on.
+    if kind == "stop" and not waiting and "format" in RULES:
+        stands = held(load_names(ws_id), line)
+        mark = f"{os.path.join(STATE, ws_id)}.{event.get('session_id')}.unseenback"  # Another session here gets its own.
+        if not retry:
+            with contextlib.suppress(OSError):
+                os.unlink(mark)
+        if line == stands and stage_of(stands) == DONE and not os.path.exists(mark):
+            try:
+                why = unseen_look(ws_id, stands, text, event.get("transcript_path"))
+                if why and not nested(parent):
+                    open(mark, "w").close()  # No marker, no send-back: without one every retry would go back again.
+                else:
+                    why = None
+            except Exception as e:  # A hook must never break the session.
+                log(f"{ws_id[:8]} unseen page check error: {e}")
+                why = None
+            if why:
+                reason = unseen_ask(why)
+                print(json.dumps({"decision": "block", "reason": reason + also}))
+                log(f"{ws_id[:8]} stop sent back: Done files as Review | {stands[:80]}")
                 return
     # While a check-in waits on him, the last line says what to look at (see the docstring).
     if kind == "stop" and not retry and not waiting and "checkin" in RULES:
@@ -3396,7 +3742,7 @@ def main():
     for fd in (0, 1, 2):  # Claude Code waits for the hook's output to close.
         os.dup2(null, fd)
     child(ws_id, kind, line, stamp, event, parent, bool(waiting), kind == "submit" and owners(event.get("prompt")),
-          look=kind == "stop" and bool(UNVERIFIED.search(text)))
+          look=kind == "stop" and bool(LEFT_UNVERIFIED.search(text)))
     os._exit(0)
 
 
@@ -3655,6 +4001,39 @@ def unfiled_turn(ws_id):
     return kind, line, at, max(at, last + 0.001)
 
 
+def rename_folders(spaces):
+    """Gives a stage folder with an older name (RENAMED) its new one, and changes nothing else. A Mac that was away does it at
+    its next sweep, and once is enough: nothing writes the older names."""
+    for ws_id, ws in spaces.items():
+        old = (ws.get("tags") or "").lower()
+        head = split_name(split_mark(ws.get("name") or "")[1], None)[0]
+        if (old not in RENAMED and head != STANDBY.split()[0]) or not foldered_project(ws):
+            continue
+        try:
+            with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                now = next((w for w in cli("ws", "list", "--local") or [] if w["id"] == ws_id), {})  # `ws get` gives no tags.
+                if now.get("name") != ws.get("name") or (now.get("tags") or "").lower() != old:
+                    continue  # He moved or renamed it since the list was read.
+                args = ["--tag", RENAMED[old]] if old in RENAMED else []
+                if head == STANDBY.split()[0]:  # Pinned, where the stage is an icon.
+                    mark, bare = split_mark(ws["name"])
+                    _, base, suffix = split_name(bare, None)
+                    ws["name"] = compose(mark, SCHEDULED.split()[0], base, suffix.strip())
+                    args += ["--name", ws["name"]]
+                    st = load_names(ws_id)
+                    if st.get("icon"):
+                        st["icon"] = SCHEDULED.split()[0]
+                        save_names(ws_id, st)
+                cli("ws", "update", ws_id, "--local", *args)
+                ws["tags"] = RENAMED[old].lower() if old in RENAMED else ws.get("tags")
+                log(f"{ws_id[:8]} its folder has its new name | {old} | {ws['name']}")
+        except BlockingIOError:
+            continue  # An event files it now; the next sweep looks again.
+        except Exception as e:
+            log(f"{ws_id[:8]} folder name error: {e}")
+
+
 def sweep():
     """Run every few minutes: catches what happens with no hook event, a page he closes while
     the agent sits idle, a refused dialog after the last stop, and a session whose Claude process
@@ -3665,6 +4044,7 @@ def sweep():
     except Exception as e:
         return log(f"sweep error: {e}")
     live = set(spaces)
+    rename_folders(spaces)
 
     def repair(ws_id, **how):
         """A mark's repair, never waiting on an event that holds the lock, and none after REPAIR_BUDGET. True when it
@@ -3737,7 +4117,7 @@ def sweep():
             except Exception as e:
                 log(f"{ws_id[:8]} dead sweep error: {e}")
             continue
-        if stage_now(spaces[ws_id], st.get("icon")) in (RUN.lower(), PEEK.lower()):
+        if stage_now(spaces[ws_id], st.get("icon")) in [s.lower() for s in RUNS]:
             try:
                 latest = os.path.join(STATE, ws_id + ".latest")
                 last = float(open(latest).read() or 0) if os.path.exists(latest) else 0
@@ -3751,16 +4131,16 @@ def sweep():
                 missed = missed_in(st, max(said, held_since(ws_id)), time.time())
                 if missed:
                     when, text, source = missed
-                    line = last_line({}, text)
+                    line = asleep_or_not(st, last_line({}, text), source["transcript"], when)
                     log(f"{ws_id[:8]} missed stop: applying the turn that ended at "
                         f"{time.strftime('%H:%M', time.localtime(when))} | {line[:80]}")
                     # Never older than a page filed since, which apply would take for a newer event.
-                    filed = apply(ws_id, "stop", line, max(when, last), look=bool(UNVERIFIED.search(text or "")), **source)
+                    filed = apply(ws_id, "stop", line, max(when, last), look=bool(LEFT_UNVERIFIED.search(text or "")), **source)
                     # A Standby filed asleep waits on no one, and one apply skipped belongs to a newer event; filed
                     # anywhere else (refused, held in Review, behind a dialog), it waits like any other stop.
                     # So does a Done held for another session (RUN).
                     if stage_of(line) not in RUNS and filed != RUN and not (
-                            stage_of(line) == STANDBY and filed in (None, STANDBY)):
+                            stage_of(line) == STANDBY and filed in (None, SCHEDULED)):
                         # The wait began when the turn ended, not now.
                         with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
                             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3786,11 +4166,11 @@ def sweep():
         except Exception as e:
             log(f"{ws_id[:8]} stall check error: {e}")
         # Before the two-day skip: a mark he typed, deleted, or put after the stage icon, which no hook event saw, and
-        # a marked workspace in a stage folder, whatever put it there (a drag, a pin that failed), except Later.
+        # a marked workspace in a stage folder, whatever put it there (a drag, a pin that failed), except Parked.
         mark = split_mark(spaces[ws_id]["name"])[0]
         parked = stage_now(spaces[ws_id], st.get("icon")) == LATER.lower()
         if parked and mark != st.get("priority") and not hooks_own(st, mark):
-            # Only he moves a workspace out of Later: a mark he changed there is cached, never pinned (land review).
+            # Only he moves a workspace out of Parked: a mark he changed there is cached, never pinned (land review).
             with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 fresh = load_names(ws_id)
@@ -3800,12 +4180,12 @@ def sweep():
                 else:
                     fresh.pop("priority", None)
                 save_names(ws_id, fresh)
-            log(f"{ws_id[:8]} priority: {mark or 'normal'}, parked in Later")
+            log(f"{ws_id[:8]} priority: {mark or 'normal'}, parked")
         elif (mark != st.get("priority") or (mark and not _lead_mark(spaces[ws_id]["name"])[0])
                 or (mark and in_folders(spaces[ws_id]) and not st.get("auto"))) and repair(ws_id):
             continue
         # Also before the two-day skip: a stall that outlasted STALL_AFTER, and one that ended with no event, such as a
-        # refused dialog or a drag to Later.
+        # refused dialog or a drag to Parked.
         try:
             if st.get("auto") and not (mark and settle_auto(ws_id, dict(st), spaces[ws_id], mark, stuck)):
                 # With no mark, a write that timed out: `auto` left there would claim his next ⭐.

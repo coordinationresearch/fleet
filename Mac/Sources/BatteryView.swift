@@ -23,6 +23,7 @@ struct BatteryView: View {
 
     var folds = FoldState("Battery")
     @Environment(\.popoverWiden) private var widen
+    @Environment(\.popoverWidth) private var roomy
     @Environment(\.controlsOn) private var controlsOn
 
     var body: some View {
@@ -41,7 +42,7 @@ struct BatteryView: View {
             VStack(spacing: 10) { UpdateRow(); footer }
         }
         .padding(14)
-        .frame(width: 360 * widen)
+        .frame(width: roomy ?? 360 * widen)
         .popoverKeys { keys }
         // The 7d tile's average needs the week, so it reads whenever the popover opens (at most every 5 minutes).
         .onAppear { store.readWeek(); store.readDays() }

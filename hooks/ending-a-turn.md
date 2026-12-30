@@ -16,9 +16,12 @@ ParaDev workspace by it, so the sidebar shows what each session waits on. Start 
   name counts down to that time.
 - `Running until 2:10:` working, nothing needed from the user. Add the finish when you can judge it:
   `Running until 2:10, done ~3:30:`.
+- `Scheduled until tomorrow 5:41 PM:` nothing of yours is running, and a timer, cron job or scheduled wakeup will wake
+  you then. Write AM or PM, and the day when it isn't today: "tomorrow" or a weekday, not a date.
 - `Done:` closable: nothing left for the user to look at, test or decide, and nothing left for you. A Done that still
-  asks ("tell me if", "open", "try") or waits on something is not done.
-- `Later:` work you'd park. Only the user parks a workspace, so it files as Quick for them to decide.
+  asks ("tell me if", "open", "try") or waits on something is not done. A page you published that the user hasn't
+  answered, or an `Unverified:` line, makes it a `Review:`.
+- `Parked:` work you'd park. Only the user parks a workspace, so it files as Quick for them to decide.
 
 A question in the last line restates itself in full: never "see my last message", which has scrolled out of view.
 
@@ -29,15 +32,15 @@ Fix the last line and end the turn again; don't redo the work. Each rule can be 
 `~/.config/fleet/stage.json`.
 
 - `format`: the last line has one of the openings above, a Grill is in the round format and holds two or more
-  questions, a Quick line is at most two sentences and says which option you'd pick, and a Done neither asks nor waits.
+  questions, a Quick line is at most two sentences and says which option you'd pick, and a Done neither asks nor waits, nor leaves a page the user hasn't answered.
   A Quick never asks whether to make a fix your own reply recommends: make it, then report it.
 - `waker`: a `Running until` or `Peek until` line names a clock time within the next six hours (or says "tomorrow"),
   and a timer of yours is running when the turn ends: a background clock loop or `sleep`, a Monitor, or a scheduled
-  wakeup. The hook checks only that one runs; make it end by that time, so it wakes you then. The work itself (a build,
+  wakeup. A `Scheduled until` line needs the timer too, and its time can be any day ahead. The hook checks only that one runs; make it end by that time, so it wakes you then. The work itself (a build,
   a deploy, a test run) is never the waker, since a hung run never ends. Loop on the clock, because `sleep N` stops
   counting while the Mac sleeps, and end early when the thing you wait on happens:
   `end=$(( $(date +%s) + <seconds> )); until [ $(date +%s) -ge $end ]; do <test> && break; sleep 30; done`.
-- `timers`: a turn that waits on the user (Grill, Quick, Review, Done, Later) leaves no clock timer running when
+- `timers`: a turn that waits on the user (Grill, Quick, Review, Done, Parked) leaves no clock timer running when
   nothing else you started still runs. Stop it: the user's reply wakes you.
 - `verify`: a turn that edited UI files and ends Done or Review publishes a Verify page first (screenshots or a short
   video of the change working, published with `paradev pages publish`, "verify" in its title). When nothing can show

@@ -54,6 +54,7 @@ struct QuotasView: View {
     /// The runway card's rate window, so the header's "dry" agrees with the chart.
     @AppStorage("runwayMinutes") private var runwayMinutes = TimeRange.d1.minutes
     @Environment(\.popoverWiden) private var widen
+    @Environment(\.popoverWidth) private var roomy
     @Environment(\.demoPanel) private var demoPanel
 
     /// The runway's extra subs: what the last 24 hours say is missing until the user picks.
@@ -141,7 +142,7 @@ struct QuotasView: View {
                 content
             }
         }
-        .frame(width: 420 * widen)
+        .frame(width: roomy ?? 420 * widen)
         .rollsNumbers()
         .focusable()
         .focusEffectDisabled()

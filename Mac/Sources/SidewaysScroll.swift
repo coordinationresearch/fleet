@@ -87,6 +87,19 @@ struct SidewaysScroll: View {
         /// What the finger last set, so only a move from elsewhere (the Now button) scrolls.
         @State private var reported: CGFloat = 0
 
+        /// His finger, or the flick it left, moves the chart. Opening an iPhone Duo moves it too, and then it goes back.
+        @State private var isHis = false
+        /// The Now button is moving it.
+        @State private var isMoving = false
+
+        private struct Reading: Equatable {
+            var page: CGFloat, room: CGFloat, back: CGFloat
+            init(_ s: ScrollGeometry) {
+                (page, room) = (s.contentSize.width, s.containerSize.width)
+                back = max(0, page - room - s.contentOffset.x)
+            }
+        }
+
         var body: some View {
             GeometryReader { g in
                 ScrollView(.horizontal) {
@@ -98,19 +111,39 @@ struct SidewaysScroll: View {
                 .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 .defaultScrollAnchor(.trailing)
                 .scrollPosition($position)
-                .onScrollGeometryChange(for: CGFloat.self) { s in
-                    max(0, s.contentSize.width - s.containerSize.width - s.contentOffset.x)
-                } action: { _, b in
-                    let b = min(most, b)
-                    reported = b
-                    guard abs(back - b) > 0.5 else { return }
-                    back = b
-                    point(nil)
+                .onScrollGeometryChange(for: Reading.self) { s in
+                    Reading(s)
+                } action: { _, now in
+                    let end = max(0, now.page - now.room), goal = min(back, end)
+                    if isHis { scrolled(now.back) } else if !isMoving, abs(now.back - goal) > 0.5 {
+                        reported = back
+                        position.scrollTo(x: end - goal)
+                    }
+                }
+                .onScrollPhaseChange { _, phase, context in
+                    if phase == .idle, isHis { scrolled(Reading(context.geometry).back) }
+                    isHis = phase == .tracking || phase == .interacting || phase == .decelerating
+                    isMoving = phase == .animating
+                }
+                // The chart got shorter than he'd gone back, and it draws at `back`.
+                .onChange(of: most) { _, most in
+                    if back > most + 0.5 { (reported, back) = (most, most) }
                 }
                 .onChange(of: back) { _, b in
-                    if abs(b - reported) > 1 { withAnimation(.easeOut(duration: 0.3)) { position.scrollTo(x: most - b) } }
+                    if abs(b - reported) > 1 {
+                        isMoving = true
+                        withAnimation(.easeOut(duration: 0.3)) { position.scrollTo(x: most - b) }
+                    }
                 }
             }
+        }
+
+        private func scrolled(_ to: CGFloat) {
+            let b = min(most, to)
+            reported = b
+            guard abs(back - b) > 0.5 else { return }
+            back = b
+            point(nil)
         }
     }
     #endif

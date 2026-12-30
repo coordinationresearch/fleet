@@ -5,6 +5,7 @@ import datetime as dt
 import importlib.util
 import os
 import unittest
+import unittest.mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
@@ -23,13 +24,22 @@ blockers = load("blockers_names", "Mac/Resources/blockers.py")
 class WaitingStages(unittest.TestCase):
     def test_every_stage_the_hook_files_reads_the_same_here(self):
         waits = {stage.GRILL: "grill", stage.QUICK: "quick", stage.REVIEW: "review"}
-        for folder in stage.STAGES:
+        for folder in stage.STAGES + ("💤 Later", stage.STANDBY):
             want = waits.get(folder)
             self.assertIn(folder.lower(), set(blockers.WAITING_STAGES) | blockers.OTHER_STAGES, "a stage Fleet doesn't know")
             self.assertEqual(blockers.waiting_stage({"tags": folder.lower(), "name": "🐦 X"}), want, folder)
             icon = folder.split()[0]
             for mark in ("", "🚨 ", "⭐ ", "⭐️ "):
                 self.assertEqual(blockers.waiting_stage({"tags": "📌 pinned", "name": f"{mark}{icon} 🐦 X"}), want, mark + folder)
+
+    def test_the_newer_names_are_stages_and_his_own_folders_stay_his(self):
+        for tags, now, folded in (("🕒 scheduled", "🕒 scheduled", True), ("💤 parked", "💤 parked", True), ("💤 later", "💤 parked", True),
+                                  ("⏸ standby", "🕒 scheduled", True), ("🕒 ideas", "", False), ("⏸ paused", "", False)):
+            ws = {"name": "🧪 Sample", "tags": tags, "projectName": "Fleet"}
+            with unittest.mock.patch.object(stage, "FOLDERED", stage.ALL):
+                self.assertEqual((stage.in_folders(ws), stage.stage_now(ws, None)), (folded, now), tags)
+        self.assertEqual(stage.split_name("🕒 🧪 Sample 🟢 18h", None)[:2], ("🕒", "🧪 Sample"))
+        self.assertEqual(stage.stage_of("Scheduled until tomorrow 5:41 PM: the letter."), stage.SCHEDULED)
 
     def test_the_wait_the_hook_writes_reads_back(self):
         now = 1_797_000_000

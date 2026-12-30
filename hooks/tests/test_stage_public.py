@@ -130,12 +130,20 @@ class Openings(unittest.TestCase):
                            ("Review: the settings page is up.", stage.REVIEW),
                            ("Peek until 3:10: the draft page is up.", stage.PEEK),
                            ("Running until 3:10: tests run.", stage.RUN),
+                           ("Scheduled until tomorrow 9:00 AM: check the nightly.", stage.SCHEDULED),
                            ("Done: the parser fix is merged.", stage.DONE)):
             self.assertEqual(stage.stage_of(line), want, line)
             self.assertTrue(stage.opened(line), line)
 
-    def test_later_asks_him_so_it_files_as_quick(self):
-        self.assertEqual(stage.stage_of("Later: park the export until you say."), stage.QUICK)
+    def test_a_park_asks_him_so_it_files_as_quick(self):
+        for word in ("Parked", "Later"):
+            self.assertEqual(stage.stage_of(f"{word}: park the export until you say."), stage.QUICK)
+            self.assertTrue(stage.opened(f"{word}: park the export until you say."))
+
+    def test_the_older_name_of_a_folder_reads_as_the_new_one(self):
+        with patch.object(stage, "FOLDERED", stage.ALL):
+            self.assertEqual(stage.stage_now({"tags": "💤 later", "name": "🧪 Sample"}, None), stage.LATER.lower())
+        self.assertIn("Parked", stage.LATER)
 
     def test_prose_has_no_opening(self):
         for line in ("The parser fix is merged.", "Running vs. waiting on a face: which?"):
@@ -255,6 +263,9 @@ class SendBack(unittest.TestCase):
         self.assertIn("names no time", self.stop("Running: the tests run."))
         self.assertIsNone(self.stop("Running: the tests run.", rules=["format"]))
 
+    def test_scheduled_wants_a_time_and_a_timer(self):
+        self.assertIn("names no time", self.stop("Scheduled: the nightly."))
+
     def test_running_on_a_time_already_past(self):
         self.assertIn("already passed", self.stop(f"Running until {clock_in(-60)}: the tests run."))
 
@@ -262,6 +273,9 @@ class SendBack(unittest.TestCase):
         path = transcript(tool_use("Bash", {"command": "make test"}), tool_result("tu1", "ok"))
         line = f"Running until {clock_in(60)}: the tests run."
         self.assertIn("no timer is running", self.stop(line, transcript_path=path))
+        for marker in os.listdir(os.path.join(self.home, ".local/state/session-stage")):  # Once per 30 minutes.
+            os.unlink(os.path.join(self.home, ".local/state/session-stage", marker))
+        self.assertIn("no timer is running", self.stop("Scheduled until tomorrow 9:00 AM: the nightly.", transcript_path=path))
         self.assertIsNone(self.stop(line, transcript_path=path, rules=["format"]))
 
     def test_running_with_a_timer(self):
@@ -288,8 +302,12 @@ class SendBack(unittest.TestCase):
 
     def test_an_unverified_line_or_the_rule_off(self):
         path = transcript(tool_use("Edit", {"file_path": "/w/App/Sidebar.swift", "old_string": "a", "new_string": "b"}))
-        self.assertIsNone(self.stop("Done: the sidebar is narrower.", transcript_path=path,
-                                    text="Unverified: the sidebar width, needs a window fixture"))
+        text = "Unverified: the sidebar width, needs a window fixture"
+        self.assertIn("again on `Review:`",
+                      self.stop("Done: the sidebar is narrower.", transcript_path=path, text=text))
+        self.assertIsNone(self.stop("Review: is the sidebar narrow enough?", transcript_path=path, text=text))
+        self.assertIn("Verify page", self.stop("Done: the sidebar is narrower.", transcript_path=path, text="Unverified: none"),
+                      "it names nothing, so it doesn't stand in for the page")
         self.assertIsNone(self.stop("Done: the sidebar is narrower.", transcript_path=path,
                                     rules=["format", "waker", "timers", "mock", "checkin"]))
 

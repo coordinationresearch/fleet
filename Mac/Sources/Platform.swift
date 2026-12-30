@@ -106,6 +106,8 @@ extension EnvironmentValues {
     /// screen (Phone/PhoneFit.swift), so lines break where they do on the Mac. A fixed width that holds text (a row's
     /// label column, its numbers) grows by it too; one that holds only a graphic stays.
     @Entry var popoverWiden: CGFloat = 1
+    /// How wide a popover lays out where the screen has more room than its text needs, on an open iPhone Duo. Nil is its own width.
+    @Entry var popoverWidth: CGFloat?
     /// The widest a hover's panel can be on the phone; a wider one shrinks to it. No limit on the Mac.
     @Entry var popoverRoom: CGFloat = .infinity
     /// Whether the popovers' controls run: the pickers, Stop, Shut down, Away's buttons, and the saver and charge

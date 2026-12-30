@@ -20,6 +20,7 @@ struct MacsView: View {
     @State private var contentHeight: CGFloat = 400
     @FocusState private var focused: Bool
     @Environment(\.popoverWiden) private var widen
+    @Environment(\.popoverWidth) private var roomy
     @Environment(\.controlsOn) private var controlsOn
     @Environment(\.demoPanel) private var demoPanel
     private var maxHeight: CGFloat { Platform.popoverMaxHeight }
@@ -36,7 +37,7 @@ struct MacsView: View {
                 content
             }
         }
-        .frame(width: 440 * widen)
+        .frame(width: roomy ?? 440 * widen)
         .rollsNumbers()
         .focusEffectDisabled()
         // Rows are buttons; without this the first one shows a focus ring when the popover opens.
