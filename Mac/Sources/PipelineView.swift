@@ -61,6 +61,7 @@ struct PipelineView: View {
         }
     }
 
+
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             notices
@@ -87,8 +88,12 @@ struct PipelineView: View {
                 Text(store.refreshing ? "Reading fleet.py…" : (store.problem ?? "No reading yet"))
                     .foregroundStyle(.secondary).padding(14)
             }
-            Text(footer).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
-                .padding(.horizontal, 14).padding(.vertical, 8)
+            UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
+            HStack(alignment: .lastTextBaseline, spacing: 4) {
+                Text(footer).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                FooterVersion(follows: !footer.isEmpty)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
         }
     }
 
@@ -273,7 +278,7 @@ struct PipelineView: View {
     }
 
     /// One tile per range, 2 hours to 90 days: the PRs merged and lands in it and a bar for its rate an hour against
-    /// the fastest range's, split into each project's share in its color: the bar projects, then Other.
+    /// the fastest range's, split into each project's share in its color: the Lands chart's projects, then Other.
     /// Lands counted from 2026-12-07 (user: the chart had them and the tiles didn't). Clicking one picks the range
     /// the Merged and Sessions charts show.
     private func rangeRow(_ r: PipelineReading) -> some View {
@@ -307,13 +312,13 @@ struct PipelineView: View {
                 }, Double(d * 24))
             }
         }
-        // The bar projects each in their color, every other project added
-        // into Other.
-        let order = PipelineItem.barProjects
-        let colors = PipelineItem.barColors(order)
+        // The projects the Lands chart under it names, in its colors, so its legend reads these bars too, and every other
+        // project in Other. They were the menu bar's until 2026-12-29: a project the legend named was in Other's teal here.
+        let order = MergeHistory.topThree(landed(r).series).map(\.name).filter { $0 != "Other" } + ["Other"]
+        let colors = Self.colors(order)
         let split = { (by: [String: Int]) -> [(Double, Color)] in
             let grouped = Dictionary(by.map { (order.contains($0.key) ? $0.key : "Other", $0.value) }, uniquingKeysWith: +)
-            return order.enumerated().compactMap { i, n in grouped[n].map { (Double($0), Color(nsColor: colors[i])) } }
+            return order.enumerated().compactMap { i, n in grouped[n].map { (Double($0), colors[i]) } }
         }
         let merged = { (t: (range: TimeRange, byRepo: [String: Int]?, hours: Double)) in t.byRepo.map { $0.values.reduce(0, +) } }
         let peak = tiles.compactMap { t in merged(t).map { Double($0) / t.hours } }.max() ?? 0
@@ -382,18 +387,18 @@ struct PipelineView: View {
         var id: String { "\(hour)\(repo)" }
     }
 
-    /// One color per legend entry: each project's own (ProjectColor), and the spares, mint then cyan, for one without.
-    static func colors(_ names: [String]) -> [Color] {
-        var extra = ProjectColor.spare.makeIterator()
-        return names.map { Color(nsColor: ProjectColor.fixed[$0] ?? extra.next() ?? .neutral) }
+    /// One color per legend entry: each project's own (ProjectColor), and the spares for one without.
+    static func colors(_ names: [String]) -> [Color] { ProjectColor.each(names).map { Color(nsColor: $0) } }
+
+    /// What the Lands chart counts over the picked range: every project's slots by name, and how the slots are cut.
+    private struct Landed {
+        var prs: [String], names: [String], series: [String: [Int]]
+        var fine: Bool, recent: Bool, days: Int, byDay: Bool
     }
 
-    /// Merged PRs in each "prs" project and lands in every other project, by name. The
-    /// three busiest over the shown range get their own color; Other adds up the rest.
-    private func merges(_ r: PipelineReading) -> some View {
+    private func landed(_ r: PipelineReading) -> Landed {
         let prs = r.merges.keys.filter { $0 != "Other" }.sorted()
         let o = r.merges["Other"]
-        let stale = r.merges.values.contains { $0.stale == true }
         let h = store.history
         // Bars of 5 minutes up to 2 hours (from merge times), of an hour up to 24 hours (fleet.py's recent day,
         // also when the history isn't read yet) and over 7 days, and of a day beyond (90 days at most).
@@ -414,6 +419,17 @@ struct PipelineView: View {
             }
             return (name, byDay ? h!.days(name, last: days) : h!.hours(name, last: days * 24))
         })
+        return Landed(prs: prs, names: names, series: series, fine: fine, recent: recent, days: days, byDay: byDay)
+    }
+
+    /// Merged PRs in each "prs" project and lands in every other project, by name. The
+    /// three busiest over the shown range get their own color; Other adds up the rest.
+    private func merges(_ r: PipelineReading) -> some View {
+        let l = landed(r)
+        let (prs, names, series) = (l.prs, l.names, l.series)
+        let (fine, recent, days, byDay) = (l.fine, l.recent, l.days, l.byDay)
+        let stale = r.merges.values.contains { $0.stale == true }
+        let h = store.history
         let shown = MergeHistory.topThree(series)
         let colors = Self.colors(shown.map(\.name))
         let folded = series.filter { s in s.key != "Other" && !shown.contains { $0.name == s.key } }
@@ -439,6 +455,10 @@ struct PipelineView: View {
         // Only a day's bar has a rest of the day to fill in.
         let soFar = Double(bars.reduce(0) { $0 + ($1.hour == 0 ? $1.n : 0) })
         let projected = byDay && !recent ? h.flatMap { RestOfDay.lands($0, repos: names, read: store.historyAt) } : nil
+        // Each slot's whole bar, today's to the end of its faint part.
+        let tops = Dictionary(grouping: bars, by: \.hour).map { hour, parts in
+            (hour: hour, n: max(Double(parts.reduce(0) { $0 + $1.n }), hour == 0 ? projected ?? 0 : 0))
+        }.sorted { $0.hour < $1.hour }
         // The line can start above every bar, when busier days came before the chart.
         let y = YScale(peak: max(tallest, projected ?? 0, average.map(\.value).max() ?? 0))
         // Closed: the chart's bars stacked by the same projects in the same colors, the range's total and its rate.
@@ -479,15 +499,22 @@ struct PipelineView: View {
         return section("Lands", lines: lines, level: stale ? 1 : 0, opens: true,
                        accessory: AnyView(StackedMiniBars(bars: stacks.map { Array(zip($0, colors)) })), key: averageKey) {
             Chart {
-                ForEach(bars) { b in
-                    BarMark(x: .value("slot", b.hour), y: .value("merged", b.n),
-                            width: .fixed(width))
-                        .foregroundStyle(by: .value("repo", b.repo))
-                        .barCorners()
-                        .opacity(mergeHover == nil || mergeHover == b.hour ? 1 : 0.55)
+                Plot {
+                    ForEach(bars) { b in
+                        BarMark(x: .value("slot", b.hour), y: .value("merged", b.n),
+                                width: .fixed(width))
+                            .foregroundStyle(by: .value("repo", b.repo))
+                            .opacity(mergeHover == nil || mergeHover == b.hour ? 1 : 0.55)
+                    }
+                    if let projected {
+                        RestOfDayBar(x: .value("slot", 0), from: soFar, to: projected, width: width)
+                    }
                 }
-                if let projected {
-                    RestOfDayBar(x: .value("slot", 0), from: soFar, to: projected, width: width)
+                .stackCorners {
+                    ForEach(tops, id: \.hour) { t in
+                        BarMark(x: .value("slot", t.hour), yStart: .value("merged", 0.0), yEnd: .value("merged", t.n), width: .fixed(width))
+                            .barCorners()
+                    }
                 }
                 TrendLine(points: average.map { (x: $0.offset, y: $0.value) })
             }
@@ -659,12 +686,12 @@ struct PipelineView: View {
 
     /// The stage hook's stages with their folder icons, in the order ParaDev Fleet's sidebar lists their folders
     ///: his three in the yellow of Blockers' "You", the working
-    /// ones in its blue, Done green, then Later and no stage gray.
+    /// ones in its blue, Done green, then Parked and no stage gray.
     nonisolated static let stages: [(key: String?, icon: String, label: String, color: Color)] = {
         let you = Theme.attention, working = Theme.working
         return [("quick", "✋", "Quick", you), ("grill", "🔥", "Grill", you.opacity(0.72)), ("peek", "🔍", "Peek", working.opacity(0.6)),
                 ("review", "👀", "Review", you.opacity(0.45)), ("done", "✅", "Done", Theme.green), ("running", "🏃", "Running", working),
-                ("later", "💤", "Later", Theme.neutral), ("standby", "⏸", "Standby", working.opacity(0.35)),
+                ("scheduled", "🕒", "Scheduled", working.opacity(0.35)), ("parked", "💤", "Parked", Theme.neutral),
                 (nil, "", "No stage", Color.primary.opacity(0.22))]
     }()
 
@@ -872,10 +899,19 @@ struct MergeSlotDetail: View {
             Text(title).font(.headline)
             Text("\(rows.reduce(0) { $0 + $1.n }) merged").font(.callout).foregroundStyle(.secondary).monospacedDigit()
             if let hourly {
-                Chart(hourly.flatMap { s in s.counts.enumerated().map { Bar(hour: $0.offset, name: s.name, n: $0.element) } }) { b in
-                    BarMark(x: .value("hour", b.hour), y: .value("n", b.n), width: .fixed(7))
-                        .foregroundStyle(by: .value("repo", b.name))
-                        .barCorners()
+                let bars = hourly.flatMap { s in s.counts.enumerated().map { Bar(hour: $0.offset, name: s.name, n: $0.element) } }
+                let sums = Dictionary(grouping: bars, by: \.hour).map { (hour: $0.key, n: $0.value.reduce(0) { $0 + $1.n }) }.sorted { $0.hour < $1.hour }
+                Chart {
+                    ForEach(bars) { b in
+                        BarMark(x: .value("hour", b.hour), y: .value("n", b.n), width: .fixed(7))
+                            .foregroundStyle(by: .value("repo", b.name))
+                    }
+                    .stackCorners {
+                        ForEach(sums, id: \.hour) { s in
+                            BarMark(x: .value("hour", s.hour), yStart: .value("n", 0), yEnd: .value("n", s.n), width: .fixed(7))
+                                .barCorners()
+                        }
+                    }
                 }
                 .chartForegroundStyleScale(domain: domain, range: colors)
                 .chartLegend(.hidden)

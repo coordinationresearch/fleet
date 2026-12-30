@@ -5,8 +5,8 @@ import SwiftUI
 /// `scripts/bar_check.py` refuses a chart bar with corners of its own (docs/adr/the-app.md, "Bars have two shapes").
 ///
 /// A chart's columns and any other block are this shape: 2 pt, less where a side is under 6 pt, so a 3 pt bar isn't a
-/// pill. A meter, one thin bar filled from the left, is a `Capsule`. A stack's parts are each this shape in a chart; a
-/// stack too thin for that, as in a header or the menu bar, is cut to it whole.
+/// pill. A meter, one thin bar filled from the left, is a `Capsule`. A stack is one bar: its outline has the corners, and its
+/// colors meet in straight lines.
 nonisolated struct BarShape: Shape {
     static let radius: CGFloat = 2
 
@@ -18,6 +18,13 @@ nonisolated struct BarShape: Shape {
 }
 
 extension ChartContent {
-    /// A chart bar's corners.
+    /// The corners of a chart bar of one color.
     func barCorners() -> some ChartContent { clipShape(BarShape()) }
+
+    /// The corners of a chart's stacks. `whole` draws each stack again as one bar with `.barCorners()`, from `yStart` to
+    /// `yEnd` (a bar with only `y` would stack on the colors), and the colors show only inside it.
+    func stackCorners<Whole: ChartContent>(@ChartContentBuilder _ whole: () -> Whole) -> some ChartContent {
+        // Charts rounds a bar a little by itself, which would show where the colors meet.
+        cornerRadius(0).mask(content: whole)
+    }
 }

@@ -20,6 +20,7 @@ diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each 
      HEAD is on main or master loses what git ignores in it too.
      A linked worktree of one of those repos inside ~/Library/Caches (CACHE_WORKTREE_ROOTS) goes the same way
      after CACHE_WORKTREE_HOURS untouched, and only once its HEAD is on main or master or a pushed branch.
+     So does one in ParaDev's worktrees folder that no workspace names, after OWN_WORKTREE_HOURS.
   2. Under FLOOR_GIB free: empties CACHE_PATHS, removes old temp folders and DerivedData, and deletes simulators whose
      runtime is gone.
   3. Still under FLOOR_GIB: removes old iOS device support, and build output in idle Claude Code worktrees.
@@ -32,7 +33,8 @@ A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the s
 Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
 Log: ~/.local/state/disk-guard/disk-guard.jsonl (moves to disk-guard.jsonl.1 past LOG_CAP)
 """
-import glob, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile, threading, time
+import contextlib, glob, hashlib, json, os, plistlib, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import unicodedata, urllib.parse
 import argparse
 
 HOME = os.path.expanduser("~")
@@ -623,6 +625,7 @@ def held(wt, sha, drop_ignored=False):
 
 def keep_ref(path, name, sha):
     """Point a new ref at sha, never moving one that exists. Returns the ref's name."""
+    failed = 0
     for i in range(1000):
         ref = f"refs/disk-guard/{name}" + (f"-{time.strftime('%Y%m%d%H%M%S')}-{i}" if i else "")
         have = git(path, "rev-parse", "-q", "--verify", ref)
@@ -632,6 +635,9 @@ def keep_ref(path, name, sha):
             continue
         if git(path, "update-ref", "--no-deref", ref, sha, "0" * 40).returncode == 0:
             return ref
+        failed += 1  # another name can help once or twice (a race, a folder of that name), never a full disk
+        if failed == 3:
+            break
     raise Keep("couldn't make a ref for the snapshot")
 
 
@@ -710,8 +716,9 @@ def snapshot(path, name):
         return None, None, f"couldn't be checked ({type(e).__name__})"
 
 
-def remove_worktree(path, sha, ref, drop_ignored=False):
-    """Delete a worktree whose every file the snapshot holds. Returns why it stayed, or None."""
+def remove_worktree(path, sha, ref, drop_ignored=False, last=None):
+    """Delete a worktree whose every file the snapshot holds. Returns why it stayed, or None. last is asked after every
+    other check, some of which take a minute, and what it returns keeps the worktree."""
     try:
         files, regen = held(path, sha, drop_ignored)
         check_worktree(path)
@@ -721,6 +728,9 @@ def remove_worktree(path, sha, ref, drop_ignored=False):
             raise Keep("in use")
         if ask(path, "rev-parse", "--verify", ref).strip() != sha:
             raise Keep("its ref moved")
+        why = last and last()
+        if why:
+            raise Keep(why)
     except Keep as e:
         return str(e)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as e:
@@ -809,12 +819,64 @@ def scratch_worktree(real):
     return real.startswith(root + "/") and bool(SCRATCH_WORKTREE.fullmatch(real[len(root):]))
 
 
+SESSION_ROOT = "~/.paradev/worktrees"  # where ParaDev puts its sessions' folders
+
+
+def folded(path):
+    """path as the disk compares names: a Mac's usual volume takes a name in any case and either Unicode form, while git and
+    ParaDev may each keep their own spelling."""
+    return unicodedata.normalize("NFD", os.path.realpath(path)).casefold()
+
+
+def under_sessions(path):
+    return folded(path).startswith(folded(os.path.expanduser(SESSION_ROOT)) + os.sep)
+
+
+def sessions_own(path):
+    """True where a worktree's ignored files may be a session's captures, so they keep it."""
+    return scratch_worktree(os.path.realpath(path)) or under_sessions(path)
+
+
+def paradev_folders(home=None):
+    """The folded paths of every workspace ParaDev's hosts on this Mac hold, archived ones too. None when there is no host,
+    or when any host's folder or database can't be read, so nothing goes on a partial list."""
+    out, databases, home = set(), set(), home or os.path.expanduser("~")
+    try:
+        for hosts in (os.path.join(home, d, "host") for d in (".paradev", ".paradev-fleet")):
+            try:
+                names = os.listdir(hosts)  # glob would skip a folder it can't read
+            except FileNotFoundError:
+                continue
+            for name in names:
+                path = os.path.join(hosts, name, "host.db")
+                try:
+                    os.stat(path)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                databases.add(os.path.realpath(path))
+        for path in databases:
+            with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(path), uri=True, timeout=10)) as db:
+                out |= {folded(row[0]) for row in db.execute("SELECT worktree_path FROM workspaces")}
+    except (sqlite3.Error, OSError, TypeError, ValueError):
+        return None
+    return out if databases else None
+
+
+def loose_worktree(path, folders):
+    """True for a worktree under SESSION_ROOT that none of folders (paradev_folders) is, holds or sits in: a session made
+    it there with git, so ParaDev never deletes it."""
+    at = folded(path)
+    return (folders is not None and under_sessions(path)
+            and not any(at == f or at.startswith(f + os.sep) or f.startswith(at + os.sep) for f in folders))
+
+
 def cache_worktrees(repos):
     """[(repo, path, hours)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
-    CACHE_WORKTREE_ROOTS or a session's scratchpad, or are the land queue's checkouts in the temp folder, each once, with
-    the hours untouched after which it may go."""
+    CACHE_WORKTREE_ROOTS or a session's scratchpad, are the land queue's checkouts in the temp folder, or are a
+    loose_worktree, each once, with the hours untouched after which it may go."""
     roots = [os.path.realpath(os.path.expanduser(r)) for r in CACHE_WORKTREE_ROOTS]
     tmp = user_temp()
+    folders = paradev_folders()
     out, seen = [], set()
     for repo in repos:
         try:
@@ -835,7 +897,7 @@ def cache_worktrees(repos):
             if tmp and real.startswith(tmp + "/") and LAND_WORKTREE.fullmatch(real[len(tmp):]):
                 seen.add(real)
                 out.append((repo, path, LAND_WORKTREE_HOURS))
-            elif scratch_worktree(real):
+            elif scratch_worktree(real) or loose_worktree(real, folders):
                 seen.add(real)
                 out.append((repo, path, OWN_WORKTREE_HOURS))
             elif any(real.startswith(root + "/") for root in roots):
@@ -974,8 +1036,10 @@ def prune_agent_worktrees(stale_hours):
                         own = own_worktree(wt_root, e.name)
                         candidates.append((repo, e.path, e.name, max(stale_hours, OWN_WORKTREE_HOURS) if own else stale_hours,
                                            own, own))
-    candidates += [(repo, path, os.path.basename(path), hours, True, scratch_worktree(os.path.realpath(path)))
+    found_by_name = len(candidates)
+    candidates += [(repo, path, os.path.basename(path), hours, True, sessions_own(path))
                    for repo, path, hours in cache_worktrees(repos.values())]
+    loose = {path for _, path, *_ in candidates[found_by_name:] if under_sessions(path)}
     k = int(time.time() // 1800) % len(candidates) if candidates else 0
     visited = set()
     for repo, path, name, hours, saved_only, own in candidates[k:] + candidates[:k]:
@@ -1026,7 +1090,10 @@ def prune_agent_worktrees(stale_hours):
         # Taking the snapshot reads the index, so the age is read again, not assumed.
         if not why and not DRY:
             again = last_touched(path)
-            why = ("touched since" if again is None or again != touched else None) or remove_worktree(path, sha, ref, on_main and not own)
+            why = ("touched since" if again is None or again != touched else None)
+            # ParaDev can take in an existing worktree without touching its files, so its list is read again, last.
+            why = why or remove_worktree(path, sha, ref, on_main and not own, last=lambda: (
+                "a ParaDev workspace names it now" if path in loose and not loose_worktree(path, paradev_folders()) else None))
         if why:
             log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
             # Only a state the checks saw: a quick read that moved since may have ended the refusal.
@@ -1425,6 +1492,8 @@ def prune_claude_tmp(root=None, now=None):
     if not DRY:  # a preview leaves the live runs' record as it was
         save_tmp_skip(skip, clock)
     return removed
+
+
 
 
 def load_tmp_skip(now):

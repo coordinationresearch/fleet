@@ -76,6 +76,18 @@ The build is signed ad hoc. To sign with your own team, set `DEVELOPMENT_TEAM` a
 
 To see your sessions by stage where your agents run, [download ParaFleet](https://github.com/coordinationresearch/parafleet/releases/latest/download/ParaFleet-arm64.dmg) too. It installs beside the official ParaDev app and needs a ParaDev account. The [stage hook](#stage-hook-see-what-each-session-waits-on) below fills its sidebar.
 
+## Updates
+
+The Fleet you download from Releases looks for a new version once a day, through [Sparkle](https://sparkle-project.org). Versions up to 0.6.1 don't, so download the next one by hand. When there is one, each popover shows a row above its footer with an Update button. Update opens a window with what changed. Press Install Update there, then Install and Relaunch, and Fleet reopens as the new version with your settings kept. Nothing opens by itself, and the menu bar items don't change. The version at the end of each footer opens [what changed in it](https://fleet.coordination.inc/notes).
+
+Fleet can replace itself only where it's installed, so move it to Applications first. To turn the daily check off:
+
+```sh
+defaults write org.coordinationresearch.fleet SUEnableAutomaticChecks -bool false
+```
+
+A copy you build yourself never checks. Pull and build again to update it.
+
 ## heavy: run builds where there's room
 
 `heavy` runs a build or test on whichever of your Macs has room, so several agents don't pile onto one:
@@ -187,7 +199,12 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 - `~/.local/state/fleet/`: Pipeline's last reading and its caches of merges, land times and session starts.
 - `~/Library/Application Support/Fleet/`: Quotas' readings and spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
-Fleet's only network traffic of its own is the speed test in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it. Otherwise it runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
+Fleet makes two kinds of network requests of its own:
+
+- **Updates,** in the app you download from Releases, after 0.6.1. Once a day, and when you press Update, it asks `https://fleet.coordination.inc/appcast.xml` for the newest version, and that address redirects to GitHub. The request names Fleet's version and Sparkle's, and sends nothing about you or your Mac. As with any web request, both servers see the address it comes from. GitHub sends the new version only after you press Install Update.
+- **The speed test** in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it.
+
+Otherwise it runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
 
 ## Tests
 
@@ -197,4 +214,4 @@ scripts/test.sh
 
 ## License
 
-MIT. See `LICENSE`. The fan helper follows code from Stats, also MIT: see `THIRD_PARTY.md`.
+MIT. See `LICENSE`. The fan helper follows code from Stats, and the app updates itself with Sparkle, both also MIT: see `THIRD_PARTY.md`.

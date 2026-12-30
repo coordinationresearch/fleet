@@ -15,7 +15,7 @@ if [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
 fi
 python=/usr/bin/python3
 dest="$HOME/.claude/hooks/fleet"
-files="session-stage.py wire.py wiring.json"
+files="duetime.py session-stage.py wire.py wiring.json"
 mark="$dest/.installed"  # this script made the folder: only then does it write or delete files in it
 label="dev.fleet.stage-sweep"
 plist="$HOME/Library/LaunchAgents/$label.plist"

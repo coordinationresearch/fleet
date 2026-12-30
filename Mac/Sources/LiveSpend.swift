@@ -212,27 +212,39 @@ struct LiveSpend: View {
                          startedBy: startedBy?(Self.middle(i, of: n, size: size, end: l.end), nil))
     }
 
+    /// Each bar's Claude, Codex and Fable dollars, cut to one bar.
+    @ChartContentBuilder
+    private func columns(_ buckets: [Double], codex: [Double], fable: [Double], line: Double?, size: Int, gap: Double, n: Int) -> some ChartContent {
+        let tops: [Double] = (0..<max(buckets.count, codex.count)).map { (buckets[safe: $0] ?? 0) + (codex[safe: $0] ?? 0) }
+        // A span on x with one y value draws a floating pill at that value; bars need yStart at 0.
+        let span = { (i: Int, from: Double, to: Double) -> RectangleMark in
+            let left = Double((i - n) * size) + gap, right = Double((i - n + 1) * size) - gap
+            return RectangleMark(xStart: .value("minute", left), xEnd: .value("minute", right),  // In a stack: every use is cut below
+                                 yStart: .value("dollars", from), yEnd: .value("dollars", to))
+        }
+        Plot {
+            ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
+                span(i, 0, v)
+                    .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amber)
+            }
+            // Codex's dollars on top of Claude's. The line is what the Claude subs sustain, so they don't color against it.
+            ForEach(Array(codex.enumerated()), id: \.offset) { i, v in
+                if v > 0 { span(i, buckets[safe: i] ?? 0, (buckets[safe: i] ?? 0) + v).foregroundStyle(Theme.codex) }
+            }
+            // Fable's dollars as the bottom of each bar, in indigo.
+            ForEach(Array(fable.enumerated()), id: \.offset) { i, v in
+                if v > 0 { span(i, 0, min(v, buckets[safe: i] ?? v)).foregroundStyle(Theme.fable) }
+            }
+        }
+        .stackCorners {
+            ForEach(tops.indices, id: \.self) { i in span(i, 0, tops[i]).barCorners() }
+        }
+    }
+
     private func bars(_ buckets: [Double], codex: [Double], fableBuckets: [Double], line: Double?, peak: Int?, y: YScale, span: Int, size: Int, gap: Double, n: Int, l: LiveSeries) -> some View {
             let bar = pointed.flatMap { Self.bar(holding: $0, of: n, size: size, end: l.end) }
             return Chart {
-                ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
-                    // A span on x with one y value draws a floating pill at that value; bars need yStart at 0.
-                    RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
-                                  xEnd: .value("minute", Double((i - n + 1) * size) - gap),
-                                  yStart: .value("dollars", 0.0), yEnd: .value("dollars", v))
-                        .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amber)
-                        .barCorners()
-                }
-                // Codex's dollars on top of Claude's. The line is what the Claude subs sustain, so they don't color against it.
-                ForEach(Array(codex.enumerated()), id: \.offset) { i, v in
-                    if v > 0 {
-                        RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
-                                      xEnd: .value("minute", Double((i - n + 1) * size) - gap),
-                                      yStart: .value("dollars", buckets[safe: i] ?? 0), yEnd: .value("dollars", (buckets[safe: i] ?? 0) + v))
-                            .foregroundStyle(Theme.codex)
-                            .barCorners()
-                    }
-                }
+                columns(buckets, codex: codex, fable: fableBuckets, line: line, size: size, gap: gap, n: n)
                 // How far Claude's tallest bar goes over the line, above the whole bar.
                 if let peak, let line, buckets[peak] / max(line, 0.01) >= 1.1 {
                     PointMark(x: .value("minute", (Double(peak - n) + 0.5) * Double(size)), y: .value("dollars", buckets[peak] + (codex[safe: peak] ?? 0)))
@@ -241,16 +253,6 @@ struct LiveSpend: View {
                             Text(Format.vsTarget(buckets[peak] / max(line, 0.01)))
                                 .font(.caption2.weight(.bold)).monospacedDigit().foregroundStyle(Theme.red)
                         }
-                }
-                // Fable's dollars as the bottom of each bar, in indigo.
-                ForEach(Array(fableBuckets.enumerated()), id: \.offset) { i, v in
-                    if v > 0 {
-                        RectangleMark(xStart: .value("minute", Double((i - n) * size) + gap),
-                                      xEnd: .value("minute", Double((i - n + 1) * size) - gap),
-                                      yStart: .value("dollars", 0.0), yEnd: .value("dollars", min(v, buckets.indices.contains(i) ? buckets[i] : v)))
-                            .foregroundStyle(Theme.fable)
-                            .barCorners()
-                    }
                 }
                 if let line {
                     // White, not .primary: inside a chart .primary resolves to the accent blue, which barely showed.

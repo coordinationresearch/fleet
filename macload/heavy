@@ -349,8 +349,8 @@ def local_reason(command):
 
 
 def land_job(command, cwd=None, env=None, parents=None):
-    """Why the command is a landing's check, which goes first in line for a slot (Slots), as a few words, or None. The mark
-    alone never makes one: a marked run also has to be a check its project's landing runs, started by that landing."""
+    """Why the command is a landing's check or a deploy build, which go first in line for a slot (Slots), as a few words, or
+    None. The mark alone never makes one: a marked run also has to be a check its project's landing runs, started by that landing."""
     return None
 
 
@@ -2697,7 +2697,8 @@ def holds_stop(command, config=None):
 
 def run_limit(command):
     """The seconds a session's command may run, or None for a land-queue job, which has limits of its own."""
-    if hostload.LAND[0] or RUN_LIMIT == float("inf"):
+    landing = hostload.LAND[0]
+    if landing or RUN_LIMIT == float("inf"):
         return None
     return max(RUN_LIMIT, LONG_LIMIT) if long_run(command) else RUN_LIMIT
 

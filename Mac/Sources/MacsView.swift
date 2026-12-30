@@ -174,6 +174,7 @@ struct MacsView: View {
             } else {
                 Text(store.problem ?? store.reading?.error ?? "Reading the Macs…").foregroundStyle(.secondary).padding(14)
             }
+            UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
             footer.padding(.horizontal, 14).padding(.vertical, 8)
         }
     }
@@ -1294,10 +1295,16 @@ struct MacsView: View {
     // MARK: footer
 
     private var footer: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .lastTextBaseline, spacing: 4) {
             Spacer()
-            Text(footerText).font(.caption2).foregroundStyle(.tertiary).monospacedDigit().lineLimit(2).multilineTextAlignment(.trailing)
+            // Both lines, however short of room the popover is.
+            footerWords.fixedSize(horizontal: false, vertical: true)
+            FooterVersion(follows: !footerText.isEmpty)
         }
+    }
+
+    private var footerWords: some View {
+        Text(footerText).font(.caption2).foregroundStyle(.tertiary).monospacedDigit().lineLimit(2).multilineTextAlignment(.trailing)
     }
 
     private var footerText: String {

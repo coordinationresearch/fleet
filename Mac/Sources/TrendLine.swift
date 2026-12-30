@@ -134,7 +134,7 @@ struct TrendLine<X: Plottable>: ChartContent {
     }
 }
 
-/// The rest of today, faint on top of its bar.
+/// The rest of today, faint on top of its bar and cut with it (`stackCorners`).
 struct RestOfDayBar<X: Plottable>: ChartContent {
     static var color: Color { Theme.neutral.opacity(0.4) }
     var x: PlottableValue<X>
@@ -144,8 +144,8 @@ struct RestOfDayBar<X: Plottable>: ChartContent {
 
     var body: some ChartContent {
         if to > from {
-            BarMark(x: x, yStart: .value("so far", from), yEnd: .value("by midnight", to), width: .fixed(width))
-                .foregroundStyle(Self.color).barCorners()
+            BarMark(x: x, yStart: .value("so far", from), yEnd: .value("by midnight", to), width: .fixed(width))  // In a stack: its chart cuts it
+                .foregroundStyle(Self.color)
         }
     }
 }

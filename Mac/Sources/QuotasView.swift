@@ -96,8 +96,14 @@ struct QuotasView: View {
                 section("Claude accounts · \(store.claude.count)", store.claude)
             }
             if !store.others.isEmpty { section(store.claude.isEmpty ? "Accounts" : "Other accounts", store.others) }
-            HStack(spacing: 6) { Text(fetched).monospacedDigit(); KeyHint("Refresh", "r").foregroundStyle(.secondary) }.font(.caption2).foregroundStyle(.tertiary)
-                .padding(.horizontal, 14).padding(.bottom, 8)
+            UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
+            // The key's hint comes last, since it shows only while ⌘ is down and would push the version aside.
+            HStack(alignment: .lastTextBaseline, spacing: 6) {
+                HStack(alignment: .lastTextBaseline, spacing: 4) { Text(fetched).monospacedDigit(); FooterVersion() }
+                KeyHint("Refresh", "r").foregroundStyle(.secondary)
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            .padding(.horizontal, 14).padding(.bottom, 8)
     }
 
     /// Who started a bar's dollars, given a time in it and, for a day, what it cost, over the Spend card's window.

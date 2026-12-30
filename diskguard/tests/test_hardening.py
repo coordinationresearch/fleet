@@ -1,5 +1,5 @@
 """What disk guard must keep: one test or more per guard, each failing without it. Temp folders and fakes only."""
-import contextlib, glob, importlib.util, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
+import contextlib, glob, importlib.util, json, os, shutil, sqlite3, stat, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -753,7 +753,7 @@ class Worktrees(Base):
     def test_a_refusal_that_can_end_on_its_own_is_never_remembered(self):
         calls = []
         self.remember_refusals()
-        self.patch(remove_worktree=lambda *a: calls.append(1) or "in use")
+        self.patch(remove_worktree=lambda *a, **k: calls.append(1) or "in use")
         self.kept("in use")
         self.kept("in use")
         self.assertEqual(len(calls), 2)
@@ -1317,6 +1317,88 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 0)
         self.assertTrue(os.path.isfile(os.path.join(wt, "out.log")))
 
+    def paradev(self, *folders, tables=True):
+        """A ParaDev home in this HOME whose one host holds folders as its workspaces."""
+        path = os.path.join(self.dir(".paradev", "host", "org"), "host.db")
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            if tables:
+                db.execute("CREATE TABLE IF NOT EXISTS workspaces (worktree_path text NOT NULL, archived_at integer)")
+                db.executemany("INSERT INTO workspaces VALUES (?, 1)", [(f,) for f in folders])
+            db.commit()
+        return path
+
+    def session_wt(self, rel):
+        """A linked worktree under this HOME's ParaDev worktrees, its HEAD on origin's main."""
+        self.patch(CACHE_WORKTREE_ROOTS=[], SESSION_ROOT=os.path.join(self.d, ".paradev", "worktrees"))
+        self.g("update-ref", "refs/remotes/origin/main", "HEAD")
+        if os.path.isdir(self.wt):
+            shutil.rmtree(self.wt)
+            self.g("worktree", "prune")
+        wt = os.path.join(self.d, ".paradev", "worktrees", *rel.split("/"))
+        self.g("worktree", "add", "-q", "--detach", wt)
+        real = dg.paradev_folders
+        self.patch(paradev_folders=lambda *a: real(self.d))
+        return wt
+
+    def test_a_worktree_no_paradev_workspace_names_goes_after_a_day(self):
+        # One Mac on 2026-12-30 held 229 of them, at 14 GiB free.
+        kept, loose = self.session_wt("App/claude/mine"), self.session_wt("App/claude/flaky-1")
+        self.paradev(kept)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [(self.repo, loose, dg.OWN_WORKTREE_HOURS)])
+        spew(os.path.join(loose, "out.log"), "w", "a capture")
+        self.assertEqual(self.prune(), 0)  # what git ignores there may be the session's captures
+        os.remove(os.path.join(loose, "out.log"))
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(loose))
+        self.assertTrue(os.path.isdir(kept))
+
+    def test_no_worktree_of_paradevs_goes_when_its_workspaces_cant_be_read(self):
+        self.session_wt("App/claude/flaky-1")
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])  # no host database
+        path = self.paradev(tables=False)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])  # one with no workspaces table
+        spew(path, "w", "not a database, and longer than a header is" * 9)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
+
+    def test_a_host_folder_that_cant_be_read_keeps_them_all(self):
+        self.session_wt("App/claude/flaky-1")
+        self.paradev()
+        self.assertEqual(len(dg.cache_worktrees([self.repo])), 1)
+        shut = self.dir(".paradev", "host", "other")
+        os.chmod(shut, 0)
+        self.addCleanup(os.chmod, shut, 0o700)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
+
+    def test_a_sessions_own_worktree_inside_a_workspace_still_goes(self):
+        self.session_wt("App/other")
+        repo = self.dir(".paradev", "worktrees", "App", "mine")
+        self.g("clone", "-q", self.repo, repo)
+        wt = os.path.join(repo, ".scratch", "worktrees", "own-1")
+        self.g("worktree", "add", "-q", "--detach", wt, cwd=repo)
+        self.paradev(repo, os.path.join(self.d, ".paradev", "worktrees", "App", "other"))
+        self.patch(REPO_GLOBS=[repo])
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(wt))
+
+    def test_one_paradev_takes_in_during_the_pass_stays(self):
+        wt = self.session_wt("App/claude/flaky-1")
+        self.paradev()
+        real = dg.lent
+
+        def lent(path):  # among the last checks before a removal
+            self.paradev(wt)
+            return real(path)
+        self.patch(lent=lent)
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isdir(wt))
+
+    def test_a_worktree_around_or_inside_a_workspace_stays(self):
+        self.patch(SESSION_ROOT="/w")
+        for real, loose in (("/w/P/a", False), ("/w/P/a/in", False), ("/w/P", False), ("/w/P/ab", True), ("/x/P/b", False)):
+            self.assertEqual(dg.loose_worktree(real, {dg.folded("/w/P/a")}), loose, real)
+        self.assertFalse(dg.loose_worktree("/w/P/b", None))
+        self.assertFalse(dg.loose_worktree("/W/p/A", {dg.folded("/w/P/a")}))  # the same folder in another case
+
     def test_only_worktrees_inside_a_scratchpad_are_added(self):
         for rel in ("s/111111111111/tasks/wt", "s/222222222222/scratchpad", "scratchpad/wt", "s/333333333333/scratchpads/wt",
                     "s/scratchpad/wt/x", "s/manual/scratchpad/wt", "-Users-me-repo/notes/scratchpad/wt",
@@ -1460,8 +1542,8 @@ class Worktrees(Base):
     def test_record_locked_at_the_last_moment_stays(self):
         real = dg.remove_worktree
 
-        def then_lock(path, sha, ref, *a):
-            out = real(path, sha, ref, *a)
+        def then_lock(path, sha, ref, *a, **k):
+            out = real(path, sha, ref, *a, **k)
             self.g("worktree", "lock", path)
             return out
         self.patch(remove_worktree=then_lock)
@@ -1507,6 +1589,18 @@ class Worktrees(Base):
     def test_a_ref_that_cannot_be_made_keeps_the_worktree(self):
         self.patch(keep_ref=mock.Mock(side_effect=dg.Keep("no ref")))
         self.kept("no ref")
+
+    def test_a_ref_git_cannot_write_is_given_up_on_after_three_names(self):
+        real, tried = dg.git, []
+
+        def full(cwd, *a, **k):
+            if a[0] == "update-ref":
+                tried.append(a[2])
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            return real(cwd, *a, **k)
+        self.patch(git=full)
+        self.kept("couldn't make a ref")
+        self.assertEqual(len(set(tried)), 3, tried)
 
     GIT_VERBS = ("rev-parse", "ls-files", "ls-tree", "read-tree", "add", "write-tree", "status", "for-each-ref",
                  "update-ref", "commit-tree")
@@ -1737,7 +1831,7 @@ class Review2(Base):
         subprocess.run(["git", "-C", repo, "commit", "-qm", "x"], check=True)
         wt = os.path.join(repo, ".claude", "worktrees", "agent-x")
         subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", wt], check=True)
-        self.patch(REPO_GLOBS=[repo], last_touched=lambda p, deep=True: 0, remove_worktree=lambda *a: "not everything could be removed")
+        self.patch(REPO_GLOBS=[repo], last_touched=lambda p, deep=True: 0, remove_worktree=lambda *a, **k: "not everything could be removed")
         dg.prune_agent_worktrees(1)
         skip = [kw for e, kw in self.events if e == "skip_unsafe"]
         self.assertTrue(skip and skip[0].get("ref", "").startswith("refs/disk-guard/") and skip[0].get("sha"))

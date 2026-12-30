@@ -213,6 +213,11 @@ struct InsightsSections: View, Equatable {
         }
         // Built before the view, in typed steps: Xcode 26 can't type-check it inside one.
         let unusedMoney: Double = covered.reduce(0.0) { $0 + wasted($1.date) }
+        // Each day's whole bar, today's to the end of its projection.
+        let tops: [(day: String, usd: Double)] = days.map { d in
+            let more: Double = d.date == days.last?.date ? max(0, (projected ?? d.claude) - d.claude) : 0
+            return (d.date, d.claude + d.codex + wasted(d.date) + more)
+        }
         let coveredPoints: Double = covered.reduce(0) { $0 + (store.unused[$1.date]?.total ?? 0) }
         return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
@@ -225,22 +230,29 @@ struct InsightsSections: View, Equatable {
                 }
             }
             Chart {
-                ForEach(days) { d in
-                    // Claude's part is colored against the line, as the 24-hour spend bars are.
-                    // Solid colors: dimming the other days turned red and amber brown on the dark popover.
-                    BarMark(x: .value("day", d.date), y: .value("spend", d.claude))
-                        .foregroundStyle(claudeColor(d.claude)).barCorners()
-                    BarMark(x: .value("day", d.date), y: .value("spend", d.codex))
-                        .foregroundStyle(Theme.codex).barCorners()
-                    // Quota that expired unused that day, stacked on the spend in the same dollars.
-                    BarMark(x: .value("day", d.date), y: .value("spend", wasted(d.date)))
-                        .foregroundStyle(Theme.unused).barCorners()
+                Plot {
+                    ForEach(days) { d in
+                        // Claude's part is colored against the line, as the 24-hour spend bars are.
+                        // Solid colors: dimming the other days turned red and amber brown on the dark popover.
+                        BarMark(x: .value("day", d.date), y: .value("spend", d.claude))
+                            .foregroundStyle(claudeColor(d.claude))
+                        BarMark(x: .value("day", d.date), y: .value("spend", d.codex))
+                            .foregroundStyle(Theme.codex)
+                        // Quota that expired unused that day, stacked on the spend in the same dollars.
+                        BarMark(x: .value("day", d.date), y: .value("spend", wasted(d.date)))
+                            .foregroundStyle(Theme.unused)
+                    }
+                    // Today's projection: a faint bar from what's spent up to where today's pace ends at midnight.
+                    if let projected, let t = days.last {
+                        let top = t.claude + t.codex + wasted(t.date)
+                        BarMark(x: .value("day", t.date), yStart: .value("spend", top), yEnd: .value("spend", top + projected - t.claude))
+                            .foregroundStyle(claudeColor(projected).opacity(0.35))
+                    }
                 }
-                // Today's projection: a faint bar from what's spent up to where today's pace ends at midnight.
-                if let projected, let t = days.last {
-                    let top = t.claude + t.codex + wasted(t.date)
-                    BarMark(x: .value("day", t.date), yStart: .value("spend", top), yEnd: .value("spend", top + projected - t.claude))
-                        .foregroundStyle(claudeColor(projected).opacity(0.35)).barCorners()
+                .stackCorners {
+                    ForEach(tops, id: \.day) { t in
+                        BarMark(x: .value("day", t.day), yStart: .value("spend", 0.0), yEnd: .value("spend", t.usd)).barCorners()
+                    }
                 }
                 if let target {
                     RuleMark(y: .value("target", target)).foregroundStyle(Theme.onFill.opacity(0.9))

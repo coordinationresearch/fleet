@@ -21,6 +21,11 @@ settings:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG FLEET_PUBLIC
     Release:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: FLEET_PUBLIC
+packages:
+  # How a downloaded release updates itself (Sources/Updates.swift).
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    exactVersion: 2.10.0
 targets:
   Fleet:
     type: application
@@ -35,6 +40,8 @@ targets:
         buildPhase: resources
         optional: true
       - Icon/AppIcon.icon
+    dependencies:
+      - package: Sparkle
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet
@@ -53,6 +60,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSUIElement: true
+        # No "install updates automatically" box in the update window: each one waits for its Update button. The feed,
+        # the key and the daily check come from the release's packaging, so a build from source never checks.
+        SUAllowsAutomaticUpdates: false
   FleetTests:
     type: bundle.unit-test
     platform: macOS

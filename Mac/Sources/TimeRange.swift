@@ -122,7 +122,8 @@ struct RangeTiles: View {
                                 }
                                 .frame(width: w, alignment: .leading).clipShape(Capsule())
                             } else {
-                                Capsule().fill(t.color).frame(width: w)
+                                // A short value is a round dot: narrower than its height, a capsule nearly vanishes.
+                                Capsule().fill(t.color).frame(width: t.fill > 0 ? max(w, 6) : 0)
                             }
                             if let m = t.mark {
                                 Rectangle().fill(Color.primary.opacity(0.8)).frame(width: 1.5, height: 8).offset(x: g.size.width * m - 0.75)

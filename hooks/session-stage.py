@@ -46,6 +46,7 @@ import fcntl
 import glob
 import hashlib
 import itertools
+import functools
 import json
 import os
 import math
@@ -870,36 +871,24 @@ def track_run(st, kind, line, mine, now):
         st["waiting_since"] = now
 
 
+@functools.lru_cache(maxsize=None)
+def duetime_py():
+    """hooks/duetime.py, which reads the time a closing line names, for this hook and session-watch alike."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "duetime.py")
+    spec = importlib.util.spec_from_file_location("fleet_duetime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def due_at(line, now):
-    """The epoch time a Running line's clock names: when "tomorrow" qualifies the clock, its first
-    reading on tomorrow's date; when "today" does, its next one on today's; otherwise its next occurrence, or the one just past when the next is
-    more than ETA_AHEAD off and the line doesn't say tomorrow (a woken agent's held line after its time)."""
-    clock = CLOCK.search(line or "")
-    if not clock:
+    """The epoch time a Running line names, said at `now` (duetime.due), or None."""
+    try:
+        return duetime_py().due(line, now)
+    except Exception as e:  # A hook must never break the session.
+        log(f"duetime.py: {type(e).__name__}: {e}")
         return None
-    hour, minute = int(clock.group(1)), int(clock.group(2))
-    t = time.localtime(now)
-    options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
-    aheads = [(o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options]
-    before, after = line[:clock.start()].lower(), line[clock.end():].lower()
-    said = re.match(r"\s*(?:([ap])\.?m\.?)?\s*(?:(?:[a-z]{1,3}t|utc|gmt)\b)?\s*,?\s*(tomorrow|today)\b", after)
-    today = said and said.group(2) == "today"
-    if said or re.search(r"\btomorrow(?:\s+at)?\s*$", before):
-        # The clock itself says tomorrow: its earliest reading on tomorrow's date, so "11:40 tomorrow" at 11:38 is a
-        # day off, not two minutes, and a daylight-saving change that night doesn't move it (hook-tomorrow 01). An AM
-        # or PM picks its half; a reading the spring-forward night skips doesn't count.
-        half = said and said.group(1)
-        if half and hour <= 12:
-            options = [hour % 12 + (12 if half == "p" else 0)]
-        readings = [time.mktime((t.tm_year, t.tm_mon, t.tm_mday + (not today), o, minute, 0, 0, 0, -1)) for o in options]
-        real = [r for r, o in zip(readings, options) if time.localtime(r)[3:5] == (o, minute)]
-        if today:  # The one still ahead, else the one just past.
-            return min([r for r in readings if r > now - 60] or [max(readings)])
-        return min(real or readings)
-    ahead = min(aheads)
-    if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
-        ahead = max(aheads) - 1440  # The most recent of its readings, already past.
-    return now + ahead * 60 - t.tm_sec
 
 
 # Under an hour, waits and lateness move in these steps (minutes), so a name doesn't change every sweep.
@@ -1041,24 +1030,16 @@ def opened(line):
 RUN_HOLD = 3 * 3600
 
 
-# A Running time further ahead than this is a slip: a time already past ("until 4:35" at 5:10 PM),
-# or a UTC clock ("until 06:15" at 8:41 PM). 35 of about 5,000 Running stops from 11-20 to 11-22.
-ETA_AHEAD = 6 * 60
 SEND_BACK_GAP = 30 * 60
 
 
 def eta_problem(line, now=None):
     """Why a Running line's time can't stand, else None."""
-    clock = CLOCK.search(line)
-    if not clock:
-        return "it names no time"
-    hour, minute = int(clock.group(1)), int(clock.group(2))
-    t = time.localtime(now)
-    options = [hour] if hour > 12 or clock.group(1).startswith("0") else [hour % 12, hour % 12 + 12]
-    ahead = min((o * 60 + minute - t.tm_hour * 60 - t.tm_min) % 1440 for o in options)
-    if ahead > ETA_AHEAD and not re.search(r"\btomorrow\b", line.lower()):
-        return f"its time, {clock.group(0)}, has already passed or is more than {ETA_AHEAD // 60} hours off"
-    return None
+    try:
+        return duetime_py().problem(line, time.time() if now is None else now)
+    except Exception as e:  # A hook must never break the session.
+        log(f"duetime.py: {type(e).__name__}: {e}")
+        return None
 
 
 
@@ -1423,7 +1404,7 @@ TURNS_ON_HIM = re.compile(
 def as_peek(line, said=None, held=False):
     """A Review line that names the agent's next check, as the Peek line it should have been, while that time is
     still ahead; any other line as it is. `said` is when the line was said, if not now. The time is written in
-    24 hours when the line gave AM or PM; the rest of the line, "tomorrow" included, stays. With `held` (a check-in
+    24 hours when the line gave AM or PM (10, 11 and 12 keep theirs), with its day; the rest of the line stays. With `held` (a check-in
     holds the workspace for his look), a "Running until" line is that Peek too: its work still runs, and Peek names
     what to look at."""
     if held and RUNNING_UNTIL.search((line or "").lower()) and stage_of(line) == RUN:
@@ -1432,12 +1413,22 @@ def as_peek(line, said=None, held=False):
     if not m or TURNS_ON_HIM.search(line):
         return line
     clock, half = m.groups()
+    try:  # "at 8:33 AM tomorrow" and "Thursday at 8:33 PM" keep their day beside the clock, where it counts.
+        got = duetime_py().at(line, m.start(1)) or {}
+    except Exception as e:  # A hook must never break the session.
+        log(f"duetime.py: {type(e).__name__}: {e}")
+        got = {}
+    day, half = got.get("day"), half or got.get("half")
     if half:
         hour, minute = clock.split(":")
-        clock = f"{int(hour) % 12 + (12 if half.lower() == 'p' else 0):02d}:{minute}"
+        hour = int(hour) % 12 + (12 if half.lower() == "p" else 0)
+        # "12:00" alone could be midnight, and "10:00" tonight.
+        clock = f"{hour}:{minute} {half.upper()}M" if hour in (10, 11, 12) else f"{hour:02d}:{minute}"
+    if day:
+        clock += " " + (day if day in ("today", "tomorrow") else day.title())
     peek = f"Peek until {clock}: {re.sub(r'^review:?[ ]*', '', line, flags=re.I)}"
     # Past it, the session has likely stopped, and a late countdown would say it still works.
-    return peek if due_at(peek, said or time.time()) > time.time() else line
+    return peek if (due_at(peek, said or time.time()) or 0) > time.time() else line
 
 
 def mark_time(path):

@@ -3,12 +3,16 @@
 
     scripts/screenshots.py ["path/to/Fleet Dev.app"] [--wallpaper <picture>]
     scripts/screenshots.py ["path/to/Fleet Dev.app"] --clear <dir>
+    scripts/screenshots.py ["path/to/Fleet Dev.app"] --updates <dir>
 
 With a desktop picture (--wallpaper or FLEET_WALLPAPER) it also writes fleet.jpg, the README's picture.
 
 --clear writes the same five pictures into <dir> instead, with no window color behind them, only the popovers' own
 text, charts and rows on a transparent background, for a web page that sets them on its own glass. docs/images is
 left alone.
+
+--updates writes each popover into <dir> with the row that offers a new version and without it, in light and dark, and
+the same over the longest footers. docs/images is left alone.
 
 It makes a throwaway home folder with invented accounts, load, spend, projects and workspaces, and runs the Debug app
 there with --screenshots. Nothing comes on screen and no real account is read. Build the app first (scripts/test.sh does).
@@ -486,8 +490,15 @@ def main():
             sys.exit("usage: scripts/screenshots.py [app] --clear <dir>")
         clear = os.path.abspath(argv[i + 1])
         del argv[i:i + 2]
+    updates = None
+    if "--updates" in argv:
+        i = argv.index("--updates")
+        if i + 1 >= len(argv):
+            sys.exit("usage: scripts/screenshots.py [app] --updates <dir>")
+        updates = os.path.abspath(argv[i + 1])
+        del argv[i:i + 2]
     app = argv[0] if argv else APP
-    out = clear or os.path.join(ROOT, "docs/images")
+    out = updates or clear or os.path.join(ROOT, "docs/images")
     os.makedirs(out, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="fleet-demo-") as home:
         accounts(home)
@@ -496,6 +507,19 @@ def main():
         pipeline(home)
         renders = os.path.join(home, "renders")
         env = dict(os.environ, HOME=home, CFFIXED_USER_HOME=home, FLEET_CODEXBAR=home + "/codexbar")
+        if updates:
+            os.makedirs(renders)
+            subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--snapshot-updates", renders, "-pipelineRange", "10080"], env=env, check=True, timeout=300)
+            # All of them or none, so a picture that wasn't drawn never leaves an older one in its place.
+            views = ("quotas", "battery", "macs", "pipeline", "macs-long-footer", "narrowest-long-footer", "battery-unread")
+            drawn = [f"{view}-{row}-{look}.png" for view in views for row in ("row", "no-row") for look in ("light", "dark")]
+            missing = [n for n in drawn if not os.path.exists(os.path.join(renders, n))]
+            if missing:
+                sys.exit("not drawn: " + ", ".join(missing))
+            for n in drawn:
+                shutil.copy(os.path.join(renders, n), out)
+                print(os.path.join(out, n))
+            return
         subprocess.run([os.path.join(app, "Contents/MacOS/Fleet Dev"), "--screenshots", renders, "-pipelineRange", "10080"], env=env, check=True, timeout=180)
         # The app draws each on a clear background too, in parts/: pop-<name> for a popover, menubar.png for the strip.
         names = ("macs.png", "quotas.png", "battery.png", "pipeline.png", "menubar.png")

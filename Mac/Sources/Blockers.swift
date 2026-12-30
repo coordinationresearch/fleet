@@ -632,10 +632,19 @@ struct BlockersPanel: View {
         let bars = reading.bars(range) ?? [], every = RangeGrain.labelEvery(range)
         let keys = Dictionary(uniqueKeysWithValues: bars.map { ($0.start, RangeGrain.label($0.start, range) + "|\($0.start.timeIntervalSince1970)") })
         let shown = bars.indices.filter { ($0 - (bars.count - 1)) % every == 0 }.compactMap { keys[bars[$0].start] }
-        return Chart(segments) { s in
-            BarMark(x: .value("When", keys[s.start] ?? ""), y: .value("Share", s.share), width: .ratio(0.8))
-                .foregroundStyle(by: .value("Part", s.part))
-                .barCorners()
+        let segments = segments
+        let stacked = Set(segments.map(\.start)).sorted()
+        return Chart {
+            ForEach(segments) { s in
+                BarMark(x: .value("When", keys[s.start] ?? ""), y: .value("Share", s.share), width: .ratio(0.8))
+                    .foregroundStyle(by: .value("Part", s.part))
+            }
+            .stackCorners {
+                ForEach(stacked, id: \.self) { start in
+                    BarMark(x: .value("When", keys[start] ?? ""), yStart: .value("Share", 0.0), yEnd: .value("Share", 100.0), width: .ratio(0.8))
+                        .barCorners()
+                }
+            }
         }
         // Every bar keeps its place, an unknown one (before the stage log began) as a gap.
         .chartXScale(domain: bars.compactMap { keys[$0.start] })

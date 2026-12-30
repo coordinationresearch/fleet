@@ -227,9 +227,15 @@ extension PlatformColor {
     static let saverInk = PlatformColor(white: 0, alpha: 0.88)
     static let saverWarnInk = PlatformColor(srgbRed: 0xA8 / 255.0, green: 0x20 / 255.0, blue: 0x0D / 255.0, alpha: 1)
 
-    /// A project with no color of its own: Other's, then the spares for one that makes a chart's top three.
+    /// A project with no color of its own: Other's, then the spares for one that makes a chart's top three, lime and sand.
+    /// Mint and cyan until 2026-12-29, which read as Other's teal beside it (ProjectColorTests keeps them apart).
     static let projectOther = PlatformColor.systemTeal
-    static let projectSpares: [PlatformColor] = [.systemMint, .systemCyan]
+    static let projectSpares: [PlatformColor] = [
+        dynamic("projectLime", light: PlatformColor(srgbRed: 0.45, green: 0.50, blue: 0.05, alpha: 1),
+                dark: PlatformColor(srgbRed: 0.78, green: 0.88, blue: 0.29, alpha: 1)),
+        dynamic("projectSand", light: PlatformColor(srgbRed: 0.68, green: 0.60, blue: 0.44, alpha: 1),
+                dark: PlatformColor(srgbRed: 0.95, green: 0.89, blue: 0.76, alpha: 1)),
+    ]
 
     /// A Mac's or a project's own color: hosts.json's named colors (green, teal, …) or #rrggbb, grey for anything else.
     /// The files choose these, so every name they may use is here.

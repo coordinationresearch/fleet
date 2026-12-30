@@ -100,7 +100,14 @@ def write_atomic(path, data, mode=None, still=None):
 
 
 
+FLAGS = ("--check", "--uninstall", "--rules")
+
+
 def main(argv):
+    # Before anything is written: on 2026-12-30 `wire.py --help` rewired a Mac's settings.
+    if any(a not in FLAGS for a in argv):
+        print("usage: wire.py [%s]. With none it rewires ~/.claude/settings.json." % " | ".join(FLAGS))
+        return 0 if argv in (["--help"], ["-h"]) else 2
     return wire_claude(argv)
 
 

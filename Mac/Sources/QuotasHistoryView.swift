@@ -519,12 +519,16 @@ struct HistoryLanes: View {
                 if went.days?[d.key] != nil { c.draw(Text("?").font(.caption2).foregroundStyle(.secondary), at: CGPoint(x: x + w / 2, y: r.maxY - 1), anchor: .bottom) }
                 continue
             }
-            var sum = 0.0
-            for p in WentPart.all {
-                guard let usd = parts[p.key], usd > 0 else { continue }
-                let from = y(sum), to = y(sum + usd)
-                c.fill(BarShape().path(in: CGRect(x: x, y: to, width: w, height: from - to)), with: .color(p.color.opacity(day == nil || day == d.key ? 1 : 0.35)))
-                sum += usd
+            let spent = WentPart.all.compactMap { p in parts[p.key].flatMap { $0 > 0 ? (color: p.color, usd: $0) : nil } }
+            let top = y(spent.reduce(0) { $0 + $1.usd })
+            c.drawLayer { c in
+                c.clip(to: BarShape().path(in: CGRect(x: x, y: top, width: w, height: y(0) - top)))
+                var sum = 0.0
+                for p in spent {
+                    let from = y(sum), to = y(sum + p.usd)
+                    c.fill(Path(CGRect(x: x, y: to, width: w, height: from - to)), with: .color(p.color.opacity(day == nil || day == d.key ? 1 : 0.35)))  // In a stack: the layer is cut
+                    sum += p.usd
+                }
             }
         }
     }

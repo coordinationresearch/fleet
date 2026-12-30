@@ -50,7 +50,7 @@ CODEX_SECONDS = 60  # a first read opens thousands of rollouts, inside Fleet's 3
 # first one Claude's words are whole.
 CODEX_DAYS = os.path.expanduser("~/.local/state/fleet/codex-word-days.json")
 CODEX_SINCE = "2026-10-26"
-OPENING = re.compile(r"^(Grill|Quick|Review|Running|Done|Later)\b")
+OPENING = re.compile(r"^(Grill|Quick|Review|Running|Scheduled|Done|Parked|Later)\b")
 # Prompts that scripts, cloud lanes, hooks, away and other sessions type into a session.
 AUTOMATED = re.compile(
     r"^(Use (the )?RemoteTrigger|Call the RemoteTrigger|This session is being continued|Another Claude session"
@@ -71,7 +71,7 @@ WRONG = re.compile(
     r"|should(n'?t)?|why is|why does|why are|nothing (happen|changed)|no change|missing|ugly|too (long|big|small)"
     r"|fuck|bad\b|fail)", re.I)
 KINDS = ["rubber-stamp", "nursing", "correction", "direction", "new task"]
-ROWS = ["Quick", "Grill", "Review", "Running", "Done", "Later", "none"]
+ROWS = ["Quick", "Grill", "Review", "Running", "Scheduled", "Done", "Parked", "Later", "none"]
 
 
 def _epoch(entry):
@@ -92,13 +92,18 @@ def _typed(content):
     return None
 
 
+def opening(ask):
+    """The closing state a line opens with, or "none"."""
+    m = OPENING.match(ask)
+    return m[1] if m else "none"
+
+
 def _reply(t, text, first, last, last_t):
     """One reply's row: `last` is what the agent had said before it, at `last_t`."""
     ends = [x for x in (last or "").strip().splitlines() if x.strip()]
     ask = ends[-1].strip("*_ ") if ends else ""
-    m = OPENING.match(ask)
     return {"t": t, "wait": t - last_t if last_t else None, "first": first or last is None,
-            "opening": m[1] if m else "none", "ask": ask[:300], "reply": text[:600]}
+            "opening": opening(ask), "ask": ask[:300], "reply": text[:600]}
 
 
 def replies(lines, since=0, state=None):
@@ -587,7 +592,8 @@ def collect(days, pattern=TRANSCRIPTS, cache=None):
     if pattern == TRANSCRIPTS:
         rows += codex_rows(since)
     for r in rows:
-        r["kind"] = kind(r)
+        # Read again from its line, since a row can be in the cache from before OPENING knew a word.
+        r.update(kind=kind(r), opening=opening(r["ask"]))
     return rows
 
 

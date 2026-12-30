@@ -367,14 +367,27 @@ struct SessionsPanel: View {
     private func dayBarsChart(_ d: SessionDays, xs: [Date], values: [[(String, Double)]], totals: [Double], clip: StackClip, labels: [Int], axis: [Date],
                               width: CGFloat, average: [RollingAverage.Point], projected: Double?) -> some View {
         let cal = Calendar.current
+        let soFar = totals.last ?? 0, rest = projected.map { min($0, clip.top) } ?? 0
+        // Today's bar reaches to the end of its faint part.
+        let tops: [Double] = xs.indices.map { j in max(min(totals[j], clip.top), j == xs.count - 1 ? rest : 0) }
         return Chart {
-            ForEach(xs.indices, id: \.self) { j in
-                let cut = clip.cut(values[j].map(\.1))
-                ForEach(values[j].indices, id: \.self) { k in
-                    BarMark(x: .value("day", xs[j], unit: .day), y: .value("started", cut[k]), width: .fixed(width))
-                        .foregroundStyle(by: .value("band", values[j][k].0))
+            Plot {
+                ForEach(xs.indices, id: \.self) { j in
+                    let cut = clip.cut(values[j].map(\.1))
+                    ForEach(values[j].indices, id: \.self) { k in
+                        BarMark(x: .value("day", xs[j], unit: .day), y: .value("started", cut[k]), width: .fixed(width))
+                            .foregroundStyle(by: .value("band", values[j][k].0))
+                            .opacity(hover == nil || hover == j ? 1 : 0.55)
+                    }
+                }
+                if let day = xs.last, rest > 0 {
+                    RestOfDayBar(x: .value("day", day, unit: .day), from: soFar, to: rest, width: width)
+                }
+            }
+            .stackCorners {
+                ForEach(xs.indices, id: \.self) { j in
+                    BarMark(x: .value("day", xs[j], unit: .day), yStart: .value("started", 0.0), yEnd: .value("started", tops[j]), width: .fixed(width))
                         .barCorners()
-                        .opacity(hover == nil || hover == j ? 1 : 0.55)
                 }
             }
             ForEach(labels, id: \.self) { j in
@@ -382,9 +395,6 @@ struct SessionsPanel: View {
                     .annotation(position: .top, spacing: 0) {
                         Text(j == xs.count - 1 ? cutToday(totals[j], projected, top: clip.top) : Format.short(totals[j])).font(.system(size: 9, weight: .semibold)).monospacedDigit().foregroundStyle(.secondary)
                     }
-            }
-            if let projected, let day = xs.last, let soFar = totals.last {
-                RestOfDayBar(x: .value("day", day, unit: .day), from: soFar, to: min(projected, clip.top), width: width)
             }
             TrendLine(points: average.map { (x: RollingAverage.midday(xs[xs.count - 1 + $0.offset]), y: $0.value) })
         }
@@ -527,6 +537,12 @@ struct DayBucketDetail: View {
                         ForEach(SessionKind.shown(all: all), id: \.self) { k in
                             BarMark(x: .value("minute", m.t, unit: .minute), y: .value("n", m.count(k)))
                                 .foregroundStyle(by: .value("band", k.label))
+                        }
+                    }
+                    .stackCorners {
+                        ForEach(minutes, id: \.t) { m in
+                            let sum = SessionKind.shown(all: all).reduce(0) { $0 + m.count($1) }
+                            BarMark(x: .value("minute", m.t, unit: .minute), yStart: .value("n", 0), yEnd: .value("n", sum))
                                 .barCorners()
                         }
                     }
@@ -588,8 +604,13 @@ struct SessionDayDetail: View {
                     ForEach(kinds, id: \.self) { k in
                         BarMark(x: .value("hour", h), y: .value("n", byHour[h].filter { $0.kind == k }.count), width: .fixed(8))
                             .foregroundStyle(by: .value("band", k.label))
-                            .barCorners()
                             .opacity(hour == nil || hour == h ? 1 : 0.45)
+                    }
+                }
+                .stackCorners {
+                    ForEach(0..<24, id: \.self) { h in
+                        BarMark(x: .value("hour", h), yStart: .value("n", 0), yEnd: .value("n", byHour[h].filter { kinds.contains($0.kind) }.count), width: .fixed(8))
+                            .barCorners()
                     }
                 }
             }

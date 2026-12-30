@@ -31,7 +31,8 @@ pinned forces max again if anything released them. The reading then records fan_
 fans_level (percent of max while follow holds the fans) and cpu_temp.
 After the reading, each tick runs catchup.tick(): on the daily Mac, a deploy that waited on a battery saver mode
 runs once the mode is off (catchup.py). Last, checkin.follow_tick() starts this Mac's follow of Fleet's main, which an
-always-on Mac holds (docs/plans/always-on-main.md), and checkin.owed_tick() a deploy some Mac is still owed.
+always-on Mac holds (docs/plans/always-on-main.md), phone_builds.tick() the iPhone build that main is due
+(docs/plans/phone-builds.md), and checkin.owed_tick() a deploy some Mac is still owed.
 
 Added 2026-11-20 so a review of a night's load reads a record instead of piecing it together from the
 routing and renice logs.

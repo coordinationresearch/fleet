@@ -34,10 +34,11 @@ struct BatteryView: View {
                 powerMode
                 details(r)
                 users
-                footer
             } else {
                 Text("Reading the battery…").foregroundStyle(.secondary)
             }
+            // With no reading too, so a version that can't read the battery can still be replaced.
+            VStack(spacing: 10) { UpdateRow(); footer }
         }
         .padding(14)
         .frame(width: 360 * widen)
@@ -602,10 +603,11 @@ struct BatteryView: View {
     }
 
     private var footer: some View {
-        HStack {
+        HStack(spacing: 4) {
             Spacer()
             Text(store.updatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard))" } ?? "")
                 .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+            FooterVersion(follows: store.updatedAt != nil)
         }
     }
 

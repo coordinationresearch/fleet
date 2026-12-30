@@ -6,9 +6,12 @@ import SwiftUI
 /// in a made-up home folder, so no real account, Mac, battery, project or workspace shows.
 @MainActor
 enum Screenshots {
-    static var directory: URL? {
+    static var directory: URL? { folder(after: "--screenshots") ?? updatesDirectory }
+    /// `--snapshot-updates <dir>` draws the update row instead (scripts/screenshots.py --updates).
+    private static var updatesDirectory: URL? { folder(after: "--snapshot-updates") }
+    private static func folder(after flag: String) -> URL? {
         let args = CommandLine.arguments
-        guard let i = args.firstIndex(of: "--screenshots"), args.indices.contains(i + 1) else { return nil }
+        guard let i = args.firstIndex(of: flag), args.indices.contains(i + 1) else { return nil }
         return URL(fileURLWithPath: args[i + 1])
     }
 
@@ -46,6 +49,7 @@ enum Screenshots {
         let parts = dir.appendingPathComponent("parts")
         try? FileManager.default.createDirectory(at: parts, withIntermediateDirectories: true)
         func popover(_ view: some View, _ name: String) {
+            if updatesDirectory != nil { return updateRow(under: view, name, to: dir) }
             write(view, to: dir.appendingPathComponent("\(name).png"))
             write(view, to: parts.appendingPathComponent("pop-\(name).png"), clear: true)
         }
@@ -70,6 +74,7 @@ enum Screenshots {
         popover(PipelineView(store: pipeline, scrolls: false).environment(\.folds, Self.pipeline), "pipeline")
         // With the live reading, as App.swift hands it over, so the Spend card shows as it does in the app.
         popover(QuotasView(store: store, live: pipeline.live, scrolls: false).environment(\.cardsOpen, Self.quotasCards), "quotas")
+        if updatesDirectory != nil { return longFooters(reading, to: dir) }
         let pipelineItem = PipelineItemController.image(pipeline.reading, macs: pipeline.live.series?.macs, waiting: pipeline.waitingNow)
 
         // In the menu bar's order, left to right.
@@ -91,6 +96,31 @@ enum Screenshots {
         for (name, image) in items {
             write(Image(nsImage: image), to: parts.appendingPathComponent("item-\(name).png"), clear: true)
         }
+        NSApp.terminate(nil)
+    }
+
+    /// A popover with the update row and without it, in light and dark.
+    private static func updateRow(under view: some View, _ name: String, to dir: URL) {
+        for (row, version) in [("row", ReadyVersion(version: "0.7.0", build: "6")), ("no-row", nil)] {
+            Updates.shared.draw(version)
+            for light in [false, true] {
+                write(view, to: dir.appendingPathComponent("\(name)-\(row)-\(light ? "light" : "dark").png"), light: light)
+            }
+        }
+    }
+
+    /// The row over the longest footer, the Macs' when it says what went wrong, at its own width and at the Battery
+    /// popover's, the narrowest. Then the Battery popover before it has read anything.
+    private static func longFooters(_ reading: MacsReading, to dir: URL) {
+        let macs = MacsStore()
+        macs.apply(MacsStore.State(reading: reading, updatedAt: .now, problem: "Needs Xcode's command line tools. In Terminal: xcode-select --install",
+                                   screenFailures: [:]))
+        macs.selected = reading.macs.first?.key
+        let view = MacsView(store: macs, scrolls: false).environment(\.folds, Self.macs)
+        updateRow(under: view, "macs-long-footer", to: dir)
+        updateRow(under: view.environment(\.popoverWiden, 360.0 / 440), "narrowest-long-footer", to: dir)
+        let unread = BatteryStore(log: nil, archive: nil, alerts: nil, limits: nil, defaults: nil, saver: nil, awake: nil)
+        updateRow(under: BatteryView(store: unread, macs: macs), "battery-unread", to: dir)
         NSApp.terminate(nil)
     }
 
@@ -140,11 +170,11 @@ enum Screenshots {
     }
 
     /// Draws the view in a window that never comes on screen, at 2x, so AppKit's controls draw too.
-    private static func write(_ view: some View, to url: URL, clear: Bool = false) {
+    private static func write(_ view: some View, to url: URL, clear: Bool = false, light: Bool = false) {
         let host = NSHostingView(rootView: view.background(clear ? Color.clear : Color(nsColor: .windowBackgroundColor)))
         let size = host.fittingSize
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .darkAqua)
+        window.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
         window.contentView = host
         host.frame = NSRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()

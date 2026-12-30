@@ -81,30 +81,58 @@ enum ProjectColor {
     /// Each project's comes from its "color" in projects.json (PipelineProjects). `defaults write <bundle id>
     /// projectColors "<project>=green,<project>=blue"` overrides any of them by hosts.json color name, for trying a
     /// palette in snapshots. Other is teal.
-    static let standard = colors(PipelineProjects.current)
-
-    /// The colors projects.json names, each by its hosts.json name, and Other's teal.
-    static func colors(_ projects: [PipelineProject]) -> [String: PlatformColor] {
-        var out: [String: PlatformColor] = ["Other": .projectOther]
-        for p in projects { if let c = p.color { out[p.name] = MacsItem.hostColor(c) } }
-        return out
-    }
     static var fixed: [String: PlatformColor] {
-        var out = standard
-        for pair in (UserDefaults.standard.string(forKey: "projectColors") ?? "").split(separator: ",") {
+        colors(PipelineProjects.current, overrides: UserDefaults.standard.string(forKey: "projectColors") ?? "")
+    }
+
+    /// Other's teal, the colors projects.json names, each by its hosts.json name, then the overrides. Keyed by the name
+    /// Fleet draws (ProjectName), since the readings key some projects by an old name or their repo's, so a color holds
+    /// under every one of them.
+    static func colors(_ projects: [PipelineProject], overrides: String = "") -> [String: PlatformColor] {
+        var out: [String: PlatformColor] = ["Other": .projectOther]
+        for p in projects { if let c = p.color { out[ProjectName.title(p.name)] = MacsItem.hostColor(c) } }
+        for pair in overrides.split(separator: ",") {
             let kv = pair.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            if kv.count == 2 { out[kv[0]] = MacsItem.hostColor(kv[1]) }
+            if kv.count == 2 { out[ProjectName.title(kv[0])] = MacsItem.hostColor(kv[1]) }
         }
         return out
     }
     /// For a project without a color of its own that makes a chart's top three.
     static let spare = PlatformColor.projectSpares
 
-    static func of(_ project: String) -> PlatformColor { fixed[project] ?? fixed["Other"] ?? .projectOther }
+    /// The project's own color under any of its names, nil without one.
+    static func own(_ project: String, in colors: [String: PlatformColor] = fixed) -> PlatformColor? { colors[ProjectName.title(project)] }
+
+    /// One color per name, in order: each project's own, and the spares for those without.
+    static func each(_ names: [String]) -> [PlatformColor] {
+        let colors = fixed
+        var spare = self.spare.makeIterator()
+        return names.map { own($0, in: colors) ?? spare.next() ?? .neutral }
+    }
+
+    static func of(_ project: String) -> PlatformColor {
+        let colors = fixed
+        return own(project, in: colors) ?? own("Other", in: colors) ?? .projectOther
+    }
 }
 
 /// What the Pipeline item shares with the popover, on every platform.
 enum PipelineItem {
+    /// The urgent and important sessions waiting on him. `hidden` where no launcher counts them, `unknown` when its
+    /// count is too old to trust.
+    enum Pins: Equatable {
+        case hidden, unknown, counts(urgent: Int, important: Int)
+
+        /// For VoiceOver.
+        var spoken: String {
+            switch self {
+            case .hidden: ""
+            case .unknown: "Urgent and important sessions: unknown. "
+            case .counts(let urgent, let important): "\(urgent) urgent and \(important) important waiting on you. "
+            }
+        }
+    }
+
     /// Colors shared with the popover. Projects take ProjectColor's, and each Mac its hosts.json color.
     static let cloud = PlatformColor.cloudYellow
     /// Green, as merges are: a cloud session waiting to land is the next merge. Purple until 2026-11-30.
@@ -120,10 +148,7 @@ enum PipelineItem {
     static func names(_ projects: [PipelineProject]) -> [String] { projects.prefix(PipelineProjects.bars).map(\.name) + ["Other"] }
 
     /// Each bar's color, bottom up: a project's own, a spare for one without, and Other's teal.
-    static func barColors(_ names: [String] = barProjects) -> [PlatformColor] {
-        var spare = ProjectColor.spare.makeIterator()
-        return names.map { $0 == "Other" ? ProjectColor.of("Other") : ProjectColor.fixed[$0] ?? spare.next() ?? .neutral }
-    }
+    static func barColors(_ names: [String] = barProjects) -> [PlatformColor] { ProjectColor.each(names) }
 
     /// Each bar project's merges ("prs") or lands ("main") in the last 24 hours, oldest first, then Other's: every
     /// other project's lands, and the PRs of a "prs" project past the first three. A "main" bar takes its name's lands
@@ -172,7 +197,8 @@ enum PipelineItem {
 
 #if os(macOS)
 /// The Pipeline menu bar item: merges per hour, the last hour's count over
-/// the land queue, and the sessions working over those waiting on him. The popover has the rest.
+/// the land queue, the sessions working over those waiting on him, and the urgent ones over the
+/// important. The popover has the rest.
 @MainActor
 final class PipelineItemController {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -199,13 +225,15 @@ final class PipelineItemController {
         let macs = store.live.series?.macs
         let waiting = store.waitingNow
         let urgent = 0
+        let pins = PipelineItem.Pins.hidden
+        let isSev = false
         let drift = store.live.series?.modelDrift ?? []
-        let image = Self.item(store.reading, macs: macs, waiting: waiting, urgent: urgent, drift: !drift.isEmpty)
+        let image = Self.item(store.reading, macs: macs, waiting: waiting, urgent: urgent, pins: pins, sev: isSev, drift: !drift.isEmpty)
         button.image = image
         button.imagePosition = .imageOnly
         // The fill already holds macOS's padding, so the item is exactly the image's width, as the Battery item's.
         item.length = urgent > 0 ? image.size.width : NSStatusItem.variableLength
-        let urgentLine = (urgent > 0 ? "\(urgent) urgent waiting on you. " : "")
+        let urgentLine = pins.spoken
             + drift.map { "\(PipelineView.driftLine($0)), and Fleet can't put it back on Opus. " }.joined()
         guard let r = store.reading else { button.setAccessibilityLabel(urgentLine + "Loading"); button.toolTip = nil; return }
         let sessions = macs.map { "\($0.reduce(0) { $0 + $1.sessions }) sessions working on the Macs" } ?? "Reading the Macs"
@@ -221,20 +249,22 @@ final class PipelineItemController {
     static func day24(_ r: PipelineReading?, now: Date = .now) -> [[Int]] { PipelineItem.day24(r, now: now) }
 
 
-    /// About 50 pt: merges per hour for the last 8 hours (Fleet's and other projects' lands on top), scaled to
-    /// the busiest hour of the last 24, so a quiet stretch draws short bars. Then the last hour's count over the
+    /// About 76 pt, or 69 without `pins`: merges per hour for the last 4 hours, 8 without them (Fleet's and other
+    /// projects' lands on top), scaled to the busiest hour of the last 24, so a quiet stretch draws short bars. Then the last hour's count over the
     /// land queue (its small Q faint, amber once a PR has waited 30 minutes, blue while a batch lands; Q! red when it has stopped), and
     /// a blue dot with the sessions working over a dot with the sessions waiting on him, amber once one has waited an
-    /// hour. The squares per session these replaced said which Mac each ran on, which he never acted
-    /// on. Stuck cloud builds show only in the popover: a red corner on the pair read as "blocked by you", and a build
+    /// hour, and last a red dot with the urgent sessions waiting over a star with the important ones, seen or not
+    ///. While a SEV is open the queue's count sits on a red fill (the same day). The squares per
+    /// session these replaced said which Mac each ran on, which he never acted on. Stuck cloud builds show only in the popover: a red corner on the pair read as "blocked by you", and a build
     /// reads stuck for up to 24 hours, so it was on nearly all the time. An amber line along the
     /// bottom while a Mac's default model is off Opus and live.py couldn't put it back; the popover says which and why.
     /// The public build has no land queue, so its count sits alone; without ParaDev (the reading's `absent`) the
     /// waiting count goes too, and the working count sits alone.
-    static func image(_ r: PipelineReading?, macs: [LiveSeries.MacNow]?, waiting: WaitingNow?, drift: Bool = false,
-                      ink: NSColor? = nil) -> NSImage {
+    static func image(_ r: PipelineReading?, macs: [LiveSeries.MacNow]?, waiting: WaitingNow?, pins: PipelineItem.Pins = .hidden, sev: Bool = false,
+                      drift: Bool = false, ink: NSColor? = nil) -> NSImage {
         let h: CGFloat = 22, barH: CGFloat = 16, y0 = (h - barH) / 2
-        let n = 8
+        // The third pair takes the older 4 hours' room.
+        let showsPins = pins != .hidden, n = showsPins ? 4 : 8
         let colors24 = PipelineItem.barColors()
         let day24 = day24(r)
         let top = CGFloat(max((0..<24).map { i in day24.reduce(0) { $0 + $1[i] } }.max() ?? 0, 4))
@@ -251,13 +281,13 @@ final class PipelineItemController {
                                                                  .foregroundColor: ink?.withAlphaComponent(0.7) ?? c, .kern: 1])
         }
         let merged = text(r.map { "\($0.lastHour)" } ?? "–")
-        let queue: NSAttributedString? = Self.showsQueue ? {
+        let queue: NSMutableAttributedString? = Self.showsQueue ? {
             guard let q = r?.queue else {
                 let s = queueMark(.tertiaryLabelColor)
                 s.append(text("–", .secondaryLabelColor))
                 return s
             }
-            if q.stopped { return text("Q!", .barRed) }
+            if q.stopped { return NSMutableAttributedString(attributedString: text("Q!", .barRed)) }
             let waiting = PipelineItem.queueCount(q)
             let late = PipelineItem.queueState(q) == "late"
             // Only the Q takes the state's color: a blue or amber count was hard to read on a light menu bar.
@@ -266,6 +296,10 @@ final class PipelineItemController {
             s.append(text("\(waiting)", digits))
             return s
         }() : nil
+        // A SEV's fill has one color on it: white, or red where the item itself is red and the fill is white.
+        if sev, let queue {
+            queue.addAttribute(.foregroundColor, value: ink == nil ? NSColor.onFill : .barRed, range: NSRange(location: 0, length: queue.length))
+        }
         let numW = ceil(max(merged.size().width, queue?.size().width ?? 0))
 
         let working = PipelineItem.working(r, macs: macs)
@@ -276,7 +310,15 @@ final class PipelineItemController {
         let dot: CGFloat = 3.5, mark: CGFloat = 5
         let countW = ceil(max(workText.size().width, waits ? waitText.size().width : 0))
 
-        let total = sparkW + 2 + numW + 4 + mark + countW
+        let pinText = { (k: Int, c: NSColor) -> NSAttributedString in
+            guard case .counts(let u, let i) = pins else { return text("–", .secondaryLabelColor) }
+            let v = k == 0 ? u : i
+            return text("\(v)", v == 0 ? .secondaryLabelColor : c)
+        }
+        let pinOn = { (k: Int) -> Bool in if case .counts(let u, let i) = pins { return (k == 0 ? u : i) > 0 }; return false }
+        let pinMark: CGFloat = 7
+        let pinW = ceil(max(pinText(0, .barRed).size().width, pinText(1, .labelColor).size().width))
+        let total = sparkW + 2 + numW + 4 + mark + countW + (showsPins ? 4 + pinMark + pinW : 0)
         return NSImage.bar(NSSize(width: total, height: h)) { _ in
             var x: CGFloat = 0
             for i in 0..<n {
@@ -286,7 +328,7 @@ final class PipelineItemController {
                 NSGraphicsContext.saveGraphicsState()
                 let tall = max(1, stack.reduce(0, +)), corner = BarShape.corner(min(barW, tall))
                 NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: tall), xRadius: corner, yRadius: corner).addClip()
-                // A faint stub marks an hour with no merges, so the axis reads as 8 hours.
+                // A faint stub marks an hour with no merges, so the axis reads as hours.
                 (ink ?? NSColor.labelColor).withAlphaComponent(0.18).setFill()
                 NSRect(x: x, y: y0, width: barW, height: 1).fill()
                 for (k, bh) in stack.enumerated() where bh > 0 {
@@ -300,6 +342,12 @@ final class PipelineItemController {
             x += 2 - gap
             if let queue {
                 merged.draw(at: NSPoint(x: x + numW - merged.size().width, y: h / 2 - 0.5))
+                if sev {
+                    let line = queue.size(), mid = h / 2 - line.height / 2
+                    (ink ?? .barRed).setFill()
+                    NSBezierPath(roundedRect: NSRect(x: x + numW - line.width - 1.5, y: mid - 4.75, width: line.width + 3, height: 9.5),
+                                 xRadius: 2.5, yRadius: 2.5).fill()
+                }
                 queue.draw(at: NSPoint(x: x + numW - queue.size().width, y: h / 2 - queue.size().height + 0.5))
             } else {
                 merged.draw(at: NSPoint(x: x + numW - merged.size().width, y: (h - merged.size().height) / 2))
@@ -316,6 +364,21 @@ final class PipelineItemController {
                 NSBezierPath(ovalIn: NSRect(x: x, y: botY + lineH / 2 - 0.5 - dot / 2, width: dot, height: dot)).fill()
                 waitText.draw(at: NSPoint(x: x + mark + countW - waitText.size().width, y: botY))
             }
+            x += mark + countW + 4
+            if showsPins {
+                let lineH = pinText(0, .labelColor).size().height
+                for k in 0..<2 {
+                    let y = k == 0 ? h / 2 - 0.5 : h / 2 - lineH + 0.5, mid = y + lineH / 2 - 0.5
+                    (ink ?? (!pinOn(k) ? .tertiaryLabelColor : k == 0 ? .barRed : .cloudYellow)).setFill()
+                    if k == 0 {
+                        Self.badge(center: NSPoint(x: x + 2.75, y: mid), radius: 3.25).fill()
+                    } else {
+                        Self.star(center: NSPoint(x: x + 2.75, y: mid), radius: 3).fill()
+                    }
+                    let t = pinText(k, k == 0 ? .barRed : .labelColor)
+                    t.draw(at: NSPoint(x: x + pinMark + pinW - t.size().width, y: y))
+                }
+            }
             if drift {
                 // Below the bars, which start at y0: the item keeps its width and its other colors.
                 (ink ?? NSColor.barAmber).setFill()
@@ -328,9 +391,32 @@ final class PipelineItemController {
     /// While an urgent pinned workspace waits on him, red's the only color: the item draws in white
     /// on SaverFill's rounded red, as the Battery item does in a saver mode, at the width macOS gives it anyway
     /// (never wider). The project colors, amber and the blue dot come back once nothing urgent waits.
-    static func item(_ r: PipelineReading?, macs: [LiveSeries.MacNow]?, waiting: WaitingNow?, urgent: Int, drift: Bool = false) -> NSImage {
-        guard urgent > 0 else { return image(r, macs: macs, waiting: waiting, drift: drift) }
-        return SaverFill.filled(image(r, macs: macs, waiting: waiting, ink: .onFill), urgentFill)
+    static func item(_ r: PipelineReading?, macs: [LiveSeries.MacNow]?, waiting: WaitingNow?, urgent: Int,
+                     pins: PipelineItem.Pins = .hidden, sev: Bool = false, drift: Bool = false) -> NSImage {
+        guard urgent > 0 else { return image(r, macs: macs, waiting: waiting, pins: pins, sev: sev, drift: drift) }
+        return SaverFill.filled(image(r, macs: macs, waiting: waiting, pins: pins, sev: sev, ink: .onFill), urgentFill)
+    }
+
+    /// A disc with a "!" cut out of it, the mark an urgent session has everywhere (`exclamationmark.circle.fill`), drawn
+    /// here since the symbol's own "!" fills in at this size.
+    static func badge(center c: NSPoint, radius r: CGFloat) -> NSBezierPath {
+        let path = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
+        path.windingRule = .evenOdd
+        path.appendRect(NSRect(x: c.x - 0.6, y: c.y - 0.5, width: 1.2, height: 2.5))
+        path.appendRect(NSRect(x: c.x - 0.6, y: c.y - 2, width: 1.2, height: 1))
+        return path
+    }
+
+    /// A five-pointed star, the mark an important session has everywhere.
+    static func star(center: NSPoint, radius: CGFloat) -> NSBezierPath {
+        let path = NSBezierPath()
+        for i in 0..<10 {
+            let a = CGFloat.pi / 2 + CGFloat(i) * .pi / 5, r = i % 2 == 0 ? radius : radius * 0.45
+            let p = NSPoint(x: center.x + cos(a) * r, y: center.y + sin(a) * r)
+            i == 0 ? path.move(to: p) : path.line(to: p)
+        }
+        path.close()
+        return path
     }
 
     static let urgentFill = NSColor.barRed

@@ -876,7 +876,8 @@ class Waiting(unittest.TestCase):
         for ws, want in (({"tags": "🔍 peek", "name": "🐦 X"}, "peek"), ({"tags": "⚙️ running", "name": "X"}, "running"),
                          ({"tags": "📌 pinned", "name": "🚨 ✅ 🐦 X"}, "done"), ({"tags": "📌 pinned", "name": "⚙️ X"}, "running"),
                          ({"tags": None, "name": "🐦 X"}, None), ({"tags": "", "name": ""}, None),
-                         ({"tags": "⏸ standby", "name": "X"}, "standby")):
+                         ({"tags": "⏸ standby", "name": "X"}, "scheduled"), ({"tags": "🕒 scheduled", "name": "X"}, "scheduled"),
+                         ({"tags": "💤 later", "name": "X"}, "parked"), ({"tags": "📌 pinned", "name": "💤 X"}, "parked")):
             self.assertEqual(blockers.stage_of(ws), want, ws)
 
 

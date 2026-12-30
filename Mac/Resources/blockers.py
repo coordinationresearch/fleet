@@ -599,14 +599,15 @@ HOLD = 600  # A Mac ParaDev calls online but didn't list keeps its last reading 
 # The stage hook's folders and icons (hooks/session-stage.py) that wait on him; hooks/tests/test_waiting_stages.py
 # fails when the hook's names and these part.
 WAITING_STAGES = {"🔥 grill": "grill", "✋ quick": "quick", "👀 review": "review"}
-OTHER_STAGES = {"🏃 running", "⚙️ running", "🔍 peek", "✅ done", "💤 later", "⏸ standby"}
+OTHER_STAGES = {"🏃 running", "⚙️ running", "🔍 peek", "✅ done", "💤 later", "💤 parked", "🕒 scheduled", "⏸ standby"}
+RENAMED = {"later": "parked", "standby": "scheduled"}  # those stages' names until 2026-12-30
 MARKS = ("🚨", "⭐")
 WAITED = re.compile(r"\s⏳\s+(\d+(?:\.\d)?)([mhd])(?:(\d+)m)?$")
 
 
 # Each stage icon's stage, for a workspace whose tag isn't a stage folder. Running was ⚙️ until 2026-11-22.
 ICON_STAGES = {"🔥": "grill", "✋": "quick", "👀": "review", "🏃": "running", "⚙": "running", "🔍": "peek",
-               "✅": "done", "💤": "later", "⏸": "standby"}
+               "✅": "done", "💤": "parked", "🕒": "scheduled", "⏸": "scheduled"}
 
 
 def stage_of(ws):
@@ -615,7 +616,7 @@ def stage_of(ws):
     folders)."""
     tag = " ".join((ws.get("tags") or "").split()).lower()
     if tag in WAITING_STAGES or tag in OTHER_STAGES:
-        return tag.split()[1]
+        return RENAMED.get(tag.split()[1], tag.split()[1])
     words = [w.replace("\ufe0f", "") for w in (ws.get("name") or "").split()]
     while words and words[0] in MARKS:
         words.pop(0)
