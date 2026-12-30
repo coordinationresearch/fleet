@@ -373,7 +373,7 @@ struct SessionsPanel: View {
                 ForEach(values[j].indices, id: \.self) { k in
                     BarMark(x: .value("day", xs[j], unit: .day), y: .value("started", cut[k]), width: .fixed(width))
                         .foregroundStyle(by: .value("band", values[j][k].0))
-                        .cornerRadius(2)
+                        .barCorners()
                         .opacity(hover == nil || hover == j ? 1 : 0.55)
                 }
             }
@@ -527,7 +527,7 @@ struct DayBucketDetail: View {
                         ForEach(SessionKind.shown(all: all), id: \.self) { k in
                             BarMark(x: .value("minute", m.t, unit: .minute), y: .value("n", m.count(k)))
                                 .foregroundStyle(by: .value("band", k.label))
-                                .cornerRadius(1)
+                                .barCorners()
                         }
                     }
                 }
@@ -588,7 +588,7 @@ struct SessionDayDetail: View {
                     ForEach(kinds, id: \.self) { k in
                         BarMark(x: .value("hour", h), y: .value("n", byHour[h].filter { $0.kind == k }.count), width: .fixed(8))
                             .foregroundStyle(by: .value("band", k.label))
-                            .cornerRadius(2)
+                            .barCorners()
                             .opacity(hour == nil || hour == h ? 1 : 0.45)
                     }
                 }

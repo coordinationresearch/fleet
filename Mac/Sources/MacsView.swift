@@ -671,6 +671,7 @@ struct MacsView: View {
                                         .frame(height: 16 * min(max(core.active ?? 0, 0), 100) / 100)
                                 }
                                 .frame(height: 16)
+                                .clipShape(BarShape())
                             }
                         }
                         Spacer(minLength: 0)
@@ -1265,7 +1266,7 @@ struct MacsView: View {
                     Text(g.text).font(.caption.weight(.semibold)).monospacedDigit().frame(width: 46 * widen, alignment: .trailing)
                     ZStack(alignment: .leading) {
                         GeometryReader { geo in
-                            RoundedRectangle(cornerRadius: 3).fill(Theme.claude.opacity(0.22))
+                            BarShape().fill(Theme.claude.opacity(0.22))
                                 .frame(width: max(2, geo.size.width * g.value / top))
                         }
                         Text(g.label).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
@@ -1918,7 +1919,7 @@ struct ReachStrip: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 1) {
                 ForEach(0..<Self.count, id: \.self) { i in
-                    RoundedRectangle(cornerRadius: 1).fill(Self.color(rows[i])).frame(height: 18)
+                    BarShape().fill(Self.color(rows[i])).frame(height: 18)
                 }
             }
             HStack {

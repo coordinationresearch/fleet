@@ -150,20 +150,25 @@ final class StatusItemController {
         let mainSorted = claude.sorted { $0.left > $1.left }
         return NSImage.bar(NSSize(width: total, height: h)) { _ in
             let y0 = (h - barH) / 2
+            /// A bar's colors, each a height from the bottom drawn over the one before it, cut to one shape as in the popover.
+            func stack(_ parts: [(NSColor, CGFloat)], x: CGFloat, y: CGFloat, height: CGFloat) {
+                let r = BarShape.corner(barW)
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(roundedRect: NSRect(x: x, y: y, width: barW, height: height), xRadius: r, yRadius: r).addClip()
+                for (color, tall) in parts {
+                    color.setFill()
+                    NSRect(x: x, y: y, width: barW, height: tall).fill()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+            }
             func bar(_ sub: Sub, at x: CGFloat, y y0: CGFloat = y0, height barH: CGFloat = barH) {
-                let r: CGFloat = 1
-                // Same colors as the popover: red spent on top, green left below.
                 if sub.weekUsed < 0 {
-                    NSColor.labelColor.withAlphaComponent(0.25).setFill()
-                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
+                    stack([(NSColor.labelColor.withAlphaComponent(0.25), barH)], x: x, y: y0, height: barH)
                     return
                 }
-                NSColor.alertRed.setFill()
-                NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
-                if sub.left > 0.5 {
-                    NSColor.barGreen.setFill()
-                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, barH * sub.left / 100)), xRadius: r, yRadius: r).fill()
-                }
+                // Same colors as the popover: red spent on top, green left below.
+                let left: [(NSColor, CGFloat)] = sub.left > 0.5 ? [(.barGreen, max(2, barH * CGFloat(sub.left) / 100))] : []
+                stack([(.alertRed, barH)] + left, x: x, y: y0, height: barH)
                 if let pace = sub.pace {
                     NSColor.labelColor.setFill()
                     // A stacked row's ticks stay inside their bars: at half height neighbors often share a level,
@@ -185,18 +190,11 @@ final class StatusItemController {
             }
             x += pad - gap
             if let pool {
-                let r: CGFloat = 1
-                NSColor.alertRed.setFill()
-                NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: barH), xRadius: r, yRadius: r).fill()
                 let c = barH * min(1, max(0, pool.claude)), k = barH * min(1, max(0, pool.codex))
-                if c + k > 0.5 {
-                    NSColor.codex.setFill()
-                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c + k)), xRadius: r, yRadius: r).fill()
-                }
-                if c > 0.5 {
-                    NSColor.barGreen.setFill()
-                    NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: max(2, c)), xRadius: r, yRadius: r).fill()
-                }
+                var parts: [(NSColor, CGFloat)] = [(.alertRed, barH)]
+                if c + k > 0.5 { parts.append((.codex, max(2, c + k))) }
+                if c > 0.5 { parts.append((.barGreen, max(2, c))) }
+                stack(parts, x: x, y: y0, height: barH)
                 x += splitW
             }
             func vertical(_ t: NSAttributedString, width w: CGFloat) {

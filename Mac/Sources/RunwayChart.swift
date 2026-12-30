@@ -266,7 +266,7 @@ struct RunwayCanvas: View, Animatable {
         // subs picked, the hours they still leave empty turn the dashed line's blue.
         for (h, need) in lines.needs.sorted(by: { $0.key < $1.key }) where shows(Double(h)) {
             let short = lines.extra > 0 && need > lines.extra
-            c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour * axis.ahead + 0.3, height: bottom - Self.head), cornerRadius: 1),
+            c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour * axis.ahead + 0.3, height: bottom - Self.head), cornerRadius: 1),  // Not a bar: an hour that joins the next one
                    with: .color(short ? Theme.session.opacity(0.5) : Theme.red.opacity(InsightsSections.shade(need))))
         }
         let past = lines.past.filter { shows($0.h) }
@@ -332,7 +332,7 @@ enum OfferBand {
     static func draw(_ c: GraphicsContext, axis: HourAxis, from a: Double, to b: Double, top: Double, bottom: Double, text: String) {
         guard b > axis.start, a < axis.end else { return }
         let x0 = max(axis.left, axis.x(a)), x1 = min(axis.left + axis.width, axis.x(b))
-        c.fill(Path(CGRect(x: x0, y: top, width: x1 - x0, height: bottom - top)), with: .color(Theme.attention.opacity(0.08)))
+        c.fill(Path(CGRect(x: x0, y: top, width: x1 - x0, height: bottom - top)), with: .color(Theme.attention.opacity(0.08)))  // Not a bar: a shaded stretch
         for x in [axis.x(a), axis.x(b)] where x >= axis.left && x <= axis.left + axis.width {
             c.stroke(Path { $0.move(to: CGPoint(x: x, y: top)); $0.addLine(to: CGPoint(x: x, y: bottom)) },
                      with: .color(Theme.attention.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))

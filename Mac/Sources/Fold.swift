@@ -268,7 +268,7 @@ struct StackedMiniBars: View {
             ForEach(bars.indices, id: \.self) { i in
                 let total = bars[i].map(\.0).reduce(0, +)
                 if total <= 0 {
-                    RoundedRectangle(cornerRadius: 0.5).fill(Theme.track).frame(width: 2, height: 1)
+                    BarShape().fill(Theme.track).frame(width: 2, height: 1)
                 } else {
                     VStack(spacing: 0) {
                         ForEach(Array(bars[i].enumerated().reversed()), id: \.offset) { _, p in
@@ -276,7 +276,7 @@ struct StackedMiniBars: View {
                         }
                     }
                     .frame(minHeight: 1.5)
-                    .clipShape(RoundedRectangle(cornerRadius: 0.5))
+                    .clipShape(BarShape())
                 }
             }
         }
@@ -303,10 +303,10 @@ struct MiniBars: View {
         let peak = max(self.peak ?? values.max() ?? 1, 0.0001)
         HStack(alignment: .bottom, spacing: 1) {
             ForEach(Array(values.enumerated()), id: \.offset) { i, v in
-                let bar = RoundedRectangle(cornerRadius: 0.5).fill(v < 0 ? .clear : v == 0 && !colorsZeros ? Theme.track : colors?[safe: i] ?? color)
+                let bar = BarShape().fill(v < 0 ? .clear : v == 0 && !colorsZeros ? Theme.track : colors?[safe: i] ?? color)
                     .frame(width: self.peak == nil ? 2 : 3, height: v <= 0 ? 1 : max(1.5, 11 * CGFloat(min(v, peak) / peak)))
                 if self.peak != nil {
-                    ZStack(alignment: .bottom) { RoundedRectangle(cornerRadius: 0.5).fill(Theme.track).frame(width: 3, height: 11); bar }
+                    ZStack(alignment: .bottom) { BarShape().fill(Theme.track).frame(width: 3, height: 11); bar }
                 } else {
                     bar
                 }

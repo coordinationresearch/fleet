@@ -10,7 +10,8 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var active = false
     /// Whether this Mac's next new sessions start here (NewSessions); nil while that's unknown.
     var takesNew: Bool?
-    /// Weekly points used in the last 2 hours, from cswap's log; nil when none. Sessions keep the account they
+    /// Weekly points used in the last 2 hours, from cswap's log, or Fleet's own readings for Codex and Devin
+    /// (`HistoryStore.used`); nil when none. Sessions keep the account they
     /// started on after cswap switches, and cloud lanes and `cswap run` pick their own, so several burn at once.
     var used2h: Double?
     /// Points an hour over the last 20 minutes. cswap reads whole percents, so it moves in steps of 3. Nil when none.

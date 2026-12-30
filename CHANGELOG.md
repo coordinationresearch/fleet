@@ -2,6 +2,31 @@
 
 What each release of Fleet changed, newest first.
 
+## 0.6.1, 2026-12-29
+
+### What you'll notice
+
+Fleet 0.6.1 makes slow landings easier to spot and shares your build slots between projects.
+
+- Landing, in Pipeline, charts the median and the slowest 10% separately. Each turns from green to red as landing gets slower than usual.
+- When several projects have builds waiting in `heavy`, they take turns, and each project's oldest build goes first.
+
+### All changes
+
+#### Improved
+
+- **Build queue.** When several projects have builds waiting in `heavy`, they take turns, oldest first within each project. Updated workers reserve space before your Mac copies the files.
+- **Codex and Devin use.** Their rows in Quotas show what each account used in the last 2 hours and its rate now, as Claude's do.
+- **Landing's charts.** The median and the slowest 10% each fill their own chart, green when landing is faster than usual and red when it's far slower.
+- **Matching bars.** Every chart's bars have the same rounded corners, in the menu bar and in each popover.
+
+#### Fixed
+
+- **Adrafinil.** If you use Adrafinil, Fleet no longer makes its background service quit when your Mac is busy.
+- **Fewer wrong send-backs.** The stage hook no longer sends back a Quick over an "or" that only says how to answer.
+- **Runway.** The shading between adjacent hours now looks the same whether you open Quotas before or after the first refresh.
+- **Steadier builds.** A run no longer goes to a Mac that lacks the memory to start it, and it tries again when that Mac has room.
+
 ## 0.6.0, 2026-12-28
 
 ### What you'll notice

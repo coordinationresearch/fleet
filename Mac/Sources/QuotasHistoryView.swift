@@ -454,7 +454,7 @@ struct HistoryLanes: View {
             c.stroke(Path { $0.move(to: CGPoint(x: x, y: r.maxY)); $0.addLine(to: CGPoint(x: x, y: r.maxY - 5)) }, with: .color(.secondary), lineWidth: 1)
             guard e.points >= 10 else { continue }
             let top = min(y(QuotasHistory.worth(e.points, at: e.at)), r.maxY - 7)
-            c.fill(Path(roundedRect: CGRect(x: x - 2, y: top, width: 4, height: r.maxY - top), cornerRadius: 1), with: .color(Theme.red))
+            c.fill(BarShape().path(in: CGRect(x: x - 2, y: top, width: 4, height: r.maxY - top)), with: .color(Theme.red))
             if let last = lost.last, x - last.end < 34 { lost[lost.count - 1].end = x; lost[lost.count - 1].sum += e.points } else { lost.append((x, x, e.points)) }
         }
         for l in lost { small("\u{2212}\(Format.count(l.sum))", Theme.red, CGPoint(x: l.end + 4, y: r.maxY - 1)) }
@@ -501,7 +501,7 @@ struct HistoryLanes: View {
         let y = scale(r, 4)
         for b in bars {
             let x = axis.x(b.from), top = y(b.pace)
-            c.fill(Path(roundedRect: CGRect(x: x + 0.5, y: top, width: max(1, axis.x(b.to) - x - 1), height: max(0.5, r.maxY - top)), cornerRadius: 1),
+            c.fill(BarShape().path(in: CGRect(x: x + 0.5, y: top, width: max(1, axis.x(b.to) - x - 1), height: max(0.5, r.maxY - top))),
                    with: .color(BurnRow.heat(b.pace)))
         }
         c.stroke(Path { $0.move(to: CGPoint(x: 0, y: y(1))); $0.addLine(to: CGPoint(x: axis.x(0), y: y(1))) }, with: .color(.primary.opacity(0.7)),
@@ -523,7 +523,7 @@ struct HistoryLanes: View {
             for p in WentPart.all {
                 guard let usd = parts[p.key], usd > 0 else { continue }
                 let from = y(sum), to = y(sum + usd)
-                c.fill(Path(CGRect(x: x, y: to, width: w, height: from - to)), with: .color(p.color.opacity(day == nil || day == d.key ? 1 : 0.35)))
+                c.fill(BarShape().path(in: CGRect(x: x, y: to, width: w, height: from - to)), with: .color(p.color.opacity(day == nil || day == d.key ? 1 : 0.35)))
                 sum += usd
             }
         }
@@ -559,7 +559,7 @@ struct HistoryLanes: View {
         for d in model.days where shows(d.from, d.to) {
             guard let usd = api[d.key], usd > 0 else { continue }
             let x = axis.x(d.from), top = min(y(usd), r.maxY - 1)
-            c.fill(Path(roundedRect: CGRect(x: x, y: top, width: max(1, axis.x(min(d.to, 0)) - x - 1.5), height: r.maxY - top), cornerRadius: 1),
+            c.fill(BarShape().path(in: CGRect(x: x, y: top, width: max(1, axis.x(min(d.to, 0)) - x - 1.5), height: r.maxY - top)),
                    with: .color(Theme.claude.opacity(0.85)))
         }
     }

@@ -483,7 +483,7 @@ struct PipelineView: View {
                     BarMark(x: .value("slot", b.hour), y: .value("merged", b.n),
                             width: .fixed(width))
                         .foregroundStyle(by: .value("repo", b.repo))
-                        .cornerRadius(2)
+                        .barCorners()
                         .opacity(mergeHover == nil || mergeHover == b.hour ? 1 : 0.55)
                 }
                 if let projected {
@@ -875,7 +875,7 @@ struct MergeSlotDetail: View {
                 Chart(hourly.flatMap { s in s.counts.enumerated().map { Bar(hour: $0.offset, name: s.name, n: $0.element) } }) { b in
                     BarMark(x: .value("hour", b.hour), y: .value("n", b.n), width: .fixed(7))
                         .foregroundStyle(by: .value("repo", b.name))
-                        .cornerRadius(2)
+                        .barCorners()
                 }
                 .chartForegroundStyleScale(domain: domain, range: colors)
                 .chartLegend(.hidden)

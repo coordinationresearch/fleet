@@ -229,18 +229,18 @@ struct InsightsSections: View, Equatable {
                     // Claude's part is colored against the line, as the 24-hour spend bars are.
                     // Solid colors: dimming the other days turned red and amber brown on the dark popover.
                     BarMark(x: .value("day", d.date), y: .value("spend", d.claude))
-                        .foregroundStyle(claudeColor(d.claude)).cornerRadius(2)
+                        .foregroundStyle(claudeColor(d.claude)).barCorners()
                     BarMark(x: .value("day", d.date), y: .value("spend", d.codex))
-                        .foregroundStyle(Theme.codex).cornerRadius(2)
+                        .foregroundStyle(Theme.codex).barCorners()
                     // Quota that expired unused that day, stacked on the spend in the same dollars.
                     BarMark(x: .value("day", d.date), y: .value("spend", wasted(d.date)))
-                        .foregroundStyle(Theme.unused).cornerRadius(2)
+                        .foregroundStyle(Theme.unused).barCorners()
                 }
                 // Today's projection: a faint bar from what's spent up to where today's pace ends at midnight.
                 if let projected, let t = days.last {
                     let top = t.claude + t.codex + wasted(t.date)
                     BarMark(x: .value("day", t.date), yStart: .value("spend", top), yEnd: .value("spend", top + projected - t.claude))
-                        .foregroundStyle(claudeColor(projected).opacity(0.35)).cornerRadius(2)
+                        .foregroundStyle(claudeColor(projected).opacity(0.35)).barCorners()
                 }
                 if let target {
                     RuleMark(y: .value("target", target)).foregroundStyle(Theme.onFill.opacity(0.9))

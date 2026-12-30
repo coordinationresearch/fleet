@@ -4929,6 +4929,16 @@ class GiveBack(Alone):
         self.assertIn("placed again without Server (move 1 of 2)", said)
         self.assertEqual(heavy.PLACED.get("gave_back"), [heavy.hostload.mac_label("Server")])
 
+    def test_a_run_a_mac_takes_back_is_placed_again_with_that_mac(self):
+        """Seven returns of one Mac left it out for good, and with it the only one that could sign."""
+        self.addCleanup(heavy.PLACED.clear)
+        back = [heavy.Withdrawn("Server took its slot back during the copy")] * 7
+        for flags in ([], ["--there"]):
+            code, sent, skips, said = self.sender([*flags, "--", "npm", "run", "mac:build"], give_back_from=(), fails=back)
+            self.assertEqual((code, [mac for mac, _offer in sent]), (0, ["Server"] * 8), said)
+            self.assertEqual(set(skips), {()}, "no snapshot leaves it out, which would read as a fleet that is all short of memory")
+            self.assertEqual(self.ran, [])
+
     def test_only_a_pin_the_run_could_drop_gets_the_hint(self):
         asked = []
 

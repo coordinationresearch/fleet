@@ -124,12 +124,42 @@ struct FlowReading: Codable, Equatable {
         return points.map { p in (p.at, p.stats.flatMap { $0.n >= least && $0.n * 20 >= usual ? $0 : nil }) }
     }
 
-    /// The top of a scale from 0 that holds `minutes`: a round time whose half, the middle label, is round too.
-    static func top(_ minutes: Double) -> Double {
-        let day = 1440.0
-        return [2, 4, 10, 20, 30, 60, 120, 240, 480, 720, day, 2 * day, 4 * day, 10 * day, 20 * day, 40 * day, 100 * day].first { $0 >= minutes }
-            ?? (minutes / (200 * day)).rounded(.up) * 200 * day
+    /// The shortest time a log scale draws, 6 seconds: it has no zero, so a quicker one sits here.
+    static let floor = 0.1
+
+    private static let roundTimes: [Double] = [5.0 / 60, 10.0 / 60, 0.25, 0.5, 0.75, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50]
+        + [1, 1.5, 2, 3, 4, 5, 6, 8, 12, 18, 24, 36].map { $0 * 60 } + [2, 3, 4, 5, 7, 10, 14, 20, 30, 45, 60, 90, 120, 240, 480].map { $0 * 1440 }
+
+    /// A log scale fitted to `values` with a little room at each end, so a line fills its chart and one bad day doesn't
+    /// flatten the rest. At least a factor of 2.1 from end to end, so a steady stretch looks steady and always has a label.
+    /// The labels are the lowest and highest round times it holds, so a peak has one near it, and up to two evenly between.
+    static func fitted(_ values: [Double]) -> (range: ClosedRange<Double>, ticks: [Double]) {
+        let low = max(values.min() ?? 1, floor), high = max(values.max() ?? 2, low)
+        let room = max((2.1 * low / high).squareRoot(), pow(high / low, 0.06))
+        let range = (low / room)...(high * room)
+        let span = log(range.upperBound / range.lowerBound)
+        let inside = roundTimes.filter(range.contains)
+        var ticks: [Double] = []
+        if let first = inside.first, let last = inside.last {
+            let gaps = max(1, min(3, Int(log(last / first) / span / 0.25)))
+            for i in 0...gaps {
+                let even = log(first) + log(last / first) * Double(i) / Double(gaps)
+                let v = i == gaps ? last : inside.min { abs(log($0) - even) < abs(log($1) - even) }!
+                // Two labels need a sixth of the chart between them. The top one stays.
+                while let under = ticks.last, log(v / under) / span < 0.17 { ticks.removeLast() }
+                ticks.append(v)
+            }
+        }
+        // Past the last round time.
+        if ticks.isEmpty { ticks = [(range.lowerBound * range.upperBound).squareRoot()] }
+        return (range, ticks)
     }
+
+    /// How many times the usual is far slower, where a line turns red.
+    static let farSlower = 2.5
+
+    /// How many times the usual a time is, both as the chart draws them, so two zeros are equal.
+    static func ratio(_ now: Double, _ usual: Double) -> Double { max(now, floor) / max(usual, floor) }
 
     /// Whether most of a trend's windows had too few changes for a point, so its lines can't show the range.
     static func sparse(_ trend: [(at: Double, stats: Stats?)]) -> Bool {
@@ -161,10 +191,10 @@ struct FlowReading: Codable, Equatable {
 }
 
 /// The open Flow section over the picked range: a median and slowest-10% time per repo and stage, then the picked
-/// stage (Landing or Lead) over the range in two charts, each on its own scale from 0 so a doubling is twice as high
-///: every repo's slowest 10%, over its median with a faint dot per change, colored by repo. Both look
-/// back over a trailing window a twelfth of the range, and a rule at the range's median says whether changes land faster or
-/// slower now than usual.
+/// stage (Landing or Lead) over the range in two charts, each on its own log scale fitted to its line: every repo's slowest
+/// 10%, over its median. Both look back over a trailing window a
+/// twelfth of the range. A rule marks the range's own time, and the line is green under it, amber over it and red far over
+/// it.
 struct FlowPanel: View {
     var flow: FlowReading
     var range: TimeRange
@@ -335,14 +365,13 @@ struct FlowPanel: View {
         var id: Date { at }
     }
 
-    /// Each change up to `top`, every nth past 1,500 so 90 days of changes still draws quickly. `pinned` puts a slower one on
-    /// the top edge.
-    private func dots(under top: Double, pinned: Bool) -> [Dot] {
+    /// Every change, every nth past 1,500 so 90 days of changes still draws quickly.
+    private var dots: [Dot] {
         let i = FlowReading.column[stage] ?? 3
         let all = flow.shownRepos.flatMap { name in
             flow.changes(name, from: from).compactMap { row -> Dot? in
-                guard let t = row[0], let m = row.count > i ? row[i] : nil, m > 0, pinned || m <= top else { return nil }
-                return Dot(repo: name, at: Date(timeIntervalSince1970: t), minutes: min(m, top))
+                guard let t = row[0], let m = row.count > i ? row[i] : nil, m > 0 else { return nil }
+                return Dot(repo: name, at: Date(timeIntervalSince1970: t), minutes: m)
             }
         }
         let step = max(1, Int((Double(all.count) / 1500).rounded(.up)))
@@ -355,14 +384,15 @@ struct FlowPanel: View {
 
     private func points(_ trend: [(at: Double, stats: FlowReading.Stats?)], _ value: (FlowReading.Stats) -> Double) -> [TrendPoint] {
         var run = 0
-        return trend.compactMap { p in
+        let points = trend.compactMap { p -> TrendPoint? in
             guard let s = p.stats else { run += 1; return nil }
-            return TrendPoint(at: Date(timeIntervalSince1970: p.at), minutes: value(s), run: run)
+            return TrendPoint(at: Date(timeIntervalSince1970: p.at), minutes: max(value(s), FlowReading.floor), run: run)
         }
+        // A run of one draws no line, so its time would only stretch the scale: one October window took 90d's to 36h.
+        return Dictionary(grouping: points, by: \.run).values.filter { $0.count > 1 }.flatMap { $0 }.sorted { $0.at < $1.at }
     }
 
-    private static let medianStroke = StrokeStyle(lineWidth: 1.75)
-    private static let p90Stroke = StrokeStyle(lineWidth: 1.25)
+    private static let lineStroke = StrokeStyle(lineWidth: 1.75)
     private static let ruleStroke = StrokeStyle(lineWidth: 0.75, dash: [1, 2])
 
     /// The stroke each value in the caption is drawn with on the chart, as its key.
@@ -371,26 +401,40 @@ struct FlowPanel: View {
             .stroke(color, style: stroke).frame(width: 10, height: 6)
     }
 
-    /// Green when the last window's median is under the range's by more than a tenth, amber when over.
-    private func tone(_ now: Double, _ usual: Double) -> Color {
-        now < usual * 0.9 ? Theme.green : now > usual * 1.1 ? Theme.amber : .secondary
+    /// The color of a line, and of its number in the caption, at `ratio` times the usual: green to 0.75, amber from 1.25, red from 2.5, blended between.
+    private static func shade(_ ratio: Double) -> Color {
+        func blend(_ a: Color, _ b: Color, _ from: Double, _ to: Double) -> Color {
+            a.mix(with: b, by: min(1, max(0, log(ratio / from) / log(to / from))))
+        }
+        return ratio < 1.25 ? blend(Theme.green, Theme.amber, 0.75, 1.25) : blend(Theme.amber, Theme.red, 1.6, FlowReading.farSlower)
+    }
+
+    /// `shade` up a chart whose log scale is `range`.
+    private static func speed(_ range: ClosedRange<Double>, usual: Double) -> LinearGradient {
+        let span = log(range.upperBound / range.lowerBound)
+        let turns = [0.75, 1.25, 1.6, FlowReading.farSlower].map { $0 * usual }.filter { range.contains($0) }
+        return LinearGradient(stops: ([range.lowerBound] + turns + [range.upperBound]).map {
+            .init(color: shade($0 / usual), location: log($0 / range.lowerBound) / span)
+        }, startPoint: .bottom, endPoint: .top)
     }
 
     private var chart: some View {
         let trend = self.trend
         let usual = flow.stats(stage, from: from)
         let latest = trend.last?.stats
+        let slowest = points(trend, \.p90), median = points(trend, \.median)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
-                    Text("last \(FlowReading.duration(window / 60))").foregroundStyle(.tertiary)
+                    if usual != nil { Text("last \(FlowReading.duration(window / 60))").foregroundStyle(.tertiary) }
                     if let latest {
-                        Self.swatch(Self.medianStroke, .primary)
+                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median)) } ?? .secondary)
                         Text(FlowReading.duration(latest.median)).fontWeight(.semibold)
-                            .foregroundStyle(usual.map { tone(latest.median, $0.median) } ?? .secondary)
-                        Self.swatch(Self.p90Stroke, .secondary).padding(.leading, 3)
-                        Text("p90 \(FlowReading.duration(latest.p90))").foregroundStyle(.secondary)
-                    } else {
+                            .foregroundStyle(usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median)) } ?? .secondary)
+                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90)) } ?? .secondary).padding(.leading, 3)
+                        Text("p90 \(FlowReading.duration(latest.p90))")
+                            .foregroundStyle(usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90)) } ?? .secondary)
+                    } else if usual != nil {
                         Text("too few changes").foregroundStyle(.tertiary)
                     }
                     if let usual {
@@ -409,16 +453,18 @@ struct FlowPanel: View {
                     .buttonStyle(.plain)
                 }
             }
-            if FlowReading.sparse(trend) {
+            if usual == nil {
+                // Changes can land with no lead time, so only an empty range says nothing did.
+                title(flow.changes(from: from).isEmpty ? "Nothing landed" : "No \(stage) times recorded")
+            } else if FlowReading.sparse(trend) || median.isEmpty {
                 // Too few changes for the lines: one chart of every change, as tall as the two.
-                medianChart(trend, usual, top: FlowReading.top(usual?.p90 ?? 0), pinned: true).frame(height: 198)
+                changesChart(usual).padding(.top, 6).frame(height: 224)
             } else {
-                title("Slowest 10%")
-                slowestChart(trend).frame(height: 52)
-                title("Median")
-                // The range's own median can be over every window's: a slow batch at its start counts here and in no early window's middle.
-                let highest = trend.compactMap(\.stats?.median).max() ?? 0
-                medianChart(trend, usual, top: FlowReading.top(max(highest * 1.4, usual?.median ?? 0))).frame(height: 112)
+                title("Slowest 10%").padding(.top, 4)
+                lineChart(slowest, usual?.p90).chartXAxis(.hidden).frame(height: 84)
+                title("Median").padding(.top, 4)
+                lineChart(median, usual?.median)
+                    .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { v in xMark(v) } }.frame(height: 98)
             }
         }
     }
@@ -427,70 +473,69 @@ struct FlowPanel: View {
         Text(text).font(.caption2).foregroundStyle(.tertiary)
     }
 
-    private func slowestChart(_ trend: [(at: Double, stats: FlowReading.Stats?)]) -> some View {
-        let line = points(trend, \.p90)
-        let top = FlowReading.top(line.map(\.minutes).max() ?? 0)
-        return Chart(line) { p in
-            AreaMark(x: .value("Landed", p.at), y: .value("Minutes", p.minutes), series: .value("Run", p.run))
-                .foregroundStyle(Color.secondary.opacity(0.18))
-                .interpolationMethod(.monotone)
-            LineMark(x: .value("Landed", p.at), y: .value("Minutes", p.minutes), series: .value("Run", p.run))
-                .foregroundStyle(Color.secondary)
-                .interpolationMethod(.monotone)
-                .lineStyle(Self.p90Stroke)
+    /// One line on a scale fitted to it, colored by how it compares with `usual`.
+    private func lineChart(_ line: [TrendPoint], _ usual: Double?) -> some View {
+        let usual = usual.map { max($0, FlowReading.floor) }
+        let scale = FlowReading.fitted(line.map(\.minutes) + (usual.map { [$0] } ?? []))
+        let speed = Self.speed(scale.range, usual: usual ?? scale.range.upperBound)
+        return Chart {
+            if let usual {
+                RuleMark(y: .value("Usual", usual)).foregroundStyle(Color.secondary).lineStyle(Self.ruleStroke)
+            }
+            ForEach(line) { p in
+                AreaMark(x: .value("Landed", p.at), yStart: .value("Low", scale.range.lowerBound), yEnd: .value("Minutes", p.minutes),
+                         series: .value("Run", "area \(p.run)"))
+                    .foregroundStyle(speed.opacity(0.22)).interpolationMethod(.monotone).alignsMarkStylesWithPlotArea()
+                LineMark(x: .value("Landed", p.at), y: .value("Minutes", p.minutes), series: .value("Run", "line \(p.run)"))
+                    .foregroundStyle(speed).interpolationMethod(.monotone).lineStyle(Self.lineStroke).alignsMarkStylesWithPlotArea()
+            }
         }
-        .chartXAxis(.hidden)
-        .modifier(scales(top: top))
+        .chartLegend(.hidden)
+        .modifier(scales(scale))
     }
 
-    /// The median and the changes up to `top`, its scale's end. No slowest-10% chart stands over a `pinned` one, so it keeps
-    /// the slower changes on its edge.
-    private func medianChart(_ trend: [(at: Double, stats: FlowReading.Stats?)], _ usual: FlowReading.Stats?, top: Double, pinned: Bool = false) -> some View {
-        let dots = self.dots(under: top, pinned: pinned)
+    /// Every change as a dot in its repo's color, up to the slowest 10%. The quickest tenth and the slower ones sit on the edges.
+    private func changesChart(_ usual: FlowReading.Stats?) -> some View {
+        let dots = self.dots, times = dots.map(\.minutes).sorted()
+        let scale = FlowReading.fitted((times.isEmpty ? [] : [times[times.count / 10]]) + (usual.map { [$0.median, $0.p90] } ?? []))
         return Chart {
             ForEach(dots) { d in
-                PointMark(x: .value("Landed", d.at), y: .value("Minutes", d.minutes))
+                PointMark(x: .value("Landed", d.at), y: .value("Minutes", min(max(d.minutes, scale.range.lowerBound), scale.range.upperBound)))
                     .foregroundStyle(by: .value("Repo", d.repo))
                     .opacity(dots.count > 200 ? 0.3 : 0.55)
                     .symbolSize(dots.count > 200 ? 5 : 9)
             }
             if let usual {
-                RuleMark(y: .value("Range median", min(usual.median, top)))
-                    .foregroundStyle(Color.secondary)
-                    .lineStyle(Self.ruleStroke)
-            }
-            ForEach(points(trend, \.median)) { p in
-                LineMark(x: .value("Landed", p.at), y: .value("Minutes", min(p.minutes, top)), series: .value("Run", p.run))
-                    .foregroundStyle(Color.primary)
-                    .interpolationMethod(.monotone)
-                    .lineStyle(Self.medianStroke)
+                RuleMark(y: .value("Usual", max(usual.median, FlowReading.floor))).foregroundStyle(Color.secondary).lineStyle(Self.ruleStroke)
             }
         }
         .chartForegroundStyleScale(domain: flow.shownRepos, range: flow.shownRepos.map { colors[$0] ?? .secondary })
         .chartLegend(.hidden)
         .chartXAxis { AxisMarks(values: .automatic(desiredCount: 4)) { v in xMark(v) } }
-        .modifier(scales(top: top))
+        .modifier(scales(scale))
     }
 
-    /// Both charts' time axis, and minutes from 0 to `top`, so their plots line up.
-    private func scales(top: Double) -> Scales { Scales(from: Date(timeIntervalSince1970: from), to: now, top: top, end: range <= .d1 ? 30 : 18) }
+    /// Both charts' time axis, and minutes on `scale`, so their plots line up.
+    private func scales(_ scale: (range: ClosedRange<Double>, ticks: [Double])) -> Scales {
+        Scales(from: Date(timeIntervalSince1970: from), to: now, range: scale.range, ticks: scale.ticks, end: range <= .d1 ? 30 : 18)
+    }
 
     private struct Scales: ViewModifier {
         var from: Date
         var to: Date
-        var top: Double
+        var range: ClosedRange<Double>
+        var ticks: [Double]
         var end: CGFloat
 
         func body(content: Content) -> some View {
             content
                 .chartXScale(domain: from...to, range: .plotDimension(startPadding: 4, endPadding: end))
-                .chartYScale(domain: 0...top)
+                .chartYScale(domain: range, type: .log)
                 .chartYAxis {
-                    AxisMarks(position: .leading, values: [0, top / 2, top]) { v in
+                    AxisMarks(position: .leading, values: ticks) { v in
                         AxisGridLine().foregroundStyle(Theme.track)
                         AxisValueLabel {
-                            let m = v.as(Double.self) ?? 0
-                            Text(m == 0 ? "0" : FlowReading.duration(m)).font(.caption2).frame(width: 26, alignment: .trailing)
+                            Text(FlowReading.duration(v.as(Double.self) ?? 0)).font(.caption2).frame(width: 26, alignment: .trailing)
                         }
                     }
                 }

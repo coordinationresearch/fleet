@@ -315,6 +315,10 @@ final class QuotasStore {
     }
 
 
+    /// Points to a whole number, nil at 0: Codex's and Devin's readings are whole percents, so a fraction only says where
+    /// between two of them the window started.
+    static func whole(_ points: Double) -> Double? { points.rounded() > 0 ? points.rounded() : nil }
+
     /// Everything worked out from `claude`, `others` and the logs after a read.
     func settle(now: Date) {
         curves = Dictionary(all.map { ($0.id, history.curve(for: $0, now: now)) }, uniquingKeysWith: { a, _ in a })
@@ -328,6 +332,14 @@ final class QuotasStore {
             s.used2h = s.email.flatMap { used2h[$0] }
             s.rateNow = s.email.flatMap { lately[$0] }.map { $0 * 60 / Double(Burn.current) }
             s.freeReset = freeResets[s.id] ?? s.email.flatMap { listed.contains($0) ? true : nil }
+            return s
+        }
+        // Codex and Devin aren't in cswap's log; Fleet's own readings of them, every 10 minutes, say the same.
+        let at = { [readAt] (s: Sub) in s.readAt ?? readAt[s.kind] }
+        let othersUsed = history.used(others, minutes: 120, now: now, readAt: at), othersLately = history.used(others, minutes: Burn.current, now: now, readAt: at)
+        others = others.map { var s = $0
+            s.used2h = othersUsed[s.id].flatMap(Self.whole)
+            s.rateNow = othersLately[s.id].flatMap { Self.whole($0 * 60 / Double(Burn.current)) }
             return s
         }
         burn = steps.isEmpty ? nil : Burn.from(steps, subs: claude.count, now: now, since: burnLog.first, dark: burnLog.dark(now: now))

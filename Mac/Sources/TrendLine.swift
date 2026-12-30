@@ -145,7 +145,7 @@ struct RestOfDayBar<X: Plottable>: ChartContent {
     var body: some ChartContent {
         if to > from {
             BarMark(x: x, yStart: .value("so far", from), yEnd: .value("by midnight", to), width: .fixed(width))
-                .foregroundStyle(Self.color).cornerRadius(2)
+                .foregroundStyle(Self.color).barCorners()
         }
     }
 }

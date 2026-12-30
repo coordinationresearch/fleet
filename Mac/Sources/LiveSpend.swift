@@ -221,7 +221,7 @@ struct LiveSpend: View {
                                   xEnd: .value("minute", Double((i - n + 1) * size) - gap),
                                   yStart: .value("dollars", 0.0), yEnd: .value("dollars", v))
                         .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amber)
-                        .cornerRadius(2)
+                        .barCorners()
                 }
                 // Codex's dollars on top of Claude's. The line is what the Claude subs sustain, so they don't color against it.
                 ForEach(Array(codex.enumerated()), id: \.offset) { i, v in
@@ -230,7 +230,7 @@ struct LiveSpend: View {
                                       xEnd: .value("minute", Double((i - n + 1) * size) - gap),
                                       yStart: .value("dollars", buckets[safe: i] ?? 0), yEnd: .value("dollars", (buckets[safe: i] ?? 0) + v))
                             .foregroundStyle(Theme.codex)
-                            .cornerRadius(2)
+                            .barCorners()
                     }
                 }
                 // How far Claude's tallest bar goes over the line, above the whole bar.
@@ -249,7 +249,7 @@ struct LiveSpend: View {
                                       xEnd: .value("minute", Double((i - n + 1) * size) - gap),
                                       yStart: .value("dollars", 0.0), yEnd: .value("dollars", min(v, buckets.indices.contains(i) ? buckets[i] : v)))
                             .foregroundStyle(Theme.fable)
-                            .cornerRadius(2)
+                            .barCorners()
                     }
                 }
                 if let line {

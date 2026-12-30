@@ -238,8 +238,8 @@ final class MacsItemController {
             let cpu = cpuLevel > 0 ? levelColor(cpuLevel) : MacsItem.cpuColor
             for (y, v, color) in [(5.6, use.cpu, cpu), (2.4, use.mem, mem)] {
                 let bar = NSRect(x: here.rect.minX + 2, y: y, width: here.rect.width - 4, height: 2.4)
-                fill(bar, track, 1)
-                if let v, v > 0 { fill(NSRect(x: bar.minX, y: y, width: max(1, bar.width * CGFloat(min(100, max(0, v))) / 100), height: 2.4), color, 1) }
+                fill(bar, track, bar.height / 2)
+                if let v, v > 0 { fill(NSRect(x: bar.minX, y: y, width: max(1, bar.width * CGFloat(min(100, max(0, v))) / 100), height: 2.4), color, bar.height / 2) }
             }
             return true
         }

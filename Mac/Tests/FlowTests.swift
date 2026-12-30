@@ -56,10 +56,25 @@ final class FlowTests: XCTestCase {
         XCTAssertTrue(f.trend("landing", from: 100, to: 500, window: 100, count: 0).isEmpty)
     }
 
-    func testAScaleEndsOnARoundTimeWithARoundHalf() {
-        XCTAssertEqual([0, 3, 7, 41, 61, 100, 300].map(FlowReading.top), [2, 4, 10, 60, 120, 120, 480])
-        XCTAssertEqual(FlowReading.duration(FlowReading.top(32_574)), "40d")
-        XCTAssertEqual(FlowReading.top(201 * 1440), 400 * 1440, "past the round times, whole 200 days")
+    func testAScaleFitsItsLineWithRoundLabels() {
+        let week = FlowReading.fitted([13.6, 37, 422])
+        XCTAssertEqual(week.ticks.map(FlowReading.duration), ["12m", "40m", "2h", "8h"])
+        XCTAssertEqual(FlowReading.fitted([3.9, 72]).ticks.last, 60, "the peak has a label near it")
+        XCTAssertTrue(week.range.lowerBound > 10 && week.range.upperBound < 540, "no room wasted on zero")
+        let steady = FlowReading.fitted([3, 3.1])
+        XCTAssertGreaterThan(steady.range.upperBound / steady.range.lowerBound, 2, "a steady stretch isn't blown up")
+        for low in stride(from: -3.0, through: 12, by: 0.1) {
+            for factor in [1, 1.5, 3, 40] {
+                let s = FlowReading.fitted([exp(low), exp(low) * factor])
+                XCTAssertTrue((1...4).contains(s.ticks.count), "\(exp(low)) x\(factor) has \(s.ticks)")
+                XCTAssertEqual(Set(s.ticks.map(FlowReading.duration)).count, s.ticks.count, "no label twice")
+            }
+        }
+        XCTAssertFalse(FlowReading.fitted([]).ticks.isEmpty)
+        XCTAssertEqual(FlowReading.ratio(0, 0), 1, "two zeros are the usual, not far slower")
+        XCTAssertEqual(FlowReading.ratio(6, 3), 2)
+        XCTAssertEqual(FlowReading.fitted([800 * 1440]).ticks.count, 1, "past the round times")
+        XCTAssertTrue(FlowReading.fitted([0, 0.05]).range.contains(FlowReading.floor), "a quicker time is drawn at the floor")
     }
 
     func testATrendMostlyWithoutPointsIsSparse() {

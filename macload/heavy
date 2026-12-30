@@ -168,7 +168,11 @@ LOST = 255
 CLAIMS_OFF = "claims-off"  # a file by this name in the sender's slot folder: its runs copy first and wait there, as before
 CLAIM_ANSWER = 30.0     # seconds the sender waits for the other Mac's answer to a claim
 CLAIM_MAX = 10 * 60.0   # seconds a claimed slot is kept for its copy, whatever the heartbeats say: git push's own limit
-WITHDRAWN_MAX = 5       # times one run is placed again because a Mac that had given it a slot took it back before the start
+# seconds a run leaves a Mac alone that took back the slot it had given it: its first return, its second, and every later one. Any
+# number of returns may follow, so the last is what keeps the copies apart and what a run can miss of that Mac's room.
+WITHDREW_WAIT = (15.0, 30.0, 60.0)
+# seconds every Mac worth waiting for must run nothing and still lack the memory for a --there run before that run ends (IdleShort)
+SHORT_WAIT = hostload.DAILY_WAIT
 RECEIPT_WAIT = 60.0     # seconds the sender tries to ask a Mac whose link dropped what became of the run
 RECEIPT_AGAIN = 5.0     # and between those tries
 RECEIPT_LIVE = SILENCE + 30.0  # seconds it waits for a run that Mac still has, which ends once the heartbeats stop
@@ -230,7 +234,9 @@ class NotStarted(OffloadError):
 
 class Withdrawn(NotStarted):
     """The other Mac gave the run a slot and took it back before the command began: its safety checks changed, or the copy
-    outlasted the slot. That Mac may take it later, so main() doesn't leave it out."""
+    outlasted the slot. That Mac may take it later, so main() doesn't leave it out (Ask.withdrew). broken: no safety check did it.
+    The connection ended, its heavy failed, or the copy was too slow, all before the Mac was told what to run."""
+    broken = False
 
 
 class GivingBack(Exception):
@@ -1180,6 +1186,8 @@ class Ask:
         # {mac: why} for each that can't take this run whatever it waits for, and what counts toward it: {mac: asks in a row that
         # came to nothing}, {mac: claims since its last slot that did}
         self.never, self.unread, self.broken = {}, {}, {}
+        # {mac: (when its pause ends, why)}, {mac: the slots it gave and took back}, {mac: those whose copy broke} (withdrew)
+        self.pauses, self.backs, self.cuts = {}, {}, {}
         self.guard = threading.RLock()  # a landing's reminders (remind) ask from a thread of their own
 
     def ask(self, mac, how, slots, wait=ASK_TIMEOUT, unless=None):
@@ -1229,7 +1237,7 @@ class Ask:
         """Tells each Mac that could take this run that it waits, once, and again when it is no edit any more or the Mac is
         about to forget it, so its turn there comes before a later run's from any Mac."""
         edit, now = bool(not slots.land and slots.who.edit()), time.monotonic()
-        due = [mac for mac in macs if mac not in self.old and mac != self.claim
+        due = [mac for mac in macs if mac not in self.old and mac != self.claim and not self.out(mac)
                and (mac not in self.where or self.where[mac][0] != edit or now - self.where[mac][1] > ASK_AGAIN)]
         askers = [threading.Thread(target=self.ask, args=(mac, "wait", slots), daemon=True) for mac in due]
         for asker in askers:
@@ -1305,6 +1313,30 @@ class Ask:
                 self.never[mac] = f"{why}, after {UNREAD_MAX} claims like it" if claim else f"{why} {UNREAD_MAX} times in a row"
         elif answer and (not claim or answer.get("go") is True):
             count.pop(mac, None)
+
+    def withdrew(self, mac, error):
+        """mac gave this run a slot and took it back before the command began (Withdrawn). It is left alone for a moment
+        (WITHDREW_WAIT), and that says nothing of any other Mac. A Mac whose safety checks did it is tried again however often:
+        until 2026-12-29 five returns, from any Macs, left out the next one for good, and a signed build ran out of Macs that were
+        only short of memory for a while. One whose copy broke UNREAD_MAX times can't take the run. A slot given ends no count, since
+        each of these had one."""
+        self.backs[mac] = self.backs.get(mac, 0) + 1
+        wait = WITHDREW_WAIT[min(self.backs[mac], len(WITHDREW_WAIT)) - 1]
+        self.pauses[mac] = (time.monotonic() + wait, f"{error}, so this asks it again after {wait:g} s")
+        if error.broken:
+            self.cuts[mac] = self.cuts.get(mac, 0) + 1
+            if self.cuts[mac] >= UNREAD_MAX:
+                self.never[mac] = f"{error}, {UNREAD_MAX} times"
+
+    def pause(self, mac):
+        """The seconds mac is still left alone for, or 0."""
+        return max(0.0, self.pauses[mac][0] - time.monotonic()) if mac in self.pauses else 0
+
+    def out(self, mac):
+        """Why nothing of this run goes to mac now, or None: it never can (never), or it took its slot back a moment ago."""
+        if mac in self.never:
+            return self.never[mac]
+        return self.pauses[mac][1] if self.pause(mac) else None
 
     def know(self, info):
         """The run's repository (repo_info), which names its folder on every other Mac."""
@@ -1450,9 +1482,15 @@ class Slots:
                 # The sender's edit was revised or ended since its last word, or it didn't answer: this try is an ordinary run's.
                 me = me._replace(edit=False)
                 busy, top, ahead = self.clear(me, mine)
+            reserved = self.land and ahead is not None and self.free <= 0 and not self.why
+            short = self.short() if self.word is not None and (reserved or ahead is None) else None
+            if short:
+                self.why = short
+                self.keep_place(me, mine)
+                return None
+            if reserved:
+                return self.take_land(max(self.count, len(busy)))
             if ahead is not None:
-                if self.land and self.free <= 0 and not self.why:
-                    return self.take_land(max(self.count, len(busy)))
                 self.keep_place(me, mine)
                 return None
             if beside and not self.told:
@@ -1462,7 +1500,7 @@ class Slots:
                 if i in busy:
                     continue
                 lock = FileLock(os.path.join(self.folder, f"slot{i}.lock"))
-                if lock.take():
+                if lock.take(self.copying()):
                     self.mine, self.number = lock, i
                     if not self.land:
                         self.turn = self.own_turn(mine) or note_turn(self.folder, me, self.others, self.before)
@@ -1478,6 +1516,56 @@ class Slots:
             return None
         finally:
             turn.release()
+
+    def short(self):
+        """Why this Mac's memory has no room for one more run from another Mac, or None. Such a run is checked again after its copy
+        (unsafe_now), and by then its own slot is new and counts for JOB_GB (hostload.mem_gate), so it has to fit with that. Until
+        2026-12-29 it was asked without, so a Mac could give a slot, have the run copied and take the slot back with nothing changed.
+        A run that may start on a Mac whose gate is closed (GATE_OPEN) may here too."""
+        return None if GATE_OPEN[0] else getattr(self.counter, "short", None)
+
+    def no_memory(self, start=False):
+        """Why this Mac's memory has no room for the run that holds this slot and hasn't begun, or None. Its own JOB_GB counts once: with
+        the new slots while its slot is one, else on top (slot_count's own), since a copy can outlast RECENT and the run has used
+        nothing yet. The other runs still being copied don't count here: when memory falls, two that did would both give back.
+        start: it begins now, so its slot counts as new again for every later claim. That and the check are one step under take.lock, or
+        two runs copied at once would each start on the same memory."""
+        turn = self.take_turn() if start and self.mine else None
+        try:
+            new = self.is_new()
+            self.counter()
+            if new and not self.is_new():
+                new = False
+                self.counter()  # it stopped being new in between, so that count may have it or not
+            if getattr(self.counter, "shut", False):
+                return f"its memory gate is closed ({self.counter.gate})"
+            why = getattr(self.counter, "own", None) if self.mine and not new and not GATE_OPEN[0] else None
+            if turn and not why:
+                os.utime(self.mine.fd)
+            return why
+        finally:
+            if turn:
+                turn.release()
+
+    def is_new(self):
+        """Whether this run's slot counts as a new one (hostload.slot_holders)."""
+        return bool(self.mine) and time.time() - os.fstat(self.mine.fd).st_mtime < hostload.RECENT
+
+    def copying(self):
+        """What this run's slot says after its holder's pid: a run that claims it hasn't begun until begun(), and each later claim leaves
+        room for its memory until then (slot_count), however old the slot is. It goes with the slot's lock, so a run that ended or was
+        killed keeps none."""
+        return " " * hostload.PID_ROOM + hostload.COPYING if self.word is not None else ""
+
+    def begun(self):
+        """The command of a run that claimed its slot runs. Its slot counts as one just taken from here on and no more as a copy's,
+        in that order, so no reader (hostload.slot_holders) finds it neither."""
+        if self.mine:
+            try:
+                os.utime(self.mine.fd)
+            except OSError:
+                pass  # it was made new a moment ago (no_memory)
+            self.mine.note("")
 
     def clear(self, me, mine=None, strict=False):
         """Whether a free slot here is this run's, under take.lock: (the numbered slots held, the highest number in use, None
@@ -1504,6 +1592,13 @@ class Slots:
         # one's command runs yet: a free slot went unused while it did. The run that holds the folder still sees it (step_aside).
         asks = [ask for ask in asks if ask.land or ask.body.get("stuck") is not True and ask.state != "waiting"
                 or ask.body.get("mirror") == self.mirror or self.folder_note(ask.body.get("mirror")) is None]
+        # Nor does one this Mac has no memory for (short). It asks again every few seconds, so a free slot would never go to a run here.
+        # A landing's place stays and it still goes before ordinary runs, except for the one a Mac that runs nothing can start (below).
+        # It holds back no other landing.
+        short = [ask for ask in asks if ask.state == "waiting" and ask.body.get("open") is not True] \
+            if getattr(self.counter, "short", None) else []
+        self.unkeep([ask for ask in short if not ask.land])
+        asks = [ask for ask in asks if ask.land or ask not in short]
         if self.own_turn(mine) and mine["edit"] and not me.edit:
             self.disown(mine)
         given = [ask for ask in asks if ask.state == "admitted"]
@@ -1517,13 +1612,30 @@ class Slots:
                  for name, pid, _since in land_waiting(self.folder, marker) if name != marker]
         landing = [ask for ask in asks if ask.land]
         lands = sorted(lands + [(ask.place.ns, ask.place.token, f"on {ask.place.mac}", ask.body.get("stuck") is True) for ask in landing])
-        if lands and not self.land and self.under_own_hold():
-            # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29).
-            lands = [land for land in lands if not land[3] and lock_note(os.path.join(self.folder, land[1])) != "held"]
-        self.spare = spare = self.free - len(lands)
+        unfit, passed = [ask for ask in landing if ask in short], set()
+        own = self.under_own_hold() if lands and not self.land else []
+        if own:
+            # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29). One elsewhere that
+            # only said it waits never tried this Mac, since its sender reads the hold, so its file says which holds stop it (stops).
+            passed = {ask.place.token for ask in landing if ask.body.get("stuck") is True or ask.body.get("stops") == "any"
+                      or ask.body.get("stops") == "exclusive" and any(map(hostload.exclusive, own))}
+            lands = [land for land in lands if land[1] not in passed and not land[3]
+                     and lock_note(os.path.join(self.folder, land[1])) != "held"]
+        if unfit and not self.land and self.word is None and not strict and not busy \
+                and not is_locked(os.path.join(self.folder, hostload.LAND_SLOT)) and not any(ask.state != "waiting" for ask in asks):
+            # No run that ends here will make the room for that landing, so one run of this Mac's own at a time goes by it. Until
+            # 2026-12-29 the landing kept an idle Mac's every slot from the runs there for as long as it asked.
+            lands = [land for land in lands if land[1] not in {ask.place.token for ask in unfit}]
+        spare, first = self.free - len(lands), {land[1] for land in lands}
+        if not self.land and not GATE_OPEN[0] and getattr(self.counter, "both", None) and any(
+                ask.state == "waiting" and ask.place.token in first and ask not in unfit and ask.body.get("stuck") is not True for ask in landing):
+            spare = min(spare, 0)  # that landing fits now, and wouldn't beside this run, whatever slots are free
+        self.spare = spare
         # Every run elsewhere that could go now has ASK_KEPT to come or ask again, all at once and not one after another.
         if landing and (self.free > 0 or not is_locked(os.path.join(self.folder, hostload.LAND_SLOT))):
-            self.keep_for(landing)
+            kept = [ask for ask in landing if ask not in unfit and ask.place.token not in passed]
+            self.keep_for(kept)
+            self.unkeep([ask for ask in landing if ask not in kept])  # no slot is free for one that doesn't fit or that this run passes
         else:
             self.unkeep(landing)
         if spare <= 0:
@@ -1542,7 +1654,8 @@ class Slots:
             # Earlier land jobs go first, to the free slots and to the land slot, also while one is still being copied. One that
             # can't start now, whatever the slots, keeps only a slot of its own.
             own = (self.arrived, marker or self.token or "")
-            ahead = [land for land in lands if land[:2] < own]
+            cant = {ask.place.token for ask in short}
+            ahead = [land for land in lands if land[:2] < own and land[1] not in cant]
             due = [land for land in ahead if not land[3]] or (ahead if self.free <= len(ahead) else [])
             self.wanted = self.wanting([ask for ask in landing if (ask.place.ns, ask.place.token) < own])
             if due:
@@ -1581,9 +1694,15 @@ class Slots:
         return busy, top, ahead or None
 
     def under_own_hold(self):
-        """Whether this process or one above it holds this Mac for a UI check, which its own runs go through."""
-        held = {hold["pid"] for hold in hostload.holds()}
-        return bool(held) and not held.isdisjoint(hostload.ancestors())
+        """The holds that this process or one above it has on this Mac for a UI check, which its own runs go through."""
+        held = hostload.holds()
+        above = hostload.ancestors() if held else ()
+        return [hold for hold in held if hold["pid"] in above]
+
+    @property
+    def stops(self):
+        """The UI holds that stop this run (take), for the ask file of one that isn't here: "none", "any" or only an "exclusive" one."""
+        return "none" if self.offscreen else "any" if self.ui else "exclusive"
 
     def wanting(self, asks):
         """The tokens of those asks, runs that go before this one, that need the folder this run holds."""
@@ -1748,8 +1867,8 @@ class Slots:
                     return True, ""  # its answer got lost
                 self.disown(mine)
             body = {"state": "coming" if how in ("come", "hand") else "waiting", "mac": mac, "project": me.project,
-                    "edit": me.edit, "land": bool(self.land), "n": n, "at": time.time(), "kept": None,
-                    **({"receipt": receipt} if receipt else {})}
+                    "edit": me.edit, "land": bool(self.land), "n": n, "at": time.time(), "kept": None, "open": GATE_OPEN[0],
+                    "stops": self.stops, **({"receipt": receipt} if receipt else {})}
             write_ask(path, body)
             if how != "ask" or self.land:
                 return self.land and how in ("ask", "hand"), ""
@@ -1762,6 +1881,9 @@ class Slots:
             _busy, _top, ahead = self.clear(me, strict=True)
             if ahead is not None:
                 return False, self.why or f"all {self.count} of its slots are held"
+            short = self.short()
+            if short:
+                return False, short
             # An older heavy in line here reads no ask, so it would take the slot this run is promised: each gets one first.
             older = sum(not place.known for place in self.others)
             if self.spare <= older:
@@ -1854,7 +1976,8 @@ class Slots:
             return
         write_ask(self.ask_path(), {
             "state": "waiting", "mac": mac_name(self.sender or "another Mac"), "project": self.who.project(), "n": self.word,
-            "edit": bool(not self.land and self.who.edit()), "land": bool(self.land), "at": time.time(), "kept": None, **changes})
+            "edit": bool(not self.land and self.who.edit()), "land": bool(self.land), "at": time.time(), "kept": None,
+            "open": GATE_OPEN[0], "stops": self.stops, **changes})
 
     def shut(self):
         """Why this Mac starts nothing of this kind now, whatever its slots: a saver mode or a UI hold, as take() reads them."""
@@ -1928,6 +2051,7 @@ class Slots:
         if ASK.command is None:
             return
         self.arrive()
+        ASK.leave([mac for mac in ASK.where if mac in ASK.never and mac != ASK.claim])  # a file there would keep a slot for nothing
         ASK.wait([mac for mac, r in (snap.get("macs") or {}).items() if r and hostload.takes_builds(mac)], self)
 
     def unseek(self):
@@ -1965,8 +2089,9 @@ class Slots:
         ASK.drop()
         if ASK.command is None:
             return None
-        if mac in ASK.never:
-            return ASK.never[mac]
+        out = ASK.out(mac)
+        if out:
+            return out
         PLACED["claim"] = "none"
         if mac in ASK.old or mac in ASK.plain or os.path.exists(os.path.join(self.folder, CLAIMS_OFF)):
             return None
@@ -2020,7 +2145,7 @@ class Slots:
             self.queue()
             return None
         lock = FileLock(os.path.join(self.folder, hostload.LAND_SLOT))
-        if not lock.take():
+        if not lock.take(self.copying()):
             self.why = f"all {self.count} of {mac_name(self.here_mac())}'s slots and its land-queue slot are held"
             self.queue()
             return None
@@ -2130,6 +2255,10 @@ def slot_count(mac, env=None):
             r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
             computed.gate = r.get("mem_gate")  # Slots reads it: a gated Mac's land slot stays shut too
             computed.shut = bool(r.get("mem_gate")) and not GATE_OPEN[0]  # no slot for this run, though others may get one
+            new, copying = r.get("slots_recent", 0), r.get("slots_copying", 0)  # no slot is in both
+            computed.short = hostload.no_memory(r, new + copying + 1)  # Slots.short
+            computed.both = hostload.no_memory(r, new + copying + 2)  # the same for two (Slots.clear)
+            computed.own = hostload.no_memory(r, new + 1)  # Slots.no_memory
             # The land slot is outside the count: its job fills the slot math's load, but never a numbered slot.
             used = r.get("slots_used", 0) - (0 if r.get("land_free", True) else 1)
             if r.get("worker_capped"):
@@ -2147,9 +2276,9 @@ def slot_count(mac, env=None):
                 return max(1, used + r["room"])
             return max(1, r["slots"] - r.get("slots_untracked", 0))
         except Exception:  # noqa: BLE001
-            computed.gate, computed.shut = None, False
+            computed.gate, computed.shut, computed.short, computed.both, computed.own = None, False, None, None, None
             return DEFAULT_SLOTS
-    computed.gate, computed.shut = None, False
+    computed.gate, computed.shut, computed.short, computed.both, computed.own = None, False, None, None, None
     return computed
 
 
@@ -2221,7 +2350,7 @@ def first_line(mode, snap):
 
 
 def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=None, out=say, announce=True,
-          check=None, give_up=None, movable=None, express=None):
+          check=None, give_up=None, movable=None, express=None, since=None):
     """Where the command goes: ("here", slot number) once a slot is held, or ("there", snapshot).
     In auto mode every try re-reads the load and moves there when the choice becomes there. check, given the
     first snapshot, may return True to stop before any slot is taken: ("refused", snapshot). give_up, given each
@@ -2233,12 +2362,13 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     at all (a project projects.py knows); one that can't doesn't wait.
     express, the run's Express (express_for), is tried after each try for a slot that fails, while it waits for a
     worker too, and before a move mid-wait: ("express", express) once it holds it. The tries and sleeps for a slot
-    are the same with it as without it."""
+    are the same with it as without it. since, for a run placed again after a Mac took its slot back, is when that first happened:
+    all its waits here for a worker end DAILY_WAIT after it."""
     jitter = jitter or (lambda: random.uniform(*JITTER))
     unqueue, unseek = getattr(slots, "unqueue", lambda: None), getattr(slots, "unseek", lambda: None)
     getattr(slots, "unsent", lambda: None)()
     try:
-        result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express)
+        result = place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express, since)
     except BaseException:
         unqueue()
         getattr(slots, "unstarted", lambda: None)()  # stopped between its slot and its command
@@ -2250,7 +2380,7 @@ def place(mode, snapshot, slots, sleep=time.sleep, clock=time.monotonic, jitter=
     return result
 
 
-def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express=None):
+def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check, give_up, movable, express=None, since=None):
     """place() without its cleanup."""
     moves = []  # whether this command can move at all, asked once
 
@@ -2267,11 +2397,13 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
             return snap
         if ASK.command is None:
             return snap if getattr(slots, "slotless", False) else offer(snap)
-        left, first = [mac for mac in move_targets(snap) if mac not in ASK.never], None
+        targets, first = list(move_targets(snap)), None
+        left = [mac for mac in targets if not ASK.out(mac)]
         if not left:
-            slots.offer_why = next((f"no slot on {mac_name(mac)}: {no}" for mac, no in ASK.never.items()), "no other Mac takes it now")
+            slots.offer_why = next((f"no slot on {mac_name(mac)}: {ASK.out(mac)}" for mac in (*targets, *ASK.never) if ASK.out(mac)),
+                                   "no other Mac takes it now")
             return None
-        if snap["other"] in ASK.never:
+        if snap["other"] not in left:
             snap = dict(snap, other=left[0], theirs=(snap.get("macs") or {}).get(left[0]))
         while left:
             turn = snap if getattr(slots, "slotless", False) else offer(dict(snap, order=left, other=left[0], theirs=(
@@ -2319,7 +2451,7 @@ def place_slot(mode, snapshot, slots, sleep, clock, jitter, out, announce, check
     waited = False
     could_move = None  # for a run pinned by its caller: whether it could move without --here, asked once it has to wait
     while True:
-        if holding and clock() - started >= hostload.DAILY_WAIT:
+        if holding and clock() - (started if since is None else since) >= hostload.DAILY_WAIT:
             holding, expired = False, True
             out(f"no worker had room for {hostload.DAILY_WAIT / 60:g} minutes, so this runs on {mac_name(snap['here'])} "
                 "at nice 10 once a slot is free.")
@@ -2402,15 +2534,46 @@ def there_order(snap):
     if not order and not waits:
         order = sorted((mac for mac, r in macs.items() if r.get("saver") not in hostload.SAVER_MODES and not r.get("burn")
                         and not hostload.reading_held(r)), key=lambda mac: (hostload.is_daily(mac), macs[mac]["per_core"]))
-    return order, waits or bool(order)
+    # One that took its slot back a moment ago is asked again soon, so it is worth the wait and takes nothing now.
+    return [mac for mac in order if not ASK.pause(mac)], waits or bool(order)
+
+
+class IdleShort:
+    """Whether a --there run waits for memory that no run will give back: every Mac worth waiting for runs nothing and still has no
+    room for it (hostload.idle_short). No gate need be closed for that, so all_over lets none start one. Until 2026-12-29 such a run waited
+    for as long as its caller lived. new is the runs its start adds to a Mac's memory: none for one that needs no slot. since is when they
+    were all short, and heard when each Mac last answered, whatever it said."""
+
+    def __init__(self, new):
+        self.new, self.since, self.heard = new, None, {}
+
+    def why(self, snap, now):
+        """What each Mac lacks, once that has held for SHORT_WAIT, else None. A Mac that says anything else starts the time again. One that
+        doesn't answer says nothing: it isn't called idle, it is waited for as long since it last answered, and it is named."""
+        macs = {mac: r for mac, r in (snap.get("macs") or {}).items() if hostload.takes_builds(mac) and mac not in ASK.never}
+        self.heard.update({mac: now for mac, r in macs.items() if r})
+        short = {mac: hostload.idle_short(r, self.new) for mac, r in macs.items() if hostload.worth_waiting(mac, r)}
+        if GATE_OPEN[0] or not short or not all(short.values()):
+            self.since = None
+            return None
+        self.since = now if self.since is None else self.since
+        silent = [mac for mac, r in macs.items() if not r]
+        if now - max([self.since] + [self.heard[mac] for mac in silent if mac in self.heard]) < SHORT_WAIT:
+            return None
+        parts = [f"{mac_name(mac)} runs nothing, and {why}" for mac, why in short.items()] + \
+            [f"{mac_name(mac)} didn't answer" for mac in silent] + \
+            [f"{mac_name(mac)} is {hostload.refusal(snap.get('mine') or {}, r) or 'not one to wait for'}"
+             for mac, r in macs.items() if r and mac not in short] + \
+            [f"{mac_name(mac)}: {no}" for mac, no in ASK.never.items()]
+        return f"no other Mac has had the memory to start it for {duration(SHORT_WAIT)}: {'; '.join(parts)}"
 
 
 def place_there(snap, snapshot, slots, its_turn, sleep, clock, out, announce, give_up):
     """place_slot for --there: ("there", snap) once a Mac holds a slot for the run, so nothing is copied to one that can't start it.
     Until then the run waits here, with its place in line on each Mac that could take it (Slots.seek), and reads them all again at each
-    try. ("gave up", why) once no Mac could take it at all, twice running, or give_up says so."""
+    try. ("gave up", why) once no Mac could take it at all, twice running, once IdleShort says why none will, or when give_up does."""
     started = last = clock()
-    waited, missed = False, 0
+    waited, missed, idle = False, 0, IdleShort(0 if getattr(slots, "slotless", False) else 1)
     while True:
         GATE_OPEN[0] = bool(snap.get("all_over", True))
         order, more = there_order(snap)
@@ -2426,8 +2589,12 @@ def place_there(snap, snapshot, slots, its_turn, sleep, clock, out, announce, gi
         missed = 0 if more else missed + 1
         if missed >= 2:
             return "gave up", "no other Mac could take it"
+        lacks = idle.why(snap, clock())
+        if lacks:
+            return "gave up", lacks
         note_refusals(snap)
-        said = why or refused_part(snap) or next((f"{mac_name(mac)}: {no}" for mac, no in ASK.never.items()), "no other Mac takes it now")
+        said = why or "; ".join(ASK.out(mac) for mac in ASK.pauses if ASK.pause(mac)) or refused_part(snap) or \
+            next((f"{mac_name(mac)}: {no}" for mac, no in ASK.never.items()), "no other Mac takes it now")
         if not waited:
             out(f"--there, and {said}; waiting here, with nothing copied.")
             waited = True
@@ -3970,6 +4137,9 @@ def offload(info, there_mac, command):
             # It was told what to run, so whatever broke here, such as a closed stderr, never makes it one that didn't start.
             tell(f"this heavy failed as it read how the run on {name} ended ({error}), so nothing runs it again (exit {LOST}).")
             return LOST
+    except Withdrawn as error:
+        ASK.withdrew(there_mac, error)
+        raise
     finally:
         if link is not None:
             ASK.drop()
@@ -4383,8 +4553,13 @@ class Link:
             try:
                 while child.poll() is None:
                     if self.gone:
-                        raise Withdrawn(f"the connection to {self.name} ended during the copy" if self.process.returncode == LOST
-                                        else f"{self.name} took its slot back during the copy")
+                        # That Mac runs nothing before it is told what (GO), which comes after the copy, so however this ended,
+                        # nothing began there.
+                        code = self.process.returncode
+                        back = Withdrawn(f"the connection to {self.name} ended during the copy" if code == LOST
+                                         else f"{self.name} took its slot back during the copy")
+                        back.broken = code != GIVE_BACK or time.monotonic() - self.began >= CLAIM_MAX
+                        raise back
                     if time.monotonic() >= until:
                         raise subprocess.TimeoutExpired(argv, timeout)
                     try:
@@ -5102,16 +5277,13 @@ def run_sent(serve, command, folder, watch, here, env=None):
     return code if code != LOST else 1
 
 
-def unsafe_now(slots, command, here, folder=None):
+def unsafe_now(slots, command, here, folder=None, start=False):
     """Why this Mac may not start a claimed run now, whatever slot it holds: a saver mode, a UI hold, the UI kill switch, a full
-    disk, or memory. The run's slot was given minutes ago, before its copy."""
+    disk, or memory. The run's slot was given minutes ago, before its copy. start: it starts now if nothing here stops it."""
     stops = "" if slots.offscreen else slots.shut()
     if stops:
         return stops
-    slots.counter()
-    if getattr(slots.counter, "shut", False):
-        return f"its memory gate is closed ({slots.counter.gate})"
-    return space_problem(os.path.expanduser("~"))
+    return space_problem(os.path.expanduser("~")) or slots.no_memory(start)
 
 
 def serve_claim(serve, command):
@@ -5146,7 +5318,7 @@ def serve_claim(serve, command):
     def begin():
         """Before each of prepare's scripts: the receipt says that the project's code runs here from now on. Before the first, this
         Mac's safety is read again, since after it the run can't go elsewhere."""
-        why = None if prepared else unsafe_now(slots, command, here, folder)
+        why = None if prepared else unsafe_now(slots, command, here, folder, True)
         if why:
             raise GivingBack(why)
         if not attempt.move("preparing", ("claimed", "preparing"), newest=True, **prints):
@@ -5217,13 +5389,14 @@ def serve_claim(serve, command):
             if git(mirror, "rev-parse", "HEAD") != serve["commit"]:
                 raise OffloadError("its setup moved the copy to another commit")
         watch.check()
-        why = unsafe_now(slots, command, here, folder)
+        why = unsafe_now(slots, command, here, folder, True)
         if why:
             raise GivingBack(why)
         if not attempt.move("running", ("claimed", "preparing"), newest=True, **prints):
             raise GivingBack("its sender gave this attempt up")
         start_line(serve, slots, here, mirror, folder, state, lane)
         began, slots.turn = True, None
+        slots.begun()
         code = run_sent(serve, command, folder, watch, here, env)
         hit = watch.hit
         if watch.lost.is_set():
@@ -5469,7 +5642,7 @@ def main(argv):
         return run_here(command, found, slots, here_mac)
     gave_back = []  # the Macs that gave this run back before it started there (GIVE_BACK), in order
     left_out, resends = [], 0  # the Macs that never started it, and the times it was placed again after a failed send
-    withdrawn = 0  # the times a Mac took back a slot it had given (Withdrawn)
+    since = None  # when a Mac first took back a slot it had given (Withdrawn)
     while True:
         # --there tries every other Mac in hosts.json in turn, so from a worker the other worker gets it too. A run that claims
         # its slot first tries only the one that gave it, and is placed again when that fails.
@@ -5500,8 +5673,8 @@ def main(argv):
                 PLACED["why"] = "can't move"
                 return run_here_after_wait()
             except (OffloadError, OSError, subprocess.SubprocessError) as error:
-                if isinstance(error, Withdrawn) and withdrawn < WITHDRAWN_MAX:
-                    withdrawn += 1
+                if isinstance(error, Withdrawn):  # Ask.withdrew says when that Mac is asked again
+                    since = since or time.monotonic()
                     say(f"{error}, so it's placed again.")
                     break
                 if mode == "there" and ASK.command is None:
@@ -5531,7 +5704,7 @@ def main(argv):
         skip = tuple(gave_back + left_out)
         try:
             where, found = place(mode, lambda use_cache=True: hostload.snapshot(use_cache, skip=skip), slots,
-                                 give_up=wait_ends, movable=movable, express=express)
+                                 give_up=wait_ends, movable=movable, express=express, since=since)
         except KeyboardInterrupt:
             return 130
         if where == "refused":

@@ -59,9 +59,9 @@ struct PaceChart: View {
             for (leg, most) in zip(band.legs + [Band.Leg(needed: 0, hours: .infinity, lasts: .infinity)], band.tops) where x < w {
                 let end = min(w, x + hour * CGFloat(min(leg.lasts, 1000)))
                 let low = y(leg.needed), high = y(most)
-                ctx.fill(Path(CGRect(x: x, y: 0, width: end - x, height: high)), with: .color(Theme.red.opacity(0.22)))
-                ctx.fill(Path(CGRect(x: x, y: high, width: end - x, height: low - high)), with: .color(Theme.green.opacity(0.32)))
-                ctx.fill(Path(CGRect(x: x, y: low, width: end - x, height: h - low)), with: .color(Theme.amber.opacity(0.28)))
+                ctx.fill(Path(CGRect(x: x, y: 0, width: end - x, height: high)), with: .color(Theme.red.opacity(0.22)))  // Not a bar: a band
+                ctx.fill(Path(CGRect(x: x, y: high, width: end - x, height: low - high)), with: .color(Theme.green.opacity(0.32)))  // Not a bar: a band
+                ctx.fill(Path(CGRect(x: x, y: low, width: end - x, height: h - low)), with: .color(Theme.amber.opacity(0.28)))  // Not a bar: a band
                 if end - x >= widest.wide { widest = (high, low, end, end - x) }
                 x = end
             }
@@ -72,9 +72,9 @@ struct PaceChart: View {
                     defer { was = e }
                     guard let e else { continue }
                     let left = CGFloat(i) * hour, low = y(e.low), high = y(e.high)
-                    ctx.fill(Path(CGRect(x: left, y: 0, width: hour, height: high)), with: .color(Theme.red.opacity(0.1)))
-                    ctx.fill(Path(CGRect(x: left, y: high, width: hour, height: low - high)), with: .color(Theme.green.opacity(0.14)))
-                    ctx.fill(Path(CGRect(x: left, y: low, width: hour, height: h - low)), with: .color(Theme.amber.opacity(0.1)))
+                    ctx.fill(Path(CGRect(x: left, y: 0, width: hour, height: high)), with: .color(Theme.red.opacity(0.1)))  // Not a bar: a band
+                    ctx.fill(Path(CGRect(x: left, y: high, width: hour, height: low - high)), with: .color(Theme.green.opacity(0.14)))  // Not a bar: a band
+                    ctx.fill(Path(CGRect(x: left, y: low, width: hour, height: h - low)), with: .color(Theme.amber.opacity(0.1)))  // Not a bar: a band
                     func edge(_ p: inout Path, _ at: CGFloat) {
                         if was == nil { p.move(to: CGPoint(x: left, y: at)) } else { p.addLine(to: CGPoint(x: left, y: at)) }
                         p.addLine(to: CGPoint(x: left + hour, y: at))
@@ -97,8 +97,8 @@ struct PaceChart: View {
                 guard v > 0 else { continue }
                 let c = zones[i].map(Self.color) ?? (edges.isEmpty && Double(past.count - i) <= window ? color : Color.primary.opacity(0.28))
                 let from = v > top ? 7 : y(v)
-                ctx.fill(Path(roundedRect: CGRect(x: left, y: from, width: wide, height: h - from), cornerRadius: 1), with: .color(c))
-                if v > top { ctx.fill(Path(roundedRect: CGRect(x: left, y: 0, width: wide, height: 5), cornerRadius: 1), with: .color(c)) }
+                ctx.fill(BarShape().path(in: CGRect(x: left, y: from, width: wide, height: h - from)), with: .color(c))
+                if v > top { ctx.fill(BarShape().path(in: CGRect(x: left, y: 0, width: wide, height: 5)), with: .color(c)) }
             }
             let mark = unread ? -1 : y(now)
             if !unread {
@@ -107,7 +107,7 @@ struct PaceChart: View {
                 ctx.stroke(line, with: .color(.primary), style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                 ctx.fill(Path(ellipseIn: CGRect(x: mid - 3.5, y: mark - 3.5, width: 7, height: 7)), with: .color(.primary))
             }
-            ctx.fill(Path(CGRect(x: 0, y: h, width: w, height: 0.5)), with: .color(Color.primary.opacity(0.3)))
+            ctx.fill(Path(CGRect(x: 0, y: h, width: w, height: 0.5)), with: .color(Color.primary.opacity(0.3)))  // Not a bar: the baseline
             // The band's edges now, in numbers beside the end of the chart, then what lies past each, in the widest step's zones.
             let floor = band.legs.first?.needed ?? 0, high = min(y(band.ceilingNow), h - 18), low = max(y(floor), high + 12)
             text(rate(band.ceilingNow), .secondary, CGPoint(x: size.width, y: high), .trailing)

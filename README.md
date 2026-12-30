@@ -42,9 +42,7 @@ Each item has a shortcut: <kbd>⌃</kbd><kbd>⌘</kbd><kbd>[</kbd> for Macs, <kb
 
 And this is ParaFleet:
 
-<a href="https://github.com/coordinationresearch/parafleet"><img src="https://raw.githubusercontent.com/coordinationresearch/parafleet/fleet/docs/images/parafleet-window.png" alt="ParaFleet's window. Its sidebar lists marked and recent sessions, then each project's sessions by stage. An agent's chat is open beside it."></a>
-
-The numbers, projects and sessions in these pictures are made up. `scripts/test.sh`, then `scripts/screenshots.py --wallpaper <picture>`, draws Fleet's again.
+<a href="https://github.com/coordinationresearch/parafleet"><img src="https://raw.githubusercontent.com/coordinationresearch/parafleet/fleet/docs/images/parafleet-window.png" alt="ParaFleet's window. Its sidebar lists marked and recent sessions, then each project's sessions by stage. An agent's chat is open beside it, with the plan it wrote as a page on the right."></a>
 
 [CHANGELOG.md](CHANGELOG.md) says what each release changed.
 
@@ -87,7 +85,7 @@ heavy -- npm test
 heavy -- swift build
 ```
 
-When another Mac has more room, it sends your worktree there over SSH, uncommitted changes included, runs the command, and streams the output back with the command's own exit code. Otherwise it waits for one of this Mac's slots and runs it here at low priority. `--here` and `--there` choose for it.
+When another Mac has more room, it sends your worktree there over SSH, uncommitted changes included, runs the command, and streams the output back with the command's own exit code. Otherwise it waits for one of this Mac's slots and runs it here at low priority. When several projects have builds waiting, they take turns, oldest first within each project. `--here` and `--there` choose for it.
 
 Only repositories you list move. Copy `macload/projects.example.json` to `macload/projects.json`, add yours, and run `macload/install.sh` on every Mac again. Each Mac needs the same `heavy`. The other Mac also needs the code: your own clone at `main_clone`, or Git access to the repository's origin. A repository that isn't listed still gets a slot on this Mac. `heavy --help` has the rest.
 
@@ -111,8 +109,6 @@ This is the sidebar in [ParaFleet](https://github.com/coordinationresearch/paraf
 
 <img src="https://raw.githubusercontent.com/coordinationresearch/parafleet/fleet/docs/images/paradev-fleet.png" width="320" alt="The sidebar: two marked sessions under Priority, two under Recent, then each project's sessions in folders by stage, such as Quick, Grill, Review, Done and Running. Closed projects show a count for each stage.">
 
-The projects and sessions in this picture are made up.
-
 A turn that ends without an opening, or breaks a rule, goes back to the agent once with the reason: a Quick over two sentences, a Done that still asks something, a Running time with no timer behind it, a Grill outside the format, UI changes with no Verify page, a question about looks with no mock, a long run with no check-in. Each rule can be switched off. Dialogs and failed turns file as Quick, a page the agent publishes files as Review, and Claude Haiku renames a workspace when its work moves to something else.
 
 It needs ParaDev and Claude Code. The workspaces file into stage folders for the projects you name, and every other workspace gets the stage icon before its name.
@@ -130,7 +126,7 @@ The Pipeline item shows merges in the last hour over a bar of the projects that 
 | Section | What it shows | Needs |
 |---|---|---|
 | Lands | Merges per hour over 24 hours, and per day over 90, one bar per project | `gh` signed in, and projects with `lands` in `projects.json` |
-| Landing | How long changes took to build, review and land | `gh`; the review stage only in a repo whose land adds a `land-ready` label |
+| Landing | How long changes took to build, review and land, with the median and the slowest 10% charted separately | `gh`; the review stage only in a repo whose land adds a `land-ready` label |
 | Working | Sessions and subagents working on each Mac | Nothing beyond the Macs item |
 | Workspaces | Each ParaDev workspace by the stage it waits in | ParaDev and the stage hook |
 | Blockers | What held your sessions up each day: you, systems, tokens or compute | ParaDev's stage log, which the stage hook writes, and `hosts.json` for the other Macs |

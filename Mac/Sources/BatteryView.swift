@@ -239,7 +239,7 @@ struct BatteryView: View {
         let y = YScale(peak: Self.powerPeak(adapterW: adapterW, draws: hours.map(\.peak)), floor: 20)
         return Chart {
             ForEach(hours) { h in
-                BarMark(x: .value("t", h.t, unit: longUnit), y: .value("W", h.draw)).foregroundStyle(Theme.claude.opacity(0.7)).cornerRadius(2)
+                BarMark(x: .value("t", h.t, unit: longUnit), y: .value("W", h.draw)).foregroundStyle(Theme.claude.opacity(0.7)).barCorners()
                 RectangleMark(x: .value("t", h.t, unit: longUnit), y: .value("peak", h.peak), height: 1).foregroundStyle(Theme.claude.opacity(0.5))
             }
             if let adapterW {
@@ -263,15 +263,15 @@ struct BatteryView: View {
         return Chart {
             ForEach(hours) { h in
                 RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", h.low), yEnd: .value("%", max(h.high, h.low + 1)))
-                    .foregroundStyle(Theme.green.opacity(0.25)).cornerRadius(2)
+                    .foregroundStyle(Theme.green.opacity(0.25)).barCorners()
                 LineMark(x: .value("t", h.t.addingTimeInterval(longUnit == .day ? 43200 : 1800)), y: .value("%", h.last)).foregroundStyle(Theme.green)
                     .lineStyle(StrokeStyle(lineWidth: 1))
                 if h.onBattery > 0 {
                     RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.onBattery + 1))
-                        .foregroundStyle(Theme.amber).cornerRadius(1)
+                        .foregroundStyle(Theme.amber).barCorners()
                 } else if h.short > 0 {
                     RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.short + 1))
-                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity)).cornerRadius(1)
+                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity)).barCorners()
                 }
             }
         }
@@ -426,10 +426,12 @@ struct BatteryView: View {
                     LineMark(x: .value("t", p.t), y: .value("%", p.v), series: .value("s", "charge")).foregroundStyle(Theme.green).lineStyle(StrokeStyle(lineWidth: 1))
                 }
                 ForEach(pts.filter { !$0.ac }) { p in
-                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe).foregroundStyle(Theme.amber)
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe)  // Not a bar: it joins the next one
+                        .foregroundStyle(Theme.amber)
                 }
                 ForEach(pts.filter(\.short)) { p in
-                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe).foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
+                    RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe)  // Not a bar: it joins the next one
+                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
                 }
                 if let proj, let pct {
                     LineMark(x: .value("t", now), y: .value("%", pct), series: .value("s", "projection"))
@@ -587,7 +589,7 @@ struct BatteryView: View {
                         .frame(width: 34 * widen, alignment: .trailing)
                     ZStack(alignment: .leading) {
                         GeometryReader { g in
-                            RoundedRectangle(cornerRadius: 3).fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
+                            BarShape().fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
                         }
                         Text(ProjectName.row(u.command)).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
                     }

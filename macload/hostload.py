@@ -1130,10 +1130,16 @@ def slots_in_use(folder=SLOT_DIR, recent=RECENT):
     return used, fresh
 
 
-def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None):
+# What heavy writes in a slot's file, PID_ROOM characters in, while the run that holds the slot is still being copied from another
+# Mac or readied. Every reader of a holder's pid, older copies included, reads only those first characters.
+PID_ROOM, COPYING = 32, "copying"
+
+
+def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None, copying=None):
     """[(pid, fresh)] for each held slot: the pid heavy wrote in the lock file (None when unreadable),
     and whether it took the slot in the last `recent` seconds. names, a list, gets each held slot's file name, from the
-    same pass, so a reading's land_free always agrees with its slots_used."""
+    same pass, so a reading's land_free always agrees with its slots_used. copying, a list, gets the name of each held slot that is
+    not fresh and whose run hasn't begun (COPYING): one pass, so no slot is both or, as it ages or its run begins, neither."""
     out = []
     try:
         files = os.listdir(folder)
@@ -1153,9 +1159,12 @@ def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None):
             fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
             try:
-                text = os.read(fd, 32).decode(errors="replace").strip()
+                said = os.read(fd, 200)  # before its time: a run that begins makes its slot new first, and then drops the word
+                text = said[:PID_ROOM].decode(errors="replace").strip()
                 pid = int(text) if text.isdigit() else None
                 fresh = now - os.fstat(fd).st_mtime < recent
+                if copying is not None and not fresh and said[PID_ROOM:].decode(errors="replace").strip() == COPYING:
+                    copying.append(name)
             except OSError:
                 pid, fresh = None, False
             out.append((pid, fresh))
@@ -1558,6 +1567,24 @@ def mem_gate(r, fresh=0):
     return None
 
 
+def no_memory(r, fresh=0):
+    """Why a reading's Mac has no memory for a run whose own JOB_GB is one of the fresh ones, as a phrase after its name, or None."""
+    gate = mem_gate(r)
+    if gate or r.get("mem_gate"):
+        return f"its memory gate is closed ({gate or r['mem_gate']})"
+    after = mem_gate(r, fresh)
+    return f"one more run would leave it {after}" if after else None
+
+
+def idle_short(r, new=1):
+    """no_memory for a Mac that runs nothing, so no run that ends will make the room, or None. new is the runs to start. None also when
+    the reading leaves out what this rests on, or a hold or load that will end stops the Mac: it is a Mac to wait for then."""
+    if not r or not r.get("ram_gb") or r.get("free_gb") is None or r.get("jobs") != 0 or r.get("slots_used") or r.get("slots_recent") \
+            or reading_held(r) or overloaded(r):
+        return None
+    return no_memory(r, new)
+
+
 def daily_under(r):
     """The load per core under which the daily Mac takes builds, at reading r."""
     return BURN_UNDER if r.get("burn") else DAILY_UNDER
@@ -1674,13 +1701,14 @@ def resources(mac=None, slot_dir=None, power=True):
     cores = os.cpu_count() or 1
     cpu = cpu_sample()
     idle = cpu["idle"]
-    held_names = []
-    holders = slot_holders(slot_dir or SLOT_DIR, names=held_names)
+    held_names, copying = [], []
+    holders = slot_holders(slot_dir or SLOT_DIR, names=held_names, copying=copying)
     land_free = LAND_SLOT not in held_names
     out = {"free_cores": round(cores * idle, 1) if idle is not None else None,
            "cpu_busy": round(1.0 - idle, 3) if idle is not None else None, "cpu_saturated": cpu["saturated"],
            "slots_used": len(holders),
            "slots_recent": sum(1 for _, fresh in holders if fresh),
+           "slots_copying": len(copying),  # past RECENT and yet to begin: only a claim's memory counts them (heavy's slot_count)
            "land_free": land_free}
     # The process table may be another heavy's, up to PROCS_MAX_AGE old; the slots above are this call's own, and a
     # slot taken since the table was read counts as a whole job (job_weight's fresh), so none goes uncounted. Whatever

@@ -635,6 +635,7 @@ struct BlockersPanel: View {
         return Chart(segments) { s in
             BarMark(x: .value("When", keys[s.start] ?? ""), y: .value("Share", s.share), width: .ratio(0.8))
                 .foregroundStyle(by: .value("Part", s.part))
+                .barCorners()
         }
         // Every bar keeps its place, an unknown one (before the stage log began) as a gap.
         .chartXScale(domain: bars.compactMap { keys[$0.start] })
@@ -773,7 +774,7 @@ struct RhythmRows: View {
         return HStack(alignment: .bottom, spacing: 2) {
             ForEach(Array(h.enumerated()), id: \.offset) { i, v in
                 VStack(spacing: 2) {
-                    RoundedRectangle(cornerRadius: 1).fill(v > 0 ? BlockersReading.color("You") : Theme.track)
+                    BarShape().fill(v > 0 ? BlockersReading.color("You") : Theme.track)
                         .frame(height: max(1, 28 * v / peak))
                     // A label every 6 hours, wider than its bar.
                     Text(i % 6 == 0 ? ["12a", "6a", "12p", "6p"][i / 6 % 4] : " ").font(.system(size: 9)).foregroundStyle(.secondary)

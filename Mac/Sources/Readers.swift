@@ -395,6 +395,38 @@ final class HistoryStore {
         return out
     }
 
+    /// Points each of `subs` used in the last `minutes`, for the ones that used any: Codex's and Devin's, which cswap's log
+    /// doesn't hold. `readAt` says when a sub's own numbers were read, as a failed read keeps the last ones. Each rise
+    /// between two readings is spread evenly over the time between them, so what a gap hides counts only for its part inside
+    /// the window. A new week counts from its start, and one that restarted under the same reset time from the fall
+    /// (`restarts`); any smaller fall is a reading that dipped.
+    func used(_ subs: [Sub], minutes: Int, now: Date, readAt: (Sub) -> Date? = { _ in nil }) -> [String: Double] {
+        let since = now.addingTimeInterval(-Double(minutes) * 60)
+        // The readings in the window and the ones up to a day before it, for the last before it that has each sub.
+        let near = lines.filter { $0.at > since.addingTimeInterval(-86_400) && $0.at <= now }
+        return subs.reduce(into: [:]) { out, sub in
+            var read = near.compactMap { l in l.used[sub.id].map { (at: l.at, used: $0, reset: l.resets?[sub.id]) } }
+            // The sub's latest numbers, which `record` may have left out: it keeps one line per 10 minutes.
+            let latest = readAt(sub) ?? now
+            if let last = read.last, latest > last.at { read.append((latest, sub.weekUsed, sub.weekReset)) }
+            var points = 0.0, high = read.first?.used ?? 0
+            for i in read.indices.dropFirst() {
+                let a = read[i - 1], b = read[i]
+                var from = a.at, rise = max(0, b.used - high)
+                if let reset = b.reset, a.reset.map({ !Need.sameWindow($0, reset) }) ?? true,
+                   case let start = reset.addingTimeInterval(-Sub.week), start > a.at, start < b.at {
+                    (from, rise, high) = (start, b.used, b.used)
+                } else if Self.restarts(from: high, to: b.used, next: i + 1 < read.count ? read[i + 1].used : nil) {
+                    (rise, high) = (b.used, b.used)
+                } else {
+                    high = max(high, b.used)
+                }
+                if b.at > since { points += rise * b.at.timeIntervalSince(max(from, since)) / b.at.timeIntervalSince(from) }
+            }
+            if points > 0.05 { out[sub.id] = points }
+        }
+    }
+
     /// The sub's usage inside its current weekly window, from Quotas' samples
     /// and CodexBar's, ending at today's reading.
     func curve(for sub: Sub, now: Date) -> [UsagePoint] {

@@ -280,19 +280,21 @@ final class PipelineItemController {
         return NSImage.bar(NSSize(width: total, height: h)) { _ in
             var x: CGFloat = 0
             for i in 0..<n {
+                let alpha: CGFloat = i == n - 1 ? 1 : 0.75
+                let stack = day24.map { hours in hours[24 - n + i] > 0 ? max(1, barH * CGFloat(hours[24 - n + i]) / top) : 0 }
+                var y = y0
+                NSGraphicsContext.saveGraphicsState()
+                let tall = max(1, stack.reduce(0, +)), corner = BarShape.corner(min(barW, tall))
+                NSBezierPath(roundedRect: NSRect(x: x, y: y0, width: barW, height: tall), xRadius: corner, yRadius: corner).addClip()
                 // A faint stub marks an hour with no merges, so the axis reads as 8 hours.
                 (ink ?? NSColor.labelColor).withAlphaComponent(0.18).setFill()
                 NSRect(x: x, y: y0, width: barW, height: 1).fill()
-                let alpha: CGFloat = i == n - 1 ? 1 : 0.75
-                var y = y0
-                for (k, hours) in day24.enumerated() {
-                    let v = CGFloat(hours[24 - n + i])
-                    guard v > 0 else { continue }
-                    let bh = max(1, barH * v / top)
+                for (k, bh) in stack.enumerated() where bh > 0 {
                     (ink ?? colors24[k]).withAlphaComponent(alpha).setFill()
                     NSRect(x: x, y: y, width: barW, height: bh).fill()
                     y += bh
                 }
+                NSGraphicsContext.restoreGraphicsState()
                 x += barW + gap
             }
             x += 2 - gap

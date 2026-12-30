@@ -345,7 +345,7 @@ struct QuotasView: View {
     private func section(_ title: String, _ subs: [Sub], openAI: Bool = false) -> some View {
         let key = String(title.prefix { $0 != " " }), open = isOpen(key)
         let openAIBar: [Sub] = [], room: [Double] = [], roomColors: [Color] = [], words: [String] = []
-        let columns = widths, unread = self.unread
+        let columns = widths
         // The band counts Claude only, and a Codex account can share a Claude one's name.
         let lost = key == "Claude" ? store.expiring?.now ?? [:] : [:]
         return VStack(alignment: .leading, spacing: 0) {
@@ -354,8 +354,9 @@ struct QuotasView: View {
                     SectionTitle(title)
                     FoldChevron(open: open)
                     Spacer(minLength: 8)
-                    // Open, the rows show each account, so the header shows only what their colors mean.
-                    if open, key == "Claude" {
+                    // Open, the rows show each account, so the header shows only what their colors mean. Other's says it only
+                    // while Claude's, right above, doesn't.
+                    if open, key == "Claude" || (!(isOpen("Claude") && store.claude.contains { $0.used2h != nil }) && subs.contains { $0.used2h != nil }) {
                         RecentUse.Key(starts: subs.contains { $0.takesNew == true }, used: subs.contains { $0.used2h != nil },
                                       expires: subs.contains { Band.lost($0, in: lost) != nil })
                     }
@@ -400,7 +401,7 @@ struct QuotasView: View {
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, open ? SectionTitle.below - 4 : 2)
             if open { VStack(alignment: .leading, spacing: 0) { ForEach(subs) { sub in
-                SubRow(sub: sub, selected: sub.id == selected, widths: columns, expiring: Band.lost(sub, in: lost) ?? 0, unread: unread) {
+                SubRow(sub: sub, selected: sub.id == selected, widths: columns, expiring: Band.lost(sub, in: lost) ?? 0, unread: unread(sub)) {
                     #if os(iOS)
                     // The tap that ends the long press opening its curve opens nothing.
                     if shown == sub.id { return }
@@ -415,7 +416,7 @@ struct QuotasView: View {
                         get: { shown == sub.id },
                         set: { if !$0 && shown == sub.id { hovered = nil; expanded = nil } }
                     ), arrowEdge: .leading) {
-                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [], expiring: Band.lost(sub, in: lost) ?? 0, unread: unread)
+                        SubDetail(sub: sub, curve: store.curves[sub.id] ?? [], expiring: Band.lost(sub, in: lost) ?? 0, unread: unread(sub))
                             .frame(width: 340 * widen).padding(16)
                     }
             }
@@ -425,12 +426,20 @@ struct QuotasView: View {
     }
 
 
-    /// Whether cswap's reads failed for most of the window an account's current rate covers.
-    private var unread: Bool { store.burn?.darkens(Burn.current) ?? false }
+    /// Whether most of the window an account's current rate covers went unread: by cswap, or for Codex and Devin by Fleet.
+    private func unread(_ sub: Sub) -> Bool {
+        sub.kind == .claude ? store.burn?.darkens(Burn.current) ?? false
+            : Self.unread(readAt: sub.readAt ?? store.readAt[sub.kind], updatedAt: store.updatedAt)
+    }
+    /// Against the store's last refresh, not the clock: a phone's copy is as old as its toast says.
+    static func unread(readAt: Date?, updatedAt: Date?) -> Bool {
+        guard let readAt, let updatedAt else { return false }
+        return updatedAt.timeIntervalSince(readAt) > Double(Burn.current) * 30
+    }
     /// The pace averages 4 hours, so a short gap leaves it standing. Once the chart's last hour is unread, it isn't known.
     private var paceUnread: Date? { store.burn?.paceUnread }
 
-    /// The columns the Claude and Other folds share, so the bars take the rest. The name's holds the longest Claude name,
+    /// The columns the Claude and Other folds share, so the bars take the rest. The name's holds the longest name,
     /// up to about 8 characters, then room for RecentUse's numbers whether or not any account has some:
     /// sized to what was there, every bar moved 53 points when the first numbers came in.
     /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
@@ -442,8 +451,8 @@ struct QuotasView: View {
         let extraTrail: [CGFloat] = []
         let small = PlatformFont.monospacedDigitSystemFont(ofSize: PlatformFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
         let used = (["8.8"] + store.all.compactMap { $0.used2h.map(RecentUse.points) }).map { w($0, small) }.max()! + 4
-        let rate = (["8.8/h"] + store.all.compactMap { RecentUse.rate($0, unread: unread) }).map { w($0, small) }.max()! + 7
-        let longest = store.all.filter { $0.kind == .claude }.map { w($0.label, name) }.max() ?? 0
+        let rate = (["8.8/h"] + store.all.compactMap { RecentUse.rate($0, unread: unread($0)) }).map { w($0, small) }.max()! + 7
+        let longest = store.all.map { w($0.label, name) }.max() ?? 0
         return SubRow.Widths(
             name: min(max(longest, w("OpenAI", name)), w("00000000", name)) + 2 + used + rate
                 // Room for the triangle beside a name while any login is out, on every row, so the bars still start together.
@@ -821,7 +830,7 @@ struct AccountBars: View {
                     }
                 }
                 .frame(width: 3, height: h)
-                .clipShape(RoundedRectangle(cornerRadius: 1))
+                .clipShape(BarShape())
                 .overlay(alignment: .top) {
                     if let pace = sub.pace, !sub.needsLogin, sub.weekUsed >= 0 {
                         Rectangle().fill(.primary).frame(width: 4, height: 1).offset(y: h * (100 - min(100, max(0, pace))) / 100 - 0.5)
@@ -840,7 +849,7 @@ struct AccountBars: View {
 struct RecentUse: View {
     var sub: Sub
     var widths: SubRow.Widths
-    /// cswap's reads are failing, so the rate isn't known.
+    /// Its reads are failing, so the rate isn't known.
     var unread = false
     var body: some View {
         HStack(spacing: 0) {
