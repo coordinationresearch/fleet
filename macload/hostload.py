@@ -169,7 +169,7 @@ def off_list(mac):
 # to a file, a background job) keeps the run off.
 _HARMLESS = re.compile(r"(echo|printf)( .*)?|true|exit( \S+)?|\w+=\$\?|cd (?!.*\.\.)\w[\w./-]*")
 _FILTER = re.compile(r"(tail|head)( -n)?( -?\d+)?|(grep|rg)( -[A-Za-z]+)* [^-\s]\S*")
-_ASSIGN = re.compile(r"[A-Za-z_]\w*=\S*")
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=[\s\S]*")  # one word already, so a value may hold spaces
 # A word, a flag's or setting's value (an env prefix's too), or a part after a colon (a file: URL, a PATH-style
 # list) that starts at / or ~, other than a program in /usr/bin or /bin and /dev/null. On 2026-12-15 every run sent
 # to VForge with one failed at once: test files in a scratch folder or another worktree. A slash-delimited test
@@ -673,18 +673,13 @@ def process_start(pid):
 
 
 def ancestors(pid=None):
-    """pid (this process by default) and every process above it."""
+    """pid (this process by default) and every process above it. A job of gui-run.sh's is under the gui-run.sh that waits for it
+    (under_caller), so ui-hold and heavy give one answer about whose hold a run is under."""
     pid = os.getpid() if pid is None else pid
     try:
-        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=2,
-                             stdin=subprocess.DEVNULL, env=PS_ENV).stdout
+        parent = {r["pid"]: r["ppid"] for r in process_rows()}
     except (subprocess.SubprocessError, OSError):
         return {pid}
-    parent = {}
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            parent[int(parts[0])] = int(parts[1])
     found = set()
     while pid and pid not in found:
         found.add(pid)
@@ -720,9 +715,22 @@ def ui_held(r):
     return bool((r or {}).get("held"))
 
 
-def take_hold(pid, what="", folder=None, exclusive_hold=False):
+# The longest a new exclusive hold lets the runs start that can't leave its Mac and were waiting before it (lets_in,
+# 2026-12-30). In a replay of 9 of the Screen checks' holds with one slot, 5 minutes started 9 runs, 10 started 12 and 20 no more.
+LET_MAX = 10 * 60.0
+
+
+def take_hold(pid, what="", folder=None, exclusive_hold=False, let=None):
     """Records a UI hold for pid, which lasts while that process lives, until release_hold, or for HOLD_MAX_AGE
-    seconds. Taking it again renews it. exclusive_hold keeps every heavy job off this Mac (EXCLUSIVE_HOLDS)."""
+    seconds. Taking it again renews it. exclusive_hold keeps every heavy job off this Mac (EXCLUSIVE_HOLDS).
+    let gives a new hold an opening of that many seconds (lets_in). A renewal never makes or moves one."""
+    return os.path.join(folder or HOLD_DIR, str(record_hold(pid, what, folder, exclusive_hold, let)["pid"]))
+
+
+def record_hold(pid, what="", folder=None, exclusive_hold=False, let=None):
+    """take_hold, returning what the hold's file says now. A caller that gives let holds heavy's take.lock from before this call,
+    as closing an opening does: what this decides from the hold it finds, and both files it writes, can't then cross another
+    take's or a close's."""
     start = process_start(pid)
     if start is None and not pid_alive(pid):
         raise ValueError(f"no process {pid}")
@@ -730,7 +738,7 @@ def take_hold(pid, what="", folder=None, exclusive_hold=False):
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, str(pid))
     now = time.time()
-    since = now
+    since, new = now, True
     try:
         with open(path) as f:
             old = json.load(f)
@@ -739,29 +747,90 @@ def take_hold(pid, what="", folder=None, exclusive_hold=False):
             since = old.get("since") or now  # a renewal keeps the hold's age
             what = what or old.get("what") or ""
             exclusive_hold = exclusive_hold or bool(old.get("exclusive"))
+            new = False
     except (OSError, ValueError, AttributeError):
         pass
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w") as f:
-        json.dump({"pid": pid, "what": what, "since": since, "renewed": now, **({"start": start} if start else {}),
-                   **({"exclusive": True} if exclusive_hold else {})}, f)
+        record = {"pid": pid, "what": what, "since": since, "renewed": now, **({"start": start} if start else {}),
+                  **({"exclusive": True} if exclusive_hold else {})}
+        json.dump(record, f)
+    if new and let is not None:  # before the hold shows, so nobody sees it without its opening
+        sweep_openings(folder)
+        write_opening(record, now + min(let, LET_MAX), folder)
     os.replace(tmp, path)
-    return path
+    return record
+
+
+# A hold's opening is in a file of its own, <pid>.let, holding {"since", "until"}: the hold it belongs to, by its start, and when
+# it ends. Closing it writes 0 there and leaves the hold's file alone. A renewal reads and rewrites that file with no lock, so an
+# end kept in it could be put back by a renewal at the same moment, or closing could bring back a hold just released.
+# Only the holder of heavy's take.lock writes one or sweeps up others'. Anyone may remove a hold's own, which can only close it.
+def write_opening(hold, until, folder=None):
+    path = os.path.join(folder or HOLD_DIR, f"{hold['pid']}.let")
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({"since": hold["since"], "until": until}, f)
+    os.replace(tmp, path)
+
+
+def sweep_openings(folder):
+    """Removes the openings whose hold is gone, as a take killed between its two files leaves."""
+    for name in os.listdir(folder):
+        if name.endswith(".let") and not os.path.lexists(os.path.join(folder, name[:-4])):
+            try:
+                os.unlink(os.path.join(folder, name))
+            except OSError:
+                pass
+
+
+def close_opening(hold, folder=None):
+    """Ends hold's opening for good. Under take.lock no run can be between its last look at the hold and its slot (heavy's
+    Slots.shut_late), so once this is done there, each run has its slot already or gets none."""
+    write_opening(hold, 0, folder)
+
+
+def openings(folder=None):
+    """Whether any hold here was taken with an opening, open or closed."""
+    try:
+        return any(name.endswith(".let") for name in os.listdir(folder or HOLD_DIR))
+    except OSError:
+        return False
+
+
+def let_until(folder, pid, since):
+    """{"let_until"} from the opening of pid's hold that began at since, or {} without one."""
+    try:
+        with open(os.path.join(folder, f"{pid}.let")) as f:
+            found = json.load(f)
+        if found["since"] == since and type(found["until"]) in (int, float):
+            return {"let_until": found["until"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {}
+
+
+def unlink_hold(path):
+    """Removes a hold's opening, then the hold. The other way round, a new hold of that pid could come between and lose its own."""
+    for name in (path + ".let", path):
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
 
 
 def release_hold(pid, folder=None):
-    folder = folder or HOLD_DIR
-    try:
-        os.unlink(os.path.join(folder, str(pid)))
-        return True
-    except OSError:
-        return False
+    path = os.path.join(folder or HOLD_DIR, str(pid))
+    there = os.path.lexists(path)
+    unlink_hold(path)
+    return there and not os.path.lexists(path)
 
 
 def holds(folder=None, skip=()):
     """This Mac's live UI holds, oldest first, as {"pid", "what", "since", "renewed"}. A hold whose process has
     exited, whose pid now names a different process, or that is older than HOLD_MAX_AGE without renewal, is
-    stale: it is removed and doesn't count. Holds by a pid in skip (a caller's own ancestors) are left out."""
+    stale: it is removed and doesn't count. Holds by a pid in skip (a caller's own ancestors) are left out. One taken
+    with an opening (lets_in) has "let_until" too, 0 once that is closed."""
     folder = folder or HOLD_DIR
     try:
         names = os.listdir(folder)
@@ -769,9 +838,9 @@ def holds(folder=None, skip=()):
         return []
     found = []
     for name in names:
+        path = os.path.join(folder, name)
         if not name.isdigit():
             continue
-        path = os.path.join(folder, name)
         try:
             with open(path) as f:
                 record = json.load(f)
@@ -782,17 +851,70 @@ def holds(folder=None, skip=()):
         expired = time.time() - (record.get("renewed") or record.get("since") or 0) > HOLD_MAX_AGE
         gone = not pid_alive(pid) if start is None else bool(record.get("start") and record["start"] != start)
         if expired or gone:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            unlink_hold(path)
             continue
         if pid in skip:
             continue
         found.append({"pid": pid, "what": record.get("what") or "", "since": record.get("since") or 0,
                       "renewed": record.get("renewed") or record.get("since") or 0,
-                      **({"exclusive": True} if record.get("exclusive") else {})})
+                      **({"exclusive": True} if record.get("exclusive") else {}),
+                      **let_until(folder, pid, record.get("since"))})
     return sorted(found, key=lambda h: h["since"])
+
+
+def opening(hold, now=None):
+    """Whether an exclusive hold is still in its opening, LET_MAX after it began at most, whatever its file says."""
+    now, since, until = time.time() if now is None else now, hold.get("since") or 0, hold.get("let_until")
+    return until is not None and exclusive(hold) and since <= now < min(until, since + LET_MAX)
+
+
+def lets_in(hold, run, now=None):
+    """Whether hold, in its opening, lets run take a slot here: one that can't leave this Mac ("stays"), is no landing and
+    began waiting before the hold. run is as waiting_runs gives it, from its wait marker. heavy asks this for its own
+    run and ui-hold for every run in line, both by the whole time in that marker's name (ns)."""
+    return opening(hold, now) and run["stays"] is not False and not run["land"] and run["ns"] / 1e9 < (hold.get("since") or 0)
+
+
+def hold_options(args, allowed):
+    """({flag: value}, the command after --) from ui-hold's arguments. Raises ValueError for one it doesn't know."""
+    found, rest = {}, list(args)
+    while rest and rest[0] != "--":
+        flag = rest.pop(0)
+        if flag not in allowed or not rest:
+            raise ValueError(f"unknown option or missing value: {flag}")
+        found[flag] = rest.pop(0)
+    return found, rest[1:]
+
+
+def ui_run(args):
+    """What the arguments of a `ui-hold run` ask for. ui-hold and heavy both read them here, so they agree on what a run is called
+    and whether it waits its turn: a bench known by name never does."""
+    found, command = hold_options(args, {"--what", "--exclusive"})
+    if not command:
+        raise ValueError("run needs a command after --")
+    what = found.get("--what") or os.path.basename(command[0])
+    return {"what": what, "exclusive": found.get("--exclusive") == "yes", "waits": not exclusive({"what": what}), "command": command}
+
+
+def take_turn(pid, what="", exclusive_hold=False):
+    """Gives pid a UI hold when nobody else has one (2026-12-31): [] once it does, the holds in the way, or None while another
+    run is being given its own. Looking and taking are one step, under the flock of a file beside the holds' folder, so of two
+    runs that see a free Mac together one waits. When a process above this one holds, pid starts beside whatever else is on,
+    since that one waits for it."""
+    os.makedirs(HOLD_DIR, exist_ok=True)
+    fd = os.open(HOLD_DIR.rstrip("/") + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        live = [h for h in holds() if h["pid"] != pid]
+        if live and not {h["pid"] for h in live} & ancestors():
+            return live
+        record_hold(pid, what, exclusive_hold=exclusive_hold)
+        return []
+    finally:
+        os.close(fd)
 
 
 def hold_text(held):
@@ -1176,7 +1298,7 @@ def slot_holders(folder=SLOT_DIR, recent=RECENT, names=None, copying=None):
 
 
 # heavy's live wait markers in SLOT_DIR (heavy's WaitMarker): run-<20-digit ns>-<pid>.wait, one per heavy run that is
-# waiting to start, under its heavy's flock, holding {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned"}.
+# waiting to start, under its heavy's flock, holding {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned", "stays"}.
 # Land jobs' land-<ns>-<pid>.wait queue markers are a separate thing (heavy's land_waiting): a waiting land job has both.
 RUN_WAIT = re.compile(r"run-(\d{20})-(\d+)\.wait")
 
@@ -1199,8 +1321,9 @@ def pid_alive(pid):
 
 
 def waiting_runs(folder=SLOT_DIR, now=None, over=0.0):
-    """[{"pid", "since", "secs", "mac", "where", "cmd", "land", "pinned"}] for each heavy run waiting to start on this Mac for
-    at least over seconds, oldest first. A marker counts only while its pid is alive and its flock is held, so one a
+    """[{"pid", "since", "ns", "secs", "mac", "where", "cmd", "land", "pinned", "stays"}] for each heavy run waiting to start on
+    this Mac for at least over seconds, oldest first. since is rounded, and ns is the whole time in its name. stays is whether it can't leave this Mac, None when its marker doesn't read
+    (yet), and False from a heavy older than the field. A marker counts only while its pid is alive and its flock is held, so one a
     killed heavy left, or one whose pid was reused, doesn't count. pid and since come from the file name, so a marker
     caught mid-rewrite still counts, with only its name's fields. It writes and deletes nothing. An absent folder is no
     runs; one that can't be listed raises OSError, so a failed read never looks like an empty queue."""
@@ -1238,9 +1361,10 @@ def waiting_runs(folder=SLOT_DIR, now=None, over=0.0):
         finally:
             os.close(fd)
         body = body if isinstance(body, dict) else {}
-        found.append({"pid": pid, "since": round(since, 3), "secs": round(now - since),
+        found.append({"pid": pid, "since": round(since, 3), "ns": int(match.group(1)), "secs": round(now - since),
                       "mac": body.get("mac"), "where": body.get("where"), "cmd": body.get("cmd"),
-                      "land": bool(body.get("land")), "pinned": bool(body.get("pinned"))})
+                      "land": bool(body.get("land")), "pinned": bool(body.get("pinned")),
+                      "stays": body.get("stays") is True if body else None})
     return found
 
 
@@ -1378,6 +1502,22 @@ def untracked_slots(jobs):
     return max(1, int(sum(j["cpu"] for j in jobs) / 100.0 / JOB_CORES + 0.5))
 
 
+GUI_WAIT = re.compile(r"(?:\S*/)?zsh (?:\S.*/)?gui-run\.sh(?: |$)")
+GUI_JOB = re.compile(r"/bin/zsh -f \S.*/gui-run\.\w+/run\.zsh (\d+)")
+
+
+def under_caller(rows):
+    """rows with each job of Fleet's gui-run.sh moved from launchd to the gui-run.sh that waits for it, so a run's tree
+    holds its work. Until 2026-12-30 every Fleet test sent over SSH, about 155 a day, ran 16 workers and filled a quarter of a
+    slot, and five runs heavy put at 2.9 cores had all 18 of Forge's in use."""
+    waits = {r["pid"] for r in rows if GUI_WAIT.match(r["command"])}
+    for r in rows:
+        job = GUI_JOB.fullmatch(r["command"].strip()) if r["ppid"] == 1 else None
+        if job and int(job.group(1)) in waits:
+            r["ppid"] = int(job.group(1))
+    return rows
+
+
 def process_rows(strict=False):
     """This Mac's processes for untracked_jobs, from one ps. strict, for a reading other processes share
     (read_processes), raises when ps exits nonzero or lists no process, since a partial table hides jobs."""
@@ -1398,7 +1538,7 @@ def process_rows(strict=False):
             continue
     if strict and not rows:
         raise subprocess.CalledProcessError(done.returncode, done.args, "no processes")
-    return rows
+    return under_caller(rows)
 
 
 SSHD = re.compile(r"(?:/usr/(?:sbin|libexec)/)?sshd(?:-session|-auth)?(?::|\s|$)")

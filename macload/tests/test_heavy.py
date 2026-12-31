@@ -535,6 +535,21 @@ class RealUse(unittest.TestCase):
         self.assertEqual(w(800.0), 2.0)
         self.assertEqual(w(5.0, fresh=True), 1.0)
 
+    def test_a_gui_run_jobs_work_counts_for_the_run_that_waits_for_it(self):
+        job = "/bin/zsh -f /Users/a b/.local/state/fleet/gui-run.z3WPcj/run.zsh"
+        def rows(command, parent=1, zsh="/bin/zsh"):
+            return [{"pid": 10, "ppid": 1, "cpu": 0.1, "secs": 9, "command": "heavy -- scripts/mac.sh test"},
+                    {"pid": 11, "ppid": 10, "cpu": 0.4, "secs": 9, "command": zsh + " shell/gui-run.sh scripts/mac.sh test"},
+                    {"pid": 20, "ppid": parent, "cpu": 0.5, "secs": 9, "command": command},
+                    {"pid": 21, "ppid": 20, "cpu": 900.0, "secs": 9, "command": "bash scripts/mac.sh test"}]
+        def cpu(*a):
+            return round(heavy.hostload.tree_cpu(heavy.hostload.under_caller(rows(*a)), 10), 1)
+        for zsh in ("/bin/zsh", "/opt/homebrew/bin/zsh", "zsh"):
+            self.assertEqual(cpu(job + " 11", 1, zsh), 901.0)
+        # One whose caller is gone, one whose caller's pid is another process's now, one from an older gui-run.sh, one that isn't launchd's, and a command that names one.
+        for a in ((job + " 99",), (job + " 10",), (job,), (job + " 11", 5), ("grep " + job + " 11",), (job + " 11 x",)):
+            self.assertEqual(cpu(*a), 0.5, a)
+
     def test_tree_cpu_and_slot_holders(self):
         rows = [proc(10, 1, "heavy --here -- node scripts/check-buttons.mjs", 0.1),
                 proc(11, 10, "node scripts/check-buttons.mjs", 30.0),
@@ -3616,6 +3631,36 @@ class ExpressVerdict(unittest.TestCase):
             self.assertEqual([note(s) for s in (2, 2, 2, 25, 2, 2, 2)], ["new", "new", "short", "long", "long", "long",
                                                                         "short"])
 
+    def test_a_trial_rule_lets_in_one_run_under_its_limit(self):
+        def verdict(*args, **kw):
+            return heavy.express_verdict(history(*args, **kw), [], self.now, (1, 60.0))
+        self.assertEqual(verdict(runs(59)), "short")
+        self.assertEqual(verdict(runs(90, 59)), "short", "only the last run counts")
+        self.assertEqual(verdict(runs(2, 2, 60)), "long")
+        self.assertEqual(verdict(runs(59, peak=heavy.EXPRESS_PEAK_MB)), "big")
+        self.assertEqual(verdict([]), "new")
+        self.assertEqual(verdict(runs(2) + [[1001.5, 30.0, 1, 100]]), "short", "a failure under its limit is no evidence")
+        self.assertEqual(verdict(runs(10) + [[1001.5, 30.0, 1, 2000]]), "big", "but its peak is")
+        self.assertNotEqual(verdict(runs(10) + [[1001.5, 20.0, None, None]]), "short", "nor is a run with no outcome short")
+        self.assertEqual(self.verdict(runs(2, 2, 59)), "long", "and the usual rule is untouched")
+
+    def test_a_trial_holds_only_between_its_times_and_on_the_real_history(self):
+        real = os.path.join(heavy.hostload.STATE, "express")
+        with mock.patch.object(heavy, "EXPRESS_TRIAL", (100, 200, 1, 60.0)):
+            self.assertIsNone(heavy.express_trial(150), "a test's own store")
+            with mock.patch.object(heavy, "EXPRESS_DIR", real):
+                self.assertEqual([heavy.express_trial(t) for t in (99, 100, 199, 200)], [None, (1, 60.0), (1, 60.0), None])
+        with mock.patch.object(heavy, "EXPRESS_TRIAL", None), mock.patch.object(heavy, "EXPRESS_DIR", real):
+            self.assertIsNone(heavy.express_trial(150))
+
+    def test_a_run_killed_with_no_outcome_is_long_under_a_trial_too(self):
+        record = history(runs(2))
+        record["open"] = [[2 ** 22 + 1, self.now - 5, []]]
+        with mock.patch.object(heavy, "EXPRESS_TRIAL", (100, 200, 1, 60.0)), \
+                mock.patch.object(heavy, "pid_alive", return_value=False):
+            heavy.express_settle(record, self.now)
+        self.assertEqual(heavy.express_verdict(record, [], self.now, (1, 60.0)), "long")
+
     def test_a_failure_under_the_limit_is_no_evidence(self):
         self.assertIsNone(heavy.express_outcome(5.0, 1))
         self.assertIsNone(heavy.express_outcome(19.9, 128 + signal.SIGTERM))
@@ -4343,6 +4388,34 @@ class ExpressRun(Alone):
         self.assertRegex(lines[0], r"^heavy: slot \d+ of \d+ ")
         self.assertEqual(lines[0], f"heavy: slot 1 of 1 (express) on {heavy.mac_name('Server')}, at nice 10: this "
                                    "command's last 3 runs each took under 0.5 s.")
+
+    def test_a_trial_run_says_so_and_keeps_express_until_the_trials_limit(self):
+        key = {"shape": [self.work, ".", "sh -c trial"], "files": []}
+        heavy.express_note(key, [time.time() - 60, 30.0, 0, 50], folder=self.store)
+        slots = heavy.Slots(1, self.folder, held=list)
+        with mock.patch.object(heavy, "express_trial", return_value=(1, 60.0)):
+            kept = heavy.Express(key, folder=self.folder, store=self.store, slots=slots, trial=False)
+            self.assertFalse(kept.take(), "a run Actions would take keeps the usual rule")
+            express = heavy.Express(key, folder=self.folder, store=self.store, slots=slots)
+            self.assertTrue(express.take())
+        thread, result = self.in_thread(self.command(wait=True), express, slots)
+        self.until(lambda: os.path.exists(self.count))
+        time.sleep(self.limit + 0.3)
+        self.assertTrue(heavy.held_elsewhere(self.lock) or express.held)
+        self.assertNotIn("moved", heavy.PLACED)
+        open(self.stop, "w").close()
+        thread.join(10)
+        self.assertEqual(result, [0])
+        self.assertIn("this command's last run took under 60 s.", self.err.getvalue())
+
+    def test_a_trial_that_ends_while_a_take_waits_for_the_store_lets_nothing_in(self):
+        key = {"shape": [self.work, ".", "sh -c ended"], "files": []}
+        heavy.express_note(key, [time.time() - 60, 30.0, 0, 50], folder=self.store)
+        express = heavy.Express(key, folder=self.folder, store=self.store, slots=heavy.Slots(1, self.folder, held=list))
+        with mock.patch.object(heavy, "express_trial", side_effect=[(1, 60.0), None]):
+            self.assertFalse(express.take())
+        self.assertFalse(heavy.held_elsewhere(self.lock))
+        self.assertEqual(heavy.express_read(key, self.store)["open"], [])
 
     def test_a_short_run_records_itself_and_frees_the_lock(self):
         key, slots, express = self.start()

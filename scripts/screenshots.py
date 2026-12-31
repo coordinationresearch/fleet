@@ -336,12 +336,12 @@ MACS = [("Laptop", "laptopcomputer", "green", "daily", 7), ("Studio", "macstudio
 WORKSPACES = {
     "Laptop": [("quick", 38, "🔧 Fix login"), ("grill", 21, "🎨 Settings redesign"), ("review", 12, "📦 Release 1.4"),
                ("running", 6, "🚀 Build wave"), ("done", 50, "📝 Onboarding copy"), ("running", 17, "🔔 Quiet hours"),
-               ("running", 2, "🖼️ Image cache"), ("done", 95, "🧾 Invoice PDF"), ("later", 1500, "🌙 Dark icons")],
+               ("running", 2, "🖼️ Image cache"), ("done", 95, "🧾 Invoice PDF"), ("parked", 1500, "🌙 Dark icons")],
     "Studio": [("running", 14, "🧪 Flaky test"), ("running", 3, "🔍 Search speed"), ("peek", 9, "📈 Usage chart"),
                ("quick", 7, "🐛 Crash on resume"), ("done", 80, "🗂️ Cache cleanup"), ("running", 22, "🌐 Offline mode"),
                ("running", 41, "🔐 Passkeys"), ("running", 8, "📤 Bulk export"), ("review", 26, "🧮 Totals row"),
                ("done", 130, "🪵 Log rotation"), ("running", 1, "🧱 Schema move"), ("running", 33, "🎯 Drag and drop")],
-    "Mini": [("review", 31, "🧭 Nav bar"), ("running", 11, "⚡ Cold start"), ("later", 600, "🧹 Old flags"),
+    "Mini": [("review", 31, "🧭 Nav bar"), ("running", 11, "⚡ Cold start"), ("parked", 600, "🧹 Old flags"),
              ("running", 19, "📱 iPad layout"), ("done", 64, "🔤 Font sizes"), ("running", 5, "🧵 Thread view")],
     "Air": [("running", 24, "📚 Docs search"), ("done", 45, "🔗 Link checker")],
 }

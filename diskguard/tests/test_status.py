@@ -1,4 +1,4 @@
-import importlib.util, json, os, tempfile, unittest
+import importlib.util, json, os, tempfile, unittest, unittest.mock
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("disk_guard", os.path.join(HERE, "disk-guard.py"))

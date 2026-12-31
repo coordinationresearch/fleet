@@ -1352,6 +1352,80 @@ class Worktrees(Base):
         self.assertFalse(os.path.lexists(loose))
         self.assertTrue(os.path.isdir(kept))
 
+    def test_a_worktree_git_names_through_the_old_folders_link_goes_too(self):
+        # Atlas on 2026-12-30: git still named 19 of them under ~/.superset, a link to ~/.paradev since November. Every
+        # pass snapshot each one, refused to delete it, and left one more ref, 9 for each by the evening.
+        self.session_wt("App/other")
+        old, new = self.dir("old-home"), os.path.join(self.d, ".paradev")
+        self.g("worktree", "add", "-q", "--detach", os.path.join(old, "App", "claude", "flaky-1"))
+        self.g("worktree", "add", "-q", "--detach", os.path.join(old, "App", "claude", "mine"))
+        shutil.move(os.path.join(old, "App", "claude"), os.path.join(new, "worktrees", "App", "claude"))
+        shutil.rmtree(old)
+        os.symlink(os.path.join(new, "worktrees"), old)
+        loose, kept = (os.path.join(new, "worktrees", "App", "claude", n) for n in ("flaky-1", "mine"))
+        self.paradev(os.path.join(old, "App", "claude", "mine"), os.path.join(new, "worktrees", "App", "other"))
+        self.assertIn(os.path.join(old, "App", "claude", "flaky-1"), self.g("worktree", "list"))
+        self.assertEqual(dg.cache_worktrees([self.repo]), [(self.repo, loose, dg.OWN_WORKTREE_HOURS)])
+        self.assertEqual(self.prune(), 1)
+        self.assertFalse(os.path.lexists(loose))
+        self.assertNotIn("flaky-1", self.g("worktree", "list"))
+        self.assertTrue(os.path.isdir(kept))
+
+    def test_a_link_changed_while_the_list_is_read_never_passes_one_folder_for_another(self):
+        # Land review 1: the checks passed one folder and the list held another.
+        self.session_wt("App/other")
+        self.paradev(os.path.join(self.d, ".paradev", "worktrees", "App", "other"))
+        root = os.path.join(self.d, ".paradev", "worktrees", "App")
+        old, away = self.dir("old-home"), self.dir("away")
+        self.g("worktree", "add", "-q", "--detach", os.path.join(old, "claude", "flaky-1"))
+        shutil.move(os.path.join(old, "claude"), os.path.join(root, "claude"))
+        os.symlink(os.path.join(root, "claude"), os.path.join(old, "claude"))
+        for turn in range(1, 6):
+            link, calls, real = os.path.join(old, "claude"), [0], os.path.realpath
+
+            def realpath(p, *a, **k):
+                if str(p).startswith(link):
+                    calls[0] += 1
+                    if calls[0] == turn:
+                        os.remove(link)
+                        os.symlink(away, link)
+                return real(p, *a, **k)
+            with mock.patch.object(dg.os.path, "realpath", realpath):
+                found = [p for _, p, _ in dg.cache_worktrees([self.repo])]
+            self.assertEqual([p for p in found if not p.startswith(root + "/")], [], turn)
+            os.remove(link)
+            os.symlink(os.path.join(root, "claude"), link)
+
+    def test_a_name_that_now_leads_to_another_worktree_of_the_same_name_is_skipped(self):
+        # Land review 2: two folders can each hold a flaky-1 of one repo.
+        other = self.session_wt("App/other/flaky-1")
+        root, old = os.path.join(self.d, ".paradev", "worktrees", "App"), self.dir("old-home")
+        self.g("worktree", "add", "-q", "--detach", os.path.join(old, "claude", "flaky-1"))
+        shutil.move(os.path.join(old, "claude"), os.path.join(root, "claude"))
+        link = os.path.join(old, "claude")
+        os.symlink(os.path.join(root, "claude"), link)
+        named = os.path.join(link, "flaky-1")
+        self.assertTrue(dg.is_entry(os.path.join(root, "claude", "flaky-1"), named))
+        self.assertFalse(dg.is_entry(other, named))
+        os.remove(link)
+        os.symlink(os.path.dirname(other), link)
+        self.paradev(other)
+        self.assertEqual(dg.cache_worktrees([self.repo]), [])
+        os.remove(os.path.join(self.d, ".paradev", "host", "org", "host.db"))
+        self.paradev()  # no workspace names it either: it goes under its own name alone, never the other's
+        with mock.patch.object(dg, "is_entry", wraps=dg.is_entry) as asked:
+            self.assertEqual([p for _, p, _ in dg.cache_worktrees([self.repo])], [other])
+        asked.assert_called_once_with(other, named)
+
+    def test_a_link_where_a_worktree_was_stays_a_link(self):
+        wt = self.session_wt("App/claude/flaky-1")
+        self.paradev()
+        moved = os.path.join(self.d, ".paradev", "worktrees", "App", "claude", "moved")
+        os.rename(wt, moved)
+        os.symlink(moved, wt)
+        self.assertEqual(self.prune(), 0)
+        self.assertTrue(os.path.isdir(moved) and os.path.islink(wt))
+
     def test_no_worktree_of_paradevs_goes_when_its_workspaces_cant_be_read(self):
         self.session_wt("App/claude/flaky-1")
         self.assertEqual(dg.cache_worktrees([self.repo]), [])  # no host database

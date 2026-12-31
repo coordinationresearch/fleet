@@ -291,7 +291,8 @@ final class BatteryStore {
     @ObservationIgnored private var saverReadAgain = false
 
     /// Shows saver's read, unless it's the mode from before a mode-row press that hasn't settled (`saverPress`).
-    private func take(_ s: SaverState?) {
+    private func take(_ read: SaverState?) {
+        var s = read?.shown
         saverRead = s
         if let p = saverPress {
             // An End check-in that saver took while a move runs reads as Check-in, ending: show that, not the press.
@@ -299,7 +300,6 @@ final class BatteryStore {
             saverPress = nil
         }
         if let mode = s?.mode, mode != failedIn, saverTrouble != nil { powerFailed = nil; fansFailed = nil }
-        var s = s
         if let p = lowPress {
             if s?.mode == "out", p.setsAside(s?.low_power, now: .now) { s?.low_power = p.value } else { lowPress = nil }
         }
@@ -347,7 +347,8 @@ final class BatteryStore {
         guard let s = saver, s.mode != mode else { return }
         if saverPress == nil, lowPress == nil { saverRead = s }
         lowPress = nil  // the new mode sets its own Low Power Mode
-        saverPress = Pressed(value: mode, from: s.mode)
+        // An End check-in can come before saver read the Check in, so reads of the mode before that one are old too.
+        saverPress = Pressed.replacing(saverPress, with: mode, from: s.mode)
         saver = SaverState.expecting(mode, from: s)
         if hold { settleSaver(ran: true) }
     }
@@ -418,9 +419,18 @@ final class BatteryStore {
     /// The mode those two are about: once saver reads another, they go.
     @ObservationIgnored private var failedIn: String?
 
-    /// A mode-row press saver hasn't confirmed yet: the row's buttons wait, so End check-in can't run before the
-    /// Check in it would end.
+    /// A mode-row press saver hasn't confirmed yet: the row's buttons wait, except End check-in (`canEndCheckIn`).
     var saverPending: Bool { saverPress != nil }
+
+    /// Whether End check-in works. On this Mac it does from the moment Check in is pressed: saver stops a check-in pressed
+    /// before it, even one that hasn't started (`--pressed`). On 2026-12-30 it stayed gray for up to 20 seconds while
+    /// Check-in waited for Out's move. It waits until saver reads Check-in on the phone, which sends no press time, and
+    /// with an older saver.py, which ignores it and reports no check_in_waiting.
+    var canEndCheckIn: Bool {
+        guard saver?.mode == "check-in", saverRunning == nil, saver?.ending != true else { return false }
+        if case .here = controlRunner, saverRead?.check_in_waiting != nil { return true }
+        return !saverPending
+    }
 
     /// The verb `saver` last ran from the mode row, while it runs.
     private(set) var saverRunning: String?

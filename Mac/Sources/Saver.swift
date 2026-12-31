@@ -29,6 +29,9 @@ struct SaverState: Codable, Equatable, Sendable {
     /// End check-in was pressed while the move ran: no more sessions start, and Check-in ends once the session moving
     /// now finishes. Nil from an older saver.py.
     var ending: Bool? = nil
+    /// A Check in waits for Out's move to finish the sessions it's on, with Check-in not on yet (saver.py's
+    /// check_in_waits, 2026-12-30). Nil from an older saver.py.
+    var check_in_waiting: Bool? = nil
     /// Out's move of this Mac's sessions to the workers (saver.py's out-move), nil out of Out or from an older saver.py.
     var out_move: OutMove? = nil
 
@@ -89,6 +92,16 @@ struct SaverState: Codable, Equatable, Sendable {
         }
     }
 
+    /// This read as the mode row shows it: a Check in that waits for Out's move is Check-in, so End check-in is there to
+    /// stop it. saver's own `mode` stays Out or off until Check-in is on, since heavy and away go by it.
+    var shown: SaverState {
+        guard check_in_waiting == true, mode != "check-in" else { return self }
+        var s = self
+        s.mode = "check-in"
+        s.move = "moving"
+        return s
+    }
+
     /// Whether Out keeps the sessions here for now. A Low power press ends that at once, before saver answers.
     var staying: Bool { out_move?.held == true && low_power != true }
 
@@ -114,9 +127,10 @@ struct SaverState: Codable, Equatable, Sendable {
     }
 
     /// `saver check-in`: turns Check-in mode on, then runs `away --move` under the lock Fleet's Away button takes
-    /// (slice 7), so Fleet runs it without lockf of its own.
-    static func checkInCommand(script: URL = script) -> (URL, [String]) {
-        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "check-in"])
+    /// (slice 7), so Fleet runs it without lockf of its own. `pressed` is when he pressed Check in: an End check-in
+    /// after it stops the check-in, even one that ran before this command got going.
+    static func checkInCommand(script: URL = script, pressed: Date = .now) -> (URL, [String]) {
+        (URL(fileURLWithPath: "/usr/bin/python3"), ["-I", script.path, "check-in", "--pressed", "\(pressed.timeIntervalSince1970)"])
     }
 
     /// `saver out` and `saver off`, which the mode row's Go out and End out run. `--outcome` ends
@@ -142,6 +156,7 @@ struct SaverState: Codable, Equatable, Sendable {
         s.why = ""
         s.move = mode == "check-in" ? "moving" : nil
         s.auto_end_in = nil
+        s.check_in_waiting = nil
         s.out_move = mode == "out" ? OutMove(state: "waiting") : nil
         s.builds_here = nil
         if mode == "out" { s.low_power = true } else if mode == "off" { s.low_power = false }

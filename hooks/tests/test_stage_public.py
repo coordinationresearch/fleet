@@ -365,9 +365,9 @@ class Filing(unittest.TestCase):
     """apply(), the forked child's work, with the ParaDev CLI faked."""
 
     def setUp(self):
-        self.saved = {k: getattr(stage, k) for k in ("STATE", "cli", "MOVE_DELAY", "log")}
+        self.saved = {k: getattr(stage, k) for k in ("STATE", "cli", "MOVE_WAITS", "log")}
         stage.STATE = tempfile.mkdtemp(dir=HOME)
-        stage.MOVE_DELAY = 0
+        stage.MOVE_WAITS = {}
         stage.log = lambda msg: None
         self.now = time.time()
         warnings.simplefilter("ignore", ResourceWarning)  # The hook leaves its lock open for the process's life.
@@ -405,6 +405,7 @@ class Filing(unittest.TestCase):
 
     def test_the_tag_after_the_name(self):
         self.assertEqual(stage.name_tag({"waiting_since": self.now - 30 * 60}, self.now), "⏳ 30m")
+        self.assertEqual(stage.name_tag({"waiting_since": self.now}, self.now), "⏳ 0m", "a turn that just ended has a time")
         self.assertEqual(stage.name_tag({"due_at": self.now + 15 * 60, "done": "3:30"}, self.now), "🟢 15m · done ~3:30")
         self.assertEqual(stage.name_tag({"due_at": self.now - 10 * 60}, self.now), "🔴 10m late")
         self.assertEqual(stage.name_tag({"limit": True}, self.now), stage.LIMIT_TAG)
@@ -425,6 +426,19 @@ class Filing(unittest.TestCase):
         stage.apply(WS, "stop", f"Running until {clock_in(40)}: the tests run.", self.now)
         self.assertTrue(ws["name"].startswith("🏃 "), ws["name"])
         self.assertIn("🟢", ws["name"])
+
+    def test_only_a_failure_or_a_dialog_waits_to_settle(self):
+        stage.MOVE_WAITS = self.saved["MOVE_WAITS"]
+        waits = {}
+        for at, kind in enumerate(("submit", "stop", "failed", "blocked")):
+            ws = self.fake("💤 🔧 Fix login" if kind == "submit" else "🏃 🔧 Fix login")
+            if kind == "blocked":
+                open(os.path.join(stage.STATE, WS + ".blocked"), "w").close()
+            with patch.object(stage.time, "sleep") as slept:
+                stage.apply(WS, kind, "Done: the login fix is merged." if kind == "stop" else "", self.now + at,
+                            prompt="yes, merge it")
+            waits[kind] = max((call.args[0] for call in slept.call_args_list), default=0)
+        self.assertEqual(waits, {"submit": 0, "stop": 0, "failed": 5, "blocked": 1.5})
 
     def test_done(self):
         ws = self.fake("🔧 Fix login")

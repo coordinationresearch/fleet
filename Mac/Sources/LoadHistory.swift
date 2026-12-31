@@ -88,10 +88,20 @@ enum LoadHistory {
             var values: [Metric: Double] = [:]
             for m in Metric.allCases {
                 let v = g.compactMap { $0.value(m) }
-                if !v.isEmpty { values[m] = v.reduce(0, +) / Double(v.count) }
+                if !v.isEmpty { values[m] = short(v.reduce(0, +) / Double(v.count)) }
             }
             return Bucket(t: Date(timeIntervalSince1970: t), values: values)
         }
+    }
+
+    /// An average to 4 digits, all a chart draws. With all 17, seven Macs' buckets passed the feed's 1 MB on 2026-12-30, and
+    /// the phone got no load history for 7 hours.
+    static func short(_ v: Double) -> Double {
+        guard v != 0, v.isFinite else { return v }
+        // Scaled by a whole power of ten, so the result is the nearest double to the short number and prints short.
+        let digits = 3 - Int(log10(abs(v)).rounded(.down)), scale = pow(10, Double(abs(digits)))
+        let out = digits >= 0 ? (v * scale).rounded() / scale : (v / scale).rounded() * scale
+        return out.isFinite ? out : v  // the scale overflows at either end, and one NaN would stop the whole part's encoding
     }
 
     /// The bucket each range averages over: 10 seconds for 10 minutes, the raw minutes up to 2 hours, then 5 minutes, 10, an hour for 7 days,
@@ -100,7 +110,11 @@ enum LoadHistory {
         r == .m10 ? 10 : r <= .h2 ? 60 : r == .h12 ? 300 : r == .d1 ? 600 : r == .d7 ? 3600 : r == .d30 ? 21600 : 86400
     }
 
-    /// Every range from one set of records: its graph's buckets and its average CPU busy
+    /// The ranges whose buckets something draws: the ones Macs offers, and 30 minutes for the summary's sparklines. The others
+    /// were a quarter of the feed's part.
+    static let drawn = Set(TimeRange.live + [.m30])
+
+    /// Every range from one set of records: its graph's buckets, when it's `drawn`, and its average CPU busy
     /// percent (nil with no records in it), keyed by the range's minutes.
     /// The ranges past 7 days come from `hourly`, each row one hour's average.
     static func summary(_ records: [Record], hourly: [Record] = [], now: Date) -> (buckets: [Int: [Bucket]], cpu: [Int: Double]) {
@@ -108,7 +122,7 @@ enum LoadHistory {
         for r in TimeRange.allCases {
             let since = now.timeIntervalSince1970 - r.seconds
             let rows = (r > .d7 ? hourly : records).filter { $0.ts > since }
-            buckets[r.minutes] = Self.buckets(rows, size: bucketSize(r))
+            if drawn.contains(r) { buckets[r.minutes] = Self.buckets(rows, size: bucketSize(r)) }
             let busy = rows.compactMap(\.busy)
             if !busy.isEmpty { cpu[r.minutes] = busy.reduce(0, +) / Double(busy.count) * 100 }
         }

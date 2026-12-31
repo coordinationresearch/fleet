@@ -33,7 +33,7 @@ A watchdog ends any run after MAX_RUN_HOURS and writes a status that names the s
 Usage: disk-guard.py [--delete | --dry-run] [--stale-hours N]
 Log: ~/.local/state/disk-guard/disk-guard.jsonl (moves to disk-guard.jsonl.1 past LOG_CAP)
 """
-import contextlib, glob, hashlib, json, os, plistlib, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import contextlib, fnmatch, glob, hashlib, json, os, plistlib, re, shutil, sqlite3, stat, subprocess, sys, tempfile, threading, time
 import unicodedata, urllib.parse
 import argparse
 
@@ -870,6 +870,20 @@ def loose_worktree(path, folders):
             and not any(at == f or at.startswith(f + os.sep) or f.startswith(at + os.sep) for f in folders))
 
 
+def is_entry(path, named):
+    """True when the worktree at path is the one git lists as named: its git folder records that very name. Another
+    checkout can have the same last part in another folder. A name git keeps as a relative path doesn't match, so it stays."""
+    try:
+        with open(os.path.join(path, ".git"), errors="surrogateescape") as f:
+            said = f.read().rstrip("\n")
+        if not said.startswith("gitdir: /"):
+            return False
+        with open(os.path.join(said[len("gitdir: "):], "gitdir"), errors="surrogateescape") as f:
+            return f.read().rstrip("\n") == os.path.join(named, ".git")
+    except (OSError, ValueError):
+        return False
+
+
 def cache_worktrees(repos):
     """[(repo, path, hours)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
     CACHE_WORKTREE_ROOTS or a session's scratchpad, are the land queue's checkouts in the temp folder, or are a
@@ -891,6 +905,12 @@ def cache_worktrees(repos):
             if i == 0 or not fields[0].startswith("worktree ") or "bare" in fields:
                 continue
             path = fields[0][len("worktree "):]
+            # Git keeps the name a worktree was made under. One made in ~/.superset before that became a link to ~/.paradev
+            # is named through the link, which remove_tree refuses, so its folder is resolved here. The last part stays.
+            # The checks below read this path, the one that may go, so a link changed since can't pass one for another.
+            named, path = path, os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+            if path != named and not is_entry(path, named):
+                continue
             real = os.path.realpath(path)
             if real in seen:
                 continue
@@ -985,6 +1005,81 @@ def inside(folder):
         return []
 
 
+def repo_folders():
+    """Each folder REPO_GLOBS names, in its order, but for one a link leads to on a network share: nothing there is this Mac's
+    to free, and only looking makes macOS ask. On 2026-12-30 Atlas had 92 links to another Mac's share, and "python3.11 would
+    like to access files on a network volume" sat on its screen for 36 minutes. The Mac whose own drive holds those folders
+    still looks at them. A pattern is matched a level at a time, so no wildcard lists a folder on a share either. A share a
+    pattern names outright counts for that pattern."""
+    shares = network_shares()
+    for pat in REPO_GLOBS:
+        pat = os.path.expanduser(pat)
+        skip = {s for s in shares if not (pat.lower() + "/").startswith(s + "/")}
+        found = ["/"]
+        for part in filter(None, pat.split("/")):
+            if glob.has_magic(part):
+                found = [os.path.join(f, name) for f in found if not on_a_share(f, skip) for name in names_in(f, part)]
+            else:
+                found = [os.path.join(f, part) for f in found]
+        for repo in found:
+            if not on_a_share(repo, skip) and os.path.lexists(repo):
+                yield repo
+
+
+def network_shares(text=None):
+    """Where each volume that isn't on a drive in this Mac is mounted, in lower case. mount calls every other one "local". When
+    mount can't say, none is known and every folder counts: missing one could cost a worktree it borrows packages from."""
+    if text is None:
+        try:
+            text = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return set()
+    found = set()
+    for line in text.splitlines():
+        m = re.fullmatch(r".*? on (/.*) \(([^()]*)\)", line)
+        if m and "local" not in [k.strip() for k in m.group(2).split(",")]:
+            found.add(m.group(1).removeprefix(DATA).lower())
+    return found
+
+
+def names_in(folder, pattern):
+    """The names in folder that pattern matches, as glob.glob picks them, by name alone. glob.glob itself looks at what each
+    entry beside a folder leads to when that folder's own name holds a bracket, and one of those can be a link onto a share."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return [n for n in fnmatch.filter(names, pattern) if pattern.startswith(".") or not n.startswith(".")]
+
+
+def on_a_share(path, shares):
+    """True when path leads onto one of shares, through a link at any step of it, or its links never end. Each step is compared
+    before it's read, so the share itself is never touched."""
+    at, todo, links = "/", path.split("/")[::-1], 0
+    while todo:
+        part = todo.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            at = os.path.dirname(at)
+            continue
+        step = os.path.join(at, part)
+        if step.removeprefix(DATA).lower() in shares:  # /System/Volumes/Data/Volumes is /Volumes too
+            return True
+        try:
+            target = os.readlink(step)
+        except OSError:  # not a link
+            at = step
+            continue
+        links += 1
+        if links > 40:
+            return True
+        if target.startswith("/"):
+            at = "/"
+        todo += target.split("/")[::-1]
+    return False
+
+
 def lent(path):
     """True when a node_modules in another checkout links into path, so removing path would break that one's packages.
     Forge on 2026-12-27: 30 worktrees linked to one's. Looks in every checkout of path's repo and every one
@@ -993,7 +1088,7 @@ def lent(path):
     listed = ask(path, "worktree", "list", "--porcelain", "-z")
     own = {f[len("worktree "):] for f in listed.split("\0") if f.startswith("worktree ")}
     home = os.path.expanduser("~")
-    others = {p for pat in REPO_GLOBS for p in glob.glob(os.path.expanduser(pat)) if p != home}
+    others = {p for p in repo_folders() if p != home}
     for wt in sorted(own | others):
         if not os.path.lexists(os.path.join(wt, ".git")) or os.path.samefile(wt, path):
             continue
@@ -1025,17 +1120,16 @@ def prune_agent_worktrees(stale_hours):
     # has its snapshot, and takes minutes.
     stop = time.monotonic() + WORKTREE_SECONDS
     candidates, repos = [], {}
-    for pat in REPO_GLOBS:
-        for repo in glob.glob(os.path.expanduser(pat)):
-            if os.path.isdir(os.path.join(repo, ".git")) and not os.path.islink(os.path.join(repo, ".git")):
-                repos.setdefault(os.path.realpath(repo), repo)
-            for wt_root, found in worktree_folders(repo):
-                if os.path.realpath(wt_root) not in seen:
-                    seen.add(os.path.realpath(wt_root))
-                    for e in found:
-                        own = own_worktree(wt_root, e.name)
-                        candidates.append((repo, e.path, e.name, max(stale_hours, OWN_WORKTREE_HOURS) if own else stale_hours,
-                                           own, own))
+    for repo in repo_folders():
+        if os.path.isdir(os.path.join(repo, ".git")) and not os.path.islink(os.path.join(repo, ".git")):
+            repos.setdefault(os.path.realpath(repo), repo)
+        for wt_root, found in worktree_folders(repo):
+            if os.path.realpath(wt_root) not in seen:
+                seen.add(os.path.realpath(wt_root))
+                for e in found:
+                    own = own_worktree(wt_root, e.name)
+                    candidates.append((repo, e.path, e.name, max(stale_hours, OWN_WORKTREE_HOURS) if own else stale_hours,
+                                       own, own))
     found_by_name = len(candidates)
     candidates += [(repo, path, os.path.basename(path), hours, True, sessions_own(path))
                    for repo, path, hours in cache_worktrees(repos.values())]
@@ -1280,9 +1374,9 @@ TEMP_LEFTOVER_HOURS = 3  # far past either's longest run, and a live one has its
 def temp_leftovers(root, cutoff, index):
     """[(folder's own time, path)] of the TEMP_LEFTOVERS folders in root, oldest first, leaving out any that changed
     since cutoff or that index has open."""
-    found = []
-    for e in scan_safe(root):
-        if not TEMP_LEFTOVERS.fullmatch(e.name) or not e.is_dir(follow_symlinks=False):
+    found, listed = [], [e for e in scan_safe(root) if TEMP_LEFTOVERS.fullmatch(e.name)]
+    for e in listed:
+        if not e.is_dir(follow_symlinks=False):
             continue
         try:
             own = launch_time(e.stat(follow_symlinks=False))
@@ -1801,30 +1895,29 @@ def drop_idle_worktree_builds():
     now = time.time()
     seen = set()
     dropped = 0
-    for pat in REPO_GLOBS:
-        for repo in glob.glob(os.path.expanduser(pat)):
-            for wt in [e.path for _, found in worktree_folders(repo) for e in found]:
-                real = os.path.realpath(wt)
-                if real in seen or not os.path.isdir(wt) or os.path.islink(wt):
-                    continue
-                seen.add(real)
-                hours = build_idle_hours(wt)
-                # Cheapest first, as in prune_agent_worktrees: the quick read, then whether anything is left to drop,
-                # and the deep walk, node_modules too, only then. Walking every worktree deep each run kept a fifth of
-                # a core busy on both workers, and on Ember 22 worktrees git no longer knew, with nothing it may drop,
-                # were walked and logged as dropped every half hour.
-                quick = last_touched(wt, deep=False)
-                if quick is None or (now - quick) / 3600 < hours or not build_output(wt):
-                    continue
-                touched = last_touched(wt)
-                if touched is None or (now - touched) / 3600 < hours or busy(wt):
-                    continue
-                if recently_changed(wt, int(hours * 60)):
-                    continue
-                before = gib_free()
-                drop_build_output(wt)
-                log("dropped_worktree_build", path=wt, freed_gib=round(gib_free() - before, 2))
-                dropped += 1
+    for repo in repo_folders():
+        for wt in [e.path for _, found in worktree_folders(repo) for e in found]:
+            real = os.path.realpath(wt)
+            if real in seen or not os.path.isdir(wt) or os.path.islink(wt):
+                continue
+            seen.add(real)
+            hours = build_idle_hours(wt)
+            # Cheapest first, as in prune_agent_worktrees: the quick read, then whether anything is left to drop,
+            # and the deep walk, node_modules too, only then. Walking every worktree deep each run kept a fifth of
+            # a core busy on both workers, and on Ember 22 worktrees git no longer knew, with nothing it may drop,
+            # were walked and logged as dropped every half hour.
+            quick = last_touched(wt, deep=False)
+            if quick is None or (now - quick) / 3600 < hours or not build_output(wt):
+                continue
+            touched = last_touched(wt)
+            if touched is None or (now - touched) / 3600 < hours or busy(wt):
+                continue
+            if recently_changed(wt, int(hours * 60)):
+                continue
+            before = gib_free()
+            drop_build_output(wt)
+            log("dropped_worktree_build", path=wt, freed_gib=round(gib_free() - before, 2))
+            dropped += 1
     return dropped
 
 
@@ -1968,13 +2061,13 @@ def main():
     start = gib_free()
     began = time.monotonic()
     timer = watchdog(start)
+    builds_dropped = 0
     # Quick, at any free space, and before any thin, so the thin also frees what a snapshot kept of them.
     PHASE[0] = "removing apps' leftover launch copies"
     clones = prune_code_sign_clones()
     leftovers = prune_temp_leftovers()
     PHASE[0] = "removing dead Claude Code sessions' temp folders"
     claude_tmp = prune_claude_tmp()
-    builds_dropped = 0
     if gib_free() < FLOOR_GIB:   # after any thin, so space it freed keeps young worktrees (land review 1)
         stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"

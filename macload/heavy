@@ -516,8 +516,9 @@ def land_waiting(folder, mine=None):
 class WaitMarker:
     """A live record of this run while it waits to start, so a watcher of long waits can count them before they end:
     run-<ns>-<pid>.wait in the slot folder, under this process's flock, holding
-    {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned"}. hostload.waiting_runs reads them. pinned is
-    whether the caller ran `heavy --here`, so the conductor's W row leaves the wait out, as it does an ended pin.
+    {"v": 1, "pid", "since", "mac", "where", "cmd", "land", "pinned", "stays"}. hostload.waiting_runs reads them. pinned is
+    whether the caller ran `heavy --here`, so the conductor's W row leaves the wait out, as it does an ended pin. stays is
+    whether the run can't leave this Mac, for that or another reason (main), which an exclusive hold's opening asks.
 
     begin(where) makes it the first time a run waits, and later calls rewrite where in place. end() removes it once
     the command starts (here, in express, or on another Mac's started line), and run_main removes it when heavy
@@ -532,9 +533,9 @@ class WaitMarker:
     def __init__(self, folder=None):
         self.folder = folder
         self.command = None
-        self.pinned = False
+        self.pinned, self.stays = False, False
         self.ended = False
-        self.lock, self.since, self.where = None, None, None
+        self.lock, self.since, self.where, self.ns = None, None, None, None  # ns: the time in its file's name, since in full
         self.previous = {}
         self.taken = None  # Slots.take: gives back the turn of a run that has its slot, until its command starts (end)
         self.guard = threading.RLock()
@@ -562,6 +563,7 @@ class WaitMarker:
         ns = time.time_ns()
         self.catch()  # and self.lock, before the file: a signal between the two would leave it
         self.lock, self.since, self.where = FileLock(os.path.join(folder, f"run-{ns:020d}-{os.getpid()}.wait")), ns / 1e9, None
+        self.ns = ns
         try:
             taken = self.lock.take()
         except Exception:
@@ -586,7 +588,7 @@ class WaitMarker:
             pass
         body = json.dumps({"v": 1, "pid": os.getpid(), "since": round(self.since, 3), "mac": here,
                            "where": self.where, "cmd": self.command, "land": bool(hostload.LAND[0]),
-                           "pinned": self.pinned})
+                           "pinned": self.pinned, "stays": self.stays})
         # One write over the old body, padded with spaces to its length and never truncated first, so a reader sees
         # the old body or the new one, never an empty file that reads as unpinned.
         data = body.encode()
@@ -1377,7 +1379,10 @@ class Slots:
     counts as taken, and for a command that drives UI (ui) so does any hold, since two UI runs at once spoil each
     other. A hold by this process or one above it doesn't count: a UI check's own builds still run. offscreen,
     the script projects.passes_hold returned for the command, lets it take a slot through a hold, since
-    that script draws only offscreen windows.
+    that script draws only offscreen windows. An exclusive hold taken with an opening (ui-hold take --let-waiting) stops no
+    run that can't leave this Mac (stays) and was waiting before it, until the opening ends (hostload.lets_in). Such a run
+    goes in its usual turn, but waits for none of the runs that hold stops. ui-hold closes the opening under take.lock before it
+    returns, and take() looks at the holds again under it, so a run has its slot by then or gets none (shut_late).
 
     count is a number, or a function that returns one at each try: hostload's slot math, which grows and
     shrinks with this Mac's free cores and memory. Tries take a lock in the slot folder in turn, so two
@@ -1436,25 +1441,27 @@ class Slots:
         self.word = None  # claim(): the number of the word it claims with. A try that fails keeps an ask file, no place in line
         self.gone = lambda: False  # serve_claim: whether its sender's connection ended
         self.stopped = False  # the last try never came to the slots: a hold or a saver mode stops this run
+        self.stays = False  # main(): this run can't leave this Mac
+        self.let_by = []  # the exclusive holds whose opening lets this run in, at the last try
+        self.held_from = None  # when the last try found an exclusive hold in the way (note_held)
+        self.holding = False  # this process has the UI hold its command's ui-hold runs under (no_turn)
 
     def take(self):
         """The slot's number, or None when all are held, the daily Mac is in a battery saver mode (zero slots,
         whatever the command), or a hold stops this command (an exclusive one, or any for a UI run), unless the
         command is an offscreen check, or this Mac is rented and the command off its list (elsewhere)."""
         self.arrive()
-        self.preparing, self.wanted, self.stopped = False, [], True
+        self.preparing, self.wanted, self.stopped, self.let_by = False, [], True, []
         if self.elsewhere:
             self.why = self.elsewhere
             self.unqueue()
             return None
         held = self.held()
         beside = False
+        blocking, self.let_by = self.stopping(held)
+        self.note_held(not self.offscreen and any(map(hostload.exclusive, blocking)))
         if held:
-            blocking = [h for h in held if hostload.exclusive(h)] or (held if self.ui else [])
-            shown = blocking or held
-            since = shown[0].get("since")
-            age = f", for {hold_age(time.time() - since)} so far" if since else ""
-            hold_why = f"{hostload.hold_text(shown)} holds this Mac{age}"
+            hold_why = self.hold_why(blocking or self.let_by or held)
             if not self.offscreen and blocking:
                 self.why = hold_why  # Notes's land reads this line as written
                 if self.land:
@@ -1470,7 +1477,7 @@ class Slots:
         self.why, self.passing, self.stopped = None, bool(held), False
         if not self.land:
             self.who.project()  # before the lock: it may run git
-        turn = self.take_turn()
+        turn, let_word = self.take_turn(), None
         try:
             mine = self.own_ask()  # first: it says when this run started waiting
             if self.stale(mine):
@@ -1489,13 +1496,20 @@ class Slots:
                 self.keep_place(me, mine)
                 return None
             if reserved:
-                return self.take_land(max(self.count, len(busy)))
+                if self.shut_late() or self.no_turn():
+                    return None
+                number = self.take_land(max(self.count, len(busy)))
+                if number is None:
+                    self.end_turn()
+                return number
             if ahead is not None:
                 self.keep_place(me, mine)
                 return None
-            if beside and not self.told:
+            if beside and not self.told and not self.let_by:
                 self.told = True
                 self.out(f"{hold_why}; this run goes beside it at nice 10, since only an exclusive hold stops builds.")
+            if self.shut_late() or self.no_turn():
+                return None
             for i in range(1, top + 2):
                 if i in busy:
                     continue
@@ -1505,6 +1519,9 @@ class Slots:
                     if not self.land:
                         self.turn = self.own_turn(mine) or note_turn(self.folder, me, self.others, self.before)
                     self.took = PLACED["class"] = "land" if self.land else "edit" if me.edit else "ordinary"
+                    if self.let_by:
+                        PLACED["let_in"] = True
+                        let_word = f"{self.hold_why(self.let_by)}, but this run waited before it and can't leave this Mac, so it takes a slot first."
                     if PLACED.get("order") == "old receiver":
                         del PLACED["order"]  # it was sent to one, which never started it
                     if self.marker:
@@ -1512,10 +1529,96 @@ class Slots:
                     self.unqueue()
                     WAIT.hold(self.unstarted_soon)
                     return i
+            self.end_turn()
             self.keep_place(me, mine)
             return None
         finally:
             turn.release()
+            if let_word:
+                self.out(let_word)  # after take.lock, which ui-hold waits for: this can block
+
+    @staticmethod
+    def hold_why(shown):
+        since = shown[0].get("since")
+        age = f", for {hold_age(time.time() - since)} so far" if since else ""
+        return f"{hostload.hold_text(shown)} holds this Mac{age}"
+
+    def shut_late(self):
+        """Under take.lock, last before a slot: whether a hold with an opening stops this run by now, read again. The opening may
+        have ended or been closed since take() looked, or the hold be newer than that look. Whatever stalls after this, ui-hold
+        can't close the opening, and so can't return, before this gives take.lock back with the slot taken. Without an
+        opening here it reads nothing, and a hold taken since the look doesn't stop the run, as ever."""
+        if self.offscreen or not (self.let_by or hostload.openings()):
+            return False
+        came_by, held = self.let_by, self.held()
+        stops, self.let_by = self.stopping(held)
+        if not came_by:
+            stops = [h for h in stops if "let_until" in h]
+        if not stops:
+            return False
+        self.why, self.stopped, self.let_by = self.hold_why(stops), True, []
+        self.note_held(any(map(hostload.exclusive, stops)))
+        self.step_back()
+        return True
+
+    def step_back(self):
+        """Under take.lock, for a run a hold stops: another it doesn't stop may go first."""
+        if self.land:
+            self.queue("held")
+        else:
+            self.line.leave()
+            self.leave_line_there(locked=True)
+
+    def no_turn(self):
+        """Under take.lock, last before a slot, for a `ui-hold run` command: takes the UI hold with the slot, and says whether it
+        couldn't. A run that waited for its turn inside ui-hold would keep a slot that the check it waits for may need for a build
+        of its own. ui-hold, started below this process, finds this hold above it and starts at once."""
+        if UI_TURN[0] is None or self.running:
+            return False
+        # Both this hold and ui-hold's own show in lists of holds, so this one says which it is.
+        others = hostload.take_turn(os.getpid(), f"{UI_TURN[0]} (its turn)")
+        if others == []:
+            self.holding = True
+            return False
+        self.why, self.stopped = self.hold_why(others) if others else "another UI check is starting here", True
+        self.step_back()
+        return True
+
+    def end_turn(self):
+        if self.holding:
+            self.holding = False
+            hostload.release_hold(os.getpid())
+
+    def stopping(self, held):
+        """(the holds of held that stop this run, the exclusive ones whose opening lets it in now). It must pass every one, and a
+        UI run waits for the plain ones too."""
+        only = [h for h in held if hostload.exclusive(h)]
+        let = [h for h in only if self.let_in(h)]
+        return [h for h in only if h not in let] or ([h for h in held if h not in let] if self.waits_turn(held) else []), let
+
+    def waits_turn(self, held):
+        """Whether the plain holds in held stop this run: they do a UI run, unless a process above it holds too, as in take_turn.
+        That one waits for it, so two holders whose runs each waited for the other would never end."""
+        return bool(held) and self.ui and not any(h["pid"] != os.getpid() for h in self.under_own_hold())
+
+    def let_in(self, hold):
+        """hostload.lets_in for this run, by the time in its wait marker's name and not by arrived: ui-hold sees only the marker."""
+        if hold.get("let_until") is None or not WAIT.live or self.offscreen:
+            return False  # an offscreen script passes every hold anyway
+        return hostload.lets_in(hold, {"ns": WAIT.ns, "stays": self.stays, "land": self.land})
+
+    def note_held(self, stopped):
+        """Counts the seconds an exclusive hold stops this run, for the placement log: from each try that finds one to the next."""
+        now = None if self.running else time.monotonic()
+        if self.held_from is not None and now is not None:
+            PLACED["held"] = PLACED.get("held", 0.0) + now - self.held_from
+        self.held_from = now if stopped else None
+
+    @staticmethod
+    def stopped_by(ask, holds):
+        """Whether one of holds stops the run of ask, by what its file says (stops). An older heavy's says nothing."""
+        return ask.body.get("stops") == "any" and bool(holds) or \
+            ask.body.get("stops") == "exclusive" and any(map(hostload.exclusive, holds))
 
     def short(self):
         """Why this Mac's memory has no room for one more run from another Mac, or None. Such a run is checked again after its copy
@@ -1599,6 +1702,10 @@ class Slots:
             if getattr(self.counter, "short", None) else []
         self.unkeep([ask for ask in short if not ask.land])
         asks = [ask for ask in asks if ask.land or ask not in short]
+        # Nor does one that the hold this run was let in by stops: it can't start before that ends. One with a slot keeps it.
+        kept_out = [ask for ask in asks if not ask.land and ask.state != "admitted" and self.stopped_by(ask, self.let_by)]
+        self.unkeep(kept_out)
+        asks = [ask for ask in asks if ask not in kept_out]
         if self.own_turn(mine) and mine["edit"] and not me.edit:
             self.disown(mine)
         given = [ask for ask in asks if ask.state == "admitted"]
@@ -1613,12 +1720,12 @@ class Slots:
         landing = [ask for ask in asks if ask.land]
         lands = sorted(lands + [(ask.place.ns, ask.place.token, f"on {ask.place.mac}", ask.body.get("stuck") is True) for ask in landing])
         unfit, passed = [ask for ask in landing if ask in short], set()
-        own = self.under_own_hold() if lands and not self.land else []
+        own = [*self.under_own_hold(), *self.let_by] if lands and not self.land else []
         if own:
-            # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29). One elsewhere that
+            # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29). The hold that let
+            # this run in stops them too, and the run would wait out its opening for them. One elsewhere that
             # only said it waits never tried this Mac, since its sender reads the hold, so its file says which holds stop it (stops).
-            passed = {ask.place.token for ask in landing if ask.body.get("stuck") is True or ask.body.get("stops") == "any"
-                      or ask.body.get("stops") == "exclusive" and any(map(hostload.exclusive, own))}
+            passed = {ask.place.token for ask in landing if ask.body.get("stuck") is True or self.stopped_by(ask, own)}
             lands = [land for land in lands if land[1] not in passed and not land[3]
                      and lock_note(os.path.join(self.folder, land[1])) != "held"]
         if unfit and not self.land and self.word is None and not strict and not busy \
@@ -1798,17 +1905,19 @@ class Slots:
                     return True
         return False
 
-    def leave_line_there(self):
-        """A run from another Mac that a hold stops has no place in line, so no file either, unless a slot is its own."""
+    def leave_line_there(self, locked=False):
+        """A run from another Mac that a hold stops has no place in line, so no file either, unless a slot is its own. locked: this
+        run holds take.lock."""
         if self.token and os.path.exists(self.ask_path()):
-            turn = self.take_turn()
+            turn = None if locked else self.take_turn()
             try:
                 if self.word is not None:
                     self.note_wait()  # it waits on its own Mac, where it asks again
                 else:
                     self.here_now()
             finally:
-                turn.release()
+                if turn:
+                    turn.release()
 
     def still_coming(self):
         """For a run that is here but not in line yet (its copy, another run in its folder): its file counts for another
@@ -1982,7 +2091,7 @@ class Slots:
     def shut(self):
         """Why this Mac starts nothing of this kind now, whatever its slots: a saver mode or a UI hold, as take() reads them."""
         held = self.held()
-        stops = [h for h in held if hostload.exclusive(h)] or (held if self.ui else [])
+        stops = [h for h in held if hostload.exclusive(h)] or (held if self.waits_turn(held) else [])
         return f"{hostload.hold_text(stops)} holds it" if stops else ""
 
     def unstarted(self, limit=None):
@@ -2224,6 +2333,7 @@ class Slots:
 
 
     def release(self):
+        self.end_turn()
         if self.mine:
             self.mine.release()
         self.mine, self.number, self.reserved = None, None, False
@@ -2688,10 +2798,35 @@ def long_run(command):
     return npm_script(command) in LONG_RUNS
 
 
+# What this process's command holds the Mac for when it is a `ui-hold run` (ui_turn), set in main().
+UI_TURN = [None]
+
+
+def ui_turn(command):
+    """What a `ui-hold run …` command holds this Mac for, or None for any other command, and for a named bench, which ui-hold
+    starts at once. One inside a script isn't seen: it waits in ui-hold itself, 10 minutes at most."""
+    words = command if isinstance(command, list) else [command]
+    if len(words) == 1:
+        try:
+            words = shlex.split(words[0])
+        except ValueError:
+            return None
+    if [os.path.basename(word) for word in words[:1]] != ["ui-hold"] or words[1:2] != ["run"]:
+        return None
+    try:
+        asked = hostload.ui_run(words[2:])
+    except ValueError:
+        return None  # ui-hold says what's wrong with it, and exits 2
+    return asked["what"] if asked["waits"] else None
+
+
 def holds_stop(command, config=None):
     """Whether a plain UI hold stops the command (Slots' ui), as an exclusive one stops everything: a UI check, by its name or
     its project's ui_moves. Not one that only draws pictures (draws_pictures; with no config, nobody knows that it does), which runs beside the hold as a build does. Holds overlap, so
-    until 2026-12-29 the pictures were the one thing waiting for a Mac with none: the daily run waited over 3 hours that day."""
+    until 2026-12-29 the pictures were the one thing waiting for a Mac with none: the daily run waited over 3 hours that day.
+    A `ui-hold run` waits whatever it runs (ui_turn). drives_ui doesn't name it, since that would keep it from moving."""
+    if ui_turn(command) is not None:
+        return True
     return bool(drives_ui(command))
 
 
@@ -2833,6 +2968,7 @@ def run_here(command, slot, slots, here_mac):
 EXPRESS_LIMIT = 20.0
 EXPRESS_RUNS = 3
 EXPRESS_PEAK_MB = 1500
+EXPRESS_TRIAL = None  # (start, end, runs, seconds): another rule for a while (express_trial)
 # slot_holders, slots_in_use and Slots.take count only slot*.lock, so holding this takes no slot and changes no count.
 EXPRESS_LOCK = "express.lock"
 # Each command's history, one JSON file per shape (express_update). MAC_LOAD_EXPRESS moves it, and so does
@@ -2971,37 +3107,53 @@ def express_read(key, folder=None):
     return record if express_valid(record, key) else None
 
 
-def express_short(entry):
+def express_trial(now):
+    """(runs, seconds) while EXPRESS_TRIAL runs, else None. Only on this Mac's own history: a test's scratch store, or
+    a heavy started with one, keeps EXPRESS_RUNS and EXPRESS_LIMIT whatever the day."""
+    if not EXPRESS_TRIAL or EXPRESS_DIR != os.path.join(hostload.STATE, "express"):
+        return None
+    return EXPRESS_TRIAL[2:] if EXPRESS_TRIAL[0] <= now < EXPRESS_TRIAL[1] else None
+
+
+def express_short(entry, limit=None):
     _t, secs, code, peak = entry
-    return code == 0 and secs < EXPRESS_LIMIT and (peak is None or peak < EXPRESS_PEAK_MB)
+    return code == 0 and secs < (limit or EXPRESS_LIMIT) and (peak is None or peak < EXPRESS_PEAK_MB)
 
 
-def express_window(entries, opened, now):
-    """The last EXPRESS_RUNS counting runs to finish: a pass, or any run of EXPRESS_LIMIT seconds or more. entries
+def express_window(entries, opened, now, rule=None):
+    """The last EXPRESS_RUNS counting runs to finish: a pass, or any run of EXPRESS_LIMIT seconds or more, or rule's
+    (runs, seconds) in their place. entries
     are in the order they were written, which is the order the runs finished; start times never order them, since
     a long run starts before short ones that finish first, and the wall clock can step back. An open mark that old
     counts as a long run after every finished one, since its run hasn't finished."""
-    counting = [e for e in entries if e[2] == 0 or e[1] >= EXPRESS_LIMIT]
-    counting += [[t, max(EXPRESS_LIMIT, now - t), None, None] for t in opened if now - t >= EXPRESS_LIMIT]
-    return counting[-EXPRESS_RUNS:]
+    count, limit = rule or (EXPRESS_RUNS, EXPRESS_LIMIT)
+    # A failure between EXPRESS_LIMIT and a longer rule's limit says nothing of the length, but its peak still counts,
+    # and so does a run with no outcome (express_settle).
+    counting = [e for e in entries if e[2] in (0, None) or e[1] >= limit
+                or (e[3] is not None and e[3] >= EXPRESS_PEAK_MB)]
+    counting += [[t, max(limit, now - t), None, None] for t in opened if now - t >= limit]
+    return counting[-count:]
 
 
-def express_verdict(record, files, now):
+def express_verdict(record, files, now, rule=None):
     """"short" when the command may take the express slot, else why not: "long" (a run of EXPRESS_LIMIT or more in
     the window that decides), "big" (a peak of EXPRESS_PEAK_MB or more), or "new" (fewer than EXPRESS_RUNS runs).
     A named file with a long run in its last EXPRESS_RUNS vetoes it, and then one with a peak of EXPRESS_PEAK_MB or
-    more there. Otherwise it is short when the shape's last runs are all short, or when every named file's are."""
+    more there. Otherwise it is short when the shape's last runs are all short, or when every named file's are.
+    rule, (runs, seconds), stands in for EXPRESS_RUNS and EXPRESS_LIMIT."""
     if not record:
         return "new"
+    count, limit = rule or (EXPRESS_RUNS, EXPRESS_LIMIT)
     marks = record.get("open") or []
-    shape = express_window(record["runs"], [m[1] for m in marks], now)
-    windows = [express_window(record["files"].get(f, []), [m[1] for m in marks if f in m[2]], now) for f in files]
+    shape = express_window(record["runs"], [m[1] for m in marks], now, rule)
+    windows = [express_window(record["files"].get(f, []), [m[1] for m in marks if f in m[2]], now, rule)
+               for f in files]
 
     def long(window):
-        return any(e[1] >= EXPRESS_LIMIT for e in window)
+        return any(e[1] >= limit for e in window)
 
     def proven(window):
-        return len(window) >= EXPRESS_RUNS and all(express_short(e) for e in window)
+        return len(window) >= count and all(express_short(e, limit) for e in window)
 
     if any(long(w) for w in windows):
         return "long"
@@ -3011,7 +3163,7 @@ def express_verdict(record, files, now):
         return "short"
     if long(shape):
         return "long"
-    if any(not express_short(e) for w in [shape] + windows for e in w):
+    if any(not express_short(e, limit) for w in [shape] + windows for e in w):
         return "big"
     return "new"
 
@@ -3049,7 +3201,7 @@ def express_settle(record, now):
         if now - t < EXPRESS_OPEN_KEEP and pid_alive(pid):
             kept.append(mark)
             continue
-        entry = [t, round(max(EXPRESS_LIMIT, now - t), 1), None, None]
+        entry = [t, round(max(EXPRESS_LIMIT, EXPRESS_TRIAL[3] if EXPRESS_TRIAL else 0, now - t), 1), None, None]
         record["runs"].append(entry)
         for name in files:
             record["files"].setdefault(name, []).append(list(entry))
@@ -3153,16 +3305,29 @@ class Express:
     """The express slot for one command (key, from express_key). take() holds it only when the command's history
     says short, no gate closes it here, the lock in the slot folder is free, and its open mark is written, in that
     order; a step that fails gives back what the steps before it took. slots, the run's Slots, gives the battery
-    saver read and the UI holds through getattr: the public copy's Slots has no saver."""
+    saver read and the UI holds through getattr: the public copy's Slots has no saver. trial=False keeps it to
+    EXPRESS_RUNS and EXPRESS_LIMIT while EXPRESS_TRIAL runs."""
 
-    def __init__(self, key, folder=None, store=None, slots=None, out=say):
+    def __init__(self, key, folder=None, store=None, slots=None, out=say, trial=True):
         self.key, self.folder, self.store, self.slots, self.out = key, folder or SLOT_DIR, store, slots, out
         self.lock, self.mark, self.why = None, None, None
+        self.may_try, self.trial = trial, None  # trial: EXPRESS_TRIAL's (runs, seconds), as the last verdict read it
         # guard orders express_watch's slot tries against run_express's end; taking is True during a try.
         self.guard, self.taking = threading.RLock(), False
 
     def verdict(self, now=None):
-        return express_verdict(express_read(self.key, self.store), self.key["files"], time.time() if now is None else now)
+        now = time.time() if now is None else now
+        self.trial = express_trial(now) if self.may_try else None
+        return express_verdict(express_read(self.key, self.store), self.key["files"], now, self.trial)
+
+    @property
+    def limit(self):
+        return self.trial[1] if self.trial else EXPRESS_LIMIT
+
+    def proof(self):
+        """What let the command in, for its started line."""
+        count = self.trial[0] if self.trial else EXPRESS_RUNS
+        return f"last run took under {self.limit:g} s" if count == 1 else f"last {count} runs each took under {self.limit:g} s"
 
     def closed(self):
         """Why express is shut on this Mac now, or None: a battery saver mode, an exclusive UI hold by another process
@@ -3200,7 +3365,9 @@ class Express:
 
             def opened(record):
                 # Again under the store's lock: a run of the same command may have ended long since the read above.
-                if express_verdict(record, self.key["files"], mark[1]) != "short":
+                # The trial may have ended while this waited for that lock, so its rule is read again too.
+                self.trial = self.trial and express_trial(time.time())
+                if express_verdict(record, self.key["files"], mark[1], self.trial) != "short":
                     return False
                 record["open"].append(mark)
             if express_update(self.key, opened, self.store) is not None:
@@ -3241,16 +3408,16 @@ class Express:
         return self.lock is not None
 
 
-def express_for(command, mode, serve, offloaded, slots, here_mac=None):
+def express_for(command, mode, serve, offloaded, slots, here_mac=None, trial=True):
     """The run's Express, or None for a command that never uses it: --there, the other Mac's side of an offload or
     an offloaded run, a UI command, a desk test, or a cwd it can't key, and None after any error, so the run goes on
     as it did before express. Puts the key and the verdict in PLACED."""
-    if mode == "there" or serve is not None or offloaded or drives_ui(command) or getattr(hostload, "DESK", [None])[0] \
-            or getattr(slots, "elsewhere", None):
+    if mode == "there" or serve is not None or offloaded or drives_ui(command) or ui_turn(command) is not None \
+            or getattr(hostload, "DESK", [None])[0] or getattr(slots, "elsewhere", None):
         return None
     try:
         key = express_key(command, os.getcwd())
-        express = Express(key, slots=slots)
+        express = Express(key, slots=slots, trial=trial)
         PLACED["key"], PLACED["verdict"] = key, express.verdict()
     except Exception:  # noqa: BLE001 - express is an extra lane; an error in it never stops a run
         return None
@@ -3258,13 +3425,14 @@ def express_for(command, mode, serve, offloaded, slots, here_mac=None):
 
 
 def express_watch(done, express, slots, started, clock=time.monotonic):
-    """Until done is set: once the run is EXPRESS_LIMIT seconds in, try for a numbered slot every POLL seconds, as
+    """Until done is set: once the run is express.limit seconds in, try for a numbered slot every POLL seconds, as
     any waiter does, land-queue jobs going first, and give express back once one is held. The run never stops or
     starts again. PLACED["moved"] says when it moved.
     A try (Slots.take) can wait on take.lock past the run's end, and run_express doesn't wait for it: it leaves
     slots alone while express.taking says a try is under way. So a try that returns after done is set gives back
     whatever it took itself, a slot or a land job's place in line, under express.guard."""
-    if done.wait(max(0.0, EXPRESS_LIMIT - (clock() - started))):
+    limit = express.limit
+    if done.wait(max(0.0, limit - (clock() - started))):
         return
     told = False
     # The command runs, so a wait before it started, or its edit, gives it no place ahead of runs that wait.
@@ -3289,13 +3457,13 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
                 PLACED["moved"] = clock() - started
                 express.release()
         if number is not None:
-            express.out(f"{'this run' if told else f'past {EXPRESS_LIMIT:g} s, so this run'} is now in slot {number} "
+            express.out(f"{'this run' if told else f'past {limit:g} s, so this run'} is now in slot {number} "
                         f"of {shown_count(slots)} and the express slot is free.")
             return
         if not told:
             told = True
             why = getattr(slots, "why", None)
-            express.out(f"past {EXPRESS_LIMIT:g} s, so this run waits for a numbered slot like any job"
+            express.out(f"past {limit:g} s, so this run waits for a numbered slot like any job"
                         f"{f' ({why})' if why else ''}, and keeps the express slot until it has one.")
         if done.wait(POLL):
             return
@@ -3313,8 +3481,7 @@ def run_express(command, express, slots, here_mac):
     PLACED.setdefault("why", "express")
     try:
         WAIT.end()  # before run_child puts its own signal handlers in
-        say(f"slot 1 of 1 (express) on {mac_name(here_mac)}, at nice 10: this command's last {EXPRESS_RUNS} runs each "
-            f"took under {EXPRESS_LIMIT:g} s.")
+        say(f"slot 1 of 1 (express) on {mac_name(here_mac)}, at nice 10: this command's {express.proof()}.")
     except BaseException:
         express.drop()
         raise
@@ -5579,6 +5746,7 @@ def main(argv):
     for_land = hostload.LAND[0]  # whether a landing says it is its own: that keeps it on the Macs, and gives it no turn by itself
     if serve is None and mode != "here":
         hostload.CONNECT_WAIT[0] = hostload.CONNECT_SECS
+    UI_TURN[0] = ui_turn(command)
     if serve is not None:
         return serve_run(serve, command)
     here_mac = hostload.this_mac()
@@ -5599,6 +5767,7 @@ def main(argv):
         mode, announce = "here", False
     slots = Slots(slot_count(here_mac), ui=holds_stop(command))
     slots.elsewhere = elsewhere or None
+    slots.stays = WAIT.stays = mode == "here"  # --here, or a command local_reason keeps here
     # The express slot first: a command proven short reads no other Mac and takes no take.lock.
     express = express_for(command, mode, serve, offloaded, slots, here_mac)
     if express is not None and express.take():
@@ -5755,6 +5924,9 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
             "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
             "waited": None if waited is None else round(waited), "why": PLACED.get("why"),
+            # The seconds an exclusive UI hold here stopped it (Slots.note_held), and whether one's opening let it in.
+            **({"held": round(PLACED["held"])} if PLACED.get("held") else {}),
+            **({"let_in": True} if PLACED.get("let_in") else {}),
             # Whose turn it took (land, an active edit, or ordinary) and the seconds from asking to its start, here or on
             # another Mac: every path's, with a failed send's time in it. None when no Mac started it.
             # The class is what the Mac that ran it says it took its slot as (started_as), and order why that wait wasn't

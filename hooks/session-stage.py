@@ -42,6 +42,7 @@ forked child calls the ParaDev CLI, so a turn never waits on it. Nested `claude`
 `claude -p`) are skipped. State and log: ~/.local/state/session-stage.
 """
 import calendar
+import concurrent.futures
 import contextlib
 import datetime
 import fcntl
@@ -55,6 +56,7 @@ import math
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -202,9 +204,9 @@ ICONS = [f.split()[0] for f in STAGES] + [OLD_RUN]
 # A folder whose first word is one of these is a stage folder. 🕒 and ⏸ aren't: a folder he named "⏸ Paused" stays his, so
 # only the exact names are the stages (EXACT_FOLDERS).
 FOLDER_ICONS = [i for i in ICONS if i not in [f.split()[0] for f in EXACT_FOLDERS]]
-# Every move to another stage waits this long, so it doesn't yank the workspace out from
-# under his ⌘↑/⌘↓ right after he replies.
-MOVE_DELAY = 5
+# A new stage is written at once: keeping a row in its place for a moment is the sidebar's job.
+# Only these wait, in seconds, since a retry or bypass mode often answers them: 11% of failures were over within 5.
+MOVE_WAITS = {"failed": 5, "blocked": 1.5}
 CLAUDE = os.path.expanduser("~/.local/bin/claude")
 CHECK_EVERY = 2  # user replies between rename checks.
 RETRY_WAITS = (0, 30, 90, 240)  # Seconds before each try of a failed update.
@@ -734,7 +736,9 @@ def refit(base, first, last, said):
         "Replace the name only if one of these is true:\n"
         "1. It has a word or acronym that is really a typo of his or a misreading, so it names something the work was "
         "never about.\n"
-        "2. It names no subject at all, like \"Unclear task\", \"Unknown items\", \"Wrong line\" or \"This one\".\n"
+        "2. It names no subject at all, like \"Unclear task\", \"Unknown items\", \"Wrong line\" or \"This one\", or "
+        "only what he sent or asked for, like \"X post lookup\", \"Tweet insights\" or \"Link check\", and not what the post, "
+        "link or question is about.\n"
         "Otherwise keep it. He finds workspaces by name, so a name that is loose, partial, or that you could word "
         "better stays, and so does one whose work has since grown.\n"
         "First write his first prompt's opening words spelled right, then in one short line say what the work is and whether "
@@ -949,8 +953,8 @@ def name_tag(st, now):
         when = left(gap) if gap > 0 else ("due now" if gap > -1 else f"{span(-gap)} late")
         return f"{dot} {when}" + (f" · done ~{st['done']}" if st.get("done") else "")
     since = st.get("waiting_since")
-    if since and now - since >= 60:
-        return f"{WAITING} {span((now - since) / 60)}"
+    if since:  # From the first second: the sweep's next redraw can be minutes away.
+        return f"{WAITING} {span(max(0, now - since) / 60)}"
     return ""
 
 
@@ -1327,6 +1331,13 @@ def unseen_look(ws_id, line, text, transcript=None):
     return "you published a page here that he hasn't answered or closed yet" if up else None
 
 
+def nudge_ask(words):
+    return (f"Your last line says Done, but \"{words}\" reads as asking the user for an answer, so the sidebar files "
+            "this session in Quick while the chat says Done. If you do need an answer, end the turn again on `Quick:` "
+            "with the question. If you don't, end on `Done:` without those words. Change nothing else, and don't redo "
+            "any work. (session-stage hook)")
+
+
 def unseen_ask(why):
     return (f"Your last line says Done, but {why}, so the sidebar files this session in Review while the chat says Done. "
             "Done means he has nothing new to look at. End the turn again on `Review:` with what to judge, in one "
@@ -1687,20 +1698,37 @@ def answer_checkin(ws_id, line, when):
 
 
 
+# "Done: compact, then say build wave" still waits on his nudge, but "Done: answer it in the other workspace"
+# leaves nothing here for him, and neither does an optional ask: "Done: closable. To get a firm number later, say
+# measure". Only an ask: "then say X", "or reply Y". A bare noun ("its log showed the reply on
+# one line") put a Done in Quick, and so did a description: "agents now have to say Review",
+# "the new way to answer", "agents read past misheard words and say how". So "to say" counts
+# only when it's him who has to, and "and say" not after who says it.
+DONE_NUDGE = re.compile(
+    r"(?:^|[:,;.]\s*|\b(?:then|or|just|please)\s+)(?:say|reply|tell me|answer)\b|"
+    r"\band\s+tell me\b|"
+    # "sign in and answer Q2" asks. "The agents check it and say Review" doesn't: its clause opens on who does it, a word
+    # like "the" or a plural, which an instruction almost never ends as ("press", "focus" and the like aside).
+    r"(?:^\W*done\b\W*|[:,;.]\s*)(?=\w)(?!(?:the|an?|it|its|they|their|we|i|he|she|each|every|all|both|this|that|these|those|new|"
+    r"now the|(?!focus\b|discuss\b)\w+(?<!s)s)\s)[^,;:.]*?\band\s+(?:say|reply|answer)\b|"
+    r"\byou(?:'ll|'d|\s+(?:will|would|do|may|might|can|should))?\s+(?:(?:just|only|still|then|also)\s+)?"
+    r"(?:(?:have|need|get|want)\s+)?to\s+(?:say|reply|tell me|answer)\b|"
+    r"\b(?:left(?:\s+for you)?(?:\s+is)?|remember)\s+to\s+(?:say|reply|tell me|answer)\b")
+NOT_HERE = re.compile(r"\b(workspace|session|closable|later|anytime|whenever|if you (want|like|'d like))\b")
+
+
+def done_nudge(line):
+    """The words of a Done that ask him to say something, else None. A quoted title or command asks nothing."""
+    low = line.lower().replace("’", "'")
+    asks = DONE_NUDGE.search(NOT_ASKED.sub("‹quote›", low))
+    return asks.group(0).strip(" :,;.") if asks and not NOT_HERE.search(low) else None
+
+
 def stage_of(line):
     low = line.lower()
     for pattern, folder in OPENINGS:
         if pattern.search(low):
-            # "Done: compact, then say build wave" still waits on his nudge, but "Done: answer
-            # it in the other workspace" leaves nothing here for him, and neither does an
-            # optional ask: "Done: closable. To get a firm number later, say measure".
-            # Only an ask: "then say X", "or reply Y". A bare noun ("its log showed the reply on
-            # one line") put a Done in Quick.
-            if folder == DONE and re.search(r"(^|[:,;.]\s*|\b(then|or|and|just|please|to)\s+)"
-                                            r"(say|reply|tell me|answer)\b", low) \
-                    and not re.search(r"\b(workspace|session|closable|later|anytime|whenever|if you (want|like|'d like))\b", low):
-                return QUICK
-            return folder
+            return QUICK if folder == DONE and done_nudge(line) else folder
     # An agent that skipped the opening has still stopped for the user.
     return QUICK
 
@@ -2003,11 +2031,12 @@ def last_visual_ask(transcript, since, block):
     return last
 
 
-def shown_pages(transcript, since, artifacts=True):
+def shown_pages(transcript, since, artifacts=True, proof=None):
     """Each page or artifact the session or a subagent published at or after `since` (epoch seconds), as (time, its
     folder or file, None for an artifact, its title or ""), oldest first. Only one whose tool result isn't an error counts:
     a publish still pending or one that failed shows him nothing. It reads whole files: a long turn's output can push
-    the publish out of any tail."""
+    the publish out of any tail. proof(what the command printed, when it began, when it ended): only the private pages it's
+    true of."""
     out = []
     paths = [transcript] + glob.glob(os.path.join(transcript[:-len(".jsonl")], "subagents", "*.jsonl"))
     for path in paths:
@@ -2234,6 +2263,8 @@ def cron_lives(seen, began):
     """Whether a cron job last known alive at `seen` can still be: it lives in the Claude process, so one from before this
     process began counts only once CronList has named it since."""
     return not seen or not began or row_time(seen) >= began
+
+
 
 
 def timed(command):
@@ -2609,7 +2640,12 @@ RECHECK_AFTER = 1  # seconds: an apply slower than this reads the name again bef
 STALL_AFTER = 10 * 60  # seconds on one dialog or API-error stop before the sweep's own ⭐.
 STORM = 3  # More sessions than this stopped on API errors together is an outage: no ⭐ each, since each is a banner.
 STORM_WINDOW = 40 * 60  # seconds: stops this close count as together, and a login failure this recent rules a ⭐ out.
-REPAIR_BUDGET = 100  # seconds into a sweep after which it repairs no more marks.
+REPAIR_BUDGET = 100  # seconds into a sweep after which its main loop repairs no more marks.
+# The workspaces redraw_all takes at once, and the seconds into a sweep after which it starts no more: session-watch
+# kills it at 150.
+REDRAW_AT_ONCE = 6
+REDRAW_BUDGET = 120
+SWEEP_LIMIT = 140
 
 
 
@@ -3022,7 +3058,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         log(f"{ws_id[:8]} {kind} -> kept in {LATER} | {ws['name']} | {line[:80]}")
         return
     if ws and stage_now(ws, load_names(ws_id).get("icon")) != target.lower():
-        time.sleep(MOVE_DELAY)  # A newer event that lands meanwhile wins below.
+        time.sleep(MOVE_WAITS.get(given[1], 0))  # A newer event that lands meanwhile wins below.
     lock = open(os.path.join(STATE, ws_id + ".lock"), "a+")
     locks.append(lock)
     fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3080,7 +3116,9 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             new = (None if placeholder(base) else titled(first)) or repaired(first, last)
             log(f"{ws_id[:8]} repair: {base} -> {new or 'none'}")
             if new:
-                base, st["manual"] = new, False
+                # Its own guess, from the prompt alone, gets refit's look below. The branch can't show it: a session
+                # started with a branch of its own ends in other digits than the workspace's id.
+                base, st["manual"], st["guessed"] = new, False, True
     # Any other plain name keeps its words and gets an emoji, an automation run's included, once a turn has ended: by
     # then the title policy has had its try.
     if (kind == "stop" and transcript and os.path.exists(transcript) and not has_emoji(base)
@@ -3182,9 +3220,11 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             base, st["manual"], st["renamed_at"] = new, False, now
     # A name written from the first prompt alone gets one look once the agent has answered. ParaDev's own second try is
     # lost when this hook writes a countdown into the name, which it takes for a rename by hand. Only a branch ParaDev
-    # named, ending in the workspace's id, shows that a model wrote the name: `ws create --name` may be anyone's choice.
+    # named, ending in the workspace's id, or this hook's own guess shows that a model wrote the name: `ws create --name`
+    # may be anyone's choice.
     if (kind == "stop" and transcript and st.get("fit", 0) < FIT_TRIES and not cron and not st.get("manual")
-            and not st.get("renamed_at") and str(ws.get("branch") or "").endswith("-" + ws_id[:8])
+            and not st.get("renamed_at")
+            and (st.get("guessed") or str(ws.get("branch") or "").endswith("-" + ws_id[:8]))
             and has_emoji(base) and ws.get("type") != "main" and not in_workstreams(ws)):
         first, last = owner_prompts(transcript, says_the_work) if os.path.exists(transcript) else ("", [])
         said = agent_around(transcript)[1] if first else ""
@@ -3422,7 +3462,7 @@ def usage_row(event, now):
 def main():
     kind = sys.argv[1] if len(sys.argv) > 1 else ""
     if kind == "sweep":
-        return sweep()
+        return sweep_once()
     if kind == "priority":
         return priority_command(sys.argv[2:])
     if kind == "name":
@@ -3657,7 +3697,7 @@ def main():
                     "instead, and end with `Review:`. (session-stage hook)" + also)}))
                 log(f"{ws_id[:8]} stop sent back: no verify page | {due[1]} | {stands[:80]}")
                 return
-    # A Done that files as Review goes back once per stop, a retry of another check's send-back included, so the chat and the
+    # A Done that files as Review, or as Quick (done_nudge), goes back once per stop, a retry of another check's send-back included, so the chat and the
     # sidebar say the same word (unseen_look above). After the Verify check, whose `Unverified:` line or page brings this on.
     if kind == "stop" and not waiting and "format" in RULES:
         stands = held(load_names(ws_id), line)
@@ -3665,9 +3705,10 @@ def main():
         if not retry:
             with contextlib.suppress(OSError):
                 os.unlink(mark)
-        if line == stands and stage_of(stands) == DONE and not os.path.exists(mark):
+        asks = done_nudge(stands) if re.match(r"\W*done\b", stands.lower()) else None
+        if line == stands and (asks or stage_of(stands) == DONE) and not os.path.exists(mark):
             try:
-                why = unseen_look(ws_id, stands, text, event.get("transcript_path"))
+                why = asks or unseen_look(ws_id, stands, text, event.get("transcript_path"))
                 if why and not nested(parent):
                     open(mark, "w").close()  # No marker, no send-back: without one every retry would go back again.
                 else:
@@ -3676,9 +3717,9 @@ def main():
                 log(f"{ws_id[:8]} unseen page check error: {e}")
                 why = None
             if why:
-                reason = unseen_ask(why)
+                reason = nudge_ask(asks) if asks else unseen_ask(why)
                 print(json.dumps({"decision": "block", "reason": reason + also}))
-                log(f"{ws_id[:8]} stop sent back: Done files as Review | {stands[:80]}")
+                log(f"{ws_id[:8]} stop sent back: Done files as {'Quick' if asks else 'Review'} | {stands[:80]}")
                 return
     # While a check-in waits on him, the last line says what to look at (see the docstring).
     if kind == "stop" and not retry and not waiting and "checkin" in RULES:
@@ -3851,7 +3892,7 @@ def dead(st, ws, cwds, now):
                    for t in (st.get("transcript"), st.get("rollout")))
 
 
-MISSED_AFTER = 10 * 60  # Past the stop child's last retry (RETRY_WAITS and MOVE_DELAY).
+MISSED_AFTER = 10 * 60  # Past the stop child's last retry (RETRY_WAITS and MOVE_WAITS).
 
 
 def stamp_of(ts):
@@ -3928,7 +3969,10 @@ def redraw(ws_id, ws):
     renamed or refiled the workspace since `ws list` read it, or he renamed it during the sweep
     (a mark typed by hand): `ws get` reads the name again first. The next sweep tries again."""
     with open(os.path.join(STATE, ws_id + ".lock"), "a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return  # An event has it, and writes the tag itself.
         st = load_names(ws_id)
         mark, bare = split_mark(ws["name"])
         head, base, _ = split_name(bare, st.get("icon"))
@@ -3937,12 +3981,46 @@ def redraw(ws_id, ws):
         st["tag"] = name_tag(st, time.time())
         name = compose(mark, head, base, st["tag"])
         if name != ws["name"]:
-            fresh = (cli("ws", "get", ws_id, "--local") or {}).get("name") or ws["name"]
+            os.utime(os.path.join(STATE, ws_id + ".name.json"))  # A try, for redraw_all's order: one that fails goes last.
+            fresh = (cli("ws", "get", ws_id, "--local", once=True) or {}).get("name")
+            if not fresh:
+                return log(f"{ws_id[:8]} redraw skipped: its name can't be read")
             if fresh != ws["name"]:
                 return log(f"{ws_id[:8]} redraw skipped: renamed during the sweep | {fresh}")
-            cli("ws", "update", ws_id, "--local", "--name", name)
+            cli("ws", "update", ws_id, "--local", "--name", name, once=True)
         save_names(ws_id, st)
         log(f"{ws_id[:8]} redrawn | {name}")
+
+
+def redraw_all(stale, spaces, until, repairs=None):
+    """Redraws each workspace in `stale`, a few at once and none started after `until`: those written or tried longest
+    ago first, so the ones a sweep has no time for lead the next. On 2026-12-30 a sweep that wrote them one by one in
+    folder order was killed each time, and half the sidebar had no wait or one hours old. `repairs` holds each workspace's
+    mark repairs: those workspaces go first, each repaired before its own name is redrawn, so a slow one holds up no other."""
+    repairs = repairs or {}
+
+    def turn(ws_id):
+        try:
+            return os.path.getmtime(os.path.join(STATE, ws_id + ".name.json"))
+        except OSError:
+            return 0
+
+    def one(ws_id):
+        if time.time() > until:
+            return 1
+        try:
+            for run in repairs.get(ws_id, ()):
+                run()
+            if ws_id in stale:
+                redraw(ws_id, spaces[ws_id])
+        except Exception as e:
+            log(f"{ws_id[:8]} redraw error: {e}")
+        return 0
+    queue = [*repairs, *sorted(set(stale) - set(repairs), key=turn)]
+    with concurrent.futures.ThreadPoolExecutor(REDRAW_AT_ONCE) as pool:
+        unwritten = sum(pool.map(one, queue))
+    if unwritten:
+        log(f"{unwritten} of {len(queue)} workspaces left to the next sweep: the sweep ran out of time")
 
 
 def replay_state(ws_id):
@@ -4034,6 +4112,27 @@ def rename_folders(spaces):
             log(f"{ws_id[:8]} folder name error: {e}")
 
 
+def sweep_once():
+    """The sweep as a command, one at a time on this Mac. At SWEEP_LIMIT it ends with every command it started, so none
+    still writes a name once the lock is free. session-watch starts it from the daily Mac. While that Mac is asleep, this
+    Mac's revive tick does, once sweep.lock's time is old (revive/sessions.py)."""
+    os.makedirs(STATE, exist_ok=True)
+    with open(os.path.join(STATE, "sweep.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        os.utime(lock.name)
+        if os.getpgrp() != os.getpid():
+            os.setpgid(0, 0)  # A group of its own, so killpg ends what it started and nothing else.
+        signal.signal(signal.SIGALRM, lambda *_: os.killpg(0, signal.SIGKILL))
+        signal.alarm(SWEEP_LIMIT)
+        try:
+            sweep()
+        finally:
+            signal.alarm(0)
+
+
 def sweep():
     """Run every few minutes: catches what happens with no hook event, a page he closes while
     the agent sits idle, a refused dialog after the last stop, and a session whose Claude process
@@ -4046,14 +4145,15 @@ def sweep():
     live = set(spaces)
     rename_folders(spaces)
 
-    def repair(ws_id, **how):
-        """A mark's repair, never waiting on an event that holds the lock, and none after REPAIR_BUDGET. True when it
+    def repair(ws_id, by=REPAIR_BUDGET, **how):
+        """A mark's repair, never waiting on an event that holds the lock, and none after `by` seconds. True when it
         ran or failed, so the row is done for this sweep."""
-        if time.time() - started > REPAIR_BUDGET:
-            log(f"{ws_id[:8]} mark repair left to the next sweep: the sweep is past {REPAIR_BUDGET} s")
+        if time.time() - started > by:
+            log(f"{ws_id[:8]} mark repair left to the next sweep: the sweep is past {by} s")
             return False
         try:
-            remark(ws_id, block=False, **how)
+            # The new name, for the redraw after it.
+            spaces[ws_id] = dict(spaces[ws_id], name=remark(ws_id, block=False, **how)[0])
         except Busy:
             log(f"{ws_id[:8]} mark repair left to the next sweep: an event holds the workspace")
         except Exception as e:
@@ -4092,6 +4192,7 @@ def sweep():
     if seen is not None:
         archive_orphans(spaces, seen, started)
     over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
+    stale = []
     pages, paged = None, sorted(w for w in live & saved if load_names(w).get("page"))
     own = os.environ.get("TZ")  # Each workspace's times read on the clock its session said them on (st["tz"]).
     for path in glob.glob(os.path.join(STATE, "*.name.json")):
@@ -4201,7 +4302,7 @@ def sweep():
         # A workspace that belongs in a stage folder but sits in none, with a stage icon or without, files at any age,
         # once: projects that showed icons got folders on 2026-12-18, and his quiet sessions there should file too.
         unfiled = in_folders(ws) and (iconed or (ws.get("tags") or "").lower() in ("", AUTOMATION))
-        if time.time() - os.path.getmtime(path) > 2 * 86400 and not unfiled:
+        if time.time() - (mark_time(path) or 0) > 2 * 86400 and not unfiled:
             continue  # Quiet for two days.
         if st.get("last_kind") not in ("stop", "submit"):
             continue
@@ -4228,13 +4329,9 @@ def sweep():
                     save_names(ws_id, fresh)
             elif shown is False and st.get("page_seen"):
                 changed = True
-        # The tag moves with the clock, not with an event: a countdown, a wait. A redraw alone
-        # renames in place, one CLI call, so a sweep over every running row stays quick.
+        # The tag moves with the clock, not with an event: a countdown, a wait. Written last, since each takes two CLI calls.
         if not changed and name_tag(st, time.time()) != st.get("tag", ""):
-            try:
-                redraw(ws_id, ws)
-            except Exception as e:
-                log(f"{ws_id[:8]} redraw error: {e}")
+            stale.append(ws_id)
         if changed:
             try:
                 # Just after the last event's stamp, so any event newer than that still wins, and only the turn
@@ -4268,10 +4365,11 @@ def sweep():
                 os.remove(path)
         except OSError:
             pass
+    repairs = {}
     for ws_id, stuck in over.items():
         again = load_names(ws_id)
         if again.get("auto") or again.get("due"):  # Not when the replay above took it off.
-            repair(ws_id, stuck=stuck)
+            repairs.setdefault(ws_id, []).append(functools.partial(repair, ws_id, by=REDRAW_BUDGET, stuck=stuck))
     login = False
     for ws_id, stall in due:
         # The fullest window that holds this stop: each starts at a stop up to STORM_WINDOW before it.
@@ -4279,11 +4377,15 @@ def sweep():
                         for first in stopped.values() if 0 <= stall[0] - first < STORM_WINDOW), default=0)
         if stall[1] == "failed" and together > STORM:
             log(f"{ws_id[:8]} no auto ⭐: {together} sessions stopped on API errors together")
-            write_off(ws_id, stall[0])
+            try:
+                write_off(ws_id, stall[0])
+            except Exception as e:
+                log(f"{ws_id[:8]} stall write-off error: {e}")
         elif stall[1] == "failed" and login:
             log(f"{ws_id[:8]} no auto ⭐: a Claude login failed in the last {STORM_WINDOW // 60} minutes")
         else:
-            repair(ws_id, auto=stall)
+            repairs.setdefault(ws_id, []).append(functools.partial(repair, ws_id, by=REDRAW_BUDGET, auto=stall))
+    redraw_all(stale, spaces, started + REDRAW_BUDGET, repairs)
 
 
 if __name__ == "__main__":

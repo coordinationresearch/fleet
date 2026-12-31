@@ -20,7 +20,8 @@ ParaDev workspace by it, so the sidebar shows what each session waits on. Start 
   you then. Write AM or PM, and the day when it isn't today: "tomorrow" or a weekday, not a date.
 - `Done:` closable: nothing left for the user to look at, test or decide, and nothing left for you. A Done that still
   asks ("tell me if", "open", "try") or waits on something is not done. A page you published that the user hasn't
-  answered, or an `Unverified:` line, makes it a `Review:`.
+  answered, or an `Unverified:` line, makes it a `Review:`. A line that tells the user to say or answer
+  something files as `Quick:`, so ask it as one.
 - `Parked:` work you'd park. Only the user parks a workspace, so it files as Quick for them to decide.
 
 A question in the last line restates itself in full: never "see my last message", which has scrolled out of view.

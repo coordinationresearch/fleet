@@ -28,11 +28,17 @@ final class MacsTests: XCTestCase {
         XCTAssertEqual(s.cpu[120] ?? 0, (60 * 20 + 30 * 80) / 90, accuracy: 1e-9)
         XCTAssertEqual(s.buckets[30]?.count, 30)
         XCTAssertEqual(s.cpu[TimeRange.d30.minutes] ?? 0, 50, accuracy: 1e-9)
-        XCTAssertEqual(Set(s.buckets.keys), Set(TimeRange.allCases.map(\.minutes)))
+        XCTAssertEqual(Set(s.buckets.keys), [10, 30, 120, 1440, 10080, 43200, 129_600], "12 hours and 6 months are in no picker")
         // A range saved before the picks narrowed lands on the nearest one.
         XCTAssertEqual(TimeRange.pick(30), .h2)
         XCTAssertEqual(TimeRange.pick(720), .d1)
         XCTAssertEqual(TimeRange.pick(TimeRange.d182.minutes), .d90)
+    }
+
+    func testAnAverageKeepsFourDigits() {
+        let short = [84.08888888888889, 0.34444444444444444, 95_249_572.22, -54.4444, 5777.2222, 0, 0.0001234567].map(LoadHistory.short)
+        XCTAssertEqual(short, [84.09, 0.3444, 95_250_000, -54.44, 5777, 0, 0.0001235])
+        for v in [1e-306, .leastNonzeroMagnitude, .greatestFiniteMagnitude] { XCTAssertTrue(LoadHistory.short(v).isFinite) }
     }
 
     /// Macs and Battery offer 10 minutes before the ranges every picker has, and a saved 10 stays there only.
