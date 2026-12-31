@@ -2,6 +2,32 @@
 
 What each release of Fleet changed, newest first.
 
+## 0.7.1, 2026-12-31
+
+### What you'll notice
+
+Fleet 0.7.1 keeps your sessions' stages and waits up to date, and has a new icon.
+
+- With the stage hook, a session moves to its new stage as soon as its turn ends or you reply, and its wait counts from the first second.
+- Fleet's icon is now three glass sails over a green coast.
+- Disk guard, if you turned it on, no longer makes macOS ask to let Python read a network drive.
+
+### All changes
+
+#### Improved
+
+- **Build queue.** `heavy`'s log now counts the slots a run lost before its command began, and marks runs whose command never started.
+- **Clearer session names.** A name that says only what you sent, such as "Link check", changes to what the session is about once the agent has answered.
+- **Faster session status.** With the stage hook, a session moves to its new stage as soon as its turn ends or you reply, without the old 5-second wait.
+- **New app icon.** Fleet's icon is now three glass sails over a green coast.
+- **Times from the start.** A session that just finished shows its wait right away. With many sessions open, their times update sooner.
+
+#### Fixed
+
+- **Done that asks.** A Done line that only mentions the word "say" stays Done, and one that does ask you something is sent back to become a Quick.
+- **Network drives.** Disk guard, if you turned it on, skips folders that a link leads to on a network drive, so macOS no longer asks to let Python read them.
+- **Timers in scripts.** The stage hook no longer sends back a Running turn whose timer script has another loop inside it.
+
 ## 0.7.0, 2026-12-30
 
 ### What you'll notice

@@ -2690,6 +2690,26 @@ class PlacementLog(unittest.TestCase):
 
 
 
+    def test_a_row_always_counts_the_slots_taken_back_and_apart_from_the_rest(self):
+        ask = heavy.Ask(["npm", "test"])
+        row = lambda: heavy.placement(["--", "npm", "test"], 0, 9, 1, "Laptop", None)
+        with mock.patch.object(heavy, "ASK", ask), mock.patch.object(heavy, "RUN", heavy.Run()) as run:
+            for where in ("here", "there", "cloud"):
+                heavy.PLACED["where"] = where
+                self.assertEqual(row()["withdrawn"], {}, "a counted none: a row without the field is an older heavy's")
+            heavy.PLACED.update(where="there", gave_back=["Atlas"], refusals={"Atlas": {"no free slot": 4}})
+            for broken in (False, True, False):
+                error = heavy.Withdrawn("it took its slot back")
+                error.broken = broken
+                ask.withdrew("Atlas", error)
+            self.assertEqual({k: row()[k] for k in ("withdrawn", "gave_back", "refused")},
+                             {"withdrawn": {"Atlas": {"returned": 2, "broken": 1}}, "gave_back": ["Atlas"],
+                              "refused": {"Atlas": {"no free slot": 4}}})
+            self.assertEqual(row()["unstarted"], "unplaced")
+            run.told.add(None)  # A worker without receipts got the command. The earlier returns say nothing about that attempt.
+            self.assertNotIn("unstarted", row())
+            self.assertEqual(row()["withdrawn"], {"Atlas": {"returned": 2, "broken": 1}})
+
     def test_logs_the_wait_before_the_command_started(self):
         heavy.PLACED["where"] = "here"
         self.assertEqual(heavy.placement(["--", "npm", "test"], 0, 90, 1, "Laptop", None, waited=42.6)["waited"], 43)
@@ -4388,6 +4408,18 @@ class ExpressRun(Alone):
         self.assertRegex(lines[0], r"^heavy: slot \d+ of \d+ ")
         self.assertEqual(lines[0], f"heavy: slot 1 of 1 (express) on {heavy.mac_name('Server')}, at nice 10: this "
                                    "command's last 3 runs each took under 0.5 s.")
+
+    def test_a_start_refused_for_changed_inputs_is_marked_and_an_exit_3_is_not(self):
+        _key, slots, express = self.start()
+        self.assertEqual(heavy.run_express(["sh", "-c", "exit 3"], express, slots, "Server"), 3)
+        self.assertNotIn("unstarted", heavy.PLACED)
+        heavy.PLACED.clear()
+        _key, slots, express = self.start()
+        with mock.patch.object(heavy.RUN, "unchanged", lambda: False):
+            self.assertEqual(heavy.run_express(self.command(), express, slots, "Server"), 3)
+        self.assertEqual(heavy.PLACED, {"unstarted": "inputs"})
+        self.assertFalse(os.path.exists(self.count))
+        self.assertFalse(heavy.held_elsewhere(self.lock))
 
     def test_a_trial_run_says_so_and_keeps_express_until_the_trials_limit(self):
         key = {"shape": [self.work, ".", "sh -c trial"], "files": []}

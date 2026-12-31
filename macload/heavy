@@ -162,6 +162,10 @@ PLACED = {}  # where the run went: "here", "there" (the other Mac, a UI check's 
 # out, GitHub Actions...). Added 2026-12-10: the placement log alone couldn't say which of Laptop's runs were --here.
 # PLACED["at"]: time.monotonic() when the command started here or its offload began, so the log can say how long
 # it waited for a slot first. A cloud lane has none: its wait happens in the cloud.
+# PLACED["class"]: what the Mac the run was sent to says it took it as, in its answer to the claim (offload) or in its started line
+# (started_as). PLACED["took"]: what a slot here was taken as. run_class reads one or the other, and nothing else reads either.
+# What PLACED says of one send to another Mac, which Run.keep() puts aside when a second attempt is sent.
+SEND = ("where", "at", "to", "slug", "claim", "order", "class", "edit", "copied", "started_there", "mirror", "receipt", "setup")
 SILENCE = 120.0     # the other Mac stops the command after this long without a heartbeat
 LOST = 255
 # A run takes its slot and its folder on the other Mac before anything is copied there (Claims below).
@@ -1185,6 +1189,7 @@ class Ask:
         self.arrivals, self.said, self.coming = {}, 0, None
         self.mirror = None  # the folder on the other Mac this run's copy goes to: one that another run holds gives it no slot
         self.plain, self.link = set(), None  # the Macs whose heavy knows no --claim, and the claimed slot's connection (Link)
+        self.held = None  # for the placement log's claim: whether the last Mac asked holds a slot ("held"), or its heavy can't ("none")
         # {mac: why} for each that can't take this run whatever it waits for, and what counts toward it: {mac: asks in a row that
         # came to nothing}, {mac: claims since its last slot that did}
         self.never, self.unread, self.broken = {}, {}, {}
@@ -1258,6 +1263,10 @@ class Ask:
                 self.arriving()
                 self.coming = threading.Event()
                 threading.Thread(target=self.remind, args=(mac, slots, self.coming), daemon=True).start()
+        self.note_order(mac)
+
+    def note_order(self, mac):
+        """Notes for the placement log whether an older heavy has a part in this run's wait on mac."""
         if mac in self.old:
             PLACED["order"] = "old receiver"
         elif mac in self.mixed:
@@ -1518,7 +1527,7 @@ class Slots:
                     self.mine, self.number = lock, i
                     if not self.land:
                         self.turn = self.own_turn(mine) or note_turn(self.folder, me, self.others, self.before)
-                    self.took = PLACED["class"] = "land" if self.land else "edit" if me.edit else "ordinary"
+                    self.took = PLACED["took"] = "land" if self.land else "edit" if me.edit else "ordinary"
                     if self.let_by:
                         PLACED["let_in"] = True
                         let_word = f"{self.hold_why(self.let_by)}, but this run waited before it and can't leave this Mac, so it takes a slot first."
@@ -2201,7 +2210,7 @@ class Slots:
         out = ASK.out(mac)
         if out:
             return out
-        PLACED["claim"] = "none"
+        ASK.held = "none"
         if mac in ASK.old or mac in ASK.plain or os.path.exists(os.path.join(self.folder, CLAIMS_OFF)):
             return None
         self.arrive()
@@ -2240,7 +2249,9 @@ class Slots:
             ASK.arrivals[mac] = answer["since"]
         ASK.claim, ASK.link, link.mac = mac, link, mac
         link.tools = answer.get("tools") if isinstance(answer.get("tools"), dict) else {}
-        PLACED["claim"] = "held"
+        said = answer.get("class")  # for the placement log alone. A heavy from before 2026-12-30 says none
+        link.took = said if isinstance(said, str) and said in TOOK else None
+        ASK.held = "held"
         return None
 
     def take_land(self, top):
@@ -2259,7 +2270,7 @@ class Slots:
             self.queue()
             return None
         self.mine, self.number, self.reserved, self.took = lock, top + 1, True, "land"
-        PLACED["class"] = "land"
+        PLACED["took"] = "land"
         self.out(f"all {self.count} of {mac_name(self.here_mac())}'s slots are held, so this land-queue job takes "
                  "its reserved land-queue slot.")
         self.unqueue()
@@ -2923,12 +2934,20 @@ def edited(what):
     return True
 
 
+def refused_start():
+    """edited(), asked before a start here: a refusal is marked for the placement log, where a command's own exit 3 looks the same."""
+    if not edited("it doesn't run here (exit 3)"):
+        return False
+    PLACED["unstarted"] = "inputs"
+    return True
+
+
 def run_here(command, slot, slots, here_mac):
-    if edited("it doesn't run here (exit 3)"):
+    if refused_start():
         never_started(slots)
         WAIT.end()
         return 3
-    if edited("it doesn't run here (exit 3)"):  # the wait at the cap can take 15 minutes
+    if refused_start():  # the wait at the cap can take 15 minutes
         never_started(slots)
         WAIT.end()
         return 3
@@ -3472,7 +3491,7 @@ def express_watch(done, express, slots, started, clock=time.monotonic):
 def run_express(command, express, slots, here_mac):
     """run_here for a command that holds the express slot: the started line, the command at nice 10 with
     express_watch beside it, then its outcome into the history and every slot given back."""
-    if edited("it doesn't run here (exit 3)"):
+    if refused_start():
         express.drop()
         never_started(slots)
         WAIT.end()
@@ -3819,6 +3838,11 @@ class Run:
         self.frozen, self.gen, self.tools = None, None, {}
         self.prints, self.pins = {}, None  # what its last attempt is known by there (sent), and its files, when it runs alone
         self.lost, self.first, self.again = [], None, False  # the Macs that lost it, the first lost attempt, whether it may be tried again
+        # For the placement log alone: the attempts told what to run and not shown since to have never begun the command (None for one
+        # sent without a claim, whose Mac keeps no receipt), and {attempt: (its Mac, "returned" or "broken")}, the slots lost after
+        # that Mac was told what to run and before the command began. A receipt says so for each (unbegun). Ask.withdrew counts the
+        # others, and took_back has the Mac of each one it counts that belongs here.
+        self.told, self.slots_lost, self.took_back = set(), {}, []
         self.stopping, self.kept, self.result, self.why_not = False, True, None, ""
         self.parent = os.getppid()
 
@@ -3904,6 +3928,21 @@ class Run:
             raise OffloadError(f"{mac_name(hostload.this_mac())} couldn't write down what it was about to send: {error}")
         self.gen = gen
 
+    def unbegun(self, gen, found, link=None, how=None):
+        """Notes for the placement log what a receipt of attempt gen proves (never_began), the same whether it is read as the link ends
+        (settled, which gives link and how) or later, when it is the first attempt's. Its slot counts once, however often that is
+        heard. After a setup script only a return counts, since a script that failed and a link lost during one say the same."""
+        first = self.first if self.first and self.first["gen"] == gen else {}
+        link, how = link or first.get("link"), how or first.get("how")
+        proof = never_began(found, link is not None and link.scan.started)
+        if not proof:
+            return
+        self.told.discard(gen)
+        if proof == "setup":
+            first.get("row", PLACED)["setup"] = True
+        if link is not None and (proof == "never" or how == "returned"):
+            self.slots_lost[gen] = (link.mac, how)
+
     def settle(self, gen, found):
         try:
             known = {k: found[k] for k in ("state", "code") if found.get(k) is not None}
@@ -3983,10 +4022,28 @@ class Run:
                     row = {"run": run, "gen": gen, "mac": mac, "state": mine["state"], "code": one.get("code"), "at": one.get("at")}
                     body.setdefault("late", []).append(row)
                     accepted = body.get("accepted")
+                if run == ASK.token and row["state"] == state:
+                    self.unbegun(gen, one)
                 with open(os.path.join(SLOT_DIR, SENT_RUNS, "late.jsonl"), "a") as f:
                     f.write(json.dumps(dict(row, t=round(time.time()), accepted=accepted)) + "\n")
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+
+    def keep(self):
+        """Before a second attempt: what the placement log says of the first (SEND) goes aside, and what its connection still says of
+        its start goes there too. The reader may be in the middle of noting that start (Link.noting)."""
+        link = self.first["link"]
+        with link.noting:
+            self.first["row"] = link.row = {name: PLACED[name] for name in SEND if name in PLACED}
+
+    def restore(self):
+        """No second attempt ran, so the placement log is about the first again."""
+        link = self.first["link"]
+        with link.noting:
+            for name in SEND:
+                PLACED.pop(name, None)
+            PLACED.update(self.first["row"])
+            link.row = PLACED
 
     def close(self):
         """run_main's end: a run with nothing left to hear of needs no record."""
@@ -4146,6 +4203,17 @@ def is_ours(found, run, gen, prints):
     return state in SETTLED and (state != "done" or type(found.get("code")) is int)
 
 
+def never_began(found, seen):
+    """What a receipt that is_ours, or that late() matched, proves of a command that never began: "never", "setup" when a setup script
+    had begun, or None. For the placement log alone: is_ours decides what else may be done. One that has an exit code as well, that
+    names a setup script no attempt got to, or that comes after a started line (seen) contradicts itself and proves nothing."""
+    if seen or found.get("code") is not None:
+        return None
+    if found.get("state") == "never":
+        return None if found.get("setup") else "never"
+    return "setup" if found.get("state") in ("cut", "stopped") and found.get("setup") is True else None
+
+
 def receipt_from(mac, run, gen, end=False, wait=ASK_TIMEOUT, prints=None):
     """mac's receipt for an attempt. {"state": "unreachable"} when ssh says it is off, "unsure" when no answer came and nothing says
     why, "unknown" for an answer that says nothing sure of this attempt."""
@@ -4194,6 +4262,8 @@ def node_prefix(major):
 
 BASE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 BASE_ASK_S = 60  # over the 40 checkin.py waits for a line on another Mac (BASE_TIMEOUT there)
+BASE_AGAIN_S = 20  # a read that failed sooner is asked once more
+BASE_PAUSE_S = 3
 
 
 def sender_base(top, commit, project):
@@ -4263,8 +4333,12 @@ def offload(info, there_mac, command):
     """Runs command on the other Mac. Returns its exit code, or LOST when nothing says how it ended. Raises OffloadError when the
     command never started there, so the caller can run it here instead."""
     PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=info["slug"])
-    PLACED.pop("started_there", None)
-    PLACED.pop("class", None)
+    for name in ("started_there", "class", "took", "copied", "mirror", "receipt", "setup"):  # an earlier send's, or a slot's here
+        PLACED.pop(name, None)
+    if ASK.link and ASK.link.mac == there_mac and ASK.link.took:
+        PLACED["class"] = ASK.link.took
+    if ASK.held:
+        PLACED["claim"] = ASK.held
     why = stays(info, command)
     if why:
         raise StayHere(why)
@@ -4278,6 +4352,7 @@ def offload(info, there_mac, command):
         if link is None:
             try:
                 script = remote_script(command, serve, info["node"])
+                RUN.told.add(None)
                 return stream(ssh_command(hostload.MACS[there_mac]["ssh"], script, shared=False),
                               json.dumps({"files": sent}).encode() + b"\n", name, mirror)
             except NotStarted as error:
@@ -4292,6 +4367,7 @@ def offload(info, there_mac, command):
             if why or not RUN.called():
                 raise NotStarted(why or "whatever started this run has ended")
         RUN.sent(link.claim, there_mac, info, command)
+        RUN.told.add(link.claim)
         PLACED["copied"] = time.monotonic() - PLACED["at"]
         try:
             link.send(GO + json.dumps({"serve": serve, "files": sent}).encode() + b"\n")
@@ -4307,6 +4383,8 @@ def offload(info, there_mac, command):
             return LOST
     except Withdrawn as error:
         ASK.withdrew(there_mac, error)
+        if link is not None and link.claim == RUN.gen:  # it was told what to run, so its receipt decides whether the log counts it
+            RUN.took_back.append(there_mac)
         raise
     finally:
         if link is not None:
@@ -4329,6 +4407,7 @@ def by_receipt(gen, code, name, seen, where):
     if not RUN.accept(gen, code):
         tell(f"{name} finished with exit {code}, but {RUN.why_not}, so that changes nothing (exit {LOST}).")
         return LOST
+    (RUN.first["row"] if RUN.first and RUN.first["gen"] == gen else PLACED)["receipt"] = True
     tell(f"exit {code} on {name}, by its receipt. The link dropped, so the last lines it printed may be missing here.")
     return code
 
@@ -4352,6 +4431,8 @@ def settled(link, code, mirror):
     found = ask_receipt(mac, gen, RUN.prints)
     state = found["state"]
     RUN.settle(gen, found)
+    how = "returned" if code == GIVE_BACK else "broken"
+    RUN.unbegun(gen, found, link, how)  # the log's count, never ASK.withdrew's: that pauses a Mac and could leave it out
     if state == "never":
         if code == GIVE_BACK:
             raise Withdrawn(f"{name} took its slot back before the command began")
@@ -4360,7 +4441,8 @@ def settled(link, code, mirror):
     if state == "done":
         return by_receipt(gen, found["code"], name, seen, where)
     RUN.lost.append(mac)
-    RUN.first = RUN.first or {"mac": mac, "gen": gen, "prints": dict(RUN.prints), "tools": dict(link.tools), "where": where, "seen": seen}
+    RUN.first = RUN.first or {"mac": mac, "gen": gen, "prints": dict(RUN.prints), "tools": dict(link.tools), "where": where, "seen": seen,
+                              "link": link, "how": how}
     PLACED["lost"] = [hostload.mac_id(m) for m in RUN.lost]
     RUN.again = RUN.may_again(state)
     tell({"cut": f"setup began there and the command didn't, says {name}" if found.get("setup") else
@@ -4386,6 +4468,7 @@ def look_back():
     if state == "unsure":
         return f"{name} didn't answer, and nothing shows that it is still off"
     RUN.settle(gen, found)
+    RUN.unbegun(gen, found)
     if state in ("never", "unreachable"):
         return None
     if state == "done":
@@ -4403,6 +4486,7 @@ def send_run(info, mac, command, slots):
     if code != LOST or not RUN.again:
         return code
     RUN.again, first = False, RUN.first["mac"]
+    RUN.keep()
     WAIT.arm(command)
     tell("this command needs only the files its project approved for it and leaves nothing behind, so it runs once more on another "
         f"Mac, from the same ones: up to {duration(RETRY_WAIT)} to find one.")
@@ -4424,11 +4508,13 @@ def send_run(info, mac, command, slots):
                     if refused or ASK.link is None:
                         why = f"{mac_name(other)}: {refused or 'its heavy keeps no receipts'}"
                         continue
+                    ASK.note_order(other)
                     try:
                         code = offload(info, other, command)
                     except (OffloadError, OSError, subprocess.SubprocessError) as error:
                         why = f"{mac_name(other)}: {error}"
                         continue
+                    PLACED["first"] = RUN.first["row"]
                     gen = RUN.first["gen"]
                     RUN.late(first, [dict(receipt_from(first, ASK.token, gen, end=True, wait=5, prints=RUN.first["prints"]),
                                           run=ASK.token, gen=gen)])
@@ -4436,7 +4522,9 @@ def send_run(info, mac, command, slots):
             WAIT.begin("another Mac, for its second attempt")
             time.sleep(POLL)
     except Answered as answer:
+        RUN.restore()
         return answer.code
+    RUN.restore()
     tell(f"no second attempt ran ({why}), so this ends as lost (exit {LOST}).")
     return LOST
 
@@ -4574,14 +4662,15 @@ class StartedScan:
         return first
 
 
-def started_as(line):
-    """Notes for the placement log what the other Mac started this run as, from its started line (TOOK): that Mac decides.
-    An older one says nothing, and it starts an active edit in the order it came, as any run."""
+def started_as(line, row=None):
+    """Notes for the placement log (row, PLACED by default) what the other Mac started this run as, from its started line (TOOK):
+    that Mac decides. An older one says nothing, and it starts an active edit in the order it came, as any run."""
+    row = PLACED if row is None else row
     said = next((kind for kind, words in TOOK.items() if b", " + words + b", at nice" in line), None)
     if said is None:
-        PLACED["order"] = "old receiver"
+        row["order"] = "old receiver"
         said = "land" if hostload.LAND[0] else "ordinary"
-    PLACED["class"] = said
+    row["class"] = said
 
 
 class Link:
@@ -4591,12 +4680,15 @@ class Link:
 
     def __init__(self, argv, name, claim=None):
         self.name, self.began, self.claim, self.mac, self.tools = name, time.monotonic(), claim, None, {}
+        self.took = None  # what that Mac took the claimed slot as, by its answer (Slots.reserve)
         self.scan, self.done, self.writing = StartedScan(), threading.Event(), threading.Lock()
         self.asking, self.answer, self.old, self.answered = claim is not None, None, False, threading.Event()
         self.early = b""  # the other Mac's last words before its started line
         self.nonsense = False  # whether the other Mac's heavy answered the claim with nothing anybody can read (wait_answer)
         self.whole = True  # whether finish() saw all it said: without that, no started line proves nothing
         self.step = None  # the copy's command that runs now (run)
+        self.row = PLACED  # where its started line is noted for the placement log (Run.keep)
+        self.noting = threading.Lock()  # held only to write in row what that line says, or to put another row there
         self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         self.reader = threading.Thread(target=self.pump, daemon=True)
         self.reader.start()
@@ -4670,16 +4762,22 @@ class Link:
             fresh = scan.line is None and scan.feed(chunk)  # first, so nothing about showing it can lose it
             show(chunk)
             if fresh or scan.started and not noted:
-                if fresh and "started_there" not in PLACED:
-                    PLACED["started_there"] = time.monotonic()
-                    WAIT.end()
-                    ASK.started()
+                if fresh:
+                    now = time.monotonic()
+                    with self.noting:
+                        first = "started_there" not in self.row
+                        if first and self.whole:  # a line finish() stopped waiting for says that the command started, not when
+                            self.row["started_there"] = now
+                    if first:
+                        WAIT.end()
+                        ASK.started()
                 if scan.line is not None:
                     noted = True
-                    started_as(scan.line)
                     state = started_mirror(scan.line)
-                    if state:
-                        PLACED["mirror"] = state
+                    with self.noting:
+                        started_as(scan.line, self.row)
+                        if state:
+                            self.row["mirror"] = state
 
     def beat(self):
         while not self.done.wait(HEARTBEAT):
@@ -5524,7 +5622,7 @@ def serve_claim(serve, command):
             slots.claimed(gen)
             slots.unstarted()  # it needs no slot, so it holds no place either
         mirror_lock.note("started")
-        answer(True, tools=tools, since=slots.arrived, late=late)
+        answer(True, tools=tools, since=slots.arrived, late=late, **{"class": "land" if lane else slots.took})  # as start_line says it
         until = time.monotonic() + CLAIM_MAX
         while not watch.go.wait(min(POLL, max(0.0, until - time.monotonic()))):
             if time.monotonic() >= until:
@@ -5903,8 +6001,48 @@ def start_age(waited):
     return round(waited + (there - at if where == "there" else 0), 1)
 
 
+def first_sent(waited):
+    """The placement log's "first", for a row that is about a second attempt: where the first went, and when it was sent and started, by
+    the row's own measures. Nothing when its Mac says since that it never began the command: then all of waited was a wait."""
+    first = PLACED.get("first")
+    if not first or waited is None or RUN.first["gen"] not in RUN.told:
+        return {}
+    return {"first": {"to": hostload.mac_id(first["to"]), "waited": round(waited + first["at"] - PLACED["at"]),
+                      **({"queued": round(first["started_there"] - first["at"])} if first.get("started_there") else {})}}
+
+
+def unstarted():
+    """The placement log's "unstarted", why the command is known never to have begun, or None. Each takes proof for every Mac that was
+    told to run it (Run.told), never an exit code. "inputs" too: this Mac's refusal says nothing of the others."""
+    if RUN.told:
+        return None
+    if PLACED.get("unstarted"):
+        return PLACED["unstarted"]
+    if PLACED.get("where") != "there" or PLACED.get("started_there"):
+        return None
+    return "setup" if PLACED.get("setup") else "unplaced"
+
+
+def withdrawn():
+    """The placement log's "withdrawn", {Mac: {"returned", "broken"}}: the slots each Mac gave the run that were lost before its command
+    began. "returned" is by that Mac's own word. "broken" is when the connection ended, its heavy failed or the copy took too long.
+    Ask counts those lost before the Mac was told what to run, and Run.slots_lost those a receipt proves since."""
+    lost, found = list(RUN.slots_lost.values()), {}
+    for mac in dict.fromkeys([*ASK.backs, *(mac for mac, _how in lost)]):
+        cuts = ASK.cuts.get(mac, 0)
+        returned = ASK.backs.get(mac, 0) - cuts - RUN.took_back.count(mac) + lost.count((mac, "returned"))
+        broken = cuts + lost.count((mac, "broken"))
+        if returned or broken:
+            found[hostload.mac_id(mac)] = {"returned": returned, "broken": broken}
+    return found
+
+
 def run_class():
-    return PLACED.get("class") or ("land" if hostload.LAND[0] else "edit" if PLACED.get("edit") else "ordinary")
+    """The placement log's "class". For a run sent to another Mac it is that Mac's word alone, and None when no word came: this Mac's
+    own reading of its edit can be another one by then."""
+    if PLACED.get("where") == "there":
+        return PLACED.get("class")
+    return PLACED.get("took") or ("land" if hostload.LAND[0] else "edit" if PLACED.get("edit") else "ordinary")
 
 
 def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
@@ -5929,12 +6067,13 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             **({"let_in": True} if PLACED.get("let_in") else {}),
             # Whose turn it took (land, an active edit, or ordinary) and the seconds from asking to its start, here or on
             # another Mac: every path's, with a failed send's time in it. None when no Mac started it.
-            # The class is what the Mac that ran it says it took its slot as (started_as), and order why that wait wasn't
-            # all by turns: "old receiver", a Mac whose heavy is from before them, or "old waiter", such a run in line there.
+            # The class is what the Mac that ran it says it took its slot as, None when it didn't say (run_class), and order why
+            # that wait wasn't all by turns: "old receiver", a Mac whose heavy is from before them, or "old waiter", such a run in
+            # line there.
             "class": run_class(),
             "age": start_age(waited),
-            **({"request": PLACED["edit"]["request"], "revision": PLACED["edit"]["revision"]}
-               if PLACED.get("edit") and run_class() == "edit" else {}),
+            # The edit this run began as (Who's first reading), whatever class it started in: one made since is never named.
+            **({"request": WHO.claim["request"], "revision": WHO.claim["revision"]} if WHO.claim else {}),
             **({"order": PLACED["order"]} if PLACED.get("order") else {}),
             **({"actions": PLACED["actions"]} if PLACED.get("actions") else {}),
             # The ParaDev workspace that ran it, so blockers.py counts its waits against that session.
@@ -5953,6 +6092,14 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             **({"refused": PLACED["refusals"]} if PLACED.get("refusals") else {}),
             # The Macs that gave the run back before it started there, in order (GIVE_BACK, 2026-12-22).
             **({"gave_back": PLACED["gave_back"]} if PLACED.get("gave_back") else {}),
+            # The slots lost before the command began, as far as this Mac knows. Always there, {} when it knows of none: a row
+            # without it is from an older heavy, which counted nothing.
+            "withdrawn": withdrawn(),
+            **({"unstarted": unstarted()} if unstarted() else {}),
+            # The attempt the row's to, waited, queued, claim and copied are about is the one whose result counts, else the last told
+            # to run. "receipt": its exit code came by its Mac's receipt, so when it ended isn't known.
+            **first_sent(waited),
+            **({"receipt": True} if where == "there" and PLACED.get("receipt") else {}),
             # The express slot (run_express): seconds the command ran here, its lane, express_verdict's verdict, and
             # the seconds into the run it took a numbered slot. An offload (offload): its mirror's name, and whether
             # that mirror was new (a cold build) or reused.

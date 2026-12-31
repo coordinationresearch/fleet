@@ -60,6 +60,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import zoneinfo
 
@@ -2113,7 +2114,40 @@ TIMER = re.compile(r"date \+%s|^\s*sleep\s+(?:\d|\$\(\()|\$\(date \+%H:?%M\)[\"'
 # The same loop kept in a script file, which would read as no timer.
 # A script that times its work, or stops working at a deadline, reads the clock too, so the loop on it has to sleep.
 TIMER_FILE = re.compile(r"(?:^|[;&\n])\s*(?:(?:/bin/)?(?:zsh|bash|sh)\s+)?([\"']?)((?:/|~/|\$)[^\s\"';&|<>]*\.sh)\1(?=[\s;&|<>]|$)")
-TIMER_LOOP = re.compile(r"\b(?:until|while)\b[^\n]*\$\(date \+%s\)(?:(?!\bdone\b).)*?(?:[;&|\n]|\bdo\b)[ \t]*sleep[ \t]", re.S)
+TIMER_LOOP = re.compile(r"\b(?:until|while)\b[^\n]*?\$\(date \+%s\)")
+
+
+# A comment or a quoted string, whichever starts first: a "#1" in quotes is no comment, and "don't" in a comment opens no quote.
+SH_ASIDE = re.compile(r"""(?:^|(?<=[\s;&|]))\#[^\n]*|'[^']*'|"(?:\\.|[^"\\])*\"""", re.M | re.S)
+
+
+def sh_words(script):
+    """The script with its comments gone and nothing in quotes that could read as a word of the shell's, but the clock."""
+    return SH_ASIDE.sub(lambda m: "" if m.group().startswith("#") else "$(date +%s)" if "$(date +%s)" in m.group() else "_", script)
+
+
+def clock_loop(script):
+    """Whether a script has a loop on the clock that sleeps, before the `done` that ends that loop. Loops inside it, over
+    builders or Macs, end with their own (2026-12-30: four such timers read as none)."""
+    script = sh_words(script)
+    for loop in TIMER_LOOP.finditer(script):
+        depth, begun = 0, False
+        for part in re.split(r"[;&|\n]", script[loop.end():]):
+            word = part.strip()
+            while re.match(r"(?:do|then|else)(?=\s|$)", word):
+                depth += word.startswith("do")
+                begun = begun or depth > 0
+                word = re.sub(r"^\w+\s*", "", word)
+            if not begun:
+                continue  # still in the loop's condition, which can take several lines
+            if re.match(r"sleep\s", word):
+                return True
+            depth -= bool(re.match(r"done(?![\w-])", word))
+            if depth <= 0:
+                break
+    return False
+
+
 BG_ID = re.compile(r"background with ID: (\w+)|moved to the background \(ID: (\w+)\)")
 BASH_BG = re.compile(r"\s*Command (?:running in background with ID: (\w+)|[^\n]*?moved to the background \(ID: (\w+)\))")
 CRON_BG = re.compile(r"\bScheduled (recurring|one-shot|one-time) (?:job|task) (\w+)")
@@ -2279,7 +2313,7 @@ def timed(command):
         try:
             # Nonblocking, and checked once open: a named pipe with no writer would hold the hook.
             with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), errors="ignore") as f:
-                if stat.S_ISREG(os.fstat(f.fileno()).st_mode) and TIMER_LOOP.search(f.read(64_000)):
+                if stat.S_ISREG(os.fstat(f.fileno()).st_mode) and clock_loop(f.read(64_000)):
                     return True
         except OSError:
             continue
@@ -2715,7 +2749,8 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None, change=None, mo
             head = st["icon"] = stage_icon(ws, st)
             args += ["--tag", PINNED]
             tags = PINNED
-        name = compose(mark, head, base, suffix.strip())
+        tag = suffix.strip()
+        name = compose(mark, head, base, tag)
         if mark and split_mark(name)[0] != mark:
             # No stage icon and no emoji of its own after the mark: "🚨 Build fix" would read as a plain title, so
             # the sweep would drop it and `priority normal` couldn't clear it (land review, 2026-12-13).
@@ -2734,7 +2769,9 @@ def remark(ws_id, level=KEEP, block=True, auto=None, stuck=None, change=None, mo
             if not mark:
                 st.pop("priority", None)
             save_names(ws_id, st)
-        elif was_auto and mark:  # He took the hook's ⭐ over: saved first, so a timeout can't leave it the hook's.
+        elif was_auto and mark and (mark == split_mark(ws["name"])[0] or was_auto.get("kind") not in ("step", "renewed")):
+            # He took the hook's ⭐ over: saved first, so a timeout can't leave it the hook's. A step's 🚨 that he lowers says so
+            # itself once the name shows it, and until then a save here would make that 🚨 his for good.
             save_names(ws_id, st)
         if args:
             try:
@@ -2916,7 +2953,7 @@ def his_mark(st, stuck, ws, mark, seen=None):
     """He set, changed or cleared the mark, which is now `mark`: it's his, and nothing the workspace is stuck on gets the
     hook's ⭐."""
     auto = st.pop("auto", None)
-    ruled = [s[0] for s in stuck] + ([auto["since"]] if auto else [])
+    ruled = [s[0] for s in stuck] + ([auto["since"]] if auto and auto.get("kind") in ("dialog", "failed", "self") else [])
     if stage_now(ws, st.get("icon")) == LATER.lower():  # stalls() lists nothing in Parked, and what's there can still stand.
         ruled.append(time.time())
     if ruled:
@@ -2924,6 +2961,12 @@ def his_mark(st, stuck, ws, mark, seen=None):
 
 
 def settle_auto(ws_id, st, ws, mark, stuck=None, seen=None):
+    """The mark to write for a workspace whose name holds `mark`."""
+    level = settle_mark(ws_id, st, ws, mark, stuck, seen)
+    return level
+
+
+def settle_mark(ws_id, st, ws, mark, stuck=None, seen=None):
     """The mark to write for a workspace whose name holds `mark`, under its lock and before `priority` is cached again:
     the same one, or None when it's the hook's own ⭐ and the stall is over. `auto` stays in `st` then, and the caller
     drops it once the name is written: a ⭐ left by a failed write is still the hook's, never taken for his. `stuck` is
@@ -4151,6 +4194,8 @@ def sweep():
         if time.time() - started > by:
             log(f"{ws_id[:8]} mark repair left to the next sweep: the sweep is past {by} s")
             return False
+        if not how.get("auto"):  # A name he edits between the read and the write isn't written over.
+            how["change"] = lambda _st, mark, _shown: mark
         try:
             # The new name, for the redraw after it.
             spaces[ws_id] = dict(spaces[ws_id], name=remark(ws_id, block=False, **how)[0])
@@ -4191,6 +4236,7 @@ def sweep():
         log("sweep: found no Claude processes; skipping the dead-session check")
     if seen is not None:
         archive_orphans(spaces, seen, started)
+    stepped = set()  # Those of `over` for an expiring step.
     over, due, stopped = {}, [], {}  # The hook's ⭐s whose stall is over, those to add, and when each API-error stop began.
     stale = []
     pages, paged = None, sorted(w for w in live & saved if load_names(w).get("page"))
@@ -4366,9 +4412,9 @@ def sweep():
         except OSError:
             pass
     repairs = {}
-    for ws_id, stuck in over.items():
+    for ws_id, stuck in sorted(over.items(), key=lambda o: o[0] not in stepped):  # A step's first: its time is up or near.
         again = load_names(ws_id)
-        if again.get("auto") or again.get("due"):  # Not when the replay above took it off.
+        if again.get("auto") or again.get("due") or ws_id in stepped:  # Not when the replay above took it off.
             repairs.setdefault(ws_id, []).append(functools.partial(repair, ws_id, by=REDRAW_BUDGET, stuck=stuck))
     login = False
     for ws_id, stall in due:

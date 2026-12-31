@@ -122,7 +122,7 @@ This is the sidebar in [ParaFleet](https://github.com/coordinationresearch/paraf
 
 <img src="https://raw.githubusercontent.com/coordinationresearch/parafleet/fleet/docs/images/paradev-fleet.png" width="320" alt="The sidebar: two marked sessions under Priority, two under Recent, then each project's sessions in folders by stage, such as Quick, Grill, Review, Done and Running. Closed projects show a count for each stage.">
 
-A turn that ends without an opening, or breaks a rule, goes back to the agent once with the reason: a Quick over two sentences, a Done that still asks something, a Running time with no timer behind it, a Grill outside the format, UI changes with no Verify page, a question about looks with no mock, a long run with no check-in. Each rule can be switched off. Dialogs and failed turns file as Quick, a page the agent publishes files as Review, and Claude Haiku renames a workspace when its work moves to something else.
+A turn that ends without an opening, or breaks a rule, goes back to the agent once with the reason: a Quick over two sentences, a Done that still asks something, a Running time with no timer behind it, a Grill outside the format, UI changes with no Verify page, a question about looks with no mock, a long run with no check-in. Each rule can be switched off. Dialogs and failed turns file as Quick, a page the agent publishes files as Review, and Claude Haiku renames a workspace when its work moves to something else, or when its name says only what you sent.
 
 It needs ParaDev and Claude Code. The workspaces file into stage folders for the projects you name, and every other workspace gets the stage icon before its name.
 
@@ -185,7 +185,7 @@ diskguard/install.sh --uninstall  # turn it off
 - **Always:** it removes subagent worktrees (`<repo>/.claude/worktrees/agent-*`) that nothing has touched for 24 hours, or 2 hours under 50 GiB free. Worktrees with other names there, linked worktrees in `~/Library/Caches` untouched for 3 days, and ones in `~/.paradev/worktrees` that no ParaDev workspace uses, untouched for 24 hours, go only once their commits are on `main`, `master` or a pushed branch. It first saves uncommitted work as a commit: `git show refs/disk-guard/<name>` in that repo. Files git ignores aren't saved: once a worktree's commits are on `main` or `master`, they are deleted with it, `.env.local` and logs included. Before that, and always in `~/.paradev/worktrees`, an ignored file that isn't build output keeps the worktree. It also clears tsx's temp cache past 50,000 files.
 - **Under 50 GiB free:** it empties package manager and developer caches (Homebrew, npm, pip, uv, pnpm, bun and others listed in `disk-guard.py`), and removes temp folders and Xcode DerivedData untouched for 3 days, simulators whose runtime is gone, old iOS device support, and build output such as `node_modules` in idle Claude Code worktrees.
 
-It looks for repos in `~/Developer`, `~/Projects`, `~/Repos`, `~/Code`, `~/src`, `~/dev` and `~/.paradev/worktrees`. To change that or the 50 GiB line, write `~/.config/fleet/disk-guard.json`:
+It looks for repos in `~/Developer`, `~/Projects`, `~/Repos`, `~/Code`, `~/src`, `~/dev` and `~/.paradev/worktrees`, and skips any that a link leads to on a network drive. To change that or the 50 GiB line, write `~/.config/fleet/disk-guard.json`:
 
 ```json
 {"floor_gib": 30, "repos": ["~/work/*"]}
