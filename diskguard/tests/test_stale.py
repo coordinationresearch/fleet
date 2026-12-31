@@ -41,7 +41,7 @@ class Stale(unittest.TestCase):
             m["prune_claude_tmp"].return_value = 0
             if calls is not None:
                 m["prune_code_sign_clones"].side_effect = lambda: calls.append("clones") or 0
-                m["prune_claude_tmp"].side_effect = lambda: calls.append("claude") or 0
+                m["prune_claude_tmp"].side_effect = lambda days: calls.append("claude") or 0
                 m["thin_snapshots"].side_effect = lambda: calls.append("thin")
                 m["cap_tsx_cache"].side_effect = lambda: calls.append("tsx") or 0
                 m["clear_caches"].side_effect = lambda: calls.append("caches")

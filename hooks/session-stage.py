@@ -1406,7 +1406,8 @@ def unfiled_problem(ws_id, text, transcript=None):
     m = found[-1]
     return ("unfiled", f"you named a defect you left open (\"{m.group(0).strip()}…\") and no filed issue or handoff, "
             "so it's lost once he closes this workspace. Before you end on Done, file the issue or hand it off: an "
-            "issue in the repo's tracker (its `.scratch/` issues or `gh issue create`) or a session that owns it, "
+            "issue in the repo's private tracker (its `.scratch/` issues, or `gh issue create` on a private repo, since "
+            "anyone can read a public one's) or a session that owns it, "
             "and name it in the reply. Then end the turn again.")
 
 

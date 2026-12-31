@@ -1,15 +1,19 @@
 import SwiftUI
 
 /// One machine in the Macs popover's list, whoever owns it: its name, load per core in the menu bar tile's colors, CPU
-/// in use over memory in use, and status icons at the right, each in the same column on every row. Since 2026-12-24 the bars are stacked for larger names, and every icon is gray (option A of
-/// a mock); the row's hover has the words.
+/// and GPU over the last two hours beside its memory in use, and status icons at the right, each in the same column on every
+/// row. Since 2026-12-24 every icon is gray (option A of a mock); the row's
+/// hover has the words. Since 2026-12-31 a Mac has the graph where its CPU bar was (option A of a mock).
 struct MachineRow<Status: View>: View {
     var symbol: String
     var symbolSize: CGFloat = 12
     var name: String
     /// Load per core, nil when it's unknown.
     var perCore: Double?
-    /// The bars, top to bottom, each 0 to 100 or nil when unknown: CPU and memory for a Mac.
+    /// Two hours of its CPU and GPU, for a machine that has them: the graph, with `bars`' last one, its memory, standing beside
+    /// it. Without, the bars lie on top of each other.
+    var history: [LoadHistory.Bucket]?
+    /// CPU and memory in use now, each 0 to 100 or nil when unknown.
     var bars: [UseBar.Fill] = []
     /// Something stops work there: the load gets the menu bar tile's red outline.
     var stopped = false
@@ -30,8 +34,18 @@ struct MachineRow<Status: View>: View {
             }
             .frame(width: Self.nameW * widen, alignment: .leading)
             LoadTile(perCore: perCore, stopped: stopped, dim: dim)
-            VStack(spacing: 3) {
-                ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b, height: 6) }
+            if let history {
+                HStack(spacing: 5) {
+                    LoadSpark(buckets: history)
+                        .background(Theme.track.opacity(0.5))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                    if let memory = bars.last { UpBar(fill: dim ? .init(value: nil, color: memory.color) : memory) }
+                }
+                .frame(height: 20 * widen)
+            } else {
+                VStack(spacing: 3) {
+                    ForEach(Array(bars.enumerated()), id: \.offset) { _, b in UseBar(fill: dim ? .init(value: nil, color: b.color) : b, height: 6) }
+                }
             }
             // A fixed column, so every row's bars line up under the header; icons that don't fit fold up (StatusIcons).
             HStack(spacing: 6) { status }
@@ -135,7 +149,8 @@ struct MachineHeader: View {
         HStack(spacing: MachineRow<EmptyView>.gap) {
             Color.clear.frame(width: MachineRow<EmptyView>.nameW * widen, height: 1)
             Text("load").frame(width: LoadTile.width * widen)
-            Text("CPU over memory").frame(maxWidth: .infinity, alignment: .leading)
+            // It has to fit the bars' column: a wider one pushes the whole popover's content out at the sides.
+            Text("CPU and GPU, 2h · memory").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: MachineRow<EmptyView>.statusW * widen, height: 1)
         }
         .font(.system(size: 10 * widen)).foregroundStyle(.tertiary)
@@ -174,6 +189,80 @@ struct UseBar: View {
             }
         }
         .frame(height: height)
+    }
+}
+
+/// A UseBar standing up, beside a graph.
+struct UpBar: View {
+    var fill: UseBar.Fill
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .bottom) {
+                Capsule().fill(Theme.track)
+                if let v = fill.value, v > 0 {
+                    Capsule().fill(fill.color).frame(height: min(g.size.height, max(3, g.size.height * min(v, 100) / 100)))
+                }
+            }
+        }
+        .frame(width: 5)
+    }
+}
+
+/// Two hours of CPU, a filled line that turns amber and red at the item's marks, and of GPU, a green one. Each reading sits at its
+/// own time, so a Mac that stopped answering leaves the right end empty, and minutes with none are a gap.
+struct LoadSpark: View {
+    var buckets: [LoadHistory.Bucket]
+    var now: Date = .now
+
+    /// Longer than this between two readings is a gap.
+    static let gap: TimeInterval = 200
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cpu = Color(nsColor: MacsItem.cpuColor)
+            let heat = Gradient(stops: [.init(color: Theme.red, location: 0.06), .init(color: Theme.amber, location: 0.24), .init(color: cpu, location: 0.4)])
+            let shade = GraphicsContext.Shading.linearGradient(heat, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height))
+            for run in Self.runs(buckets, \.cpu, now: now) {
+                let line = Self.path(run, in: size)
+                var area = line
+                area.addLine(to: CGPoint(x: run[run.count - 1].x * size.width, y: size.height))
+                area.addLine(to: CGPoint(x: run[0].x * size.width, y: size.height))
+                area.closeSubpath()
+                var under = ctx
+                under.opacity = 0.3
+                under.fill(area, with: shade)
+                ctx.stroke(line, with: shade, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
+            }
+            for run in Self.runs(buckets, \.gpu, now: now) {
+                ctx.stroke(Self.path(run, in: size), with: .color(Theme.gpu), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// The readings of the last two hours as unbroken lines, x from 0 to 1 and y in percent, each evened out over its neighbors.
+    static func runs(_ buckets: [LoadHistory.Bucket], _ of: KeyPath<LoadHistory.Bucket, Double?>, now: Date) -> [[CGPoint]] {
+        let span = TimeRange.h2.seconds, from = now.addingTimeInterval(-span)
+        var runs: [[(t: Date, v: Double)]] = []
+        for b in buckets where b.t >= from && b.t <= now.addingTimeInterval(60) {
+            guard let v = b[keyPath: of] else { continue }
+            if let last = runs.last?.last, b.t.timeIntervalSince(last.t) <= gap { runs[runs.count - 1].append((b.t, v)) } else { runs.append([(b.t, v)]) }
+        }
+        return runs.map { run in
+            run.indices.map { i in
+                let near = run[max(0, i - 2)...min(run.count - 1, i + 1)]
+                return CGPoint(x: min(1, run[i].t.timeIntervalSince(from) / span), y: near.reduce(0) { $0 + $1.v } / Double(near.count))
+            }
+        }
+    }
+
+    private static func path(_ run: [CGPoint], in size: CGSize) -> Path {
+        Path { p in
+            let points = run.map { CGPoint(x: $0.x * size.width, y: 1 + (1 - min(100, max(0, $0.y)) / 100) * (size.height - 2)) }
+            p.move(to: points[0])
+            if points.count == 1 { p.addLine(to: CGPoint(x: points[0].x + 1, y: points[0].y)) } else { p.addLines(points) }
+        }
     }
 }
 

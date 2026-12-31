@@ -445,6 +445,7 @@ final class MacsStore {
     /// Every copy keeps its own, the phone's from the readings it's shown.
     @ObservationIgnored private var liveRecords: [String: [LoadHistory.Record]] = [:]
     private(set) var liveBuckets: [String: [LoadHistory.Bucket]] = [:]
+    private(set) var liveMinutes: [String: [LoadHistory.Bucket]] = [:]
     /// Each Mac's average CPU busy percent over each range, for the graph's range row.
     private(set) var cpuAverage: [String: [Int: Double]] = [:]
     /// Whole days each Mac's hourly rollup reaches back, for a range longer than its records.
@@ -606,6 +607,7 @@ final class MacsStore {
             liveRecords[mac.key] = rows
             liveAt[mac.key] = t
             liveBuckets[mac.key] = LoadHistory.buckets(rows, size: LoadHistory.bucketSize(.m10))
+            liveMinutes[mac.key] = LoadHistory.buckets(rows, size: LoadHistory.bucketSize(.h2))
         }
     }
 
@@ -613,6 +615,13 @@ final class MacsStore {
     func buckets(_ key: String, _ range: TimeRange) -> [LoadHistory.Bucket]? {
         guard range == .m10, let live = liveBuckets[key] else { return long[key]?[range.minutes] }
         return LoadHistory.filled(live, from: long[key]?[range.minutes] ?? [])
+    }
+
+    /// A Mac's last two hours for its row: the minute records, which can be 10 minutes old for a Mac that isn't open, then Fleet's
+    /// own readings since, by the minute.
+    func twoHours(_ key: String) -> [LoadHistory.Bucket] {
+        let minutes = long[key]?[TimeRange.h2.minutes] ?? [], last = minutes.last?.t ?? .distantPast
+        return minutes + (liveMinutes[key] ?? []).filter { $0.t > last }
     }
 
     /// A Mac's average CPU busy percent over a range; nil before any read, and with no reading in the last 10 minutes.
@@ -988,7 +997,7 @@ extension MacsStore {
     /// store with its own state.
     static let localOnly: Set<String> = {
         var names: Set<String> = [
-            "acting", "lastAction", "powerPress", "fanPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
+            "acting", "lastAction", "powerPress", "fanPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "liveMinutes", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
             "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink", "openShare",
             "controlRunner",
         ]

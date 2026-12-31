@@ -184,7 +184,7 @@ struct MacsView: View {
 
     // MARK: headline and list
 
-    /// Every machine in one list: your Macs, the rented Macs, then the land servers as one row.
+    /// Every machine in one list: your Macs, the rented Macs, the land servers as one row, then his iPhones.
     private func machines(_ m: MacsReading) -> some View {
         VStack(spacing: 0) {
             MachineHeader().padding(.bottom, 1)
@@ -219,7 +219,7 @@ struct MacsView: View {
         let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
         let stops = stopLines(mac, off: off)
         return MachineRow(symbol: mac.symbol ?? "desktopcomputer", name: mac.name,
-                          perCore: shown.reachable ? shown.per_core : nil, bars: [.cpu(use.cpu), .memory(use.mem)],
+                          perCore: shown.reachable ? shown.per_core : nil, history: store.twoHours(mac.key), bars: [.cpu(use.cpu), .memory(use.mem)],
                           stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on, number: number) {
             if off {
                 // A quiet Mac: how long since it answered, which its icons can't say.

@@ -25,6 +25,8 @@ enum Theme {
     static let compute = Color(nsColor: .compute)
     /// Waiting for tokens.
     static let tokens = Color(nsColor: .tokens)
+    /// GPU in the two-hour load lines, where the CPU beside it can be blue, amber or red.
+    static let gpu = Color(nsColor: .barGreen)
 
     /// Cloud sessions.
     static let cloud = Color(nsColor: .cloudYellow)

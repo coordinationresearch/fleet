@@ -949,6 +949,30 @@ class Worktrees(Base):
         self.assertFalse(dg.regenerable(self.wt, os.path.join(self.wt, ".build"), {".build": 1}))
         self.assertFalse(dg.regenerable(self.wt, os.path.join(self.wt, ".build2"), {}))
 
+    def test_the_branch_origin_head_names_is_a_main_line_too(self):
+        # A repo that lands on `fleet` kept 12 landed worktrees on 2026-12-31.
+        self.unland()
+        self.g("branch", "-f", "fleet", self.g("rev-parse", "HEAD", cwd=self.wt).strip(), cwd=self.wt)
+        self.assertFalse(dg.landed(self.wt))
+        for names in ("refs/heads/fleet", "refs/remotes/origin/fleet"):
+            with self.subTest(names):
+                self.g("symbolic-ref", "refs/remotes/origin/HEAD", names, cwd=self.wt)
+                self.assertTrue(dg.landed(self.wt))
+        self.g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/gone", cwd=self.wt)
+        self.assertFalse(dg.landed(self.wt))
+
+    def test_a_branch_like_a_main_line_is_not_that_line(self):
+        # for-each-ref takes a name as a folder of names too.
+        self.unland()
+        head = self.g("rev-parse", "HEAD", cwd=self.wt).strip()
+        self.g("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/fleet", cwd=self.wt)
+        for ref in ("refs/heads/fleet/topic", "refs/remotes/origin/fleet/fleet", "refs/remotes/origin/main/topic",
+                    "refs/remotes/fork/fleet"):
+            with self.subTest(ref):
+                self.g("update-ref", ref, head, cwd=self.wt)
+                self.assertFalse(dg.landed(self.wt))
+                self.g("update-ref", "-d", ref, cwd=self.wt)
+
     def test_tracked_file_in_a_listed_folder_is_checked_like_any_other(self):
         self.unland()
         f = self.put("node_modules/mine.js", "v1")

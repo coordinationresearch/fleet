@@ -2736,6 +2736,85 @@ class PlacementLog(unittest.TestCase):
             heavy.run_main(["--", "npm", "test"])
         self.assertEqual(logged[0]["waited"], 30)
 
+    def test_a_blocked_line_is_no_part_of_a_run_here(self):
+        """The line that names the slot can block on whoever reads it. The command hasn't begun by then."""
+        class Now:
+            awake = 100.0
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return self.awake
+
+            def clock_gettime(self, _clock):
+                return self.awake + 5000
+        now, logged, ran = Now(), [], []
+
+        def takes(seconds):
+            now.awake += seconds
+
+        def main(argv):
+            takes(3)
+            return heavy.run_here(argv[1:], 1, mock.MagicMock(), "Desk")
+
+        def run_child(argv, on_start=None, **_kw):
+            ran.append(argv)
+            if on_start:
+                on_start(None)
+            takes(10)
+            return 0
+        with mock.patch.object(heavy, "time", now), mock.patch.object(heavy, "main", main), \
+                mock.patch.object(heavy, "say", lambda text: takes(30 if text.startswith("slot ") else 0)), \
+                mock.patch.object(heavy, "run_child", run_child), \
+                mock.patch.object(heavy, "log_placement", logged.append), \
+                mock.patch.object(heavy, "safe_repo_info", lambda _cwd: None), \
+                mock.patch.object(heavy.hostload, "this_mac", lambda: "Desk"):
+            heavy.run_main(["--", "make", "check"])
+        (row,) = logged
+        self.assertEqual({k: row.get(k) for k in ("waited", "age", "secs", "launched")}, {"waited": 3, "age": 3.0, "secs": 43, "launched": 33.0})
+        self.assertEqual({k: row["elapsed"][k] for k in ("sent", "started", "ended")}, {"sent": None, "started": 33.0, "ended": 43.0})
+        self.assertEqual(ran, [["nice", "-n", "10", "make", "check"]])
+
+    def test_a_slow_git_moves_no_finish(self):
+        """git names the repository after the run, and can take any time. The wall clock is read before it for the finish, and again
+        after it for "t", the time of logging."""
+        class Now:
+            passed = 0.0
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return 100.0 + self.passed
+
+            def clock_gettime(self, _clock):
+                return 5000.0 + self.passed
+
+            def time(self):
+                return 1798600000.0 + self.passed
+        for code in (0, 1):
+            now, logged = Now(), []
+
+            def takes(seconds):
+                now.passed += seconds
+
+            def main(_argv):
+                takes(3)
+                heavy.PLACED.update(where="here", at=now.monotonic())
+                takes(10)
+                return code
+            heavy.PLACED.clear()
+            with self.subTest(code=code), mock.patch.object(heavy, "time", now), mock.patch.object(heavy, "main", main), \
+                    mock.patch.object(heavy, "log_placement", logged.append), \
+                    mock.patch.object(heavy, "safe_repo_info", lambda _cwd: takes(9)), \
+                    mock.patch.object(heavy.hostload, "this_mac", lambda: "Desk"):
+                self.assertEqual(heavy.run_main(["--", "make", "check"]), code)
+                (row,) = logged
+                self.assertEqual({k: row.get(k) for k in ("code", "secs", "waited", "t", "finished", "elapsed")},
+                                 {"code": code, "secs": 13, "waited": 3, "t": 1798600022, "finished": 1798600013.0,
+                                  "elapsed": {"asked": 1798600000.0, "sent": None, "started": None, "ended": 13.0}})
+
     def test_nothing_placed_or_the_receiving_side_logs_nothing(self):
         self.assertIsNone(heavy.placement(["--", "npm", "test"], 2, 0, 0, "Laptop", None))
         heavy.PLACED["where"] = "here"

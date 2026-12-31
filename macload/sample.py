@@ -23,7 +23,8 @@ disk_r, disk_w), a 0.3 s macmon sample's watts, temperatures and fan speeds (cpu
 gpu_temp, fan_rpm), and on a laptop the watts coming in from the adapter (in_w). That adds about 1.3 s, mostly
 waiting on macmon. Since 2026-11-29 a laptop's record also has lid_closed, on_battery, batt_pct, load_w (the
 whole system's draw) and, where Adrafinil runs, held (its hold count) and awake_helper, about 0.1 s more, so
---closed can say what a closed-lid hour costs. Day files are kept forever (user, 2026-11-24), about 110 MB a
+--closed can say what a closed-lid hour costs. Since 2026-12-30 it has ready and ready_low (ready_threads): the threads
+ready to run at an ordinary priority, and at macOS's background one, about 0.3 s more. Nothing decides by them. Day files are kept forever (user, 2026-11-24), about 110 MB a
 year. On the worker, each
 tick also applies the fan mode set from its menu (collect.tick_fans): follow load moves the fans between
 max, two lower steps and automatic by a 0.3 s macmon temperature sample and macOS's thermal state, and
@@ -294,6 +295,30 @@ def gpu_percent():
     return max(found) if found else None
 
 
+# A `ps -M` row from its start: user, pid and terminal on a process's first row, only the pid on the rest, then %CPU, the
+# thread's state, and its priority with its policy's letter ("R     4T"). A command's own words can't match.
+_THREAD = re.compile(r"^(?:\S+\s+\d+\s+\S+|\s+\d+)\s+[\d.,]+\s+([A-Z])\S*\s+(\d+)[A-Z]\s")
+BACKGROUND = 4  # macOS's lowest band: a thread at this priority or under runs only on time nothing else wants
+
+
+def ready_threads(text=None):
+    """The threads running or ready to run right now, which is what the load average counts, as (ordinary, background):
+    those over BACKGROUND, and those at it or under. (None, None) when they can't be read. A booting simulator adds
+    hundreds of background ones, which can close the Mac to builds at the load cap (docs/plans/background-load.md)."""
+    if text is None:
+        try:
+            text = subprocess.run(["/bin/ps", "-axM"], capture_output=True, text=True, errors="replace", timeout=10,
+                                  check=True, stdin=subprocess.DEVNULL).stdout
+        except (subprocess.SubprocessError, OSError):
+            return None, None
+    found = [m for m in map(_THREAD.match, text.splitlines()) if m]
+    if not found:
+        return None, None
+    ready = [int(m[2]) for m in found if m[1] == "R"]
+    low = sum(1 for priority in ready if priority <= BACKGROUND)
+    return len(ready) - low, low
+
+
 def reading(now=None):
     now = time.time() if now is None else now
     one, five, fifteen = os.getloadavg()
@@ -320,6 +345,7 @@ def reading(now=None):
     rec["gpu"] = gpu_percent()
     for key in ("slots", "slots_used", "slots_untracked"):
         rec[key] = res.get(key)
+    rec["ready"], rec["ready_low"] = ready_threads()
     rec.update(extras(now))
     return rec
 

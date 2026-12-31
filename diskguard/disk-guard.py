@@ -10,8 +10,8 @@ diskguard/install.sh --enable has launchd run `--delete` every 30 minutes. Each 
      First, at any free space, removes the copies of an app macOS makes for each launch (<temp>/../X/*.code_sign_clone)
      that are CODE_SIGN_CLONE_HOURS old and that no process has open: a killed launch leaves its copy behind.
      Then, at any free space, removes the scratchpads and task output folders in Claude Code's temp folder
-     (/private/tmp/claude-<uid>) of sessions no running process has, once untouched CLAUDE_TMP_DAYS, keeping any
-     that holds a repo or that a process has open.
+     (/private/tmp/claude-<uid>) of sessions no running process has, once untouched CLAUDE_TMP_DAYS (CLAUDE_TMP_LOW_DAYS
+     under FLOOR_GIB), keeping any that holds a repo or that a process has open.
   1. Removes stale Claude Code subagent worktrees (<repo>/.claude/worktrees/*), at any free space. Each is a
      full checkout plus build output (1-3 GB). Before removing one it commits any uncommitted work to
      refs/disk-guard/<name> in that repo (git log refs/disk-guard/<name>). A worktree is stale when nothing has
@@ -749,13 +749,26 @@ def remove_worktree(path, sha, ref, drop_ignored=False, last=None):
 MAIN_LINES = ("main", "master")
 
 
+def main_lines(wt):
+    """The patterns a main line's full ref name matches: main and master, here or on any remote, and the branch origin/HEAD
+    names, here or on origin. A repo can land on another branch than main: until 2026-12-31 such a repo's landed worktrees
+    counted as unlanded, and 12 stayed, up to 13 days old, at 14 GiB free."""
+    lines = [f"refs/{where}/{b}" for b in MAIN_LINES for where in ("heads", "remotes/*")]
+    r = git(wt, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    named = re.fullmatch(r"refs/(?:heads|remotes/origin)/(.+)", r.stdout.rstrip("\n")) if r.returncode == 0 else None
+    # Only origin's: another remote's branch of that name can be anyone's topic.
+    return lines + ([f"refs/heads/{named[1]}", f"refs/remotes/origin/{named[1]}"] if named else [])
+
+
 def landed(wt):
-    """True when the worktree's HEAD is on a main line: this repo's main or master branch, or any remote's. False when
+    """True when the worktree's HEAD is on a main line (main_lines): this repo's own branch, or a remote's. False when
     that can't be told."""
     try:
         head = ask(wt, "rev-parse", "--verify", "HEAD^{commit}").strip()
-        refs = ask(wt, "for-each-ref", "--format=%(refname)", *[f"refs/heads/{b}" for b in MAIN_LINES],
-                   *[f"refs/remotes/*/{b}" for b in MAIN_LINES]).split()
+        lines = main_lines(wt)
+        # Each pattern also names what sits under it: fleet/topic, or origin/main/topic, isn't a main line.
+        exact = re.compile("|".join(re.escape(p).replace(r"\*", "[^/]+") for p in lines))
+        refs = [r for r in ask(wt, "for-each-ref", "--format=%(refname)", *lines).splitlines() if exact.fullmatch(r)]
         return any(git(wt, "merge-base", "--is-ancestor", head, r).returncode == 0 for r in refs)
     except (Keep, OSError, subprocess.SubprocessError, ValueError):
         return False
@@ -1368,13 +1381,28 @@ def prune_untouched(listed, hours, now=None, ask_again=False):
 # Folders a tool makes in the temp folder and removes when it ends, so a killed run leaves one: `xcodebuild
 # -exportArchive` keeps the whole app in its own, made anew each run.
 TEMP_LEFTOVERS = re.compile(r"XcodeDistPipeline\.~~~[A-Za-z0-9]{6}")
+# macOS's Shortcuts service writes a new copy of one language model here each time it loads it, and never removes one: 310 on
+# Atlas on 2026-12-31, none open. du says 57 MB each, but they are APFS clones of one file, so 274 going freed about nothing.
+SIRI_MODELS = "com.apple.siriactionsd"
+SIRI_MODEL = re.compile(r"SbertQuantizedEmbeddingModel_[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}\.mlmodelc")
 TEMP_LEFTOVER_HOURS = 3  # far past either's longest run, and a live one has its files open
+
+
+def own_folder(path):
+    """True when path is a folder itself. A link could name any folder, and most Macs have none of these."""
+    try:
+        return stat.S_ISDIR(lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def temp_leftovers(root, cutoff, index):
     """[(folder's own time, path)] of the TEMP_LEFTOVERS folders in root, oldest first, leaving out any that changed
     since cutoff or that index has open."""
     found, listed = [], [e for e in scan_safe(root) if TEMP_LEFTOVERS.fullmatch(e.name)]
+    models = os.path.join(root, SIRI_MODELS)
+    if own_folder(models):
+        listed += [e for e in scan_safe(models) if SIRI_MODEL.fullmatch(e.name)]
     for e in listed:
         if not e.is_dir(follow_symlinks=False):
             continue
@@ -1398,8 +1426,10 @@ def prune_temp_leftovers(root=None, now=None):
 
 
 CLAUDE_TMP_DAYS = 2           # a dead session's scratchpad or task output untouched this long goes, at any free space
+CLAUDE_TMP_LOW_DAYS = 1       # ...under FLOOR_GIB
 CLAUDE_TMP_SECONDS = 600      # the pass stops after this long; the next run goes on with the rest
-CLAUDE_TMP_SKIP = os.path.join(STATE, "claude-tmp-skip.json")  # folders a walk ruled out, and until when
+CLAUDE_TMP_SKIP = os.path.join(STATE, "tmp-skip.json")  # folders a walk ruled out, and until when
+CHANGED = "changed:"  # before a path in that record: CLAUDE_TMP_DAYS after its last change, whichever wait is in force
 CLAUDE_TMP_REPO_RECHECK = 6 * 3600  # a folder holding a repo is walked again after this long
 CLAUDE_LIVE_REUSE = 15        # how old the live sessions may be when a folder goes
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -1525,13 +1555,14 @@ def claude_tmp_folders(root, live):
     return sorted(out)
 
 
-def prune_claude_tmp(root=None, now=None):
+def prune_claude_tmp(root=None, now=None, days=CLAUDE_TMP_DAYS):
     """Removes the scratchpads and task output folders of Claude Code sessions no running process has, once nothing in
-    one changed for CLAUDE_TMP_DAYS, at any free space. Never one that holds a repo (a worktree there can hold work
+    one changed for days, at any free space. Never one that holds a repo (a worktree there can hold work
     nothing else has) or that a process has open. Stops at CLAUDE_TMP_SECONDS. The number removed.
 
     Atlas on 2026-12-22: the folder held 63 GiB, 21.6 of them live sessions' and 19.8 of dead sessions' untouched
-    2 days, 4.2 of those in folders holding a repo."""
+    2 days, 4.2 of those in folders holding a repo. On 2026-12-31, at 20 GiB free, ended sessions' folders untouched
+    1 to 2 days held 31 GiB, so the wait is CLAUDE_TMP_LOW_DAYS under FLOOR_GIB."""
     root = root or claude_tmp_root()
     if not os.path.isdir(root):
         return 0
@@ -1540,7 +1571,7 @@ def prune_claude_tmp(root=None, now=None):
     if found is None:  # a session or an open file can't be told apart from none
         return 0
     index = held_index(found)
-    cutoff = (now or time.time()) - CLAUDE_TMP_DAYS * 86400
+    cutoff = (now or time.time()) - days * 86400
     stop, removed, asked = time.monotonic() + CLAUDE_TMP_SECONDS, 0, [time.monotonic(), live]
 
     def check(entry, st):
@@ -1550,23 +1581,26 @@ def prune_claude_tmp(root=None, now=None):
             raise Refused(f"{entry} changed")
     # Many folders are old by their own time and still hold a change under 2 days old. When every run walked those
     # again first, the 10-minute budget ran out after a few removals. A
-    # walk that rules a folder out records until when it stays out: a change at T keeps it until T + CLAUDE_TMP_DAYS,
+    # walk that rules a folder out records until when it stays out: a change at T keeps it until T + days,
     # and a newer change only moves that later, so skipping until then can only keep a folder, never remove one.
     clock = now or time.time()
     skip = load_tmp_skip(clock)
+    sooner = (CLAUDE_TMP_DAYS - days) * 86400
     for own, path in claude_tmp_folders(root, live):
         if time.monotonic() > stop:
             log("claude_tmp_out_of_time", seconds=CLAUDE_TMP_SECONDS)
             break
         # A folder's own time moves only for an entry made or removed right in it, so it can rule one out but not in.
-        if own >= cutoff or held_in(index, path) or skip.get(path, 0) > clock:
+        if (own >= cutoff or held_in(index, path) or skip.get(path, 0) > clock
+                or skip.get(CHANGED + path, 0) - sooner > clock):
             continue
         latest = newest(path, stop, enough=cutoff)
         if latest is None:
             continue
         if latest >= cutoff:
-            # Never past now + CLAUDE_TMP_DAYS: a future mtime from a clock error would otherwise hold it for years.
-            skip[path] = min(latest, clock) + CLAUDE_TMP_DAYS * 86400
+            # Never past now: a future mtime from a clock error would otherwise hold it for years. Kept as the end of the
+            # longest wait, apart from the repo entries, so a run with the shorter one can tell when its own ends.
+            skip[CHANGED + path] = min(latest, clock) + CLAUDE_TMP_DAYS * 86400
             continue
         if holds_repo(path, stop):
             if time.monotonic() <= stop:  # a scan the deadline cut short says nothing about a repo
@@ -2067,7 +2101,7 @@ def main():
     clones = prune_code_sign_clones()
     leftovers = prune_temp_leftovers()
     PHASE[0] = "removing dead Claude Code sessions' temp folders"
-    claude_tmp = prune_claude_tmp()
+    claude_tmp = prune_claude_tmp(days=CLAUDE_TMP_LOW_DAYS if gib_free() < FLOOR_GIB else CLAUDE_TMP_DAYS)
     if gib_free() < FLOOR_GIB:   # after any thin, so space it freed keeps young worktrees (land review 1)
         stale = min(stale, LOW_STALE_HOURS)
     PHASE[0] = "capping tsx's cache"

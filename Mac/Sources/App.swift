@@ -32,19 +32,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // Lazy, so a pipeline snapshot never reads the usage history on the Desktop.
     lazy var store = QuotasStore()
     private var statusItem: StatusItemController?
-    private let popover = NSPopover()
+    private let popover = RestingPopover()
     /// The sections he opened or closed, in every popover.
     private let folds = Folds(in: .standard)
     let pipeline = PipelineStore()
     private var pipelineItem: PipelineItemController?
     private var live: LiveStore { pipeline.live }
-    private let pipelinePopover = NSPopover()
+    private let pipelinePopover = RestingPopover()
     let macs = MacsStore()
     private var macsItem: MacsItemController?
-    private let macsPopover = NSPopover()
+    private let macsPopover = RestingPopover()
     lazy var battery = BatteryStore()
     private var batteryItem: BatteryItemController?
-    private let batteryPopover = NSPopover()
+    private let batteryPopover = RestingPopover()
     private var hotKeys: [HotKey] = []
     private lazy var alerts = Alerts()
 
@@ -183,7 +183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     /// The popover open now, not counting one animating closed, which still reports isShown.
-    private weak var open: NSPopover?
+    private weak var open: RestingPopover?
     /// The app that was in front before a popover opened, to hand focus back when it closes.
     private var previous: NSRunningApplication?
 
@@ -196,7 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// Opens one popover, or closes it with its animation if it's the one open.
     /// Switching closes the others at once, without animating, so a shortcut can
     /// go straight from one to another. `clicked` is the menu bar item's own action, not a shortcut.
-    private func toggle(_ target: NSPopover, from button: NSStatusBarButton, clicked: Bool = false, beforeShow: () -> Void) {
+    private func toggle(_ target: RestingPopover, from button: NSStatusBarButton, clicked: Bool = false, beforeShow: () -> Void) {
         if open === target {
             target.performClose(nil)
             return
@@ -213,6 +213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             p.close()
             p.animates = true
         }
+        target.wake()
         beforeShow()
         if let front = NSWorkspace.shared.frontmostApplication, front != .current { previous = front }
         NSApp.activate()
@@ -233,6 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         PopoverKeys.shared.reset()
         if let p = notification.object as? NSPopover {
             closed = (p, ProcessInfo.processInfo.systemUptime)
+            (p as? RestingPopover)?.endTyping()
             if p === open { open = nil }
         }
         if (notification.object as? NSPopover) === batteryPopover { battery.popoverClosed() }
@@ -244,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// between popovers shows the next one before this runs, and a click into another app has
     /// already made that app active, so neither is overridden.
     func popoverDidClose(_ notification: Notification) {
+        (notification.object as? RestingPopover)?.restLater()
         DispatchQueue.main.async { [self] in
             guard [popover, pipelinePopover, macsPopover, batteryPopover].allSatisfy({ !$0.isShown }), NSApp.isActive,
                   let app = previous, !app.isTerminated else { return }

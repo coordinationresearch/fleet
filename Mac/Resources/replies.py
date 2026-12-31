@@ -55,6 +55,7 @@ OPENING = re.compile(r"^(Grill|Quick|Review|Running|Scheduled|Done|Parked|Later)
 AUTOMATED = re.compile(
     r"^(Use (the )?RemoteTrigger|Call the RemoteTrigger|This session is being continued|Another Claude session"
     r"|You are (a|an|planning)\b|\[Request interrupted|Caveat:|<)|Sent by |handed off from ", re.I)
+ONE_PRESS = re.compile(r"\(Your recommendation, (?:sent via (?:Fleet(?: Mobile)?|\w+ Driver)|said on a Fleet call)\.\)\s*\Z")
 YES = re.compile(
     r"^(y|yes|yep|yeah|yup|go|go for it|go ahead|sure|ok|okay|k|agreed|agreed on all|build|build wave|build both"
     r"|both|merge|land|ship( it)?|do it|done|your rec\w*|sounds good|lgtm|approved?|perfect|great|nice|fix|fix it"
@@ -98,6 +99,12 @@ def opening(ask):
     return m[1] if m else "none"
 
 
+def pressed(text):
+    """The message, or for an answer he sent with one press of Take rec only his go-ahead: the words before the ending
+    are the agent's recommendation, so they're none of his."""
+    return "Go with your recommendation." if ONE_PRESS.search(text) else text
+
+
 def _reply(t, text, first, last, last_t):
     """One reply's row: `last` is what the agent had said before it, at `last_t`."""
     ends = [x for x in (last or "").strip().splitlines() if x.strip()]
@@ -132,6 +139,7 @@ def replies(lines, since=0, state=None):
         if text is None:
             continue
         text = re.sub(r"<system-reminder>.*?</system-reminder>", "", text, flags=re.S).strip()
+        text = pressed(text)
         if not text or AUTOMATED.search(text):
             continue
         if t is not None and t >= since:
@@ -367,8 +375,9 @@ def codex_said(path):
         if m["trigger"] not in HIS_TURNS + OTHERS_TURNS:
             raise Unread("something new started a turn: %.40r" % (m["trigger"],))
         if m["text"]:
-            his = m["trigger"] in HIS_TURNS and not AUTOMATED.search(m["text"]) and not SLASH.match(m["text"])
-            out.append({"t": m["at"], "text": m["text"], "his": his, "client": m["client"], "last": last, "last_t": last_t})
+            text = pressed(m["text"])
+            his = m["trigger"] in HIS_TURNS and not AUTOMATED.search(text) and not SLASH.match(text)
+            out.append({"t": m["at"], "text": text, "his": his, "client": m["client"], "last": last, "last_t": last_t})
     return out
 
 

@@ -212,6 +212,40 @@ class Lid(unittest.TestCase):
         self.assertEqual(sample.closed_summary([]), "No minute with the lid closed and the Mac awake.")
 
 
+class ReadyThreads(unittest.TestCase):
+    ROWS = """USER               PID   TT   %CPU STAT PRI     STIME     UTIME COMMAND
+root                 1   ??    0.0 S    31T   0:00.45   0:00.00 /sbin/launchd
+                     1         7.8 R    37T   0:00.86   0:00.95 
+                   110         0.7 R     4T   0:00.03   0:00.02 
+_windowserver      168   ??   39.6 Rs   79R 507:33.51 1207:31.97 /System/WindowServer -daemon
+someone           3279   ??    0.0 RN    0T   0:00.02   0:00.03 /iOS.simruntime/SetStoreUpdateService
+someone           3301   ??    0.0 S     4T   0:00.02   0:00.03 /bin/echo R 31T done
+"""
+
+    def test_ordinary_and_background_threads_are_counted_apart(self):
+        self.assertEqual((2, 2), sample.ready_threads(self.ROWS))
+
+    def test_no_threads_read_is_unknown_and_not_zero(self):
+        self.assertEqual((None, None), sample.ready_threads("USER PID\n"))
+        with mock.patch.object(sample.subprocess, "run", side_effect=OSError):
+            self.assertEqual((None, None), sample.ready_threads())
+
+    def test_a_failed_ps_is_unknown_whatever_it_printed(self):
+        failed = sample.subprocess.CalledProcessError(1, "ps", output=self.ROWS)
+        with mock.patch.object(sample.subprocess, "run", side_effect=failed) as run:
+            self.assertEqual((None, None), sample.ready_threads())
+        self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_a_command_s_words_are_no_thread(self):
+        row = "someone           3301   ??    0.0 -     -    0:00.02   0:00.03 /bin/echo R 31T done\n"
+        self.assertEqual((2, 2), sample.ready_threads(self.ROWS + row))
+
+    def test_this_mac_reads(self):
+        ordinary, background = sample.ready_threads()
+        self.assertGreater(ordinary, 0)
+        self.assertGreaterEqual(background, 0)
+
+
 class Reading(unittest.TestCase):
     def test_reading_has_every_field_and_is_quick(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(sample, "TICKS", os.path.join(d, "t.json")), \

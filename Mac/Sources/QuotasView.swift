@@ -34,6 +34,7 @@ struct QuotasView: View {
     /// The sub whose curve pops out beside the sheet: the hovered row, or the one Return opened.
     @State private var expanded: String?
     @State private var hovered: String?
+    @State private var revealed = false
     private var shown: String? { hovered ?? expanded }
     @State private var extra: Int?
     @State private var day: String?
@@ -149,8 +150,10 @@ struct QuotasView: View {
         .focused($focused)
         .onAppear {
             focused = true
+            // Once, not each time the popover opens: a section he closed over an open curve stays closed.
+            if !revealed, let expanded { reveal(expanded) }
+            revealed = true
             if selected == nil { selected = store.all.first(where: \.active)?.id ?? store.all.first?.id }
-            if let expanded { reveal(expanded) }
         }
         .task {
             // A demo screenshot on the phone opens the active account's curve once the screen has read its parts.

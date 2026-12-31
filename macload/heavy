@@ -162,10 +162,15 @@ PLACED = {}  # where the run went: "here", "there" (the other Mac, a UI check's 
 # out, GitHub Actions...). Added 2026-12-10: the placement log alone couldn't say which of Laptop's runs were --here.
 # PLACED["at"]: time.monotonic() when the command started here or its offload began, so the log can say how long
 # it waited for a slot first. A cloud lane has none: its wait happens in the cloud.
+# PLACED["at_lasting"] and PLACED["started_there_lasting"]: "at" and "started_there" on the clock that sleep doesn't stop (lasting), each
+# read right after its twin, or None when that clock couldn't be read or nothing was sent. Only since_ask reads them, for "elapsed".
+# A run here has PLACED["launched"] and PLACED["launched_lasting"] instead, the same two clocks once its process exists (launch_seen).
+# "at" comes before the slot's line is written and the process is made, and either can take any time.
 # PLACED["class"]: what the Mac the run was sent to says it took it as, in its answer to the claim (offload) or in its started line
 # (started_as). PLACED["took"]: what a slot here was taken as. run_class reads one or the other, and nothing else reads either.
 # What PLACED says of one send to another Mac, which Run.keep() puts aside when a second attempt is sent.
-SEND = ("where", "at", "to", "slug", "claim", "order", "class", "edit", "copied", "started_there", "mirror", "receipt", "setup")
+SEND = ("where", "at", "at_lasting", "to", "slug", "claim", "order", "class", "edit", "copied", "started_there", "started_there_lasting",
+        "mirror", "receipt", "setup")
 SILENCE = 120.0     # the other Mac stops the command after this long without a heartbeat
 LOST = 255
 # A run takes its slot and its folder on the other Mac before anything is copied there (Claims below).
@@ -209,6 +214,16 @@ def tell(text):
         say(text)
     except (OSError, ValueError):
         pass
+
+
+def lasting():
+    """Seconds on a clock that goes on while this Mac sleeps and that setting its time doesn't move, or None when it can't be read:
+    CLOCK_MONOTONIC_RAW, mach_continuous_time on macOS (`man 3 clock_gettime`). time.monotonic(), which every other duration here
+    comes from, stands still during sleep. For the placement log's "elapsed" alone: no wait, limit or turn reads it."""
+    try:
+        return time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+    except Exception:  # noqa: BLE001 - a clock that can't be read never stops a run
+        return None
 
 
 class OffloadError(Exception):
@@ -2919,6 +2934,16 @@ def run_child(argv, cwd=None, env=None, stdout=None, stdin=None, on_start=None, 
     return 128 - code if code < 0 else code
 
 
+def launch_seen(then=None):
+    """run_child's on_start for a command that runs here: notes on both clocks that its process exists, then calls then, when there is
+    one. Never called when the process couldn't be made, so such a run has no start, whatever its exit code. For the placement log alone."""
+    def seen(child):
+        PLACED["launched"], PLACED["launched_lasting"] = time.monotonic(), lasting()
+        if then:
+            then(child)
+    return seen
+
+
 def never_started(slots):
     """Gives back a slot whose command never started, and the turn it was."""
     getattr(slots, "unstarted", lambda: None)()
@@ -2958,7 +2983,7 @@ def run_here(command, slot, slots, here_mac):
     done, stopped = threading.Event(), []
     on_start = None
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit(command))
+        code = run_child(["nice", "-n", "10", *command], on_start=launch_seen(on_start), limit=run_limit(command))
     except OSError:
         code = 127
     finally:
@@ -3516,7 +3541,7 @@ def run_express(command, express, slots, here_mac):
         watchers.append(watcher)
     code = 127
     try:
-        code = run_child(["nice", "-n", "10", *command], on_start=on_start, limit=run_limit(command))
+        code = run_child(["nice", "-n", "10", *command], on_start=launch_seen(on_start), limit=run_limit(command))
     except OSError:
         pass
     finally:
@@ -4332,8 +4357,9 @@ def stays(info, command):
 def offload(info, there_mac, command):
     """Runs command on the other Mac. Returns its exit code, or LOST when nothing says how it ended. Raises OffloadError when the
     command never started there, so the caller can run it here instead."""
-    PLACED.update(where="there", at=time.monotonic(), to=there_mac, slug=info["slug"])
-    for name in ("started_there", "class", "took", "copied", "mirror", "receipt", "setup"):  # an earlier send's, or a slot's here
+    PLACED.update(where="there", at=time.monotonic(), at_lasting=lasting(), to=there_mac, slug=info["slug"])
+    # an earlier send's, or a slot's here
+    for name in ("started_there", "started_there_lasting", "class", "took", "copied", "mirror", "receipt", "setup"):
         PLACED.pop(name, None)
     if ASK.link and ASK.link.mac == there_mac and ASK.link.took:
         PLACED["class"] = ASK.link.took
@@ -4341,6 +4367,7 @@ def offload(info, there_mac, command):
         PLACED["claim"] = ASK.held
     why = stays(info, command)
     if why:
+        PLACED["at_lasting"] = None  # nothing went there
         raise StayHere(why)
     # From here until its started line there (Link), the run waits on that Mac: the copy, the prepare step and, without a claim, its
     # slot, which the placement log's queued counts.
@@ -4763,11 +4790,11 @@ class Link:
             show(chunk)
             if fresh or scan.started and not noted:
                 if fresh:
-                    now = time.monotonic()
+                    now, now_lasting = time.monotonic(), lasting()
                     with self.noting:
                         first = "started_there" not in self.row
                         if first and self.whole:  # a line finish() stopped waiting for says that the command started, not when
-                            self.row["started_there"] = now
+                            self.row["started_there"], self.row["started_there_lasting"] = now, now_lasting
                     if first:
                         WAIT.end()
                         ASK.started()
@@ -6001,6 +6028,14 @@ def start_age(waited):
     return round(waited + (there - at if where == "there" else 0), 1)
 
 
+def launch_age(waited, elapsed):
+    """The placement log's "launched": the seconds awake from asking to the reading that "elapsed" calls the start of a run here. None for
+    a run that has no such start."""
+    if waited is None or PLACED.get("where") != "here" or not elapsed or elapsed["started"] is None:
+        return None
+    return round(waited + PLACED["launched"] - PLACED["at"], 3)
+
+
 def first_sent(waited):
     """The placement log's "first", for a row that is about a second attempt: where the first went, and when it was sent and started, by
     the row's own measures. Nothing when its Mac says since that it never began the command: then all of waited was a wait."""
@@ -6045,10 +6080,47 @@ def run_class():
     return PLACED.get("took") or ("land" if hostload.LAND[0] else "edit" if PLACED.get("edit") else "ordinary")
 
 
-def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
+def asking():
+    """(the time by the wall clock, the same moment by lasting()) as run_main starts, or Nones."""
+    try:
+        return time.time(), lasting()
+    except Exception:  # noqa: BLE001 - as in lasting()
+        return None, None
+
+
+def finish_wall():
+    """The time by the wall clock as a run ends, or None when it can't be read, which costs the row nothing else."""
+    try:
+        return time.time()
+    except Exception:  # noqa: BLE001 - as in lasting()
+        return None
+
+
+def since_ask(asked, ended):
+    """The placement log's "elapsed", from asking() and from lasting() at the end: when the run was asked for by the wall clock, and the
+    seconds from then to the row's send, to its start and to the end, sleep included. A send or a start nobody saw is None, never worked
+    out from the rest. None in all when the ask or the end wasn't read, or when the readings are out of order, so one of them is wrong."""
+    try:
+        wall, began = asked
+        if wall is None or began is None or ended is None:
+            return None
+        where = PLACED.get("where")
+        sent = PLACED.get("at_lasting") if where == "there" else None
+        started = PLACED.get({"here": "launched_lasting", "there": "started_there_lasting"}.get(where))
+        known = [began, *(one for one in (sent, started) if one is not None), ended]
+        if known != sorted(known):
+            return None
+        return {"asked": round(wall, 3), **{name: None if one is None else round(one - began, 3)
+                                            for name, one in (("sent", sent), ("started", started), ("ended", ended))}}
+    except Exception:  # noqa: BLE001 - the rest of the row still counts
+        return None
+
+
+def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None, elapsed=None, finished=None):
     """The log line for one run main() placed, or None when it placed nothing (a refusal or a usage error), or
     when it is the other Mac's side of an offload, which the sending Mac logs. waited is the seconds before the
-    command started (PLACED["at"]), None for a cloud lane."""
+    command started (PLACED["at"]), None for a cloud lane. elapsed is since_ask()'s, and
+    finished is the wall clock read beside its end. "t" is when the row is made, after git answered."""
     where = PLACED.get("where")
     if where is None or os.environ.get("MAC_LOAD_OFFLOADED") == "1":
         return None
@@ -6058,6 +6130,7 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
         return None
     if serve is not None or not command:
         return None
+    launched = launch_age(waited, elapsed)
     return {"t": round(time.time()), "mac": here_mac, "where": where, "project": (info or {}).get("project"),
             "linux": False, "cmd": as_text(command)[:120], "code": code, "secs": round(seconds),
             "peak_mb": round(peak_bytes / 1048576) if where == "here" and peak_bytes else None,
@@ -6072,6 +6145,13 @@ def placement(argv, code, seconds, peak_bytes, here_mac, info, waited=None):
             # line there.
             "class": run_class(),
             "age": start_age(waited),
+            # The same run on a clock that goes on while this Mac sleeps, which every other duration in the row leaves out: when it was
+            # asked for, and the seconds from then to its send, start and end (since_ask, 2026-12-30). Missing when that wasn't measured.
+            **({"elapsed": elapsed} if elapsed else {}),
+            # The wall clock beside "elapsed"'s end, so a reader can tell a clock that was set from a slow git before "t".
+            **({"finished": round(finished, 3)} if elapsed and finished is not None else {}),
+            # The start in "elapsed" of a run here, in seconds awake (launch_age, 2026-12-31). "age" is from before the launch.
+            **({"launched": launched} if launched is not None else {}),
             # The edit this run began as (Who's first reading), whatever class it started in: one made since is never named.
             **({"request": WHO.claim["request"], "revision": WHO.claim["revision"]} if WHO.claim else {}),
             **({"order": PLACED["order"]} if PLACED.get("order") else {}),
@@ -6137,7 +6217,7 @@ def log_placement(entry, path=None, archive=None):
 
 def run_main(argv):
     import resource
-    started = time.monotonic()
+    started, asked = time.monotonic(), asking()
     WHO.arm(os.getcwd())
     ASK.armed = True
     PLACED["edit"] = WHO.edit()
@@ -6152,9 +6232,10 @@ def run_main(argv):
     try:
         if PLACED.get("where"):
             peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS
-            at = PLACED.get("at")
+            at, ended, finished = PLACED.get("at"), lasting(), finish_wall()  # beside "secs", before git is asked for the repository
             entry = placement(argv, code, time.monotonic() - started, peak, hostload.this_mac(),
-                              safe_repo_info(os.getcwd()), waited=None if at is None else at - started)
+                              safe_repo_info(os.getcwd()), waited=None if at is None else at - started, elapsed=since_ask(asked, ended),
+                              finished=finished)
             if entry:
                 log_placement(entry)
     except Exception:  # noqa: BLE001 - the log never changes the run's exit

@@ -1,0 +1,18 @@
+name: Report a bug
+description: Something in Fleet is broken or wrong
+body:
+  - type: markdown
+    attributes:
+      value: Anyone can read this. Leave out keys, private project names and anything from your sessions.
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong?
+      description: What you did, what you saw, and what you expected. A screenshot helps.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: App version, macOS version and Mac
+      placeholder: For example 1.2.0, macOS 26.1, M3 MacBook Pro
