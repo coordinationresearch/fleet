@@ -158,7 +158,7 @@ final class Alerts: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func lowPower() async {
-        let out = await Readers.run("/usr/bin/python3", ["-I", MacsStore.menu] + Self.lowPowerArgs, timeout: 60)
+        let out = await MacsCollector.current()?.run(Self.lowPowerArgs, timeout: 60)
         let text = out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
         if !text.hasPrefix("power mode low") { post("Low Power didn't switch on", text, key: "alert.low-power-failed") }
     }

@@ -1,0 +1,173 @@
+{
+ "count": null,
+ "oldest": null,
+ "until": null,
+ "held": {},
+ "missing": [
+  "Ember"
+ ],
+ "macs": [
+  {
+   "id": "atlas",
+   "name": "Atlas",
+   "at": 1797534000,
+   "workspaces": [
+    {
+     "stage": "quick",
+     "since": 1797531300.0,
+     "name": "🚨 📦 Parcel tracker",
+     "id": "a-quick",
+     "title": "📦 Parcel tracker",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": "urgent",
+     "created": 1797494400.0,
+     "due": null
+    },
+    {
+     "stage": "grill",
+     "since": 1797528600.0,
+     "name": "⭐ 🔥 🧭 Trail map",
+     "id": "a-grill",
+     "title": "🧭 Trail map",
+     "project": "Hikes",
+     "project_id": "p-hikes",
+     "priority": "high",
+     "created": 1797494400.0,
+     "due": null
+    },
+    {
+     "stage": "review",
+     "since": 1797526800.0,
+     "name": "🔥 Hot path",
+     "id": "a-review",
+     "title": "🔥 Hot path",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": null
+    },
+    {
+     "stage": "running",
+     "since": null,
+     "name": "🚲 Bike routes 🔴 8m late · done ~3:30",
+     "id": "a-late",
+     "title": "🚲 Bike routes",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": 1797533520.0
+    },
+    {
+     "stage": "peek",
+     "since": null,
+     "name": "🎨 Paint chart 🟢 25m",
+     "id": "a-peek",
+     "title": "🎨 Paint chart",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": 1797535410
+    },
+    {
+     "stage": "scheduled",
+     "since": null,
+     "name": "🌱 Seed list 🟢 18h",
+     "id": "a-asleep",
+     "title": "🌱 Seed list",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": 1797598800.0
+    },
+    {
+     "stage": "done",
+     "since": null,
+     "name": "📚 Reading log",
+     "id": "a-done",
+     "title": "📚 Reading log",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": null
+    },
+    {
+     "stage": "parked",
+     "since": null,
+     "name": "🧹 Attic sort",
+     "id": "a-parked",
+     "title": "🧹 Attic sort",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": null
+    },
+    {
+     "stage": null,
+     "since": null,
+     "name": "🚨 Alarm fix",
+     "id": "a-none",
+     "title": "🚨 Alarm fix",
+     "project": null,
+     "project_id": null,
+     "priority": null,
+     "created": null,
+     "due": null
+    },
+    {
+     "stage": "running",
+     "since": null,
+     "name": "🧨 Odd id",
+     "id": "../a",
+     "title": "🧨 Odd id",
+     "project": "Garden",
+     "project_id": "p-garden",
+     "priority": null,
+     "created": 1797494400.0,
+     "due": null
+    }
+   ]
+  },
+  {
+   "id": "ember",
+   "name": "Ember",
+   "at": null,
+   "workspaces": null,
+   "last": {
+    "at": 1797530400,
+    "workspaces": [
+     {
+      "stage": "quick",
+      "since": 1797530100.0,
+      "name": "🪁 Kite plans",
+      "id": "e1",
+      "title": "🪁 Kite plans",
+      "project": "Garden",
+      "project_id": "p-garden",
+      "priority": null,
+      "created": 1797494400.0,
+      "due": null
+     },
+     {
+      "stage": "running",
+      "since": null,
+      "name": "🧵 Thread chart 🟢 2h",
+      "id": "e2",
+      "title": "🧵 Thread chart",
+      "project": "Garden",
+      "project_id": "p-garden",
+      "priority": null,
+      "created": 1797494400.0,
+      "due": 1797537600.0
+     }
+    ]
+   }
+  }
+ ]
+}

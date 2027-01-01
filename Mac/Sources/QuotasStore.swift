@@ -38,7 +38,7 @@ final class QuotasStore {
     /// Bars to hold in the menu bar until the first read, from the last samples: none for a service not in use.
     private(set) var expected: (claude: Int, others: Int) = (0, 0)
 
-    let history = HistoryStore()
+    let history: HistoryStore
     private var timer: Timer?
 
     private(set) var fleet = Fleet(subs: [])
@@ -122,8 +122,9 @@ final class QuotasStore {
     /// The last spend reading, kept on disk so a restart shows it before CodexBar answers.
     private static let spendCache = Archive.aiUsage.appendingPathComponent("spend.json")
 
-    init() {
-        expected = expectedBars(now: .now)
+    init(history: HistoryStore = HistoryStore()) {
+        self.history = history
+        expected = expectedBars(on: Set(Sub.Kind.allCases), now: .now)
         if let data = try? Data(contentsOf: Self.spendCache), let saved = try? JSONDecoder().decode([Day].self, from: data) {
             codexbarDays = saved
             spendUpdatedAt = (try? Self.spendCache.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
@@ -146,8 +147,9 @@ final class QuotasStore {
         }
     }
 
-    private func expectedBars(now: Date) -> (claude: Int, others: Int) {
-        (history.known(.claude, now: now), history.known(.codex, now: now) + history.known(.devin, now: now))
+    private func expectedBars(on: Set<Sub.Kind>, now: Date) -> (claude: Int, others: Int) {
+        func count(_ kind: Sub.Kind) -> Int { on.contains(kind) ? history.known(kind, now: now) : 0 }
+        return (count(.claude), count(.codex) + count(.devin))
     }
 
     /// What to report as unread: services that are on and in use here, and weren't read this time.
@@ -222,7 +224,7 @@ final class QuotasStore {
         // claude-swap reads Claude whatever CodexBar has on.
         let on = hasCswap ? turnedOn.union([.claude]) : turnedOn
         // Before the reads, which can take half a minute: a restart may have put back accounts turned off since.
-        if !on.contains(.claude) { forgetClaude(now: now) }
+        useServices(on, now: now)
         async let c = Readers.claude(now: now, on: turnedOn)
         async let x = Readers.provider(.codex, now: now, on: turnedOn)
         async let d = Readers.provider(.devin, now: now, on: turnedOn)
@@ -269,12 +271,7 @@ final class QuotasStore {
         if hasCswap { inUse.insert(.claude) }
         problem = Self.problem(unread: Self.unread(read: read, on: on, inUse: inUse), subs: apart.unread, cswap: hasCswap)
         if claudeSubs != nil || !fresh.isEmpty {
-            updatedAt = now
-            let answeredSubs = Self.recorded(claude: claude, claudeRead: claudeSubs != nil, others: others, fresh: Set(fresh.map(\.id)))
-            if !answeredSubs.isEmpty { history.record(answeredSubs, at: now) }
-            expected = expectedBars(now: now)
-            others = Self.spendLines(others, read: Set(fresh.map(\.id)), history: history, now: now)
-            settle(now: now)
+            recordUsage(claudeRead: claudeSubs != nil, fresh: Set(fresh.map(\.id)), on: on, now: now)
             alerts.check(fleet: fleet, rates: runwayRates(minutes: TimeRange.d1.minutes, now: now),
                          devin: others.first { $0.kind == .devin }, claude: claude,
                          // When the readings came in, not when the refresh began: the login rule's clock starts here.
@@ -297,11 +294,30 @@ final class QuotasStore {
         #endif
     }
 
-    /// Claude turned off here: its accounts go, with all that was worked out from them, even when nothing else answers
-    /// this refresh. A reading put back at launch would otherwise leave its runway up for good.
-    func forgetClaude(now: Date) {
-        guard !claude.isEmpty || !fleet.subs.isEmpty else { return }
-        claude = []
+    /// Drop disabled services before the reads, even if none answers. An enabled service keeps its bars while unread.
+    func useServices(_ on: Set<Sub.Kind>, now: Date) {
+        let bars = expectedBars(on: on, now: now)
+        let kept = others.filter { on.contains($0.kind) }
+        let dropClaude = !on.contains(.claude) && (!claude.isEmpty || !fleet.subs.isEmpty)
+        guard dropClaude || kept.count != others.count || bars != expected else { return }
+        expected = bars
+        others = kept
+        if dropClaude {
+            claude = []
+            settle(now: now)
+        } else {
+            // The glance caches the leading account by version.
+            version += 1
+        }
+    }
+
+    /// Record only fresh readings, then count bars for every enabled service with recent samples.
+    func recordUsage(claudeRead: Bool, fresh: Set<String>, on: Set<Sub.Kind>, now: Date) {
+        updatedAt = now
+        let answered = Self.recorded(claude: claude, claudeRead: claudeRead, others: others, fresh: fresh)
+        if !answered.isEmpty { history.record(answered, at: now) }
+        expected = expectedBars(on: on, now: now)
+        others = Self.spendLines(others, read: fresh, history: history, now: now)
         settle(now: now)
     }
 

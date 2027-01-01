@@ -13,6 +13,8 @@ struct MachineRow<Status: View>: View {
     /// Two hours of its CPU and GPU, for a machine that has them: the graph, with `bars`' last one, its memory, standing beside
     /// it. Without, the bars lie on top of each other.
     var history: [LoadHistory.Bucket]?
+    /// How far back that graph goes: 10 minutes for a Mac with no clone, which keeps no records.
+    var span: TimeRange = .h2
     /// CPU and memory in use now, each 0 to 100 or nil when unknown.
     var bars: [UseBar.Fill] = []
     /// Something stops work there: the load gets the menu bar tile's red outline.
@@ -36,7 +38,7 @@ struct MachineRow<Status: View>: View {
             LoadTile(perCore: perCore, stopped: stopped, dim: dim)
             if let history {
                 HStack(spacing: 5) {
-                    LoadSpark(buckets: history)
+                    LoadSpark(buckets: history, span: span)
                         .background(Theme.track.opacity(0.5))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                     if let memory = bars.last { UpBar(fill: dim ? .init(value: nil, color: memory.color) : memory) }
@@ -143,6 +145,7 @@ extension View {
 
 /// The list's column names over its first row, lined up with MachineRow's columns.
 struct MachineHeader: View {
+    var span: TimeRange = .h2
     @Environment(\.popoverWiden) private var widen
 
     var body: some View {
@@ -150,7 +153,7 @@ struct MachineHeader: View {
             Color.clear.frame(width: MachineRow<EmptyView>.nameW * widen, height: 1)
             Text("load").frame(width: LoadTile.width * widen)
             // It has to fit the bars' column: a wider one pushes the whole popover's content out at the sides.
-            Text("CPU and GPU, 2h · memory").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+            Text("CPU and GPU, \(span.label) · memory").lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             Color.clear.frame(width: MachineRow<EmptyView>.statusW * widen, height: 1)
         }
         .font(.system(size: 10 * widen)).foregroundStyle(.tertiary)
@@ -213,6 +216,7 @@ struct UpBar: View {
 /// own time, so a Mac that stopped answering leaves the right end empty, and minutes with none are a gap.
 struct LoadSpark: View {
     var buckets: [LoadHistory.Bucket]
+    var span: TimeRange = .h2
     var now: Date = .now
 
     /// Longer than this between two readings is a gap.
@@ -223,7 +227,7 @@ struct LoadSpark: View {
             let cpu = Color(nsColor: MacsItem.cpuColor)
             let heat = Gradient(stops: [.init(color: Theme.red, location: 0.06), .init(color: Theme.amber, location: 0.24), .init(color: cpu, location: 0.4)])
             let shade = GraphicsContext.Shading.linearGradient(heat, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height))
-            for run in Self.runs(buckets, \.cpu, now: now) {
+            for run in Self.runs(buckets, \.cpu, span: span, now: now) {
                 let line = Self.path(run, in: size)
                 var area = line
                 area.addLine(to: CGPoint(x: run[run.count - 1].x * size.width, y: size.height))
@@ -234,16 +238,16 @@ struct LoadSpark: View {
                 under.fill(area, with: shade)
                 ctx.stroke(line, with: shade, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
             }
-            for run in Self.runs(buckets, \.gpu, now: now) {
+            for run in Self.runs(buckets, \.gpu, span: span, now: now) {
                 ctx.stroke(Self.path(run, in: size), with: .color(Theme.gpu), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
             }
         }
         .accessibilityHidden(true)
     }
 
-    /// The readings of the last two hours as unbroken lines, x from 0 to 1 and y in percent, each evened out over its neighbors.
-    static func runs(_ buckets: [LoadHistory.Bucket], _ of: KeyPath<LoadHistory.Bucket, Double?>, now: Date) -> [[CGPoint]] {
-        let span = TimeRange.h2.seconds, from = now.addingTimeInterval(-span)
+    /// The readings of the last `span` as unbroken lines, x from 0 to 1 and y in percent, each evened out over its neighbors.
+    static func runs(_ buckets: [LoadHistory.Bucket], _ of: KeyPath<LoadHistory.Bucket, Double?>, span: TimeRange = .h2, now: Date) -> [[CGPoint]] {
+        let span = span.seconds, from = now.addingTimeInterval(-span)
         var runs: [[(t: Date, v: Double)]] = []
         for b in buckets where b.t >= from && b.t <= now.addingTimeInterval(60) {
             guard let v = b[keyPath: of] else { continue }

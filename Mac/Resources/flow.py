@@ -55,7 +55,10 @@ GH = getattr(fleet, "GH", True)
 STAGES = ("waiting", "building", "landing", "total", "lead", "reviewing")
 LABEL = "land-ready"
 DAYS = int(ARGS[0]) if ARGS and ARGS[0].isdigit() else 90
-PARADEV = HOME / ".superset/bin/paradev"
+# ParaDev's folder moved from ~/.superset to ~/.paradev: a Mac that had the old one keeps a link there, and one set up since
+# has only the new one.
+PARADEV = next((p for p in (HOME / d / "bin/paradev" for d in (".superset", ".paradev")) if os.access(p, os.X_OK)),
+               HOME / ".paradev/bin/paradev")
 OTHER = "Other"
 # What a --keep run found slow, for scripts/fleet-health/check.py: {"at", "slow", "missing"}.
 SLOW = HOME / ".local/state/fleet/landing-slow.json"

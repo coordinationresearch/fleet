@@ -156,8 +156,7 @@ struct FoldChevron: View {
 }
 
 /// The sections he opened or closed, by popover and name, shared by the app's popovers. A click holds until his next
-/// one, relaunches included: every install relaunches Fleet, so a section he had closed kept coming back open (user,
-/// 2026-12-23). It keeps open or closed, not "flipped", since some sections start open only at times (Heavy now)
+/// one, relaunches included: every install relaunches Fleet, so a section he had closed kept coming back open. It keeps open or closed, not "flipped", since some sections start open only at times (Heavy now)
 /// and a kept flip would turn over with them.
 @MainActor @Observable
 final class Folds {

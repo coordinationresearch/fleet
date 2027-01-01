@@ -246,6 +246,9 @@ struct MacsReading: Codable, Equatable {
         /// Builds on this Mac (hostload's builds_state): how many wait, how many more would start, and why none would.
         /// Nil from a mac-load copy before 2026-12-19, or when its read failed: the item shows it as unknown.
         var builds: Builds?
+        /// True for a Mac read by the collector inside the public app (MacsCollector), with no clone behind it: it has no
+        /// heavy, no load records and no other Macs, and the item says so where each would be.
+        var alone: Bool?
 
         /// Whether it's a rented Mac; the public build has none.
         var isRented: Bool {
@@ -473,9 +476,12 @@ final class MacsStore {
     private var timer: Timer?
     private var fastTimer: Timer?
     @ObservationIgnored private lazy var alerts = Alerts()
-    /// Every Mac's full reading once a minute, forever, in the archive's fleet-history/macs/.
-    @ObservationIgnored private let log: ReadingLog? = Archive.records ? ReadingLog(Archive.macs, dropping: ["histories", "quiet"]) : nil
+    /// Every Mac's full reading once a minute, forever, in the archive's fleet-history/macs/. Made at its first reading,
+    /// for the same reason as the other archive log.
+    @ObservationIgnored private lazy var log: ReadingLog? = Archive.records ? ReadingLog(Archive.macs, dropping: ["histories", "quiet"]) : nil
     @ObservationIgnored private lazy var hosts: [Host] = Host.near(menu: Self.menu)
+    /// An `alone` Mac's last good reading and when it was read, for the reads that miss after it.
+    @ObservationIgnored private var aloneGood: (reading: MacsReading, at: Date)?
     /// Shows readings taken elsewhere, as the phone does (FleetFeed): it reads and runs nothing, and none of the Macs
     /// is this one.
     private(set) var remote = false
@@ -490,9 +496,10 @@ final class MacsStore {
     @ObservationIgnored var controlRunner: ControlRunner = .here
 
     static let installedMenu = Readers.macLoadInstalled.appendingPathComponent("menu.py").path
-    static var menu: String {
+    static var menu: String { menuOverride ?? installedMenu }
+    nonisolated static var menuOverride: String? {
         let env = ProcessInfo.processInfo.environment["FLEET_MACS_MENU"] ?? ""
-        return env.isEmpty ? installedMenu : (env as NSString).expandingTildeInPath
+        return env.isEmpty ? nil : (env as NSString).expandingTildeInPath
     }
 
     init(reading: MacsReading? = nil) {
@@ -507,6 +514,7 @@ final class MacsStore {
         s.hosts = []
         return s
     }
+
 
 
     /// The Macs as the phone knows them, from the glance: each one's tailnet name for its screen peek.
@@ -530,37 +538,61 @@ final class MacsStore {
         running = true
         defer { running = false }
         guard Readers.pythonReady() else {
-            problem = "Needs Xcode's command line tools. In Terminal: xcode-select --install"
+            missed("Needs Xcode's command line tools. In Terminal: xcode-select --install")
             return
         }
-        guard FileManager.default.fileExists(atPath: Self.menu) else {
-            problem = "Not set up on this Mac yet: run macload/install.sh"
+        guard let collector = MacsCollector.current() else {
+            missed("Not set up on this Mac yet: run macload/install.sh")
             return
         }
-        guard let data = await Readers.run("/usr/bin/python3", ["-I", Self.menu, "json"], timeout: 20) else {
-            problem = "Couldn't run menu.py"
+        guard let data = await collector.run(["json"], timeout: 20) else {
+            missed(collector.alone ? "Couldn't read this Mac" : "Couldn't run menu.py")
             return
         }
         do {
             let r = try JSONDecoder().decode(MacsReading.self, from: data).hereFirst()
-            rolling { reading = r }
-            updatedAt = .now
-            noteRead(r.macs, at: .now)
-            noteLive(r.macs, at: .now)
-            problem = nil
+            if let mac = r.macs.first(where: { $0.alone == true }), !mac.reachable {
+                missed("Couldn't read this Mac" + (mac.error.map { ": \($0)" } ?? ""))
+                return
+            }
+            show(r)
             log?.add(data)
             if let groups = r.macs.first(where: { $0.here == true })?.energy_groups {
                 onHereEnergy?(groups.map { ($0.label, $0.watts) })
             }
-            selectFirst()
             for (mac, name) in MacsReading.alertNames(r) {
                 alerts.memory(mac, name: name)
                 alerts.disk(mac, name: name, now: Date().timeIntervalSince1970)
                 alerts.health(mac, name: name, now: Date().timeIntervalSince1970)
             }
         } catch {
-            problem = "menu.py printed something unexpected"
+            missed("menu.py printed something unexpected")
         }
+    }
+
+    /// Shows a full reading. One from the other collector than the last (someone set up the clone while Fleet ran) brings
+    /// other keys, so the pick and the hosts start over.
+    func show(_ r: MacsReading, at now: Date = .now) {
+        let alone = r.macs.contains { $0.alone == true }
+        if alone != (aloneGood != nil), reading != nil {
+            if r.mac(selected ?? "") == nil { selected = nil }
+            hosts = Host.near(menu: Self.menu)
+        }
+        aloneGood = alone ? (r, now) : nil
+        rolling { reading = r }
+        updatedAt = now
+        noteRead(r.macs, at: now)
+        noteLive(r.macs, at: now)
+        problem = nil
+        selectFirst()
+    }
+
+    /// A read that gave nothing. The last reading stays as it was, and an `alone` Mac's ages with it (`missed(at:)`):
+    /// menu.py does that itself for the Macs it reads.
+    func missed(_ why: String, now: Date = .now) {
+        problem = why
+        guard let good = aloneGood else { return }
+        rolling { reading = good.reading.missed(at: good.at, why: why, now: now) }
     }
 
     /// The popover opens on All Macs, whatever it showed last, and samples the Mac it shows every 2 seconds while it's
@@ -584,12 +616,24 @@ final class MacsStore {
         guard let key = selected, !fastRunning, !running, !remote else { return }
         fastRunning = true
         defer { fastRunning = false }
-        guard let data = await Readers.run("/usr/bin/python3", ["-I", Self.menu, "json", "--only", key], timeout: 12),
-              let only = try? JSONDecoder().decode(MacsReading.self, from: data), let r = reading else { return }
+        guard let data = await MacsCollector.current()?.run(["json", "--only", key], timeout: 12),
+              let only = try? JSONDecoder().decode(MacsReading.self, from: data) else { return }
+        showOne(only)
+    }
+
+    /// Puts one Mac's fast reading into the last full one.
+    func showOne(_ only: MacsReading, at now: Date = .now) {
+        guard let r = reading else { return }
+        if let mac = only.macs.first(where: { $0.alone == true }) {
+            // The full read every 10 seconds says when an `alone` Mac's readings miss.
+            guard mac.reachable else { return }
+            aloneGood = (r.merging(only), now)
+            problem = nil  // it was about this Mac, the only one there is
+        }
         rolling { reading = r.merging(only) }
-        updatedAt = .now
-        noteRead(only.macs, at: .now)
-        noteLive(only.macs, at: .now)
+        updatedAt = now
+        noteRead(only.macs, at: now)
+        noteLive(only.macs, at: now)
     }
 
     /// Notes when each of these Macs' entries was replaced.
@@ -644,7 +688,8 @@ final class MacsStore {
                   minuteRows: @Sendable (_ ssh: String, _ hours: Double) async -> [LoadHistory.Record]? = LoadHistory.remote,
                   hourlyRows: @Sendable (_ ssh: String?, _ hours: Double) async -> [LoadHistory.Record]? = LoadHistory.hourly) async {
         let key = mac.key
-        guard !remote, !longReading.contains(key), longRetryAt[key].map({ now >= $0 }) ?? true,
+        // An `alone` Mac has no sampler, so there are no records to read.
+        guard !remote, mac.alone != true, !longReading.contains(key), longRetryAt[key].map({ now >= $0 }) ?? true,
               longReadAt[key].map({ now.timeIntervalSince($0) >= 55 }) ?? true else { return }
         longReading.insert(key)
         defer { longReading.remove(key) }
@@ -931,7 +976,7 @@ final class MacsStore {
     }
 
     private static func actLine(_ args: [String]) async -> String {
-        let out = await Readers.run("/usr/bin/python3", ["-I", menu, "act"] + args, timeout: 95)
+        let out = await MacsCollector.current()?.run(["act"] + args, timeout: 95)
         return out.flatMap { String(data: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "no answer"
     }
 
@@ -998,7 +1043,7 @@ extension MacsStore {
     static let localOnly: Set<String> = {
         var names: Set<String> = [
             "acting", "lastAction", "powerPress", "fanPress", "selected", "away", "hourly", "records", "liveRecords", "liveBuckets", "liveMinutes", "fullReadAt", "longReadAt", "longReading", "longRetryAt", "screenCheckedAt",
-            "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "onHereEnergy", "remote", "screenLink", "openShare",
+            "running", "fastRunning", "timer", "fastTimer", "alerts", "log", "hosts", "aloneGood", "onHereEnergy", "remote", "screenLink", "openShare",
             "controlRunner",
         ]
         return names

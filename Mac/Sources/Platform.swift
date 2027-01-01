@@ -111,7 +111,8 @@ extension EnvironmentValues {
     /// The widest a hover's panel can be on the phone; a wider one shrinks to it. No limit on the Mac.
     @Entry var popoverRoom: CGFloat = .infinity
     /// Whether the popovers' controls run: the pickers, Stop, Shut down, Away's buttons, and the saver and charge
-    /// buttons. Off on a copy of a popover with nowhere to send its presses, which shows them disabled.
+    /// buttons. Off on a copy of a popover with nowhere to send its presses, which shows them disabled, or in
+    /// the public code hides them (`shown`).
     @Entry var controlsOn = true
     /// A demo screenshot on the phone opens the tip whose text starts with this, as a long press would.
     @Entry var demoTip: String?
@@ -122,6 +123,13 @@ extension EnvironmentValues {
     /// How much the phone scales a popover down to fit the screen (Phone/PhoneFit.swift), which its hover panels
     /// draw at too; 1 on the Mac.
     @Entry var popoverScale: CGFloat = 1
+}
+
+extension View {
+    /// A control, or nothing where there's nowhere to send its press (`controlsOn`).
+    @ViewBuilder func shown(_ on: Bool) -> some View {
+        if on { self }
+    }
 }
 
 // MARK: hover

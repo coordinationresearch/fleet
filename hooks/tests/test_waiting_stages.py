@@ -41,6 +41,32 @@ class WaitingStages(unittest.TestCase):
         self.assertEqual(stage.split_name("🕒 🧪 Sample 🟢 18h", None)[:2], ("🕒", "🧪 Sample"))
         self.assertEqual(stage.stage_of("Scheduled until tomorrow 5:41 PM: the letter."), stage.SCHEDULED)
 
+    def test_a_name_the_hook_writes_comes_back_as_its_mark_and_its_base(self):
+        now = 1_797_000_000
+        tags = [stage.name_tag(st, now) for st in (
+            {}, {"limit": True}, {"waiting_since": now - 2400}, {"due_at": now + 720}, {"due_at": now + 200, "done": "3:30"},
+            {"due_at": now}, {"due_at": now - 500}, {"due_at": now + 4700}, {"due_at": now + 5 * 86400})]
+        for folder in stage.STAGES + ("💤 Later", stage.STANDBY):
+            icon = folder.split()[0]
+            for sidebar, shown in ((folder.lower(), ""), (folder.lower(), icon), ("📌 pinned", icon), ("", icon)):
+                for mark in (None, "urgent", "high"):
+                    for tag in tags:
+                        name = stage.compose(mark, shown, "🐦 Bird list", tag)
+                        self.assertEqual(blockers.clean_name({"tags": sidebar, "name": name}), (mark, "🐦 Bird list"), name)
+        for name in ("🔥 Hot path", "🚨 Alarm fix", "🚨 東京", "🐦 Lunch at 12:30"):
+            self.assertEqual(blockers.clean_name({"tags": "👀 review", "name": name}), (None, name))
+        for name in ("👀 🚨 🐦 X", "⭐️ 👀 🐦 X", "🚨 👀 ⭐ 🐦 X", "🔥"):
+            level, rest = stage.split_mark(name)
+            self.assertEqual(blockers.clean_name({"tags": "", "name": name}), (level, stage.split_name(rest, None)[1]), name)
+
+    def test_the_countdown_the_hook_writes_reads_back(self):
+        now = 1_797_000_000
+        at = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        for minutes in (-3000, -200, -50, -7, 0, 3, 12, 58, 100, 700, 6000):
+            tag = stage.name_tag({"due_at": now + minutes * 60}, now)
+            got = (blockers.due_at({"id": "no such/id", "name": f"🐦 X {tag}", "updatedAt": at}, "running") - now) / 60
+            self.assertLessEqual(abs(got - minutes), max(5, abs(minutes) / 3), tag)
+
     def test_the_wait_the_hook_writes_reads_back(self):
         now = 1_797_000_000
         at = dt.datetime.fromtimestamp(now, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")

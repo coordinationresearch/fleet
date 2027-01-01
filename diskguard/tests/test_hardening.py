@@ -750,6 +750,28 @@ class Worktrees(Base):
         self.kept()
         self.assertEqual(len(calls), 3)
 
+    def test_a_refusal_by_other_rules_is_tried_again(self):
+        calls = []
+        self.remember_refusals()
+        self.patch(snapshot=lambda path, name: calls.append(path) or (None, None, "a repo sits in x/.build"))
+        self.kept()
+        self.patch(rules=lambda: self.fail("the script was read again during the run"))
+        self.kept()
+        self.assertEqual(len(calls), 1)
+        self.patch(RULES="a later version")
+        self.kept()
+        self.kept()
+        self.assertEqual(len(calls), 2)
+        data = json.loads(slurp(dg.unsafe_file()))
+        del data[self.wt]["rules"]  # as every refusal remembered before 2026-12-31
+        spew(dg.unsafe_file(), "w", json.dumps(data))
+        self.kept()
+        self.assertEqual(len(calls), 3)
+        self.patch(RULES=None)  # a script that can't be read trusts nothing it remembered
+        self.kept()
+        self.kept()
+        self.assertEqual(len(calls), 5)
+
     def test_a_refusal_that_can_end_on_its_own_is_never_remembered(self):
         calls = []
         self.remember_refusals()
@@ -838,6 +860,7 @@ class Worktrees(Base):
         self.assertEqual(self.prune(), 1)
         self.assertFalse(os.path.exists(self.wt))
         self.assertEqual(self.g("show", "refs/disk-guard/agent-x:new.txt"), "new\n")
+
 
     def link_modules(self, wt, to):
         """node_modules in wt as a link git ignores: `node_modules` in .gitignore, since `node_modules/` misses links."""

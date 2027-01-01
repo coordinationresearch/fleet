@@ -55,7 +55,10 @@ PLACEMENTS = os.path.join(HOME, ".local/share/fleet/mac-load/logs/placements")
 TICK = 300
 MAX_WORKING = 6 * 3600
 PARKED = 24 * 3600  # leverage.py's WAIT_CAP
-PARADEV = os.path.join(HOME, ".superset/bin/paradev")
+# ParaDev's folder moved from ~/.superset to ~/.paradev: a Mac that had the old one keeps a link there, and one set up since
+# has only the new one.
+PARADEV = next((p for p in (os.path.join(HOME, d, "bin/paradev") for d in (".superset", ".paradev")) if os.access(p, os.X_OK)),
+               os.path.join(HOME, ".paradev/bin/paradev"))
 HOSTS = [os.path.join(HOME, ".local/share/fleet/mac-load/hosts.json")]
 OWNER = {"Quick", "Grill", "Review"}
 ANY = re.compile(r"(\S+ \S+) ([0-9a-f]{8}) ")
@@ -601,7 +604,7 @@ HOLD = 600  # A Mac ParaDev calls online but didn't list keeps its last reading 
 WAITING_STAGES = {"🔥 grill": "grill", "✋ quick": "quick", "👀 review": "review"}
 OTHER_STAGES = {"🏃 running", "⚙️ running", "🔍 peek", "✅ done", "💤 later", "💤 parked", "🕒 scheduled", "⏸ standby"}
 RENAMED = {"later": "parked", "standby": "scheduled"}  # those stages' names until 2026-12-30
-MARKS = ("🚨", "⭐")
+MARKS = {"🚨": "urgent", "⭐": "high"}  # The stage hook's priority marks, and the word each goes out as.
 WAITED = re.compile(r"\s⏳\s+(\d+(?:\.\d)?)([mhd])(?:(\d+)m)?$")
 
 
@@ -633,7 +636,102 @@ def waiting_since(ws):
     """About when it began to wait: ParaDev's last change to it, less the wait the hook wrote in its name then."""
     at = dt.datetime.fromisoformat(ws["updatedAt"].replace("Z", "+00:00")).timestamp()
     m = WAITED.search(ws.get("name") or "")
-    return at - (float(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]] + int(m[3] or 0) * 60 if m else 0)
+    since = at - (float(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]] + int(m[3] or 0) * 60 if m else 0)
+    return since if math.isfinite(since) else at  # JSON has no word for infinity, so one would cost every list
+
+
+# The tags the stage hook writes after a name (its NAME_CLOCK, less the bare clock times it wrote for one day, so a name of
+# his own that ends in a time keeps it): a run's countdown, a wait, and the usage limit's.
+_SPAN = r"(?:\d+(?:\.\d)?[mhd](?:\d+m)?(?: late)?|due now)"
+NAME_TAG = re.compile(rf"\s+(?:[🟢🟠🔴]\s+{_SPAN}(?:\s+·\s+done\s+~\d{{1,2}}:\d\d)?|⏳\s+{_SPAN}|⚠️ limit)$")
+COUNTDOWN = re.compile(r"\s[🟢🟠🔴]\s+(?:(\d+(?:\.\d)?)([mhd])(?:(\d+)m)?( late)?|due now)(?:\s+·\s+done\s+~\S+)?$")
+UNITS = {"m": 60, "h": 3600, "d": 86400}
+COUNTS_DOWN = {"running", "peek", "scheduled"}  # A wait's tag can count down too, to something else (the hook's step_by).
+WORKSPACE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def starts_with_emoji(text):
+    """The hook's mark_emoji: an arrow, symbol or dingbat, where every stage icon is, or a code point from U+1F000 on."""
+    return bool(text) and (0x2190 <= ord(text[0]) <= 0x2BFF or ord(text[0]) >= 0x1F000)
+
+
+def marked(name):
+    """(the priority marks that lead a name as words, the rest). A mark counts only before another emoji, so "🚨 Alarm fix"
+    keeps 🚨 as its own."""
+    found = []
+    while True:
+        head, _, rest = name.partition(" ")
+        level = MARKS.get(head.replace("\ufe0f", ""))
+        if not level or not starts_with_emoji(rest):
+            return found, name
+        found.append(level)
+        name = rest
+
+
+def clean_name(ws):
+    """(priority or None, the name less its mark, stage icon and tag), as the stage hook takes a name apart (split_mark and
+    split_name). The icon goes when it's what says the stage (stage_of), or when another emoji follows it; in a stage's
+    folder "🔥 Hot path" keeps its own."""
+    name = ws.get("name")
+    # The tag first, so its 🟢 is never taken for the emoji that follows an icon: "🔥 🟢 25m" is 🔥, running.
+    marks, name = marked(NAME_TAG.sub("", name.strip() if isinstance(name, str) else "").strip())
+    head, _, rest = name.partition(" ")
+    if head.replace("\ufe0f", "") in ICON_STAGES and rest:
+        more, after = marked(rest)  # A mark typed after the icon counts too.
+        tag = " ".join((ws.get("tags") or "").split()).lower()
+        if starts_with_emoji(after) or tag not in WAITING_STAGES and tag not in OTHER_STAGES:
+            name = after
+        else:
+            name = f"{head} {after}"
+        marks += more
+    return marks[0] if marks else None, name.strip()
+
+
+def epoch_of(stamp):
+    """A ParaDev time as epoch seconds, or None when it doesn't read."""
+    try:
+        return dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def due_at(ws, stage):
+    """When a run said it would be done, or None where nothing says: no countdown in its name, or a stage that has none.
+    The hook rounds the countdown up as it writes it, so ParaDev's last change plus the countdown came 0 to 4.4 minutes late
+    for 30 runs on 2026-12-31. The hook's own file has the exact time for a session on this Mac. It's taken only when the
+    tag it last drew is the one in the name and it's early by no more than that rounding, since a session that moved to
+    another Mac leaves its file behind."""
+    m = COUNTDOWN.search(ws.get("name") or "") if stage in COUNTS_DOWN else None
+    at = epoch_of(ws.get("updatedAt")) if m else None
+    if at is None:
+        return None
+    length = float(m[1]) * UNITS[m[2]] + int(m[3] or 0) * 60 if m[1] else 0
+    due = at - length if m[4] else at + length
+    if not math.isfinite(due):
+        return None
+    try:
+        if WORKSPACE_ID.fullmatch(ws["id"]):
+            with open(os.path.join(OWNER_MARKS, ws["id"] + ".name.json")) as f:
+                drawn = json.load(f)
+            exact, tag = drawn["due_at"], drawn["tag"]
+            if tag and ws["name"].endswith(tag) and -60 <= due - exact <= max(300, UNITS.get(m[2], 0) / 10):
+                return exact
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return due
+
+
+def row_facts(ws, stage):
+    """What the iPhone's list draws of a workspace besides host_waits' keys, all from the listing already read: a value that
+    doesn't read is None and costs nothing else. The branch, the worktree's path and the web addresses stay here."""
+    word = lambda k: ws[k] if isinstance(ws.get(k), str) and ws[k] else None  # noqa: E731
+    try:
+        priority, title = clean_name(ws)
+        due = due_at(ws, stage)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        priority, title, due = None, None, None
+    return {"title": title or None, "project": word("projectName"), "project_id": word("projectId"), "priority": priority,
+            "created": epoch_of(ws.get("createdAt")), "due": due}
 
 
 def paradev_json(*args):
@@ -656,8 +754,8 @@ def since_or_none(ws):
 
 
 def host_waits(host):
-    """{"waits": [[stage, since, id, bare]], "workspaces": [{"stage", "since", "name"}]} for one Mac, or None when
-    ParaDev didn't list it. `waits` are the workspaces waiting on him; `bare`: the name has no wait in it, so `since` is
+    """{"waits": [[stage, since, id, bare]], "workspaces": [{"stage", "since", "name", "id" and row_facts}]} for one Mac, or
+    None when ParaDev didn't list it. `waits` are the workspaces waiting on him; `bare`: the name has no wait in it, so `since` is
     only its last change (carried). `workspaces` is every workspace, its stage None when it has none (the Pipeline
     popover's Workspaces, user, 2026-12-18), with the wait the hook writes in its name moved to `since`: None when it
     doesn't read, and for a stage not waiting on him, whose `updatedAt` is only the last redraw of its name's tag. A project's
@@ -668,7 +766,7 @@ def host_waits(host):
             "waits": [[s, waiting_since(w), w["id"], not WAITED.search(w.get("name") or "")]
                       for w in rows for s in [waiting_stage(w)] if s],
             "workspaces": [{"stage": s, "since": since_or_none(w) if s in WAITING_STAGES.values() else None, "name": WAITED.sub("", n if isinstance(n, str) else ""),
-                            "id": w.get("id")}
+                            "id": w.get("id"), **row_facts(w, s)}
                            for w in rows for s, n in [(stage_of(w), w.get("name"))] if s or w.get("type") != "local"]}
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
@@ -690,7 +788,23 @@ def listed(rows):
     number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)  # noqa: E731
     stage = lambda v: v is None or isinstance(v, str) and v in STAGE_NAMES  # noqa: E731
     return isinstance(rows, list) and all(isinstance(w, dict) and stage(w.get("stage")) and isinstance(w.get("name"), str)
-                                          and (w.get("since") is None or number(w.get("since"))) for w in rows)
+                                          and all(w.get(k) is None or number(w[k]) for k in ("since", "created", "due"))
+                                          for w in rows)
+
+
+def shown(rows):
+    """A saved list as printed: one saved before 2026-12-18's change still has redraw times on stages that don't wait."""
+    return [w if w.get("stage") in WAITING_STAGES.values() else dict(w, since=None) for w in rows]
+
+
+def titled(rows):
+    """A saved list with the titles one saved before 2026-12-31 lacks. It has no folders, so an icon that isn't its row's
+    stage is the name's own: in a stage's folder the hook writes none."""
+    def title(w):
+        words = [x for x in (x.replace("\ufe0f", "") for x in w["name"].split()) if x not in MARKS]
+        own = bool(words) and w.get("stage") is not None and ICON_STAGES.get(words[0]) != w["stage"]
+        return clean_name({"name": w["name"], "tags": next(iter(WAITING_STAGES)) if own else ""})[1] or None
+    return [w if "title" in w else dict(w, title=title(w)) for w in rows]
 
 
 def carried(rows, was):
@@ -732,8 +846,10 @@ def waiting_reading(now, hosts=None, read=host_waits, path=None):
     """{"count", "oldest", "until", "held", "missing", "macs"}: the sessions the sidebar shows on Quick, Grill or Review, and
     the epoch the longest of them stopped. `macs` is [{"id", "name", "at", "workspaces"}] for every Mac in ParaDev's order:
     its list and when it was read, now or held, or both None for a Mac with no list (unread, or held from before lists),
-    so a partial total never reads as the whole. A Mac that takes builds and no sessions also has `"builds_only": true`. A Review over a day old is left out: an open review he never closed would hold the
-    count up for good (user, 2026-12-11).
+    so a partial total never reads as the whole. An unread Mac with a saved list also has it as `last`, {"at",
+    "workspaces"}, for the iPhone, which shows its rows with their age. A Mac that takes builds and no sessions also has
+    `"builds_only": true`. A Review over a day old is left out of the count: an open review he never closed would hold it
+    up for good (user, 2026-12-11).
 
     It reads ParaDev alone. Until 2026-12-17 it copied every Mac's stage log over SSH, so one Mac asleep or on a slow
     link made the count unknown. An offline Mac's sessions can't move, so its last reading stands, named in `held`
@@ -785,11 +901,13 @@ def waiting_reading(now, hosts=None, read=host_waits, path=None):
             else:
                 missing.append(h["name"])
                 macs.append({"id": h["id"], "name": h["name"], "at": None, "workspaces": None})
+                if was and was.get("workspaces") is not None:
+                    macs[-1]["last"] = {"at": was["at"], "workspaces": titled(shown(was["workspaces"]))}
                 continue
             waits += keep[h["id"]]["waits"]
             listing = keep[h["id"]].get("workspaces")
-            if listing is not None:  # a list saved before 2026-12-18's change still has redraw times on other stages
-                listing = [x if x.get("stage") in WAITING_STAGES.values() else dict(x, since=None) for x in listing]
+            if listing is not None:
+                listing = shown(listing) if keep[h["id"]]["at"] == now else titled(shown(listing))
             macs.append({"id": h["id"], "name": h["name"], "at": None if listing is None else keep[h["id"]]["at"],
                          "workspaces": listing})
         try:

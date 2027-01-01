@@ -1,0 +1,26 @@
+{
+  "at": "2026-03-14T12:00:00Z",
+  "waiting": 5,
+  "waiting_at": 1773489570,
+  "projects": [{"id": "p-tide", "name": "Tidepool"}, {"id": "p-lamp", "name": "Lamplight"}],
+  "workspaces": [
+    {"id": "garden", "name": "Garden plan", "project": "Tidepool", "project_id": "p-tide", "host": "Studio", "stage": "quick", "priority": "high", "wait_since": "2026-03-14T11:50:00Z"},
+    {"id": "invoice", "name": "Invoice layout", "project": "Lamplight", "project_id": "p-lamp", "host": "Studio", "stage": "done", "wait_since": "2026-03-14T11:00:00Z"},
+    {"id": "build", "name": "Faster build", "project": "Tidepool", "project_id": "p-tide", "host": "Laptop", "stage": "running", "due_at": "2026-03-14T12:12:00Z"},
+    {"id": "poster", "name": "Poster colors", "project": "Lamplight", "project_id": "p-lamp", "host": "Laptop", "stage": "quick", "wait_since": "2026-03-14T11:55:00Z"},
+    {"id": "museum", "name": "Museum map", "project": "Lamplight", "project_id": "p-lamp", "host": "Studio", "stage": "review", "priority": "urgent", "wait_since": "2026-03-14T11:30:00Z"},
+    {"id": "recipe", "name": "Recipe search", "project": "Tidepool", "project_id": "p-tide", "host": "Studio", "stage": "grill", "created_at": "2026-03-14T10:30:00Z"},
+    {"id": "trip", "name": "Trip notes", "host": "Studio", "stage": "review", "wait_since": "2026-03-14T10:00:00Z"},
+    {"id": "paint", "name": "Paint picker", "project": "Tidepool", "project_id": "p-tide", "host": "Laptop", "stage": "later"},
+    {"id": "scan", "name": "Scan cleanup", "project": "Tidepool", "project_id": "p-tide", "host": "Laptop", "stage": "running", "peek": true, "due_at": "2026-03-14T12:05:00Z", "created_at": "2026-03-14T11:50:00Z"},
+    {"id": "nightly", "name": "Nightly check", "project": "Tidepool", "project_id": "p-tide", "host": "Studio", "stage": "running", "scheduled": true, "due_at": "2026-03-15T06:00:00Z"},
+    {"id": "plain", "name": "Main checkout", "project": "Tidepool", "project_id": "p-tide", "host": "Studio"},
+    {"id": "letter", "name": "Letter draft", "project": "Lamplight", "project_id": "p-lamp", "host": "Studio", "stage": "quick", "wait_since": "2026-03-14T11:10:00Z"},
+    {"id": "render", "name": "Render queue", "project": "Lamplight", "project_id": "p-lamp", "host": "Studio", "stage": "running", "due_at": "2026-03-14T11:52:00Z"},
+    {"id": "photos", "name": "Photo import", "project": "Tidepool", "project_id": "p-tide", "host": "Laptop", "stage": "done", "wait_since": "2026-03-14T11:57:00Z"}
+  ],
+  "priority": ["museum", "garden"],
+  "recent": ["scan", "recipe"],
+  "queue": ["letter", "poster", "trip", "recipe", "scan", "render", "build", "nightly", "photos", "invoice"],
+  "by_project": ["No project", "Tidepool", "Lamplight"]
+}

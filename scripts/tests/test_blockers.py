@@ -770,12 +770,13 @@ class Waiting(unittest.TestCase):
             os.chmod(fake, stat.S_IRWXU)
             got = blockers.host_waits("atlas")
             self.assertEqual(got and got["waits"], want, body)
-        self.assertEqual(got["workspaces"], [{"stage": "quick", "since": 1797534000.0, "name": "X", "id": "w1"},
+        self.assertEqual([{k: w[k] for k in ("stage", "since", "name", "id")} for w in got["workspaces"]],
+                                            [{"stage": "quick", "since": 1797534000.0, "name": "X", "id": "w1"},
                                              {"stage": "running", "since": None, "name": "👀 Y", "id": "w2"},
                                              {"stage": "review", "since": 1797536700.0, "name": "Z", "id": "w3"}])
 
     def test_every_workspace_comes_with_its_stage_and_a_held_mac_keeps_its_list(self):
-        one = [{"stage": "grill", "since": T0, "name": "A"}, {"stage": None, "since": None, "name": "B"}]
+        one = [{"stage": "grill", "since": T0, "name": "A", "title": "A"}, {"stage": None, "since": None, "name": "B", "title": "B"}]
         got = self.read(T0, {"atlas": [["grill", T0]], "ember": []}, lists={"atlas": one})
         self.assertEqual(got["macs"], [{"id": "atlas", "name": "Atlas", "at": T0, "workspaces": one}, {"id": "ember", "name": "Ember", "at": T0, "workspaces": []}])
         got = self.read(T0 + 3600, {"atlas": None, "ember": []}, offline=["atlas"])
@@ -814,7 +815,7 @@ class Waiting(unittest.TestCase):
         self.assertEqual(got["macs"][0]["workspaces"][0]["since"], old)
 
     def test_a_saved_list_prints_no_age_for_a_stage_not_waiting(self):
-        old = [{"stage": "running", "since": T0, "name": "A"}, {"stage": "quick", "since": T0, "name": "B"}]
+        old = [{"stage": "running", "since": T0, "name": "A", "title": "A"}, {"stage": "quick", "since": T0, "name": "B", "title": "B"}]
         self.read(T0, {"atlas": []}, lists={"atlas": old})
         got = self.read(T0 + 60, {"atlas": None}, offline=["atlas"])
         self.assertEqual([w["since"] for w in got["macs"][0]["workspaces"]], [None, T0])
@@ -824,7 +825,7 @@ class Waiting(unittest.TestCase):
         with open(self.path, "w") as f:
             json.dump(saved, f)
         got = self.read(T0 + 120, {"atlas": None}, offline=["atlas"])
-        self.assertEqual(got["macs"][0]["workspaces"], [{"name": "A", "since": None}], "a row with no stage key reads as no stage")
+        self.assertEqual(got["macs"][0]["workspaces"], [{"name": "A", "since": None, "title": "A"}], "a row with no stage key reads as no stage")
 
     def test_a_damaged_stage_in_the_saved_list_never_stops_the_poll(self):
         self.read(T0, {"atlas": [["quick", T0]]})
@@ -879,6 +880,140 @@ class Waiting(unittest.TestCase):
                          ({"tags": "⏸ standby", "name": "X"}, "scheduled"), ({"tags": "🕒 scheduled", "name": "X"}, "scheduled"),
                          ({"tags": "💤 later", "name": "X"}, "parked"), ({"tags": "📌 pinned", "name": "💤 X"}, "parked")):
             self.assertEqual(blockers.stage_of(ws), want, ws)
+
+
+class PhoneRows(unittest.TestCase):
+    """What the iPhone's list draws, which host_waits takes from the listing it already reads (row_facts)."""
+
+    FIXTURE = os.path.join(HERE, "..", "..", "Mac", "Tests", "Fixtures", "waiting.json")
+    NOW = 1_797_534_000  # 2026-12-17T19:00:00Z
+
+    def setUp(self):
+        from unittest import mock
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.path = os.path.join(self.folder.name, "state", "waiting-last.json")
+        self.calls = []
+        for name, value in (("OWNER_MARKS", self.folder.name), ("HOSTS", []), ("paradev_json", self.paradev)):
+            patch = mock.patch.object(blockers, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def paradev(self, *args):
+        self.calls.append(args)
+        return self.listing.get(args[-1])
+
+    def ws(self, wid, name, tags="", **more):
+        """One row as ParaDev lists it, with what must stay on the Mac."""
+        return dict({"id": wid, "name": name, "tags": tags, "type": "worktree", "projectId": "p-garden", "projectName": "Garden",
+                     "createdAt": "2026-12-17T08:00:00.000Z", "updatedAt": "2026-12-17T19:00:00.000Z",
+                     "branch": "SECRET-branch", "worktreePath": "/SECRET/path", "url": "https://SECRET.example/a",
+                     "webUrl": "https://SECRET.example/b", "line": "SECRET line", "question": "SECRET question",
+                     "pages": ["SECRET page"]}, **more)
+
+    def hook_file(self, wid, due, tag="🟢 25m"):
+        with open(os.path.join(self.folder.name, wid + ".name.json"), "w") as f:
+            json.dump({"due_at": due, "tag": tag, "line": "SECRET line"}, f)
+
+    def two_macs(self):
+        """Atlas with every stage, both marks, a wait and a late run; Ember read an hour before, and not since."""
+        hosts = [{"id": h, "name": h.title(), "online": "yes"} for h in ("atlas", "ember")]
+        self.listing = {"ember": [self.ws("e1", "🪁 Kite plans ⏳ 5m", "✋ quick", updatedAt="2026-12-17T18:00:00.000Z"),
+                                  self.ws("e2", "🧵 Thread chart 🟢 2h", "🏃 running", updatedAt="2026-12-17T18:00:00.000Z")]}
+        self.listing["atlas"] = [
+            self.ws("a-quick", "🚨 📦 Parcel tracker ⏳ 45m", "✋ quick"),
+            self.ws("a-grill", "⭐ 🔥 🧭 Trail map ⏳ 1.5h", "📌 pinned", projectId="p-hikes", projectName="Hikes"),
+            self.ws("a-review", "🔥 Hot path ⏳ 2h", "👀 review"),
+            self.ws("a-late", "🚲 Bike routes 🔴 8m late · done ~3:30", "🏃 running"),
+            self.ws("a-peek", "🎨 Paint chart 🟢 25m", "🔍 peek"),
+            self.ws("a-asleep", "🌱 Seed list 🟢 18h", "🕒 scheduled"),
+            self.ws("a-done", "📚 Reading log ⏳ 3h", "✅ done"),
+            self.ws("a-parked", "🧹 Attic sort", "💤 parked"),
+            self.ws("a-none", "🚨 Alarm fix", None, projectId=None, projectName=None, createdAt="soon"),
+            self.ws("../a", "🧨 Odd id", "🏃 running")]
+        self.hook_file("a-peek", self.NOW + 23 * 60 + 30)
+        blockers.waiting_reading(self.NOW - 3600, hosts, path=self.path)
+        self.listing["ember"] = None
+        self.calls.clear()
+        return blockers.waiting_reading(self.NOW, hosts, path=self.path)
+
+    def test_two_macs_give_clean_titles_and_the_fields_the_phone_draws(self):
+        got = self.two_macs()
+        self.assertEqual(self.calls, [("ws", "list", "--host", "atlas"), ("ws", "list", "--host", "ember")], "one call a Mac, as before")
+        atlas, ember = got["macs"]
+        row = {w["id"]: w for w in atlas["workspaces"]}
+        self.assertEqual([(w["title"], w["stage"], w["priority"]) for w in atlas["workspaces"]],
+                         [("📦 Parcel tracker", "quick", "urgent"), ("🧭 Trail map", "grill", "high"), ("🔥 Hot path", "review", None),
+                          ("🚲 Bike routes", "running", None), ("🎨 Paint chart", "peek", None), ("🌱 Seed list", "scheduled", None),
+                          ("📚 Reading log", "done", None), ("🧹 Attic sort", "parked", None), ("🚨 Alarm fix", None, None),
+                          ("🧨 Odd id", "running", None)])
+        self.assertEqual({k: w["due"] and w["due"] - self.NOW for k, w in row.items() if w["due"]},
+                         {"a-late": -480, "a-peek": 23.5 * 60, "a-asleep": 18 * 3600}, "the hook's own time where it has one")
+        self.assertEqual((row["a-grill"]["project"], row["a-grill"]["project_id"], row["a-quick"]["created"]),
+                         ("Hikes", "p-hikes", self.NOW - 11 * 3600))
+        self.assertEqual([row["a-none"][k] for k in ("project", "project_id", "created")], [None] * 3)
+        self.assertEqual(row["a-late"]["name"], "🚲 Bike routes 🔴 8m late · done ~3:30", "the popover's name is as it was")
+        self.assertEqual((ember["at"], ember["workspaces"], ember["last"]["at"]), (None, None, self.NOW - 3600))
+        self.assertEqual([(w["title"], w["since"], w["due"]) for w in ember["last"]["workspaces"]],
+                         [("🪁 Kite plans", self.NOW - 3900, None), ("🧵 Thread chart", None, self.NOW + 3600)])
+
+    def test_the_fixture_the_swift_tests_read_is_this_scripts_own_output(self):
+        with open(self.FIXTURE) as f:
+            self.assertEqual(json.load(f), json.loads(json.dumps(self.two_macs())),
+                             "Mac/Tests/Fixtures/waiting.json is two_macs() as JSON: write it again")
+
+    def test_nothing_else_of_a_session_leaves_the_mac(self):
+        self.assertNotIn("SECRET", json.dumps(self.two_macs()))
+
+    def test_a_due_time_is_only_where_the_name_counts_down(self):
+        due = lambda name, stage, wid="w1", **more: blockers.due_at(self.ws(wid, name, **more), stage)  # noqa: E731
+        self.assertEqual(due("🐦 X 🟠 due now", "running"), self.NOW)
+        self.assertEqual(due("🐦 X 🟢 1.3h", "running"), self.NOW + 1.3 * 3600)
+        for name, stage, more in (("🐦 X", "running", {}), ("🐦 X ⏳ 4m", "running", {}), ("🐦 X ⚠️ limit", "running", {}),
+                                  ("🐦 X 🟠 4m", "quick", {}), ("🐦 X 🟢 4m", "running", {"updatedAt": None})):
+            self.assertIsNone(due(name, stage, **more), name)
+        self.hook_file("w1", self.NOW + 7 * 3600)
+        self.assertEqual(due("🐦 X 🟢 25m", "running"), self.NOW + 1500, "a file left from before it moved to another Mac")
+        self.hook_file("w1", self.NOW - 600, "🔴 10m late")
+        self.assertEqual(due("🐦 X 🟢 4m", "running"), self.NOW + 240, "its old Mac's file, which the new one's countdown outran")
+        self.hook_file("w1", self.NOW + 900, "🟢 25m")
+        self.assertEqual(due("🐦 X 🟢 25m", "running"), self.NOW + 1500, "its old Mac's file, whose tag was the same ten minutes ago")
+        self.hook_file("w1", self.NOW + 200, "🟢 4m")
+        self.assertEqual(due("🐦 X 🟢 4m", "running"), self.NOW + 200)
+        self.assertIsNone(due("🐦 X 🟢 " + "9" * 400 + "m", "running"))
+        self.assertIsNone(due("🐦 X", "running"), "a file alone never gives a time the name doesn't show")
+        for bad in ("soon", None, float("inf"), float("nan")):
+            self.hook_file("w1", bad)
+            self.assertEqual(due("🐦 X 🟢 25m", "running"), self.NOW + 1500, bad)
+
+    def test_a_field_that_doesnt_read_never_costs_the_row_or_the_count(self):
+        self.listing = {"atlas": [dict(self.ws("w1", "🐦 X ⏳ 5m", "✋ quick"), projectName=5, projectId=[], createdAt=7),
+                                  dict(self.ws("w2", 5, "🏃 running"), updatedAt=None)]}
+        got = blockers.host_waits("atlas")
+        self.assertEqual((len(got["waits"]), [[w[k] for k in ("title", "project", "project_id", "created", "due")] for w in got["workspaces"]]),
+                         (1, [["🐦 X", None, None, None, None], [None, "Garden", "p-garden", self.NOW - 11 * 3600, None]]))
+
+    def test_a_name_with_an_endless_time_still_prints_as_json(self):
+        self.listing = {"atlas": [self.ws("w1", "🐦 X 🟢 " + "9" * 400 + "m", "🏃 running"), self.ws("w2", "🪁 Kite ⏳ 5m", "✋ quick")]}
+        got = blockers.host_waits("atlas")
+        json.dumps(got, allow_nan=False)
+        self.assertEqual([w["due"] for w in got["workspaces"]], [None, None])
+        self.assertEqual(blockers.waiting_since(self.ws("w1", "🐦 X ⏳ " + "9" * 400 + "m")), self.NOW)
+
+    def test_a_list_saved_before_titles_gets_them_from_its_names(self):
+        rows = blockers.titled([{"stage": "quick", "since": 5, "name": "🚨 🪁 Kite plans", "id": "w1"}, {"stage": "running", "since": 5, "name": "🧵 Thread 🟢 2h"}])
+        self.assertEqual([w["title"] for w in rows], ["🪁 Kite plans", "🧵 Thread"])
+        titles = [("review", "🔥 Hot path", "🔥 Hot path"), ("grill", "🔥 Hot path", "Hot path"), ("grill", "⭐ 🔥 🧭 Trail map", "🧭 Trail map"), (None, "Attic", "Attic")]
+        rows = blockers.titled([{"stage": s, "since": None, "name": n} for s, n, _ in titles])
+        self.assertEqual([w["title"] for w in rows], [t for *_, t in titles])
+        for name in ("🔥 🟢 25m", "🚨 ⏳ 5m"):
+            self.assertEqual(blockers.clean_name({"name": name, "tags": "🏃 running"}), (None, name.split()[0]))
+
+    def test_a_saved_list_with_an_endless_time_is_dropped(self):
+        row = {"stage": "running", "since": None, "name": "A"}
+        self.assertTrue(blockers.listed([row, dict(row, due=self.NOW, created=self.NOW)]))
+        for key in ("due", "created"):
+            self.assertFalse(blockers.listed([dict(row, **{key: float("inf")})]), key)
 
 
 class Batch(unittest.TestCase):

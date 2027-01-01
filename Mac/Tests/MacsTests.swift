@@ -524,6 +524,119 @@ final class HealthAlertTests: XCTestCase {
         try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: bin.appendingPathComponent("python3").path, contents: Data(), attributes: [.posixPermissions: 0o755])
         XCTAssertTrue(Readers.pythonReady(in: ["/nonexistent", dir.path]))
+        XCTAssertEqual(Readers.python(in: ["/nonexistent", dir.path]), bin.appendingPathComponent("python3").path)
+    }
+
+    // MARK: the collector inside the public app
+
+    private let installed = URL(fileURLWithPath: "/home/mac-load")
+    private func pick(_ files: Set<String>, override: String? = nil, python: String? = "/tools/usr/bin/python3") -> MacsCollector? {
+        MacsCollector.pick(override: override, installed: installed, bundled: "/app/mac-load/alone.py", python: python) { files.contains($0) }
+    }
+
+    func testAnInstalledCollectorRunsAsItAlwaysHas() {
+        let menu = "/home/mac-load/menu.py", all: Set = [menu, "/home/mac-load/hosts.json", "/app/mac-load/alone.py"]
+        let want = MacsCollector(python: "/usr/bin/python3", arguments: ["-I", menu], script: menu)
+        XCTAssertEqual(pick(all), want)
+        XCTAssertEqual(pick([menu, "/app/mac-load/alone.py"]), want, "with no hosts.json too, since menu.py says what's wrong")
+        XCTAssertEqual(MacsCollector.pick(override: nil, installed: installed, bundled: nil, python: nil) { all.contains($0) }, want,
+                       "a build with no bundled copy runs it the same way")
+    }
+
+    func testTheBundledCollectorRunsOnlyWithNothingInstalled() {
+        let bundled = "/app/mac-load/alone.py"
+        XCTAssertEqual(pick([bundled]), MacsCollector(python: "/tools/usr/bin/python3", arguments: ["-I", "-B", bundled], script: bundled, alone: true))
+        XCTAssertNil(pick([bundled, "/home/mac-load/hosts.json"]), "hosts.json without menu.py is a half-finished install")
+        XCTAssertNil(pick([bundled], override: "/other/menu.py"), "FLEET_MACS_MENU names a copy that isn't there")
+        XCTAssertEqual(pick([bundled, "/other/menu.py"], override: "/other/menu.py")?.script, "/other/menu.py")
+        XCTAssertNil(pick([bundled], python: nil), "no developer tools")
+        XCTAssertNil(pick([]), "a build with no bundled copy")
+    }
+
+    private func aloneReading() throws -> MacsReading {
+        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "macs-alone", withExtension: "json"))
+        return try JSONDecoder().decode(MacsReading.self, from: Data(contentsOf: url))
+    }
+
+    func testAnAloneMacShowsItsLoadAndMemory() throws {
+        let r = try aloneReading(), mac = r.macs[0]
+        XCTAssertTrue(mac.reachable)
+        XCTAssertEqual(r.usage(mac).cpu, 30.3)
+        XCTAssertEqual(try XCTUnwrap(r.usage(mac).mem), 55.3, accuracy: 0.1)
+        XCTAssertEqual(MacsView.icons(mac, screenFails: false), [], "no question mark for room that heavy would know")
+        XCTAssertEqual(MacsView.rowTip(mac, use: r.usage(mac), quiet: nil, stops: []), "Jamie's MacBook: 0.8 per core, 30% CPU, 55% memory")
+    }
+
+    /// The row's graph fills its width with the 10 minutes an alone Mac has, and with two hours for the rest.
+    @MainActor
+    func testAnAloneMacsRowGraphGoesBackTenMinutes() throws {
+        let s = MacsStore(), now = Date(timeIntervalSince1970: 1_796_900_000), macs = try aloneReading().macs
+        for i in stride(from: 54, through: 0, by: -1) { s.noteLive(macs, at: now.addingTimeInterval(-10 * Double(i))) }
+        let short = LoadSpark.runs(s.twoHours("this-mac"), \.cpu, span: .m10, now: now), long = LoadSpark.runs(s.twoHours("this-mac"), \.cpu, now: now)
+        XCTAssertLessThan(try XCTUnwrap(short.first?.first?.x), 0.25)
+        XCTAssertGreaterThan(try XCTUnwrap(long.first?.first?.x), 0.9)
+    }
+
+    @MainActor
+    func testAnAloneMacsMissedReadingAgesThenReadsUnknown() throws {
+        let s = MacsStore(), t = Date(timeIntervalSince1970: 1_796_900_000)
+        s.missed("Couldn't read this Mac", now: t)
+        XCTAssertNil(s.reading, "nothing was read yet")
+        s.show(try aloneReading(), at: t)
+        XCTAssertNil(s.problem)
+
+        s.missed("Couldn't read this Mac", now: t.addingTimeInterval(20))
+        var mac = try XCTUnwrap(s.reading?.macs.first)
+        XCTAssertEqual(mac.stale_s, 20)
+        XCTAssertEqual(mac.per_core, 0.78)
+        XCTAssertEqual(MacsView.icons(mac, screenFails: false), [StatusIcon(symbol: "clock")])
+        s.missed("Couldn't read this Mac", now: t.addingTimeInterval(50))
+        XCTAssertEqual(s.reading?.macs.first?.stale_s, 50, "from the last good reading, not the last miss")
+
+        s.missed("Needs Xcode's command line tools", now: t.addingTimeInterval(180))
+        mac = try XCTUnwrap(s.reading?.macs.first)
+        XCTAssertFalse(mac.reachable)
+        XCTAssertNil(mac.per_core)
+        XCTAssertNil(s.reading?.usage(mac, now: t.addingTimeInterval(20)).cpu)
+        let quiet = try XCTUnwrap(s.reading?.quiet?[mac.key])
+        XCTAssertEqual(quiet.ts, t.timeIntervalSince1970)
+        XCTAssertEqual(quiet.entry?.per_core, 0.78)
+        XCTAssertEqual(quiet.why, "Needs Xcode's command line tools")
+        XCTAssertEqual(s.updatedAt, t)
+
+        s.showOne(try aloneReading(), at: t.addingTimeInterval(182))
+        XCTAssertEqual(s.reading?.macs.first?.reachable, true)
+        XCTAssertNil(s.problem, "a fast read that worked ends what the full one said")
+        XCTAssertEqual(s.updatedAt, t.addingTimeInterval(182))
+        s.missed("Couldn't read this Mac", now: t.addingTimeInterval(185))
+        XCTAssertEqual(s.reading?.macs.first?.stale_s, 3, "from the fast read")
+
+        s.show(try aloneReading(), at: t.addingTimeInterval(190))
+        XCTAssertEqual(s.reading?.macs.first?.reachable, true)
+        XCTAssertNil(s.problem)
+    }
+
+    @MainActor
+    func testOtherMacsReadingsStayAsTheyWereWhenAReadMisses() throws {
+        let r = MacsReading(macs: [try mac(#"{"time":1000,"checks":[]}"#)])
+        let s = MacsStore()
+        s.show(r)
+        let before = s.reading
+        s.missed("Couldn't run menu.py", now: .now.addingTimeInterval(600))
+        XCTAssertEqual(s.reading, before)
+        XCTAssertEqual(s.problem, "Couldn't run menu.py")
+    }
+
+    @MainActor
+    func testSettingUpTheCloneReplacesTheAloneMac() throws {
+        let s = MacsStore()
+        s.show(try aloneReading())
+        XCTAssertEqual(s.selected, "this-mac")
+        let set = MacsReading(macs: [try mac(#"{"time":1000,"checks":[]}"#)])
+        s.show(set)
+        XCTAssertEqual(s.selected, set.macs[0].key)
+        s.missed("Couldn't run menu.py")
+        XCTAssertEqual(s.reading, set)
     }
 }
 

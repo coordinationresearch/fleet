@@ -111,7 +111,7 @@ final class MacsItemController {
         guard let r, !r.macs.isEmpty else { return nil }
         let now = Date().timeIntervalSince1970
         return r.macs.map { m in
-            guard m.reachable, let pc = m.per_core else { return "\(m.name): doesn't answer" + (m.error.map { " (\($0))" } ?? "") }
+            guard m.reachable, let pc = m.per_core else { return "\(m.name): \(m.alone == true ? "no reading" : "doesn't answer")" + (m.error.map { " (\($0))" } ?? "") }
             let use = r.usage(m)
             var s = "\(m.name): \(String(format: "%.1f", pc)) per core"
             if let c = use.cpu { s += String(format: ", %.0f%% CPU", c) }

@@ -78,8 +78,8 @@ if [ ! -x "$python" ]; then
   echo "install.sh: the hooks run under /usr/bin/python3; install the Command Line Tools (xcode-select --install)" >&2
   exit 1
 fi
-if [ ! -x "$HOME/.superset/bin/paradev" ]; then
-  echo "install.sh: the stage hook files ParaDev workspaces, and ParaDev's CLI isn't at ~/.superset/bin/paradev" >&2
+if [ ! -x "$HOME/.superset/bin/paradev" ] && [ ! -x "$HOME/.paradev/bin/paradev" ]; then
+  echo "install.sh: the stage hook files ParaDev workspaces, and ParaDev's CLI isn't at ~/.paradev/bin/paradev" >&2
   exit 1
 fi
 

@@ -699,4 +699,13 @@ final class BatteryTests: XCTestCase {
         XCTAssertEqual(held.size.width, BatteryItemController.icon(pct: 80, height: 22).size.width, "the icon with its limit tick, no wider")
         XCTAssertLessThan(held.size.width, BatteryItemController.image(spike, minutes: 4000).size.width, "not the draining percent and time")
     }
+
+    func testThePublicReaderRefusesANumberTheScreensCantRound() throws {
+        let read = { (w: String) in try Feed.decoder().decode(EnergyShare.self, from: Data(#"{"n":"Xcode","w":\#(w)}"#.utf8)) }
+        XCTAssertEqual(try read("1.5"), EnergyShare(n: "Xcode", w: 1.5))
+        XCTAssertEqual(try read("1798765432123456").w, 1_798_765_432_123_456, "a process's start, in microseconds")
+        for bad in ["\"nan\"", "\"inf\"", "\"-inf\"", "1e999", "1e20", "-1e20", "9223372036854775807"] { XCTAssertThrowsError(try read(bad), bad) }
+        let list = Data(#"[{"n":"Xcode","w":1},{"n":"Mail","w":1e20}]"#.utf8)
+        XCTAssertThrowsError(try Feed.decoder().decode([EnergyShare].self, from: list))
+    }
 }

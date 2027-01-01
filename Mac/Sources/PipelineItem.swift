@@ -75,8 +75,7 @@ enum PipelineProjects {
     }
 }
 
-/// One color per project wherever Fleet names one: the menu bar's merge bars and Pipeline's Merged chart (user,
-/// 2026-11-27). None of them should be a Mac's hosts.json color or cloud yellow.
+/// One color per project wherever Fleet names one: the menu bar's merge bars and Pipeline's Merged chart. None of them should be a Mac's hosts.json color or cloud yellow.
 enum ProjectColor {
     /// Each project's comes from its "color" in projects.json (PipelineProjects). `defaults write <bundle id>
     /// projectColors "<project>=green,<project>=blue"` overrides any of them by hosts.json color name, for trying a

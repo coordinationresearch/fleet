@@ -96,4 +96,16 @@ final class PipelineProjectsTests: XCTestCase {
         XCTAssertEqual(colors["Other"], .systemTeal)
     }
 
+
+    /// ParaDev moved from ~/.superset to ~/.paradev, and a Mac set up since has only the new one.
+    func testFindsParadevInEitherFolder() throws {
+        for folder in [".superset", ".paradev"] {
+            let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), bin = home.appendingPathComponent(folder + "/bin")
+            defer { try? FileManager.default.removeItem(at: home) }
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            XCTAssertFalse(PipelineStore.hasParadev(in: home))
+            XCTAssertTrue(FileManager.default.createFile(atPath: bin.appendingPathComponent("paradev").path, contents: nil, attributes: [.posixPermissions: 0o755]))
+            XCTAssertTrue(PipelineStore.hasParadev(in: home), folder)
+        }
+    }
 }

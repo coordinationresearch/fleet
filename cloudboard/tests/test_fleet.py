@@ -170,7 +170,7 @@ class PipelineProjects(unittest.TestCase):
         self.assertEqual([p["name"] for p in got], ["tidepool", "orchard"])
 
     def test_a_project_named_as_a_default_keeps_its_flow_settings(self):
-        default = dict(fleet.DEFAULT_PROJECTS[0] if fleet.DEFAULT_PROJECTS else {"name": "harbor", "lands": "prs"},
+        default = dict(fleet.DEFAULT_PROJECTS[0] if fleet.DEFAULT_PROJECTS else {"name": "lakeside", "lands": "prs"},
                        cloud="/tmp/sessions.json", labels=True)
         with mock.patch.object(fleet, "DEFAULT_PROJECTS", [default]):
             got = fleet.pipeline_projects(self.write({default["name"]: {"main_clone": "~/h", "lands": "prs"}}))

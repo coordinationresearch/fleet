@@ -3769,6 +3769,8 @@ class Kept:
             os.close(self.fd)
 
 
+
+
 def prune_kept(folder, now=None):
     now = time.time() if now is None else now
     for name in os.listdir(folder):

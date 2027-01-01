@@ -335,6 +335,20 @@ struct WaitingNow: Codable, Equatable {
         var stage: String?
         var since: Double?
         var name: String
+        /// ParaDev's id, which a tap on the phone opens. Nil for one that couldn't be a link's.
+        var id: String? = nil
+        // What the phone's list draws besides (WaitingPart.swift); each nil when it didn't read, or before 2026-12-31.
+        /// The name without its priority mark, stage icon and countdown. The popover shows `name`.
+        var title: String? = nil
+        var project: String? = nil
+        var projectID: String? = nil
+        /// "urgent" or "high", from the mark before the name.
+        var priority: String? = nil
+        var created: Double? = nil
+        /// When a run said it would be done.
+        var due: Double? = nil
+
+        enum CodingKeys: String, CodingKey { case stage, since, name, id, title, project, projectID = "project_id", priority, created, due }
 
         /// Whether it waits on him as the count reads it: a Review over a day old doesn't (blockers.py's STALE_REVIEW).
         func onYou(now: Double) -> Bool {
@@ -353,8 +367,17 @@ struct WaitingNow: Codable, Equatable {
         /// True for a Mac hosts.json keeps sessions off. With no workspaces it reads "builds only", since "idle" beside
         /// a Mac busy with builds was wrong.
         var buildsOnly: Bool? = nil
+        /// True when this read of the Mac failed, so its list is from `at`.
+        var held: Bool? = nil
+        /// An unread Mac's last list, too old for the popover, which says the Mac is unread. The phone shows it with its age.
+        var last: Last? = nil
 
-        enum CodingKeys: String, CodingKey { case name, at, workspaces, buildsOnly = "builds_only" }
+        struct Last: Codable, Equatable {
+            var at: Double
+            var workspaces: [Workspace]
+        }
+
+        enum CodingKeys: String, CodingKey { case name, at, workspaces, buildsOnly = "builds_only", held, last }
 
         /// What an empty list says in place of a count.
         var none: String { buildsOnly == true ? "builds only" : "idle" }
@@ -455,14 +478,40 @@ struct WaitingNow: Codable, Equatable {
     /// The same read's workspace lists, each Mac ParaDev listed now or held, also when another Mac left the count
     /// unknown; nil when it printed none (a failed read, or a blockers.py older than the lists).
     static func lists(_ data: Data?) -> [MacWorkspaces]? {
-        struct Printed: Decodable { var macs: [MacWorkspaces]? }
-        return data.flatMap { try? JSONDecoder().decode(Printed.self, from: $0) }?.macs
+        struct Printed: Decodable { var macs: [MacWorkspaces]?, held: [String: Double]? }
+        guard let p = data.flatMap({ try? JSONDecoder().decode(Printed.self, from: $0) }) else { return nil }
+        return p.macs?.map { mac in
+            var mac = mac
+            if p.held?[mac.name] != nil { mac.held = true }
+            return mac
+        }
     }
 
     /// blockers.py --waiting's output, nil without the script.
     static func run() async -> Data? {
         guard let script = BlockersReading.script else { return nil }
         return await Readers.run("/usr/bin/python3", [script, "--waiting"], timeout: 60)
+    }
+}
+
+/// Only the first three keys can fail a list. A later one that doesn't read is nil, so it never costs the popover its rows.
+extension WaitingNow.Workspace {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func text(_ key: CodingKeys) -> String? { try? c.decodeIfPresent(String.self, forKey: key) }
+        func time(_ key: CodingKeys) -> Double? { try? c.decodeIfPresent(Double.self, forKey: key) }
+        self.init(stage: try c.decodeIfPresent(String.self, forKey: .stage), since: try c.decodeIfPresent(Double.self, forKey: .since),
+                  name: try c.decode(String.self, forKey: .name), id: text(.id).flatMap { Self.linkable($0) ? $0 : nil },
+                  title: text(.title), project: text(.project), projectID: text(.projectID), priority: text(.priority),
+                  created: time(.created), due: time(.due))
+    }
+
+    /// Whether an id can go in a link: `^[A-Za-z0-9_-]{1,128}$`, as the phone checks it (FleetPhoneKit's AppLink). By bytes,
+    /// since a regular expression's `$` also matches before a last line break.
+    static func linkable(_ id: String) -> Bool {
+        (1...128).contains(id.utf8.count) && id.utf8.allSatisfy { b in
+            (0x30...0x39).contains(b) || (0x41...0x5A).contains(b) || (0x61...0x7A).contains(b) || b == 0x5F || b == 0x2D
+        }
     }
 }
 
@@ -487,8 +536,7 @@ struct MoreRow: View {
 }
 
 
-/// Systems' and compute's hours by cause under the legend, most first, each bar its share of the category (user,
-/// 2026-12-23).
+/// Systems' and compute's hours by cause under the legend, most first, each bar its share of the category.
 struct CauseRows: View {
     var reading: BlockersReading
     var range: TimeRange

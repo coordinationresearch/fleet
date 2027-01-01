@@ -244,8 +244,8 @@ struct Burn: Equatable, Sendable, Codable {
         return Set(text.split(separator: "\n").map { $0.prefix(16) }).compactMap { f.date(from: String($0)) }
     }
 
-    /// Turns readings into steps: each rise in an account's weekly percent since its last reading. A drop
-    /// is a reset and counts nothing. `state` carries each account's last reading
+    /// Turns readings into steps: each rise in an account's weekly percent since its last reading. A drop of more
+    /// than 5 points is a reset, and the reading after it was all used since. `state` carries each account's last reading
     /// across calls, so the log can be read a piece at a time. A rise that ends a
     /// stretch of failed reads, or of this Mac's sleep, is spread over that stretch in
     /// 5-minute steps, since its points were used through it.
@@ -264,18 +264,20 @@ struct Burn: Equatable, Sendable, Codable {
             state.lastUsage = max(state.lastUsage ?? at, at)
             let account = r.account
             if let prev = state.last[account] {
-                if pct > prev {
+                let reset = prev - pct > 5
+                // A dip of a few points is a stale reading from another cswap process, not a reset;
+                // following it would count the climb back twice.
+                if pct < prev, !reset { continue }
+                let points = reset ? pct : pct - prev
+                if points > 0 {
                     let gap = state.seen[account].flatMap { p in
                         [state.outages.first { $0 > p && $0 < at }, state.slept(seen: p, at: at)].compactMap { $0 }.min()
                     }
-                    let rise = spread(pct - prev, from: gap ?? at, to: at)
+                    let rise = spread(points, from: gap ?? at, to: at)
                     out += rise
                     state.recent[account, default: []] += rise
                     state.recent[account]?.removeAll { $0.at < at.addingTimeInterval(-7200) }
                 }
-                // A dip of a few points is a stale reading from another cswap process, not a reset;
-                // following it would count the climb back twice.
-                else if pct < prev, prev - pct <= 5 { continue }
             }
             state.last[account] = pct
             state.seen[account] = at

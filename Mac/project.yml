@@ -3,6 +3,7 @@ name: Fleet
 options:
   deploymentTarget:
     macOS: "15.0"
+    iOS: "26.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -26,12 +27,17 @@ packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
     exactVersion: 2.10.0
+  # The iPhone app's logic with no UIKit; `swift test` runs its tests on the Mac.
+  FleetPhoneKit:
+    path: FleetPhone/FleetPhoneKit
 targets:
   Fleet:
     type: application
     platform: macOS
     sources:
-      - Sources
+      # Sources/Phone is the iPhone's own code, which only FleetKit builds.
+      - path: Sources
+        excludes: [Phone]
       - Resources
       # The Pipeline item's reading, bundled beside the scripts in Resources that import it. A folder with includes,
       # so an export without cloudboard/ still builds.
@@ -39,6 +45,13 @@ targets:
         includes: [fleet.py]
         buildPhase: resources
         optional: true
+      # The collector for a Mac with no clone (Sources/MacsCollector.swift), as Resources/mac-load.
+      - path: ../macload
+        includes: [alone.py, menu.py, collect.py, hostload.py]
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: mac-load
       - Icon/AppIcon.icon
     dependencies:
       - package: Sparkle
@@ -78,7 +91,65 @@ targets:
         BUNDLE_LOADER: $(TEST_HOST)
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Fleet Dev.app/Contents/MacOS/Fleet Dev
         GENERATE_INFOPLIST_FILE: YES
+  # Fleet on the iPhone. Each of its author's own screen files by its path, and PublicPhone, which only this app has.
+  FleetPhone:
+    type: application
+    platform: iOS
+    deploymentTarget: "26.0"
+    sources:
+      - PublicPhone
+      - FleetPhone/Sources/Backdrop.swift
+      - FleetPhone/Sources/Cards.swift
+      - FleetPhone/Sources/Design.swift
+      - FleetPhone/Sources/EdgeBlur.swift
+      - FleetPhone/Sources/Inbox.swift
+      - FleetPhone/Sources/InboxBar.swift
+      - FleetPhone/Sources/ProjectTile.swift
+      - FleetPhone/Sources/ProjectsView.swift
+      - FleetPhone/Sources/ScrollBarEnds.swift
+      - Icon/AppIcon.icon
+    dependencies:
+      - package: FleetPhoneKit
+    settings:
+      base:
+        PRODUCT_NAME: Fleet
+        # The module keeps the target's name, apart from the Mac app's.
+        PRODUCT_MODULE_NAME: FleetPhone
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.phone
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    info:
+      path: Generated/FleetPhone-Info.plist
+      properties:
+        CFBundleDisplayName: Fleet
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        ITSAppUsesNonExemptEncryption: false
+  # Sources built a second time, for iOS: the same stores and popovers, drawn from readings a Mac sends. It only reads.
+  # Mac-only code sits under #if os(macOS), and Platform.swift is the seam for the rest.
+  FleetKit:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Sources
+        # The Mac app's updates and README pictures. Sources/Phone/NoUpdates.swift stands in for the first.
+        excludes: [Updates.swift, Screenshots.swift]
+    scheme: {}
+    settings:
+      base:
+        PRODUCT_NAME: FleetKit
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.kit
+        GENERATE_INFOPLIST_FILE: YES
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: YES
 schemes:
+  FleetPhone:
+    build:
+      targets:
+        FleetPhone: all
   Fleet:
     build:
       targets:

@@ -10,5 +10,9 @@ MAC_LOAD_HOSTS="$PWD/macload/tests/hosts.json" /usr/bin/python3 -m unittest disc
 /usr/bin/python3 -m unittest discover -s cloudboard/tests
 cd Mac
 xcodegen generate --quiet
+# The iPhone app's logic, then the app itself, built for the simulator.
+swift test --package-path FleetPhone/FleetPhoneKit
+xcodebuild -project Fleet.xcodeproj -scheme FleetPhone -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath build/dd -quiet CODE_SIGNING_ALLOWED=NO build
 xcodebuild -project Fleet.xcodeproj -scheme Fleet -destination 'platform=macOS,arch=arm64' \
   -derivedDataPath build/dd -quiet test

@@ -64,6 +64,87 @@ final class BlockersTests: XCTestCase {
         XCTAssertEqual([review(base - 3600), review(base - 86400), review(nil)], [true, false, true], "a day-old Review isn't on him, as the count reads it")
     }
 
+    private func fixture(_ name: String) throws -> Data {
+        try Data(contentsOf: XCTUnwrap(Bundle(for: Self.self).url(forResource: name, withExtension: "json")))
+    }
+
+    /// blockers.py's own output for two invented Macs (test_blockers.py keeps the fixture its own), in the phone's row keys.
+    /// FleetPhoneKit's WaitingPartTests decodes the same waiting-part.json as the rows its list draws.
+    func testTheListComesOutInThePhonesRowKeys() throws {
+        let macs = try XCTUnwrap(WaitingNow.lists(fixture("waiting")))
+        let part = WaitingPart(macs)
+        XCTAssertEqual(part, try JSONDecoder().decode(WaitingPart.self, from: fixture("waiting-part")))
+        XCTAssertEqual(macs[0].workspaces?.count, 10)
+        XCTAssertFalse(part.workspaces.contains { $0.name == "🧨 Odd id" }, "an id no link can hold")
+        let ember = part.workspaces.filter { $0.host == "Ember" }
+        XCTAssertEqual(ember.map(\.name), ["🪁 Kite plans", "🧵 Thread chart"], "an unread Mac's rows stay")
+        XCTAssertTrue(ember.allSatisfy { $0.old && $0.readAt == 1_797_530_400 }, "with when they were read")
+        XCTAssertTrue(part.workspaces.filter { $0.host == "Atlas" }.allSatisfy { !$0.old && $0.readAt == 1_797_534_000 })
+        XCTAssertEqual(part.unread, [])
+        let bare = WaitingNow.MacWorkspaces(name: "Flint", at: nil, workspaces: nil)
+        XCTAssertEqual(WaitingPart([bare]), WaitingPart([bare, .init(name: "Atlas", at: 5, workspaces: [])]), "never read, so named")
+        XCTAssertEqual(WaitingPart([bare]).unread, ["Flint"])
+    }
+
+    func testAHeldMacsRowsSayTheyreOldAlsoWhileAnotherMacIsUnread() throws {
+        let json = #"{"count": null, "missing": ["Flint"], "held": {"Ember": 40}, "macs": [{"name": "Flint", "at": null, "workspaces": null}, "#
+            + #"{"name": "Ember", "at": 40, "workspaces": [{"stage": "quick", "since": 9, "name": "A", "id": "w1"}]}, "#
+            + #"{"name": "Atlas", "at": 90, "workspaces": [{"stage": "quick", "since": 9, "name": "B", "id": "w2"}]}]}"#
+        let part = WaitingPart(try XCTUnwrap(WaitingNow.lists(Data(json.utf8))))
+        XCTAssertEqual(part.workspaces.map(\.old), [true, false])
+        XCTAssertEqual(part.workspaces.map(\.readAt), [40, 90])
+        XCTAssertEqual(part.unread, ["Flint"])
+    }
+
+    func testAMovedSessionIsOneRowAndAnOldEmptyListIsNamed() throws {
+        func ws(_ id: String, _ stage: String) -> WaitingNow.Workspace { .init(stage: stage, since: nil, name: id, id: id) }
+        let atlas = WaitingNow.MacWorkspaces(name: "Atlas", at: 90, workspaces: [ws("moved", "quick"), ws("a", "done")])
+        let ember = WaitingNow.MacWorkspaces(name: "Ember", at: nil, workspaces: nil, last: .init(at: 40, workspaces: [ws("moved", "running")]))
+        for macs in [[atlas, ember], [ember, atlas]] {
+            let part = WaitingPart(macs)
+            XCTAssertEqual(part.workspaces.map(\.id), ["moved", "a"])
+            XCTAssertEqual(part.workspaces.first?.host, "Atlas")
+            XCTAssertEqual(part.workspaces.first?.stage, "quick")
+            XCTAssertEqual(part.unread, ["Ember"], "no row of its own is left to say it's old")
+        }
+        let empty = WaitingNow.MacWorkspaces(name: "Flint", at: nil, workspaces: nil, last: .init(at: 40, workspaces: []))
+        let missed = WaitingNow.MacWorkspaces(name: "Slate", at: 60, workspaces: [], held: true)
+        let idle = WaitingNow.MacWorkspaces(name: "Quartz", at: 90, workspaces: [])
+        XCTAssertEqual(WaitingPart([atlas, empty, missed, idle]).unread, ["Flint", "Slate"])
+    }
+
+    /// The closing line, the question, pages, the worktree's path, the branch and the address stay on the Mac, whatever
+    /// blockers.py prints one day.
+    func testNothingElseOfASessionIsEverSent() throws {
+        let never = ["line", "question", "page", "pages", "worktreePath", "branch", "url", "webUrl"]
+        var row: [String: Any] = ["stage": "quick", "since": 9, "name": "SECRET 🚨 A", "id": "w1", "title": "A", "project": "Garden", "project_id": "p",
+                                  "priority": "urgent", "created": 1, "due": 2]
+        for key in never { row[key] = "SECRET" }
+        let macs: [String: Any] = ["macs": [["name": "Atlas", "at": 5, "workspaces": [row]]]]
+        let part = WaitingPart(try XCTUnwrap(WaitingNow.lists(JSONSerialization.data(withJSONObject: macs))))
+        let sent = try JSONEncoder().encode(part)
+        XCTAssertFalse(String(decoding: sent, as: UTF8.self).contains("SECRET"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: sent) as? [String: Any])
+        let keys = try Set(XCTUnwrap((object["workspaces"] as? [[String: Any]])?.first).keys)
+        XCTAssertEqual(keys, ["id", "name", "project", "project_id", "host", "stage", "peek", "scheduled", "priority", "wait_since", "due_at",
+                              "created_at", "read_at", "old"])
+        XCTAssertTrue(keys.isDisjoint(with: never))
+    }
+
+    func testAWorkspaceKeepsItsIdAndAnOlderReadingStillReads() throws {
+        func read(_ json: String) throws -> WaitingNow.Workspace { try JSONDecoder().decode(WaitingNow.Workspace.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try read(#"{"stage": "quick", "since": 3, "name": "A"}"#), .init(stage: "quick", since: 3, name: "A"), "saved before ids")
+        let full = WaitingNow.Workspace(stage: "peek", since: nil, name: "🐦 A 🟢 5m", id: "w-1_B", title: "🐦 A", project: "Garden", projectID: "p1",
+                                        priority: "high", created: 1, due: 2)
+        XCTAssertEqual(try JSONDecoder().decode(WaitingNow.Workspace.self, from: JSONEncoder().encode(full)), full)
+        XCTAssertEqual(try read(#"{"stage": "quick", "since": 3, "name": "A", "title": 5, "created": "x", "due": [], "project": {}}"#),
+                       .init(stage: "quick", since: 3, name: "A"), "a new field that doesn't read costs only itself")
+        let long = String(repeating: "a", count: 128)
+        for (id, kept) in [("w1", true), (long, true), (long + "a", false), ("", false), ("../a", false), ("a b", false), ("w1\\n", false), ("é", false)] {
+            XCTAssertEqual(try read("{\"name\": \"A\", \"id\": \"\(id)\"}").id != nil, kept, id)
+        }
+    }
+
     func testBarsAndTotalsFollowTheRange() {
         let start = RangeGrain.day("2026-12-05")!.timeIntervalSince1970
         let r = BlockersReading(days: (4...10).map { day($0, $0 == 4 ? 9 : 1) },

@@ -64,7 +64,10 @@ import threading
 import time
 import zoneinfo
 
-PARADEV = os.path.expanduser("~/.superset/bin/paradev")
+# ParaDev's folder moved from ~/.superset to ~/.paradev: a Mac that had the old one keeps a link there, and one set up since
+# has only the new one.
+PARADEV = next((p for p in (os.path.join(os.path.expanduser("~"), d, "bin/paradev") for d in (".superset", ".paradev")) if os.access(p, os.X_OK)),
+               os.path.join(os.path.expanduser("~"), ".paradev/bin/paradev"))
 STATE = os.path.expanduser("~/.local/state/session-stage")
 REAL_STATE = STATE
 # Each session's clock: [[its TZ, "" for none, when it last wrote on it], ...] in <session id>.json, oldest first, for
@@ -132,8 +135,7 @@ if CONFIG["archive"] and not ARCHIVE:
 # A workspace he drags into a Pinned folder stays there, so he can keep close tabs on it while
 # the Running folder is collapsed; its stage shows as an icon, as in other
 # projects. Any folder he makes by hand counts as pinned too: ParaDev names a new folder "New
-# group", and the hook used to file workspaces he dragged there back into a stage (user,
-# 2026-11-26: "when I move a workspace into the pinned section ... it keeps it there").
+# group", and the hook used to file workspaces he dragged there back into a stage.
 # Dragging it into a stage folder unpins it.
 PINNED = "📌 Pinned"
 # Release workspaces ("🚀 Cut release") pin themselves once, the first time the hook sees the
@@ -3048,8 +3050,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     ws = next((w for w in cli("ws", "list", "--local") if w["id"] == ws_id), None)
     # An automation run's first prompt arrives while its workspace still has only the tag
     # ParaDev gave it. Until he answers the run, its page is a report, not a request: it ends
-    # in the stage its last line says, and Review only when that line asks for it (user,
-    # 2026-12-03: six cron runs "sitting around mostly just in review").
+    # in the stage its last line says, and Review only when that line asks for it.
     first_run = (kind == "submit" and ws is not None and "automation" not in known
                  and (ws.get("tags") or "").lower() == AUTOMATION)
     cron = bool(known.get("automation")) or first_run
@@ -3065,8 +3066,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     if kind == "failed" and swept and known.get("limit") and not known.get("dead"):
         line = USAGE_LIMIT  # The sweep replays the failure with the turn's line: it was a usage limit.
     target = target_of(kind, line, blocked, page)
-    # A Done whose reply has an `Unverified:` line still needs his look, so it files as Review (user,
-    # 2026-12-13). A replay (a sweep, a cleared approval) reads the stop's saved verdict.
+    # A Done whose reply has an `Unverified:` line still needs his look, so it files as Review. A replay (a sweep, a cleared approval) reads the stop's saved verdict.
     if kind == "stop":
         look = look if not replay else bool(known.get("look"))
         if look and target == DONE:
@@ -3075,12 +3075,17 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     # the workspace where it waits. Moving it to Running and back filed it again each time, and a
     # lead ending 12 turns on one Quick filed it 12 times. A stop that changes the
     # ending moves it as usual.
-    if kind == "submit" and not mine and not chap and not blocked and known.get("last_kind") == "stop" \
-            and not answered_stop:
-        waits = stage_of(known.get("line", ""))
+    asks = None
+    if kind in ("submit", "resume") and not mine and not chap and not answered_stop:
+        if known.get("last_kind") == "stop":
+            waits = stage_of(known.get("line", ""))
+        else:  # The turn is already a woken one, and a second notification or a closed dialog came in it.
+            waits = known.get("asks")
         # A Scheduled or Standby stop is no question to him, so it never holds a woken session.
         if waits in (GRILL, QUICK, REVIEW, PEEK):
-            target = waits
+            asks = waits
+            if not blocked:
+                target = waits
     # A held check-in sits in Peek while its work goes on (a Running or Peek stop, or a turn woken after one), and in
     # Review once a stop says it finished: he closes a workspace from Review.
     if sticky and not blocked and kind != "failed" and target not in (GRILL, QUICK):
@@ -3229,6 +3234,10 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         # Quick started is over, so the name stops counting it.
         # The conductor's waits on its watcher, not on him, so it shows no wait either.
         st.pop("waiting_since", None)
+    if asks:
+        st["asks"] = asks
+    elif kind in ("stop", "submit", "failed"):
+        st.pop("asks", None)
     if kind == "submit":
         st["woke"] = not (mine or chap)
     elif kind == "stop" and stage_of(line) not in RUNS:

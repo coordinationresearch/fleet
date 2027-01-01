@@ -27,7 +27,10 @@ def collect():
 HOME = Path.home()
 # Its own name, so a public build beside the private one never shows the other's reading at launch.
 CACHE = HOME / ".local/state/fleet/public-last.json"
-PARADEV = HOME / ".superset/bin/paradev"
+# ParaDev's folder moved from ~/.superset to ~/.paradev: a Mac that had the old one keeps a link there, and one set up since
+# has only the new one.
+PARADEV = next((p for p in (HOME / d / "bin/paradev" for d in (".superset", ".paradev")) if os.access(p, os.X_OK)),
+               HOME / ".paradev/bin/paradev")
 # The projects heavy knows (macload/projects.py), where an entry with "lands" also gets the Pipeline's merge bars.
 # MAC_LOAD_PROJECTS names another file, as it does for heavy. All three sit where macload/install.sh copies them.
 HOSTLOAD = HOME / ".local/share/fleet/mac-load/hostload.py"

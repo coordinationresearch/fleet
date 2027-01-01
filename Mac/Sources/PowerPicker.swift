@@ -79,3 +79,15 @@ struct PowerPicker: View {
         }
     }
 }
+
+/// One Mac's power mode in words, where there's nowhere to send a new one.
+struct PowerReading: View {
+    var power: PowerMode
+    var caption = true
+
+    var body: some View {
+        Text(power.current.map(PowerMode.word) ?? "Unknown").font(.caption.weight(.semibold)).lineLimit(1)
+        if caption, !power.caption.isEmpty { Text(power.caption).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+        Spacer(minLength: 0)
+    }
+}

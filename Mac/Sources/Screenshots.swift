@@ -6,7 +6,9 @@ import SwiftUI
 /// in a made-up home folder, so no real account, Mac, battery, project or workspace shows.
 @MainActor
 enum Screenshots {
-    static var directory: URL? { folder(after: "--screenshots") ?? updatesDirectory }
+    static var directory: URL? { folder(after: "--screenshots") ?? updatesDirectory ?? macsDirectory }
+    /// `--snapshot-macs <dir> --fixture <json>` draws the Macs popover and its item from one saved reading, in dark and light.
+    private static var macsDirectory: URL? { folder(after: "--snapshot-macs") }
     /// `--snapshot-updates <dir>` draws the update row instead (scripts/screenshots.py --updates).
     private static var updatesDirectory: URL? { folder(after: "--snapshot-updates") }
     private static func folder(after flag: String) -> URL? {
@@ -39,6 +41,7 @@ enum Screenshots {
 
     static func run(store: QuotasStore, to dir: URL) async {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if macsDirectory != nil { return drawMacs(to: dir) }
         let fixture = Readers.home.appendingPathComponent("macs.json")
         guard let data = try? Data(contentsOf: fixture), let reading = try? JSONDecoder().decode(MacsReading.self, from: data) else {
             FileHandle.standardError.write(Data("No macs.json in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
@@ -95,6 +98,47 @@ enum Screenshots {
         ]
         for (name, image) in items {
             write(Image(nsImage: image), to: parts.appendingPathComponent("item-\(name).png"), clear: true)
+        }
+        NSApp.terminate(nil)
+    }
+
+    /// The saved reading as it reads now, 45 seconds and 12 minutes after the last good read, and a Mac with no tools. The
+    /// 10 minutes behind it are invented from its own numbers.
+    private static func drawMacs(to dir: URL) {
+        guard let url = folder(after: "--fixture"), let data = try? Data(contentsOf: url),
+              let reading = try? JSONDecoder().decode(MacsReading.self, from: data) else {
+            FileHandle.standardError.write(Data("--snapshot-macs needs --fixture <a saved reading>\n".utf8))
+            exit(1)
+        }
+        let now = Date.now
+        func store(readAgo: TimeInterval, missed: String? = nil) -> MacsStore {
+            let s = MacsStore(), at = now.addingTimeInterval(-readAgo)
+            for i in stride(from: 60, through: 0, by: -1) {
+                let wave = sin(Double(i) / 6) * 9 + sin(Double(i) / 2.3) * 4
+                let macs = reading.macs.map { mac in
+                    var m = mac
+                    if let user = mac.readings?.cpu?.user { m.readings?.cpu?.user = max(1, user + wave) }
+                    if let load = mac.readings?.cpu?.load { m.readings?.cpu?.load = load.map { max(0.2, $0 + wave / 6) } }
+                    if let app = mac.readings?.memory?.app { m.readings?.memory?.app = app + wave * 5e7 }
+                    return m
+                }
+                s.noteLive(macs, at: at.addingTimeInterval(-10 * Double(i)))
+            }
+            s.show(reading, at: at)
+            if let missed { s.missed(missed, now: now) }
+            return s
+        }
+        let tools = "Needs Xcode's command line tools. In Terminal: xcode-select --install"
+        let bare = MacsStore()
+        bare.missed(tools)
+        for (name, s) in [("alone", store(readAgo: 4)), ("alone-missed", store(readAgo: 45, missed: "Couldn't read this Mac")),
+                          ("alone-unknown", store(readAgo: 720, missed: "Couldn't read this Mac")), ("alone-no-tools", bare)] {
+            for light in [false, true] {
+                let end = light ? "-light.png" : ".png"
+                write(MacsView(store: s, scrolls: false), to: dir.appendingPathComponent(name + "-popover" + end), light: light)
+                write(MacsView(store: s, scrolls: false, expandAll: true), to: dir.appendingPathComponent(name + "-open-popover" + end), light: light)
+                write(Image(nsImage: MacsItemController.image(s.reading)).padding(6), to: dir.appendingPathComponent(name + "-menubar" + end), light: light)
+            }
         }
         NSApp.terminate(nil)
     }
@@ -170,10 +214,17 @@ enum Screenshots {
     }
 
     /// Draws the view in a window that never comes on screen, at 2x, so AppKit's controls draw too.
+    /// Counts as the active window, as an open popover does, so a switch that's on is drawn in color.
+    private final class ActiveWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+        /// What AppKit asks before it colors a switch.
+        @objc func hasKeyAppearance() -> Bool { true }
+    }
+
     private static func write(_ view: some View, to url: URL, clear: Bool = false, light: Bool = false) {
         let host = NSHostingView(rootView: view.background(clear ? Color.clear : Color(nsColor: .windowBackgroundColor)))
         let size = host.fittingSize
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        let window = ActiveWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
         window.contentView = host
         host.frame = NSRect(origin: .zero, size: size)

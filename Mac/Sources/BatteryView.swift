@@ -467,8 +467,9 @@ struct BatteryView: View {
                 fold("Power mode", summary: macs.acting ?? (power.map { $0.installed ? $0.caption : "" } ?? ""), spacing: 10) {
                     if let power {
                         HStack(spacing: 8) {
+                            if !controlsOn { PowerReading(power: power, caption: false) }
                             PowerPicker(power: power, caption: false, picked: macs.shownPower(mac.key, power)) { setPower(macs, mac, power, $0) }
-                                .disabled(!controlsOn)
+                                .shown(controlsOn)
                         }
                     }
                     if mac.role == "daily" {
@@ -553,7 +554,7 @@ struct BatteryView: View {
                     }
                 }
                 .font(.caption)
-                .disabled(!controlsOn)
+                .shown(controlsOn)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -657,6 +658,7 @@ struct OutBanner: View {
     var failed: String? = nil
     var power: (() -> Void)? = nil
     var end: () -> Void
+    @Environment(\.controlsOn) private var controlsOn
 
     static func title(_ s: SaverState?) -> String {
         switch s?.low_power {
@@ -726,6 +728,7 @@ struct OutBanner: View {
                 .background(RoundedRectangle(cornerRadius: 5).fill(Theme.ink.opacity(armed ? 0.88 : 0.12)))
         }
         .buttonStyle(.plain)
+        .shown(controlsOn)
     }
 }
 

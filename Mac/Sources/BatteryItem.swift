@@ -240,8 +240,7 @@ enum SaverFill {
 }
 #endif
 
-/// How a battery saver mode looks in the popover: SaverBadge shows the mode's symbol in its color (the user,
-/// 2026-11-25 22:55). The menu bar item uses SaverFill instead, so it doesn't widen.
+/// How a battery saver mode looks in the popover: SaverBadge shows the mode's symbol in its color. The menu bar item uses SaverFill instead, so it doesn't widen.
 enum SaverMark {
     /// The badge's color, system colors that adapt to light and dark: yellow for Out, as SaverFill, blue for Check-in (Atlas's
     /// hosts.json color, since every session runs there). Nil when the mode is off or unknown. The menu bar item

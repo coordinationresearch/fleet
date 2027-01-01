@@ -82,8 +82,10 @@ struct QuotasView: View {
             // A 30d or 90d pick draws spend by day in the Spend card, which was its own section at the bottom until
             // 2026-12-18 (user: the same 30 bars twice).
             let daily: AnyView? = dailyDays.flatMap { n in store.spendUpdatedAt == nil ? nil : AnyView(insights(.daily(n), today)) }
+            // The closed card's total has today's live spend too, as the open chart's does.
+            let days = today.map { QuotasStore.overlay(store.spendHistory, [Archive.dayName(.now): $0.soFar]) } ?? store.spendHistory
             // With no live ledger, a 30d or 90d pick still draws its days from the spend history.
-            if live != nil || daily != nil { LiveSpend(live: live, days: store.spendHistory, burn: store.burn, band: store.band, daily: daily, startedBy: started, pick: picksWindow ? nil : TimeRange.d30.minutes).padding(.horizontal, 10) }
+            if live != nil || daily != nil { LiveSpend(live: live, days: days, burn: store.burn, band: store.band, daily: daily, startedBy: started, pick: picksWindow ? nil : TimeRange.d30.minutes).padding(.horizontal, 10) }
             // What that spend bought: dollars a land and its split by phase.
             if let spendALand { spendALand.padding(.horizontal, 10) }
             // Pace between spend now and the runway.
@@ -254,8 +256,7 @@ struct QuotasView: View {
             .foregroundStyle(runway.dryHours.isEmpty ? Theme.green : Theme.red).lineLimit(1)
     }
 
-    /// A band zone's color for a signed number: red over, green at or under, so a minus reads green (user,
-    /// 2026-12-14). Until then under the floor was amber, which the number, read against the ceiling, never showed;
+    /// A band zone's color for a signed number: red over, green at or under, so a minus reads green. Until then under the floor was amber, which the number, read against the ceiling, never showed;
     /// the Pace section still marks the floor, and spend-down fills the gap under it.
     static func color(_ zone: Band.Zone) -> Color {
         zone == .over ? Theme.red : Theme.green

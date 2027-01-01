@@ -32,8 +32,12 @@ enum Readers {
     static let developerFolders = ["/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer", "/Library/Developer/CommandLineTools"]
 
     /// Whether /usr/bin/python3 works. On a Mac with no developer tools it's a stub that opens macOS's installer each time it runs.
-    static func pythonReady(in folders: [String] = developerFolders) -> Bool {
-        folders.contains { FileManager.default.isExecutableFile(atPath: $0 + "/usr/bin/python3") }
+    static func pythonReady(in folders: [String] = developerFolders) -> Bool { python(in: folders) != nil }
+
+    /// The real Python behind /usr/bin/python3, or nil without developer tools. It only looks at files, so asking never
+    /// opens the installer.
+    static func python(in folders: [String] = developerFolders) -> String? {
+        folders.map { $0 + "/usr/bin/python3" }.first(where: FileManager.default.isExecutableFile(atPath:))
     }
 
     /// Runs a command and returns its stdout, or nil if it fails or runs past `timeout`. iOS runs no commands, so

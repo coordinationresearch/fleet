@@ -1022,6 +1022,32 @@ final class QuotasTests: XCTestCase {
         times.enumerated().map { "2026-12-08 \($1),000 - WARNING - Usage fetch failed for account \($0 + 1): network\n" }.joined()
     }
 
+    @MainActor
+    func testBurnCountsUseBeforeTheFirstReadingAfterAReset() throws {
+        let before = "2026-12-08 10:00:00,000 - INFO - usage a@x: 7d 98%\n"
+        let first = dec8("11:45:00"), now = dec8("12:00:00")
+        for merged in [false, true] {
+            let files = try BurnFiles(log: before, series: merged ? "" : nil)
+            defer { files.remove() }
+            let reader = files.reader()
+            XCTAssertEqual(reader.read(now: dec8("10:00:00")), [])
+            if merged {
+                try files.append(failures(["11:15:00", "11:16:00", "11:17:00"]), to: files.log)
+                try files.append(row(first, "a@x", 3), to: files.series)
+            } else {
+                try files.append("2026-12-08 11:45:00,000 - INFO - usage a@x: 7d 3%\n", to: files.log)
+            }
+            // Spread over the failed reads before it, as a rise is, so a reset overnight isn't a burst at wake.
+            let reset = merged ? Burn.spread(3, from: dec8("11:15:00"), to: first) : [Burn.Step(at: first, points: 3)]
+            XCTAssertEqual(reader.read(now: first), reset)
+            try files.append("2026-12-08 12:00:00,000 - INFO - usage a@x: 7d 5%\n", to: files.log)
+            let steps = reader.read(now: now)
+            XCTAssertEqual(steps, reset + [Burn.Step(at: now, points: 2)])
+            XCTAssertEqual(reader.used(minutes: 120, now: now), ["a@x": 5])
+            XCTAssertEqual(try XCTUnwrap(Burn.from(steps, subs: 1, now: now, since: reader.first).perHour[120]), 2.5, accuracy: 1e-9)
+        }
+    }
+
     /// Codex, round 2: a reading fetched at 12:00 and written at 12:15 came after failed reads for three accounts at
     /// 12:01 to 12:03 and ended their outage early. Merged by time, it goes before them and is counted there.
     @MainActor

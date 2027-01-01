@@ -80,7 +80,7 @@ From rows, each a generator, so a big file never sits in memory:
   edits(rows)     One for each file: {"id", "turn", "path", "kind", "moved", "ok", "text", "at"}. `kind` is add, update or
                   delete, and `text` the new file or the diff.
   tools(rows)     Every tool call that ran no command: {"id", "turn", "name", "paths", "start", "end"}. `name` is what Claude
-                  Code calls such a tool ("Edit", "Read" for an image, "mcp__cove__click", "WebSearch", "Agent"), or Codex's
+                  Code calls such a tool ("Edit", "Read" for an image, "mcp__browser__click", "WebSearch", "Agent"), or Codex's
                   own word for one it lacks. `paths` are the files of an edit or an image.
   held(rows)      Each stretch a turn waited on a tool call: {"id", "turn", "name", "start", "end", "on", "given"}, with
                   Codex's own name: "exec" runs commands and tools, "wait" waits longer on one. `on` is the id of the call a

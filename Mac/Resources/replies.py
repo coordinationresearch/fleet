@@ -55,7 +55,10 @@ OPENING = re.compile(r"^(Grill|Quick|Review|Running|Scheduled|Done|Parked|Later)
 AUTOMATED = re.compile(
     r"^(Use (the )?RemoteTrigger|Call the RemoteTrigger|This session is being continued|Another Claude session"
     r"|You are (a|an|planning)\b|\[Request interrupted|Caveat:|<)|Sent by |handed off from ", re.I)
-ONE_PRESS = re.compile(r"\(Your recommendation, (?:sent via (?:Fleet(?: Mobile)?|\w+ Driver)|said on a Fleet call)\.\)\s*\Z")
+ONE_PRESS = re.compile(r"\(Your recommendation, (?:sent via (?:Fleet(?: Mobile)?|\w+ Driver)(?:, pressed by the user)?"
+                       r"|said on a Fleet call(?: by the user)?)\.\)\s*\Z")
+# The ending of a suggested answer he sent with one press. None of its words are his.
+SUGGESTED = re.compile(r"\s*\(Suggested answer, sent via (?:Fleet Mobile|\w+ Driver)(?:, pressed by the user)?\.\)\s*\Z")
 YES = re.compile(
     r"^(y|yes|yep|yeah|yup|go|go for it|go ahead|sure|ok|okay|k|agreed|agreed on all|build|build wave|build both"
     r"|both|merge|land|ship( it)?|do it|done|your rec\w*|sounds good|lgtm|approved?|perfect|great|nice|fix|fix it"
@@ -101,8 +104,9 @@ def opening(ask):
 
 def pressed(text):
     """The message, or for an answer he sent with one press of Take rec only his go-ahead: the words before the ending
-    are the agent's recommendation, so they're none of his."""
-    return "Go with your recommendation." if ONE_PRESS.search(text) else text
+    are the agent's recommendation, so they're none of his. A suggested answer loses its ending, whose "the user" would
+    make not_his drop a long one."""
+    return "Go with your recommendation." if ONE_PRESS.search(text) else SUGGESTED.sub("", text)
 
 
 def _reply(t, text, first, last, last_t):

@@ -210,7 +210,11 @@ final class PipelineStore {
     static let cache = Readers.home.appendingPathComponent(".local/state/fleet/public-last.json")
     #if os(macOS)
     /// Whether ParaDev's command line is where fleet.py and blockers.py look for it.
-    static var hasParadev: Bool { FileManager.default.isExecutableFile(atPath: Readers.home.appendingPathComponent(".superset/bin/paradev").path) }
+    static var hasParadev: Bool { hasParadev(in: Readers.home) }
+    /// Its folder moved from ~/.superset to ~/.paradev, and a Mac set up since has only the new one.
+    nonisolated static func hasParadev(in home: URL) -> Bool {
+        [".superset", ".paradev"].contains { FileManager.default.isExecutableFile(atPath: home.appendingPathComponent($0 + "/bin/paradev").path) }
+    }
     #else
     static var hasParadev: Bool { true }
     #endif

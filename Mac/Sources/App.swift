@@ -4,6 +4,7 @@ import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 
+
 @main
 struct QuotasApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate

@@ -499,6 +499,9 @@ MAX_UNTRACKED_BYTES = 500 << 20  # bigger untracked payloads are left alone, not
 REGENERABLE = {".build", "DerivedData", "DerivedData.noindex", "node_modules", ".next", "Index.noindex",
                "ModuleCache.noindex", "SourcePackages", "Pods", ".gradle", ".turbo", ".parcel-cache",
                "__pycache__"}
+BUILT_FOLDERS = re.compile(r"(?!)")  # full paths one repo's own scripts write into a checkout, if any
+BUILT_FILES = re.compile(r"(?!)")
+BUILT_REPO = re.compile(r"(?!)")  # that repo's address, as a remote has it
 SWIFTPM_CLONES = re.compile(r"/(?:\.build|SourcePackages)/(?:checkouts|repositories)/[^/]+(?:/|$)")
 
 
@@ -579,11 +582,18 @@ def ignored(wt, path, tracked, is_dir):
     return git(wt, "check-ignore", "-q", "--", rel + ("/" if is_dir else "")).returncode == 0
 
 
+def built_here(wt):
+    """True in a worktree of the one repo whose scripts write BUILT_FOLDERS and BUILT_FILES: in any other, the same path
+    can hold someone's only copy."""
+    urls = git(wt, "config", "--get-regexp", r"^remote\..*\.url$").stdout.splitlines()
+    return any(BUILT_REPO.search(u) for u in urls)
+
+
 def held(wt, sha, drop_ignored=False):
     """Every file in the worktree checked byte for byte against the snapshot. Returns ({file: identity}, folders and
     files that may go unchecked); Keep when the snapshot lacks one, or holds other bytes. With drop_ignored, what git
     ignores goes too: a landed worktree's .scratch captures and logs."""
-    tree, files, regen = tree_of(wt, sha), {}, set()
+    tree, files, regen, built = tree_of(wt, sha), {}, set(), built_here(wt)
 
     def walk(folder):
         with os.scandir(folder) as entries:
@@ -595,7 +605,8 @@ def held(wt, sha, drop_ignored=False):
                     raise Keep(".git isn't a file")
                 files[e.path] = identity(st)
             elif stat.S_ISDIR(st.st_mode):
-                if regenerable(wt, e.path, tree):
+                if regenerable(wt, e.path, tree) or (built and BUILT_FOLDERS.fullmatch(rel) and ignored(wt, e.path, tree, True)
+                                                     and not holds_repo(e.path)):
                     regen.add(e.path)
                 elif drop_ignored and ignored(wt, e.path, tree, True):
                     if holds_repo(e.path):
@@ -608,7 +619,8 @@ def held(wt, sha, drop_ignored=False):
                 if stat.S_ISLNK(st.st_mode) and e.name in REGENERABLE and ignored(wt, e.path, tree, False):
                     regen.add(e.path)
                     continue
-                if drop_ignored and rel not in tree and ignored(wt, e.path, tree, False):
+                if (drop_ignored or built and stat.S_ISREG(st.st_mode) and BUILT_FILES.fullmatch(rel)) and rel not in tree \
+                        and ignored(wt, e.path, tree, False):
                     regen.add(e.path)
                     continue
                 mode, blob = tree.get(rel, ("", ""))
@@ -964,6 +976,20 @@ def load_unsafe():
         return {}
 
 
+def rules():
+    """This script's own fingerprint: a refusal by another version may not be one any more. On 2026-12-31 a fix for 12
+    landed worktrees was installed at 14 GiB free, and their refusals from that morning held them 8 more hours. None when
+    the script can't be read, which matches no remembered refusal."""
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()[:16]
+    except OSError:
+        return None
+
+
+RULES = rules()  # read as the run starts: an install can replace the script while the old rules still run
+
+
 def save_unsafe(data):
     path = unsafe_file()
     try:
@@ -1124,8 +1150,9 @@ def prune_agent_worktrees(stale_hours):
     removed = 0
     # Atlas on 2026-12-20: 275 refusals of the same 21 worktrees, each after a snapshot, about 27 s apiece, 512 minutes
     # in all, so a daytime run took one to two hours while free space fell to 3 GiB. A worktree refused before whose
-    # quick read hasn't moved is refused again without the snapshot, until UNSAFE_RETRY_HOURS pass.
-    unsafe, still_unsafe = load_unsafe(), {}
+    # quick read hasn't moved is refused again without the snapshot, until UNSAFE_RETRY_HOURS pass or
+    # the rules change.
+    unsafe, still_unsafe, by = load_unsafe(), {}, RULES
     # The pass stops after WORKTREE_SECONDS, finding the worktrees included (a git call per repo), so the steps after it
     # still run: Atlas's runs that started at 10:47, 14:13 and 19:17 on 2026-12-22 each ended on the 3-hour watchdog in
     # this pass, and nothing after it ran (simulators, mirrors, thinning, idle builds, the status). Each half hour starts
@@ -1169,7 +1196,7 @@ def prune_agent_worktrees(stale_hours):
             continue
         last = unsafe.get(path)
         at = last.get("at") if isinstance(last, dict) else None
-        if isinstance(at, (int, float)) and last.get("quick") == quick \
+        if isinstance(at, (int, float)) and last.get("quick") == quick and by and last.get("rules") == by \
                 and 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
             still_unsafe[path] = last
             continue
@@ -1205,7 +1232,7 @@ def prune_agent_worktrees(stale_hours):
             log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
             # Only a state the checks saw: a quick read that moved since may have ended the refusal.
             if LASTING_REFUSAL.match(why) and last_touched(path, deep=False) == quick:
-                still_unsafe[path] = {"quick": quick, "at": now, "reason": why}
+                still_unsafe[path] = {"quick": quick, "at": now, "reason": why, "rules": by}
             continue
         if not DRY:
             # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.

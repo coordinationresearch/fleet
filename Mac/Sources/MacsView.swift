@@ -187,18 +187,32 @@ struct MacsView: View {
     /// Every machine in one list: your Macs, the rented Macs, the land servers as one row, then his iPhones.
     private func machines(_ m: MacsReading) -> some View {
         VStack(spacing: 0) {
-            MachineHeader().padding(.bottom, 1)
+            let alone = m.macs.contains { $0.alone == true }
+            MachineHeader(span: alone ? .m10 : .h2).padding(.bottom, 1)
             ForEach(Array(m.macs.enumerated()), id: \.element.key) { macRow($1, m, number: Self.number($0)) }
+            if alone { otherMacs }
         }
         .padding(.horizontal, -6)
     }
+
+    /// Where the other Macs' rows would be, for someone with no clone (MacsCollector).
+    private var otherMacs: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "desktopcomputer").font(.system(size: 12 * widen)).foregroundStyle(.tertiary).frame(width: 18 * widen)
+            Text("Other Macs " + Self.needsRepo).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        }
+        .machineRow()
+    }
+
+    /// What an `alone` Mac's view says where something comes only with the clone.
+    static let needsRepo = "need the Fleet repo"
 
     private func hero(_ mac: MacsReading.Mac, _ m: MacsReading) -> some View {
         let last = m.quiet?[mac.key]?.ts
         return HeroLine(value: mac.reachable ? MacsItem.loadText(mac.per_core) : last.map(Self.since) ?? "–",
                         valueColor: mac.reachable ? tint(mac.loadLevel) : .primary,
                         label: mac.reachable ? "load per core on \(mac.name)" + (mac.stale_s.map { " · \($0) s old" } ?? "")
-                            : last == nil ? "\(mac.name) hasn't answered yet" : "since \(mac.name) answered") {
+                            : last == nil ? "\(mac.name) hasn't answered yet" : mac.alone == true ? "since the last reading" : "since \(mac.name) answered") {
         }
         .tip([[mac.host ?? mac.key].filter { $0 != mac.name }.first, mac.cores.map { "\($0) cores" }, mac.role,
               mac.readings?.cpu?.uptime_s.map { "up " + Self.ago($0) }]
@@ -219,7 +233,7 @@ struct MacsView: View {
         let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
         let stops = stopLines(mac, off: off)
         return MachineRow(symbol: mac.symbol ?? "desktopcomputer", name: mac.name,
-                          perCore: shown.reachable ? shown.per_core : nil, history: store.twoHours(mac.key), bars: [.cpu(use.cpu), .memory(use.mem)],
+                          perCore: shown.reachable ? shown.per_core : nil, history: store.twoHours(mac.key), span: mac.alone == true ? .m10 : .h2, bars: [.cpu(use.cpu), .memory(use.mem)],
                           stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on, number: number) {
             if off {
                 // A quiet Mac: how long since it answered, which its icons can't say.
@@ -239,10 +253,10 @@ struct MacsView: View {
     }
 
     /// A Mac's status icons: why it takes no more builds or its room, a stale reading's clock, the builds waiting there,
-    /// and a failed screen check, which the menu bar tile doesn't outline. The row's hover has each in words (user,
-    /// 2026-12-19: icons, "you can hover over it to see the details").
+    /// and a failed screen check, which the menu bar tile doesn't outline. The row's hover has each in words.
     static func icons(_ mac: MacsReading.Mac, screenFails: Bool) -> [StatusIcon] {
-        var out = mac.builds?.icons ?? [StatusIcon(symbol: "questionmark.circle")]
+        // An `alone` Mac has no heavy, so no room to know or not know.
+        var out = mac.builds?.icons ?? (mac.alone == true ? [] : [StatusIcon(symbol: "questionmark.circle")])
         if mac.stale_s != nil { out.append(StatusIcon(symbol: "clock")) }
         if let w = mac.waiting, w > 0 { out.append(StatusIcon(symbol: "hourglass", count: "\(w)")) }
         if screenFails { out.append(screenIcon) }
@@ -262,12 +276,14 @@ struct MacsView: View {
         if mac.reachable {
             let pct = { (v: Double?, what: String) in v.map { String(format: "%.0f%% ", $0) + what } ?? "\(what) unknown" }
             out.append("\(mac.name): \(mac.per_core.map(MacsItem.loadText) ?? "–") per core, \(pct(use.cpu, "CPU")), \(pct(use.mem, "memory"))")
-            let words = mac.builds?.words ?? "room unknown"
-            out.append(words.prefix(1).uppercased() + words.dropFirst())
+            if let words = mac.builds?.words ?? (mac.alone == true ? nil : "room unknown") {
+                out.append(words.prefix(1).uppercased() + words.dropFirst())
+            }
             if let w = mac.waiting, w > 0 { out.append("\(w) build\(w == 1 ? "" : "s") waiting") }
             if let age = mac.stale_s { out.append("\(age) s old: the last refresh missed (\(mac.stale_error ?? "no reading"))") }
         } else {
-            out.append(quiet?.ts.map { "\(mac.name) last answered \(since($0)) ago" } ?? "\(mac.name) hasn't answered yet")
+            let last = mac.alone == true ? "was last read" : "last answered"
+            out.append(quiet?.ts.map { "\(mac.name) \(last) \(since($0)) ago" } ?? "\(mac.name) hasn't answered yet")
             if let why = quiet?.why, !why.isEmpty { out.append(why) }
         }
         return (out + stops).joined(separator: "\n")
@@ -298,7 +314,7 @@ struct MacsView: View {
                 if let r = mac.readings {
                     cpu(mac, r.cpu, m)
                     memory(mac, r.memory, m)
-                    gpu(r.gpu, spark: m.series(mac.key, 2))
+                    if mac.alone == true, r.gpu == nil { unread("GPU", mac.readings_error) } else { gpu(r.gpu, spark: m.series(mac.key, 2)) }
                     sensors(mac, r)
                     disk(r.disk, fallback: mac.disk, guard: mac.disk_guard)
                     network(mac, r.network)
@@ -313,6 +329,11 @@ struct MacsView: View {
         } else {
             quietDetail(mac, m.quiet?[mac.key], m)
         }
+    }
+
+    /// A section with no reading: closed it says so, open it says why.
+    private func unread(_ name: String, _ why: String?) -> some View {
+        section(name, lines: [Text("unknown")]) { unit(why ?? "no reading") }
     }
 
     /// A Mac that doesn't answer: why, as far as Fleet can tell, its last 24 hours, and its last reading folded and
@@ -332,7 +353,9 @@ struct MacsView: View {
                     #if os(macOS)
                     // Find My answers for a Mac that's asleep or off the tailnet. It and the ssh command are the Mac's alone (docs/plans/fleet-iphone.md,
                     // technical call 3).
-                    Button("Find My") { Platform.open(URL(fileURLWithPath: "/System/Applications/FindMy.app")) }
+                    if mac.alone != true {
+                        Button("Find My") { Platform.open(URL(fileURLWithPath: "/System/Applications/FindMy.app")) }
+                    }
                     if let ssh = mac.ssh {
                         Button("Copy ssh command") { Platform.copy("ssh \(ssh)") }
                     }
@@ -385,7 +408,17 @@ struct MacsView: View {
                 Label(Self.old(old.age), systemImage: "clock").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     .lineLimit(1).tip(old.why ?? "")
             }
-            RangeTiles(tiles: TimeRange.live.map { cpuTile(mac, $0, old: store.historyAge(mac.key, range: $0) != nil) }, picked: graphMinutes) { graphMinutes = $0 }
+            if mac.alone == true {
+                // Fleet's own readings fill 10 minutes. The longer ranges come from the clone's sampler, so its words
+                // take their tiles' room.
+                HStack(spacing: 10) {
+                    RangeTiles(tiles: [cpuTile(mac, .m10, old: false)], picked: TimeRange.m10.minutes) { _ in }.frame(width: 70 * widen)
+                    unit("Longer ranges " + Self.needsRepo)
+                    Spacer(minLength: 0)
+                }
+            } else {
+                RangeTiles(tiles: TimeRange.live.map { cpuTile(mac, $0, old: store.historyAge(mac.key, range: $0) != nil) }, picked: graphMinutes) { graphMinutes = $0 }
+            }
         }
         .task(id: "\(mac.key)/\(tick)") { await store.readLong(mac) }
     }
@@ -417,7 +450,7 @@ struct MacsView: View {
         held.map { "\(Int(avg.rounded()))% · \($0)d" } ?? "CPU \(Int(avg.rounded()))%"
     }
 
-    private var range: TimeRange { TimeRange(rawValue: graphMinutes) ?? .h2 }
+    private var range: TimeRange { openMac?.alone == true ? .m10 : TimeRange(rawValue: graphMinutes) ?? .h2 }
 
     /// The picked Mac's history over the picked range, as one section's chart.
     @ViewBuilder
@@ -519,7 +552,7 @@ struct MacsView: View {
                         Text("Automatic").tag("auto")
                     }
                     .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
-                    .disabled(!controlsOn)
+                    .shown(controlsOn)
                     Text(fanState(f, mode: mode)).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
                         .tip(f.since.map { "Since " + Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened) } ?? "")
                     Spacer(minLength: 0)
@@ -529,7 +562,7 @@ struct MacsView: View {
             } else {
                 label("Fans") {
                     if !rpm.isEmpty { Text(rpm).font(.caption.weight(.semibold)).monospacedDigit(); unit("rpm") }
-                    unit("control not installed")
+                    if controlsOn { unit("control not installed") } else if rpm.isEmpty { unit("unknown") }
                     Spacer(minLength: 0)
                     #if os(macOS)
                     if let cmd = mac.fan_install {
@@ -540,8 +573,9 @@ struct MacsView: View {
             }
             if let power = PowerMode.of(mac) {
                 label("Power") {
+                    if !controlsOn { PowerReading(power: power) }
                     PowerPicker(power: power, picked: store.shownPower(mac.key, power)) { mode in Task { await store.setPowerMode(mac, mode, source: power.source) } }
-                        .disabled(!controlsOn)
+                        .shown(controlsOn)
                 }
             }
             ForEach(mac.sims ?? [], id: \.udid) { s in
@@ -551,7 +585,7 @@ struct MacsView: View {
                     Spacer(minLength: 0)
                     if host != nil {
                         Button("Shut down") { Task { await store.shutDown(mac, s) } }
-                            .controlSize(.small).disabled(!controlsOn)
+                            .controlSize(.small).shown(controlsOn)
                     }
                 }
             }
@@ -811,8 +845,8 @@ struct MacsView: View {
                          tLevel > 0 ? Text("throttling").foregroundStyle(Header.ink(tLevel)) : nil,
                          over ? Text("over adapter").foregroundStyle(Theme.amber) : nil,
                          (batt?.level ?? 0) > 0 ? battText : nil] as [Text?]).compactMap { $0 }
-        // A rented Mac that reads no temperature says so, never an empty header (AGENTS.md, Item design).
-        let noTemp = mac.isRented && s?.cpu_temp == nil && s?.gpu_temp == nil
+        // A rented Mac that reads no temperature, or a downloaded Fleet with no macmon, says so, never an empty header (AGENTS.md, Item design).
+        let noTemp = (mac.isRented || mac.alone == true) && s?.cpu_temp == nil && s?.gpu_temp == nil
         let routine = ([fan.map { Header.num("\($0.rpm)", "rpm") }, cpuHot > 0 ? nil : cpuTemp,
                         noTemp ? Text("temp unknown").foregroundStyle(.secondary) : nil,
                         (batt?.level ?? 0) > 0 ? nil : battText] as [Text?]).compactMap { $0 }
@@ -842,7 +876,7 @@ struct MacsView: View {
                    .init(metric: .gpuW, name: "GPU", color: Color(nsColor: MacsItem.gpuColor)), .init(metric: .inW, name: "Adapter in", color: Theme.adapter)], .watts)
             if noTemp {
                 label("Temp") {
-                    unit("unknown")
+                    unit(mac.alone == true ? mac.readings_error ?? "unknown" : "unknown")
                     Spacer(minLength: 0)
                 }
             }
@@ -870,14 +904,17 @@ struct MacsView: View {
                 }
             }
             if let p {
-                label("Power") {
-                    Stacked(parts: [(p.cpu_w ?? 0, Color(nsColor: MacsItem.cpuColor)), (p.gpu_w ?? 0, Color(nsColor: MacsItem.gpuColor)),
-                                    (p.ane_w ?? 0, Theme.session)], total: max(p.sys_w ?? 0, (p.cpu_w ?? 0) + (p.gpu_w ?? 0) + (p.ane_w ?? 0), 1))
-                    trail {
-                        key(Color(nsColor: MacsItem.cpuColor), Self.watts(p.cpu_w ?? 0), "CPU")
-                        key(Color(nsColor: MacsItem.gpuColor), Self.watts(p.gpu_w ?? 0), "GPU")
-                        key(Theme.session, String(format: "%.1f", p.ane_w ?? 0), "ANE")
-                        if let w = p.sys_w { Spacer(minLength: 2); num(String(format: "%.0f W", w)) }
+                // Without macmon there are no watts, and zeros would read as an idle Mac.
+                if mac.alone != true || p.cpu_w != nil {
+                    label("Power") {
+                        Stacked(parts: [(p.cpu_w ?? 0, Color(nsColor: MacsItem.cpuColor)), (p.gpu_w ?? 0, Color(nsColor: MacsItem.gpuColor)),
+                                        (p.ane_w ?? 0, Theme.session)], total: max(p.sys_w ?? 0, (p.cpu_w ?? 0) + (p.gpu_w ?? 0) + (p.ane_w ?? 0), 1))
+                        trail {
+                            key(Color(nsColor: MacsItem.cpuColor), Self.watts(p.cpu_w ?? 0), "CPU")
+                            key(Color(nsColor: MacsItem.gpuColor), Self.watts(p.gpu_w ?? 0), "GPU")
+                            key(Theme.session, String(format: "%.1f", p.ane_w ?? 0), "ANE")
+                            if let w = p.sys_w { Spacer(minLength: 2); num(String(format: "%.0f W", w)) }
+                        }
                     }
                 }
                 if let a = p.adapter_w {
@@ -1106,7 +1143,8 @@ struct MacsView: View {
         // The command goes last and goes first when space runs out: its first two words name it.
         let top = (heavy.first?.cmd ?? other.first?.cmd).map { $0.split(separator: " ").prefix(2).map { $0.split(separator: "/").last.map(String.init) ?? "" }.joined(separator: " ") }
         let longest = heavy.compactMap(\.secs).max()
-        section("Heavy now", lines: heavy.isEmpty && other.isEmpty ? [Text("none")] : Header.lines(([
+        let none = mac.alone == true ? "needs the Fleet repo" : "none"
+        section("Heavy now", lines: heavy.isEmpty && other.isEmpty ? [Text(none)] : Header.lines(([
             other.isEmpty ? nil : Header.num("\(other.count)", "untracked", Theme.amber),
             heavy.isEmpty ? nil : Header.num("\(heavy.count)", "running"),
             longest.map { Text("longest ") + Header.num(Self.ago($0)) }, top.map { Text($0) }] as [Text?]).compactMap { $0 }),
@@ -1136,7 +1174,9 @@ struct MacsView: View {
                     .tip("pid \(h.pid)" + (lk.waiting.map { ", \($0) waiting" } ?? ""))
                 }
             }
-            if heavy.isEmpty && other.isEmpty && !(mac.locks ?? []).contains(where: { $0.holder != nil }) { unit("Nothing running") }
+            if heavy.isEmpty && other.isEmpty && !(mac.locks ?? []).contains(where: { $0.holder != nil }) {
+                unit(mac.alone == true ? "Needs the Fleet repo" : "Nothing running")
+            }
         }
     }
 
@@ -1284,7 +1324,7 @@ struct MacsView: View {
                             }
                         } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                        .disabled(!controlsOn)
+                        .shown(controlsOn)
                     } else {
                         Color.clear.frame(width: 16, height: 1)
                     }

@@ -1,0 +1,337 @@
+{
+ "macs": [
+  {
+   "key": "this-mac",
+   "name": "Jamie's MacBook",
+   "role": "daily",
+   "color": "green",
+   "symbol": "laptopcomputer",
+   "here": true,
+   "ui": false,
+   "away": false,
+   "ssh": null,
+   "fan_install": null,
+   "power_install": null,
+   "cores": 12,
+   "load": [
+    9.4,
+    10.8,
+    8.1
+   ],
+   "swap": {
+    "total": 2147483648,
+    "used": 644245094
+   },
+   "host": "Jamies-MacBook",
+   "groups": [
+    {
+     "label": "Xcode",
+     "cpu": 142.0,
+     "procs": 9,
+     "rss_mb": 2310,
+     "energy": 5.1
+    },
+    {
+     "label": "Safari",
+     "cpu": 61.5,
+     "procs": 14,
+     "rss_mb": 1890,
+     "energy": 2.2
+    },
+    {
+     "label": "WindowServer",
+     "cpu": 24.8,
+     "procs": 1,
+     "rss_mb": 210,
+     "energy": 0
+    },
+    {
+     "label": "Music",
+     "cpu": 9.7,
+     "procs": 2,
+     "rss_mb": 320,
+     "energy": 0.4
+    },
+    {
+     "label": "Mail",
+     "cpu": 4.1,
+     "procs": 3,
+     "rss_mb": 410,
+     "energy": 0.1
+    }
+   ],
+   "mem_groups": [
+    {
+     "label": "Xcode",
+     "mb": 5230,
+     "procs": 9
+    },
+    {
+     "label": "Safari",
+     "mb": 4120,
+     "procs": 14
+    },
+    {
+     "label": "Photos",
+     "mb": 1290,
+     "procs": 2
+    },
+    {
+     "label": "Mail",
+     "mb": 640,
+     "procs": 3
+    }
+   ],
+   "energy_groups": [
+    {
+     "label": "Xcode",
+     "watts": 5.1,
+     "procs": 9
+    },
+    {
+     "label": "Safari",
+     "watts": 2.2,
+     "procs": 14
+    },
+    {
+     "label": "Music",
+     "watts": 0.4,
+     "procs": 2
+    }
+   ],
+   "pressure": 1,
+   "sims": [],
+   "disk": {
+    "free": 412000000000,
+    "total": 994662584320
+   },
+   "battery": {
+    "pct": 76,
+    "ac": false
+   },
+   "low_disk": null,
+   "disk_guard": null,
+   "health": null,
+   "fans": {
+    "installed": false,
+    "mode": "auto",
+    "pinned": false,
+    "up": false,
+    "level": null,
+    "since": null,
+    "forced": false,
+    "fans": []
+   },
+   "powermode": {
+    "battery": "auto",
+    "charger": "auto"
+   },
+   "power_modes": [
+    "low",
+    "auto",
+    "high"
+   ],
+   "power_tool": false,
+   "elapsed": 0.7,
+   "status": "calm",
+   "level": 0,
+   "per_core": 0.78,
+   "trend": "steady",
+   "load_level": 0,
+   "free_gb": 13.6,
+   "free_level": 1,
+   "badge": null,
+   "error": null,
+   "readings_error": "macmon not installed",
+   "alone": true,
+   "readings": {
+    "window_s": 0.52,
+    "cpu": {
+     "user": 21.4,
+     "system": 8.9,
+     "idle": 69.7,
+     "usage": 30.3,
+     "clusters": [],
+     "cores": [],
+     "load": [
+      9.4,
+      10.8,
+      8.1
+     ],
+     "uptime_s": 266400
+    },
+    "memory": {
+     "total": 38654705664,
+     "app": 15247133900,
+     "wired": 3865470566,
+     "compressed": 2254857830,
+     "cached": 10093173145,
+     "free": 17287243366,
+     "swap_used": 644245094,
+     "swap_total": 2147483648,
+     "swap_5m": null,
+     "swap_15m": null,
+     "pressure": "normal",
+     "free_gb": 13.6
+    },
+    "gpu": null,
+    "sensors": {
+     "cpu_temp": null,
+     "gpu_temp": null,
+     "fans": [],
+     "thermal": "nominal"
+    },
+    "power": {
+     "cpu_w": null,
+     "gpu_w": null,
+     "ane_w": null,
+     "sys_w": null,
+     "adapter_w": null,
+     "adapter_name": null,
+     "sys_in_w": null,
+     "has_battery": true,
+     "on_battery": true,
+     "battery_pct": 76,
+     "charging": false,
+     "adapter_deficit": null
+    },
+    "disk": {
+     "free": 412000000000,
+     "total": 994662584320,
+     "read_mbps": 1.4,
+     "write_mbps": 3.2
+    },
+    "network": {
+     "down_bps": 84000,
+     "up_bps": 12600,
+     "wifi": {
+      "on": true,
+      "joined": true,
+      "rssi": -54,
+      "noise": -92,
+      "tx_mbps": 864,
+      "band": "5",
+      "channel": 44,
+      "width_mhz": 80,
+      "default_route": true
+     },
+     "speedtest": null
+    }
+   }
+  }
+ ],
+ "histories": {
+  "this-mac": [
+   [
+    1796899830,
+    28.3,
+    null,
+    55.3
+   ],
+   [
+    1796899840,
+    29.3,
+    null,
+    55.3
+   ],
+   [
+    1796899850,
+    30.3,
+    null,
+    55.3
+   ],
+   [
+    1796899860,
+    26.3,
+    null,
+    55.3
+   ],
+   [
+    1796899870,
+    27.3,
+    null,
+    55.3
+   ],
+   [
+    1796899880,
+    28.3,
+    null,
+    55.3
+   ],
+   [
+    1796899890,
+    29.3,
+    null,
+    55.3
+   ],
+   [
+    1796899900,
+    30.3,
+    null,
+    55.3
+   ],
+   [
+    1796899910,
+    26.3,
+    null,
+    55.3
+   ],
+   [
+    1796899920,
+    27.3,
+    null,
+    55.3
+   ],
+   [
+    1796899930,
+    28.3,
+    null,
+    55.3
+   ],
+   [
+    1796899940,
+    29.3,
+    null,
+    55.3
+   ],
+   [
+    1796899950,
+    30.3,
+    null,
+    55.3
+   ],
+   [
+    1796899960,
+    26.3,
+    null,
+    55.3
+   ],
+   [
+    1796899970,
+    27.3,
+    null,
+    55.3
+   ],
+   [
+    1796899980,
+    28.3,
+    null,
+    55.3
+   ],
+   [
+    1796899990,
+    29.3,
+    null,
+    55.3
+   ],
+   [
+    1796900000,
+    30.3,
+    null,
+    55.3
+   ]
+  ]
+ },
+ "quiet": {},
+ "elapsed": 0.7
+}

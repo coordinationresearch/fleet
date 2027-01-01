@@ -36,7 +36,10 @@ GH_IN = getattr(fleet, "gh_in", None) or (lambda repo, *args: sh("gh", *args, cw
 
 # Its own name, so a public build beside the private one never drops the other's kept days.
 CACHE = HOME / ".local/state/fleet/public-merge-days.json"
-PARADEV = HOME / ".superset/bin/paradev"
+# ParaDev's folder moved from ~/.superset to ~/.paradev: a Mac that had the old one keeps a link there, and one set up since
+# has only the new one.
+PARADEV = next((p for p in (HOME / d / "bin/paradev" for d in (".superset", ".paradev")) if os.access(p, os.X_OK)),
+               HOME / ".paradev/bin/paradev")
 DAYS = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 90
 # The cache's key for each day's PRs in other repos, [[owner/name, merged epoch, merge commit], ...]; the repos those
 # searches left out; and what each "prs" project's kept days counted (fleet.source). A project can't take these names:

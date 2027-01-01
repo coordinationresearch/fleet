@@ -53,13 +53,13 @@ How I run my own agents around it – the turn-ending rules, the hooks that enfo
 - macOS 15 on Apple silicon. To build it yourself, Xcode 26 and [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 - For Quotas: [CodexBar](https://github.com/steipete/CodexBar), signed in to at least one of Claude, Codex or Devin. Quotas shows the ones you use. With several Claude accounts, add [claude-swap](https://github.com/realiti4/claude-swap) (`cswap`), which also records the pace numbers.
 - For temperatures, fan speeds and GPU detail: [macmon](https://github.com/vladkens/macmon) (`brew install macmon`) on each Mac.
-- For the Macs item, on each Mac: Xcode's command line tools (`xcode-select --install`), whose Python runs the collector.
+- For the Macs item, on each Mac: Xcode's command line tools (`xcode-select --install`), whose Python runs the collector. Without them the item says so, and Fleet never opens the installer itself.
 - For Macs beyond this one: SSH from this Mac to each other Mac by an alias in `~/.ssh/config`, with key login.
 - For Pipeline's Lands and Landing: the [GitHub CLI](https://cli.github.com) (`gh`), signed in. For its waiting sessions, Workspaces and Blockers: ParaDev and the stage hook below.
 
 ## Install
 
-For Quotas and Battery alone, download Fleet from [Releases](https://github.com/coordinationresearch/fleet/releases). For the Macs item too, clone this repository and follow these steps. Step 3 is only for building the app yourself.
+Download Fleet from [Releases](https://github.com/coordinationresearch/fleet/releases). It shows Quotas, Battery, and the load and memory of the Mac it's on, with the last 10 minutes in graphs. For your other Macs, longer load history and `heavy`, clone this repository and follow these steps. Step 3 is only for building the app yourself.
 
 1. List your Macs: copy `macload/hosts.example.json` to `macload/hosts.json` and give each Mac its LocalHostName prefix, `ssh` alias and `role` (`daily` for the one you use, `worker` for the rest).
 2. On every Mac, run `macload/install.sh`. It copies the collector and `heavy` to `~/.local/share/fleet/mac-load`, links `heavy` into `~/.local/bin`, and starts a launch agent that records each minute's load. `macload/install.sh --uninstall` stops the sampler and removes its launch agent and `heavy`'s link; the load records stay.
@@ -75,6 +75,23 @@ For Quotas and Battery alone, download Fleet from [Releases](https://github.com/
 The build is signed ad hoc. To sign with your own team, set `DEVELOPMENT_TEAM` and `CODE_SIGN_IDENTITY` in `Mac/project.yml`.
 
 To see your sessions by stage where your agents run, [download ParaFleet](https://github.com/coordinationresearch/parafleet/releases/latest/download/ParaFleet-arm64.dmg) too. It installs beside the official ParaDev app and needs a ParaDev account. The [stage hook](#stage-hook-see-what-each-session-waits-on) below fills its sidebar.
+
+## Fleet on your iPhone
+
+An iPhone app is being built in this repository, and isn't out yet. It will show the sessions waiting on you and how your Macs are doing, read from Fleet on one Mac you pair it with. It only reads: nothing in it can type, press or run anything on a Mac. A tap on a session opens it in ParaDev's own iPhone app, which needs ParaDev Pro and Remote Access turned on in ParaDev on that Mac.
+
+- **No server of ours.** Your iPhone asks your Mac directly, over your local network. Away from home, both need [Tailscale](https://tailscale.com).
+- **If your Mac doesn't answer,** it may be asleep, Fleet may not be open, or the Wi-Fi may keep devices apart, as guest and office networks often do. The app keeps the last readings and says how old they are.
+
+Pairing isn't finished. Until it is, a build from here opens on its first screen, where See a demo shows the app with invented data. It needs Xcode 26 and its iOS 26 simulator:
+
+```sh
+cd Mac
+xcodegen generate
+xcodebuild -project Fleet.xcodeproj -scheme FleetPhone -destination 'generic/platform=iOS Simulator' -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO build
+```
+
+To see one of its other states, open a debug build with `-state` and a name from `Mac/PublicPhone/States.swift`, such as `-state no-answer`.
 
 ## Updates
 
