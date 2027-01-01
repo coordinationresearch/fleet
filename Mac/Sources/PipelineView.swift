@@ -133,9 +133,10 @@ struct PipelineView: View {
     }
 
 
-    /// Each section's number key, by its place in the popover.
+    /// Each section's number key, by its place in the popover. Notifications came later and took the next free one, so
+    /// the keys he knows kept their sections.
     static let numbers: [String: Character] = ["Lands": "1", "Landing": "2", "Working": "3", "Workspaces": "4", "Blockers": "5",
-                                               "Sessions": "6", "Leverage": "7"]
+                                               "Sessions": "6", "Leverage": "7", "Notifications": "8"]
 
     private func isOpen(_ name: String, _ opens: Bool) -> Bool { !closeAll && (expandAll || folds.isOpen(name, opens)) }
 

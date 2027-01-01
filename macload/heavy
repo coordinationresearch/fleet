@@ -26,10 +26,10 @@ A Mac's room is hostload.slot_math: its slots grow with free cores and shrink wi
 between min_slots and max_slots in hosts.json. HEAVY_SLOTS fixes this Mac's count.
 Waiting runs share one ps reading under 5 s old (hostload.process_table).
 
-The express slot: one more slot here, beside the numbered ones, takes a command whose last 3 runs here
-to finish each passed in under 20 s with a peak under 1,500 MB, one job at a time, before heavy reads any other Mac
+The express slot: one more slot here, beside the numbered ones, takes a command whose last run here
+to finish passed in under 60 s with a peak under 1,500 MB, one job at a time, before heavy reads any other Mac
 (--here and auto; never --there, an offload, a UI command or a desk test). It is shut under an exclusive
-UI hold, by the memory gate and at 10 per core. A run that passes 20 s is never stopped: it waits for a
+UI hold, by the memory gate and at 10 per core. A run that passes 60 s is never stopped: it waits for a
 numbered slot like any job and gives express back once it holds one. Histories live in
 ~/.local/state/mac-load/express (express_key, express_verdict).
 
@@ -3009,10 +3009,10 @@ def run_here(command, slot, slots, here_mac):
 # EXPRESS_LIMIT seconds with a peak under EXPRESS_PEAK_MB. One job at a time holds it (EXPRESS_LOCK in the slot
 # folder), and nothing is ever killed or run again: a run that passes the limit queues for a numbered slot like any
 # waiter and gives express back once it holds one (express_watch).
-EXPRESS_LIMIT = 20.0
-EXPRESS_RUNS = 3
+EXPRESS_LIMIT = 60.0
+EXPRESS_RUNS = 1
+EXPRESS_ACTIONS = (3, 20.0)  # (runs, seconds), the stricter rule for a run that GitHub Actions would take instead
 EXPRESS_PEAK_MB = 1500
-EXPRESS_TRIAL = None  # (start, end, runs, seconds): another rule for a while (express_trial)
 # slot_holders, slots_in_use and Slots.take count only slot*.lock, so holding this takes no slot and changes no count.
 EXPRESS_LOCK = "express.lock"
 # Each command's history, one JSON file per shape (express_update). MAC_LOAD_EXPRESS moves it, and so does
@@ -3151,17 +3151,16 @@ def express_read(key, folder=None):
     return record if express_valid(record, key) else None
 
 
-def express_trial(now):
-    """(runs, seconds) while EXPRESS_TRIAL runs, else None. Only on this Mac's own history: a test's scratch store, or
-    a heavy started with one, keeps EXPRESS_RUNS and EXPRESS_LIMIT whatever the day."""
-    if not EXPRESS_TRIAL or EXPRESS_DIR != os.path.join(hostload.STATE, "express"):
-        return None
-    return EXPRESS_TRIAL[2:] if EXPRESS_TRIAL[0] <= now < EXPRESS_TRIAL[1] else None
-
-
 def express_short(entry, limit=None):
     _t, secs, code, peak = entry
     return code == 0 and secs < (limit or EXPRESS_LIMIT) and (peak is None or peak < EXPRESS_PEAK_MB)
+
+
+def express_counts(entry, limit):
+    """Whether a run says something by a rule of that limit. A failure under it says nothing of the length, but its peak
+    still counts, and so does a run with no outcome (express_settle)."""
+    _t, secs, code, peak = entry
+    return code in (0, None) or secs >= limit or (peak is not None and peak >= EXPRESS_PEAK_MB)
 
 
 def express_window(entries, opened, now, rule=None):
@@ -3171,10 +3170,7 @@ def express_window(entries, opened, now, rule=None):
     a long run starts before short ones that finish first, and the wall clock can step back. An open mark that old
     counts as a long run after every finished one, since its run hasn't finished."""
     count, limit = rule or (EXPRESS_RUNS, EXPRESS_LIMIT)
-    # A failure between EXPRESS_LIMIT and a longer rule's limit says nothing of the length, but its peak still counts,
-    # and so does a run with no outcome (express_settle).
-    counting = [e for e in entries if e[2] in (0, None) or e[1] >= limit
-                or (e[3] is not None and e[3] >= EXPRESS_PEAK_MB)]
+    counting = [e for e in entries if express_counts(e, limit)]
     counting += [[t, max(limit, now - t), None, None] for t in opened if now - t >= limit]
     return counting[-count:]
 
@@ -3213,15 +3209,16 @@ def express_verdict(record, files, now, rule=None):
 
 
 def express_outcome(ran, code, now=None):
-    """The run's entry for the history, [start, secs, code, peak_mb], or None for a failure under EXPRESS_LIMIT,
-    which says nothing about the command's length. A failure or a signal at the limit or past it counts as long.
+    """The run's entry for the history, [start, secs, code, peak_mb], or None for a failure under every rule's
+    limit with a small peak, which says nothing about the command. A failure or a signal at a rule's limit or past it counts as
+    long by that rule.
     The peak is ru_maxrss of heavy's children."""
-    if code != 0 and ran < EXPRESS_LIMIT:
-        return None
     import resource
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss  # bytes on macOS, KB on Linux
     if sys.platform != "darwin":
         peak *= 1024
+    if code != 0 and ran < min(EXPRESS_LIMIT, EXPRESS_ACTIONS[1]) and peak / 1048576 < EXPRESS_PEAK_MB:
+        return None
     now = time.time() if now is None else now
     return [round(now - ran, 3), round(ran, 1), code, round(peak / 1048576)]
 
@@ -3245,20 +3242,29 @@ def express_settle(record, now):
         if now - t < EXPRESS_OPEN_KEEP and pid_alive(pid):
             kept.append(mark)
             continue
-        entry = [t, round(max(EXPRESS_LIMIT, EXPRESS_TRIAL[3] if EXPRESS_TRIAL else 0, now - t), 1), None, None]
+        entry = [t, round(max(EXPRESS_LIMIT, EXPRESS_ACTIONS[1], now - t), 1), None, None]
         record["runs"].append(entry)
         for name in files:
             record["files"].setdefault(name, []).append(list(entry))
     record["open"] = kept
 
 
+def express_kept(entries):
+    """The entries either rule reads, in their order: each rule's last runs that count by its own limit, so failures
+    the 60 s rule ignores never push out the pass it goes by."""
+    kept = set()
+    for count, limit in ((EXPRESS_RUNS, EXPRESS_LIMIT), EXPRESS_ACTIONS):
+        kept.update([i for i, e in enumerate(entries) if express_counts(e, limit)][-count:])
+    return [entries[i] for i in sorted(kept)]
+
+
 def express_trim(record, now):
-    """Keeps the last EXPRESS_RUNS runs to finish of the shape and of each file (the order they were written in), and
+    """Keeps the runs the rules read (express_kept) of the shape and of each file, in the order they were written, and
     drops a file whose newest start among those is EXPRESS_FILE_KEEP ago: the last written can have started first."""
-    record["runs"] = record["runs"][-EXPRESS_RUNS:]
+    record["runs"] = express_kept(record["runs"])
     files = {}
     for name, entries in record["files"].items():
-        entries = entries[-EXPRESS_RUNS:]
+        entries = express_kept(entries)
         if entries and now - max(e[0] for e in entries) < EXPRESS_FILE_KEEP:
             files[name] = entries
     record["files"] = files
@@ -3349,28 +3355,27 @@ class Express:
     """The express slot for one command (key, from express_key). take() holds it only when the command's history
     says short, no gate closes it here, the lock in the slot folder is free, and its open mark is written, in that
     order; a step that fails gives back what the steps before it took. slots, the run's Slots, gives the battery
-    saver read and the UI holds through getattr: the public copy's Slots has no saver. trial=False keeps it to
-    EXPRESS_RUNS and EXPRESS_LIMIT while EXPRESS_TRIAL runs."""
+    saver read and the UI holds through getattr: the public copy's Slots has no saver. rule, (runs, seconds),
+    stands in for EXPRESS_RUNS and EXPRESS_LIMIT."""
 
-    def __init__(self, key, folder=None, store=None, slots=None, out=say, trial=True):
+    def __init__(self, key, folder=None, store=None, slots=None, out=say, rule=None):
         self.key, self.folder, self.store, self.slots, self.out = key, folder or SLOT_DIR, store, slots, out
         self.lock, self.mark, self.why = None, None, None
-        self.may_try, self.trial = trial, None  # trial: EXPRESS_TRIAL's (runs, seconds), as the last verdict read it
+        self.rule = rule
         # guard orders express_watch's slot tries against run_express's end; taking is True during a try.
         self.guard, self.taking = threading.RLock(), False
 
     def verdict(self, now=None):
         now = time.time() if now is None else now
-        self.trial = express_trial(now) if self.may_try else None
-        return express_verdict(express_read(self.key, self.store), self.key["files"], now, self.trial)
+        return express_verdict(express_read(self.key, self.store), self.key["files"], now, self.rule)
 
     @property
     def limit(self):
-        return self.trial[1] if self.trial else EXPRESS_LIMIT
+        return self.rule[1] if self.rule else EXPRESS_LIMIT
 
     def proof(self):
         """What let the command in, for its started line."""
-        count = self.trial[0] if self.trial else EXPRESS_RUNS
+        count = self.rule[0] if self.rule else EXPRESS_RUNS
         return f"last run took under {self.limit:g} s" if count == 1 else f"last {count} runs each took under {self.limit:g} s"
 
     def closed(self):
@@ -3409,9 +3414,7 @@ class Express:
 
             def opened(record):
                 # Again under the store's lock: a run of the same command may have ended long since the read above.
-                # The trial may have ended while this waited for that lock, so its rule is read again too.
-                self.trial = self.trial and express_trial(time.time())
-                if express_verdict(record, self.key["files"], mark[1], self.trial) != "short":
+                if express_verdict(record, self.key["files"], mark[1], self.rule) != "short":
                     return False
                 record["open"].append(mark)
             if express_update(self.key, opened, self.store) is not None:
@@ -3452,7 +3455,7 @@ class Express:
         return self.lock is not None
 
 
-def express_for(command, mode, serve, offloaded, slots, here_mac=None, trial=True):
+def express_for(command, mode, serve, offloaded, slots, here_mac=None, rule=None):
     """The run's Express, or None for a command that never uses it: --there, the other Mac's side of an offload or
     an offloaded run, a UI command, a desk test, or a cwd it can't key, and None after any error, so the run goes on
     as it did before express. Puts the key and the verdict in PLACED."""
@@ -3461,7 +3464,7 @@ def express_for(command, mode, serve, offloaded, slots, here_mac=None, trial=Tru
         return None
     try:
         key = express_key(command, os.getcwd())
-        express = Express(key, slots=slots, trial=trial)
+        express = Express(key, slots=slots, rule=rule)
         PLACED["key"], PLACED["verdict"] = key, express.verdict()
     except Exception:  # noqa: BLE001 - express is an extra lane; an error in it never stops a run
         return None

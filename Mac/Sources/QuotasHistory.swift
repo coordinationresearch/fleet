@@ -173,6 +173,8 @@ extension QuotasHistory {
         for r in readings {
             var here = Set<Int>()
             var ids = r.used.keys.filter { $0.hasPrefix(prefix) }.sorted()
+            // Listed with a reading too old to record: there, so nobody else's new name.
+            let unread = Set(r.resets.keys.filter { r.used[$0] == nil }.compactMap { named[$0] })
             func step(_ id: String) -> Step { Step(at: r.at, used: r.used[id] ?? 0, reset: r.resets[id]) }
             func last(_ k: Int) -> Step { out[k].steps[out[k].steps.count - 1] }
             func same(_ k: Int, _ s: Step) -> Bool {
@@ -202,7 +204,7 @@ extension QuotasHistory {
             // Renamed or swapped. Last, so two idle logins under their own names never cross.
             match { _, s in
                 guard tells(s) else { return nil }
-                return out.indices.filter { !here.contains($0) && same($0, s) }.max { last($0).at < last($1).at }
+                return out.indices.filter { !here.contains($0) && !unread.contains($0) && same($0, s) }.max { last($0).at < last($1).at }
             }
             for id in ids {
                 let s = step(id)

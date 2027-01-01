@@ -3792,11 +3792,15 @@ class ExpressKey(unittest.TestCase):
 
 
 class ExpressVerdict(unittest.TestCase):
-    """Three passes under 20 s let a command in; one long run puts it back in the normal queue."""
+    """One pass under 60 s lets a command in, and one long run puts it back in the normal queue. A run GitHub Actions
+    would take needs three passes under 20 s (EXPRESS_ACTIONS), the rule verdict() reads here."""
     now = 5000.0
 
     def verdict(self, shape_runs, files=None, marks=(), named=()):
-        return heavy.express_verdict(history(shape_runs, files, marks), list(named), self.now)
+        return heavy.express_verdict(history(shape_runs, files, marks), list(named), self.now, heavy.EXPRESS_ACTIONS)
+
+    def test_the_two_rules(self):
+        self.assertEqual((heavy.EXPRESS_RUNS, heavy.EXPRESS_LIMIT, heavy.EXPRESS_ACTIONS), (1, 60.0, (3, 20.0)))
 
     def test_three_short_passes_make_a_command_short(self):
         self.assertEqual(self.verdict(runs(2, 3, 19.9)), "short")
@@ -3815,13 +3819,13 @@ class ExpressVerdict(unittest.TestCase):
                 nonlocal t
                 t += 1
                 heavy.express_note(key, [t, secs, 0, 50], folder=folder)
-                return heavy.express_verdict(heavy.express_read(key, folder), [], time.time())
+                return heavy.express_verdict(heavy.express_read(key, folder), [], time.time(), heavy.EXPRESS_ACTIONS)
             self.assertEqual([note(s) for s in (2, 2, 2, 25, 2, 2, 2)], ["new", "new", "short", "long", "long", "long",
                                                                         "short"])
 
-    def test_a_trial_rule_lets_in_one_run_under_its_limit(self):
+    def test_one_run_under_60_s_is_enough(self):
         def verdict(*args, **kw):
-            return heavy.express_verdict(history(*args, **kw), [], self.now, (1, 60.0))
+            return heavy.express_verdict(history(*args, **kw), [], self.now)
         self.assertEqual(verdict(runs(59)), "short")
         self.assertEqual(verdict(runs(90, 59)), "short", "only the last run counts")
         self.assertEqual(verdict(runs(2, 2, 60)), "long")
@@ -3830,24 +3834,15 @@ class ExpressVerdict(unittest.TestCase):
         self.assertEqual(verdict(runs(2) + [[1001.5, 30.0, 1, 100]]), "short", "a failure under its limit is no evidence")
         self.assertEqual(verdict(runs(10) + [[1001.5, 30.0, 1, 2000]]), "big", "but its peak is")
         self.assertNotEqual(verdict(runs(10) + [[1001.5, 20.0, None, None]]), "short", "nor is a run with no outcome short")
-        self.assertEqual(self.verdict(runs(2, 2, 59)), "long", "and the usual rule is untouched")
+        self.assertEqual(self.verdict(runs(2, 2, 59)), "long", "and a run Actions would take keeps its own rule")
 
-    def test_a_trial_holds_only_between_its_times_and_on_the_real_history(self):
-        real = os.path.join(heavy.hostload.STATE, "express")
-        with mock.patch.object(heavy, "EXPRESS_TRIAL", (100, 200, 1, 60.0)):
-            self.assertIsNone(heavy.express_trial(150), "a test's own store")
-            with mock.patch.object(heavy, "EXPRESS_DIR", real):
-                self.assertEqual([heavy.express_trial(t) for t in (99, 100, 199, 200)], [None, (1, 60.0), (1, 60.0), None])
-        with mock.patch.object(heavy, "EXPRESS_TRIAL", None), mock.patch.object(heavy, "EXPRESS_DIR", real):
-            self.assertIsNone(heavy.express_trial(150))
-
-    def test_a_run_killed_with_no_outcome_is_long_under_a_trial_too(self):
+    def test_a_run_killed_with_no_outcome_is_long_by_both_rules(self):
         record = history(runs(2))
         record["open"] = [[2 ** 22 + 1, self.now - 5, []]]
-        with mock.patch.object(heavy, "EXPRESS_TRIAL", (100, 200, 1, 60.0)), \
-                mock.patch.object(heavy, "pid_alive", return_value=False):
+        with mock.patch.object(heavy, "pid_alive", return_value=False):
             heavy.express_settle(record, self.now)
-        self.assertEqual(heavy.express_verdict(record, [], self.now, (1, 60.0)), "long")
+        for rule in (None, heavy.EXPRESS_ACTIONS):
+            self.assertEqual(heavy.express_verdict(record, [], self.now, rule), "long")
 
     def test_a_failure_under_the_limit_is_no_evidence(self):
         self.assertIsNone(heavy.express_outcome(5.0, 1))
@@ -3855,6 +3850,15 @@ class ExpressVerdict(unittest.TestCase):
         failed = [[1001.5, 5.0, 1, 100]]
         self.assertEqual(self.verdict(runs(2, 2) + failed + runs(2, t0=1002)), "short", "it doesn't reset the window")
         self.assertEqual(self.verdict(runs(2) + failed + runs(2, t0=1002)), "new", "nor count in it")
+
+    def test_a_quick_failure_with_a_big_peak_is_kept_and_takes_it_off(self):
+        import resource
+        big = heavy.EXPRESS_PEAK_MB * 1048576 // (1 if sys.platform == "darwin" else 1024)
+        with mock.patch.object(resource, "getrusage", lambda _who: mock.Mock(ru_maxrss=big)):
+            entry = heavy.express_outcome(10.0, 1, now=2000.0)
+        self.assertEqual(entry, [1990.0, 10.0, 1, heavy.EXPRESS_PEAK_MB])
+        for rule in (None, heavy.EXPRESS_ACTIONS):
+            self.assertEqual(heavy.express_verdict(history(runs(2, 2, 2) + [entry]), [], self.now, rule), "big")
 
     def test_a_failure_or_kill_past_the_limit_counts_as_long(self):
         for code in (1, 128 + signal.SIGTERM, 128 + signal.SIGKILL):
@@ -3896,7 +3900,7 @@ class ExpressVerdict(unittest.TestCase):
     def test_an_open_run_past_the_limit_counts_as_long(self):
         young = [4242, self.now - 5, ["a.test.ts"]]
         self.assertEqual(self.verdict(runs(2, 2, 2), marks=[young]), "short", "5 s in says nothing yet")
-        old = [4242, self.now - heavy.EXPRESS_LIMIT, ["a.test.ts"]]
+        old = [4242, self.now - heavy.EXPRESS_ACTIONS[1], ["a.test.ts"]]
         self.assertEqual(self.verdict(runs(2, 2, 2), marks=[old]), "long")
         files = {"a.test.ts": runs(2, 2, 2), "b.test.ts": runs(2, 2, 2)}
         self.assertEqual(self.verdict(runs(2, 2, 2), files, [old], named=["a.test.ts"]), "long")
@@ -3922,13 +3926,13 @@ class ExpressFinishOrder(unittest.TestCase):
     def test_a_long_run_that_started_before_three_short_ones_still_counts(self):
         for i in range(3):
             self.note(self.now - 50 + i, 2)
-        self.note(self.now - 60, 45)  # started first, finished last
+        self.note(self.now - 80, 75)  # started first, finished last
         self.assertEqual(self.verdict(), "long")
         self.assertEqual(self.verdict(["a.test.ts"]), "long")
-        self.assertEqual([e[1] for e in heavy.express_read(self.key, self.folder)["runs"]], [2, 2, 45])
+        self.assertEqual([e[1] for e in heavy.express_read(self.key, self.folder)["runs"]], [2, 2, 75])
 
     def test_an_open_mark_counts_after_short_runs_that_started_later(self):
-        mark = [os.getpid(), self.now - 30, ["a.test.ts"]]
+        mark = [os.getpid(), self.now - heavy.EXPRESS_LIMIT - 10, ["a.test.ts"]]
         record = history(runs(2, 2, 2, t0=self.now - 25), {"a.test.ts": runs(2, 2, 2, t0=self.now - 25)}, [mark])
         self.assertEqual(heavy.express_verdict(record, [], self.now), "long")
         self.assertEqual(heavy.express_verdict(record, ["a.test.ts"], self.now), "long")
@@ -3937,14 +3941,14 @@ class ExpressFinishOrder(unittest.TestCase):
         for i in range(3):
             self.note(self.now - 10 + i, 2)
         # The clock stepped back a minute: the long run's start reads before the three short ones.
-        self.note(self.now - 7 - 60 - 30, 30)
+        self.note(self.now - 7 - 60 - 90, 90)
         self.assertEqual(self.verdict(), "long")
 
     def test_a_file_is_kept_while_any_of_its_runs_started_recently(self):
         self.note(self.now, 2)  # started today
-        self.note(self.now - heavy.EXPRESS_FILE_KEEP - 86400, 45)  # started 15 days ago, finished last
+        self.note(self.now - heavy.EXPRESS_FILE_KEEP - 86400, 90)  # started 15 days ago, finished last
         files = heavy.express_read(self.key, self.folder)["files"]
-        self.assertEqual([e[1] for e in files.get("a.test.ts", [])], [2, 45])
+        self.assertEqual([e[1] for e in files.get("a.test.ts", [])], [2, 90])
         self.assertEqual(self.verdict(["a.test.ts"]), "long", "the file's long run still vetoes express")
 
 
@@ -3972,6 +3976,17 @@ class ExpressStore(unittest.TestCase):
         self.assertIsNone(self.read(dict(self.key, shape=self.key["shape"][:2] + ["make check"])))
         self.assertEqual([n for n in os.listdir(self.folder) if n.endswith(".json")],
                          [os.path.basename(heavy.express_path(self.key))])
+
+    def test_failures_the_60_s_rule_ignores_never_push_out_its_pass(self):
+        self.note(10)
+        for _ in range(4):
+            self.note(30, code=1)
+        self.assertEqual([e[1] for e in self.read()["runs"]], [10, 30, 30, 30])
+        for files in ([], ["a.test.ts"]):
+            self.assertEqual(heavy.express_verdict(self.read(), files, time.time()), "short")
+            self.assertEqual(heavy.express_verdict(self.read(), files, time.time(), heavy.EXPRESS_ACTIONS), "long")
+        self.note(90)
+        self.assertEqual(heavy.express_verdict(self.read(), [], time.time()), "long")
 
     def test_a_multi_file_run_marks_every_file(self):
         key = dict(self.key, files=["a.test.ts", "b.test.ts"])
@@ -4209,7 +4224,7 @@ class ExpressLock(Alone):
 
     def test_the_verdict_is_checked_again_under_the_store_lock(self):
         stale = heavy.express_read(self.key, self.store)
-        heavy.express_note(self.key, [time.time(), 30.0, 0, 50], folder=self.store)  # a run that ended long since
+        heavy.express_note(self.key, [time.time(), 90.0, 0, 50], folder=self.store)  # a run that ended long since
         with mock.patch.object(heavy, "express_read", lambda _key, _folder=None: stale):
             self.assertFalse(self.express().take())
         self.assertFalse(heavy.held_elsewhere(self.lock))
@@ -4575,7 +4590,7 @@ class ExpressRun(Alone):
         lines = self.err.getvalue().splitlines()
         self.assertRegex(lines[0], r"^heavy: slot \d+ of \d+ ")
         self.assertEqual(lines[0], f"heavy: slot 1 of 1 (express) on {heavy.mac_name('Server')}, at nice 10: this "
-                                   "command's last 3 runs each took under 0.5 s.")
+                                   "command's last run took under 0.5 s.")
 
     def test_a_start_refused_for_changed_inputs_is_marked_and_an_exit_3_is_not(self):
         _key, slots, express = self.start()
@@ -4589,33 +4604,24 @@ class ExpressRun(Alone):
         self.assertFalse(os.path.exists(self.count))
         self.assertFalse(heavy.held_elsewhere(self.lock))
 
-    def test_a_trial_run_says_so_and_keeps_express_until_the_trials_limit(self):
-        key = {"shape": [self.work, ".", "sh -c trial"], "files": []}
+    def test_a_30_s_run_lets_the_next_in_until_60_s_but_not_one_actions_would_take(self):
+        key = {"shape": [self.work, ".", "sh -c thirty"], "files": []}
         heavy.express_note(key, [time.time() - 60, 30.0, 0, 50], folder=self.store)
         slots = heavy.Slots(1, self.folder, held=list)
-        with mock.patch.object(heavy, "express_trial", return_value=(1, 60.0)):
-            kept = heavy.Express(key, folder=self.folder, store=self.store, slots=slots, trial=False)
-            self.assertFalse(kept.take(), "a run Actions would take keeps the usual rule")
+        kept = heavy.Express(key, folder=self.folder, store=self.store, slots=slots, rule=heavy.EXPRESS_ACTIONS)
+        self.assertFalse(kept.take(), "a run Actions would take needs three under 20 s")
+        with mock.patch.object(heavy, "EXPRESS_LIMIT", 60.0):
             express = heavy.Express(key, folder=self.folder, store=self.store, slots=slots)
             self.assertTrue(express.take())
-        thread, result = self.in_thread(self.command(wait=True), express, slots)
-        self.until(lambda: os.path.exists(self.count))
-        time.sleep(self.limit + 0.3)
-        self.assertTrue(heavy.held_elsewhere(self.lock) or express.held)
-        self.assertNotIn("moved", heavy.PLACED)
-        open(self.stop, "w").close()
-        thread.join(10)
+            thread, result = self.in_thread(self.command(wait=True), express, slots)
+            self.until(lambda: os.path.exists(self.count))
+            time.sleep(self.limit + 0.3)
+            self.assertTrue(heavy.held_elsewhere(self.lock) or express.held)
+            self.assertNotIn("moved", heavy.PLACED)
+            open(self.stop, "w").close()
+            thread.join(10)
         self.assertEqual(result, [0])
         self.assertIn("this command's last run took under 60 s.", self.err.getvalue())
-
-    def test_a_trial_that_ends_while_a_take_waits_for_the_store_lets_nothing_in(self):
-        key = {"shape": [self.work, ".", "sh -c ended"], "files": []}
-        heavy.express_note(key, [time.time() - 60, 30.0, 0, 50], folder=self.store)
-        express = heavy.Express(key, folder=self.folder, store=self.store, slots=heavy.Slots(1, self.folder, held=list))
-        with mock.patch.object(heavy, "express_trial", side_effect=[(1, 60.0), None]):
-            self.assertFalse(express.take())
-        self.assertFalse(heavy.held_elsewhere(self.lock))
-        self.assertEqual(heavy.express_read(key, self.store)["open"], [])
 
     def test_a_short_run_records_itself_and_frees_the_lock(self):
         key, slots, express = self.start()
@@ -4882,7 +4888,7 @@ class ExpressRun(Alone):
             code = heavy.run_here(command, slots.take(), slots, "Server")
             return heavy.express_verdict(heavy.express_read(key, self.store), key["files"], time.time()), code
         with mock.patch.object(heavy, "EXPRESS_LIMIT", 20.0):  # on a full Mac even `true` took 0.5 s
-            self.assertEqual([run(["sh", "-c", "true"]) for _ in range(3)], [("new", 0), ("new", 0), ("short", 0)])
+            self.assertEqual([run(["sh", "-c", "true"]) for _ in range(3)], [("short", 0)] * 3)
             self.assertEqual(run(["sh", "-c", "exit 3"]), ("short", 3), "a quick failure says nothing")
         self.assertEqual(run(["sh", "-c", "sleep 0.6"]), ("long", 0))
         self.assertEqual(sorted(heavy.express_read(key, self.store)["files"]), ["a.test.ts"])

@@ -1,5 +1,13 @@
 import SwiftUI
 
+extension View {
+    /// A machine's icon as lines only, in every list that draws one. By default a laptop's, a monitor's and an iPhone's
+    /// screen fill with grey, so they looked filled beside a Mac Studio's outline.
+    public func machineOutline() -> some View {
+        symbolRenderingMode(.monochrome).symbolVariant(.none)
+    }
+}
+
 /// One machine in the Macs popover's list, whoever owns it: its name, load per core in the menu bar tile's colors, CPU
 /// and GPU over the last two hours beside its memory in use, and status icons at the right, each in the same column on every
 /// row. Since 2026-12-24 every icon is gray (option A of a mock); the row's
@@ -32,7 +40,7 @@ struct MachineRow<Status: View>: View {
     var body: some View {
         HStack(spacing: Self.gap) {
             HStack(spacing: 7) {
-                Image(systemName: symbol).font(.system(size: symbolSize * widen)).foregroundStyle(dim ? .tertiary : .secondary).frame(width: 18 * widen)
+                Image(systemName: symbol).machineOutline().font(.system(size: symbolSize * widen)).foregroundStyle(dim ? .tertiary : .secondary).frame(width: 18 * widen)
                     .keyOver(number)
                 Text(name).font(.system(size: 13 * widen, weight: picked ? .semibold : .regular)).foregroundStyle(dim ? .secondary : .primary).lineLimit(1)
             }

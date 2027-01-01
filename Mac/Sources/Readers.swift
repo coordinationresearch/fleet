@@ -286,14 +286,18 @@ final class HistoryStore {
     func hadBalance(_ sub: Sub) -> Bool { lines.reversed().contains { $0.balances?[sub.id] != nil } }
 
     /// Adds a sample, at most one per 10 minutes, and keeps every one.
-    /// A line holds only the subs read this refresh, so a failed read leaves its ids out.
+    /// A line holds only the subs read this refresh, so a failed read leaves its ids out. So is an account cswap lists with
+    /// a reading it couldn't renew: at now, it would say nothing was used, then put the whole gap's use on one reading.
+    /// Its reset stays, which says the account was there, so another with the same reset time is never taken for it renamed.
     func record(_ subs: [Sub], at now: Date) {
         // A line without Claude says nothing about its names; filing against none would only redo the pass next time.
         if subs.contains(where: { $0.kind == .claude }) { fileUnderTodaysNames(subs) }
         if let last = lines.last, now.timeIntervalSince(last.at) < 600 { return }
-        let line = Line(at: now, used: Dictionary(subs.map { ($0.id, $0.weekUsed) }, uniquingKeysWith: { a, _ in a }),
+        let read = subs.filter { $0.readAt.map { now.timeIntervalSince($0) <= Sub.oldRead } ?? true }
+        guard !read.isEmpty else { return }
+        let line = Line(at: now, used: Dictionary(read.map { ($0.id, $0.weekUsed) }, uniquingKeysWith: { a, _ in a }),
                         resets: Dictionary(subs.compactMap { s in s.weekReset.map { (s.id, $0) } }, uniquingKeysWith: { a, _ in a }),
-                        balances: Dictionary(subs.compactMap { s in s.balance.map { (s.id, $0) } }, uniquingKeysWith: { a, _ in a }))
+                        balances: Dictionary(read.compactMap { s in s.balance.map { (s.id, $0) } }, uniquingKeysWith: { a, _ in a }))
         lines.append(line)
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         if let data = try? enc.encode(line) { Archive.append(data, to: url) }

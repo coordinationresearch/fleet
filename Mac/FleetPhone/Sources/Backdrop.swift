@@ -21,7 +21,6 @@ struct Backdrop: View {
 
 }
 
-
 struct PlainGround: View {
     var body: some View {
         LinearGradient(colors: [Palette.lift, Palette.ground], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.45))

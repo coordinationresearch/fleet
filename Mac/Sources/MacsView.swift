@@ -198,7 +198,7 @@ struct MacsView: View {
     /// Where the other Macs' rows would be, for someone with no clone (MacsCollector).
     private var otherMacs: some View {
         HStack(spacing: 7) {
-            Image(systemName: "desktopcomputer").font(.system(size: 12 * widen)).foregroundStyle(.tertiary).frame(width: 18 * widen)
+            Image(systemName: "desktopcomputer").machineOutline().font(.system(size: 12 * widen)).foregroundStyle(.tertiary).frame(width: 18 * widen)
             Text("Other Macs " + Self.needsRepo).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
         .machineRow()

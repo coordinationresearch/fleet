@@ -576,6 +576,7 @@ private struct MacsFace: View {
     private func title(_ row: MacsCard.Row, clock: Bool = true) -> some View {
         HStack(spacing: 6) {
             Image(systemName: row.symbol)
+                .machineOutline()
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(row.off ? Palette.tertiary : ink(row.hostInk))
                 .frame(width: 20)

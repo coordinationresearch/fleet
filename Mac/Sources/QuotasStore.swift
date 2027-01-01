@@ -364,8 +364,9 @@ final class QuotasStore {
         let forecast = Band.forecast(steps: steps, since: burnLog.first, now: now)
         band = claude.isEmpty ? nil : Band.from(subs: claude, forecast: forecast.isEmpty ? Offer.spread(burn?.perHour[TimeRange.d1.minutes] ?? 0, now: now) : forecast, now: now)
         pastBand = claude.isEmpty ? nil : Band.past(history.readings(since: now.addingTimeInterval(-Double(PaceChart.hours + 4) * 3600)), hours: PaceChart.hours, now: now)
-        // Today's reading closes the line at now, where the forecast starts.
-        pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-Sub.week - 3600)), ids: claude.map(\.id), now: now)
+        // Today's reading closes the line at now, where the forecast starts. It reads a week more than it draws, for an
+        // account that last read before the line starts.
+        pastLeft = Runway.past(history.readings(since: now.addingTimeInterval(-2 * Sub.week - 3600)), ids: claude.map(\.id), now: now)
             .filter { $0.hour < 0 } + [Runway.Point(hour: 0, left: claude.reduce(0) { $0 + 100 - $1.weekUsed })]
         let next = Fleet(
             subs: claude,

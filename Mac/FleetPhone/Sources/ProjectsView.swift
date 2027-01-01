@@ -572,7 +572,7 @@ struct ProjectsView: View {
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 10))
         let step = model.statusKeptAt == nil && model.statusTrouble.since == nil ? step : nil
         let label = beside {
-            PriorityMark.named(row.name ?? "A workspace", badge ? nil : row.priority).font(.callout).foregroundStyle(Palette.text).lineLimit(large ? 3 : 1)
+            MarkedName(row.name ?? "A workspace", badge ? nil : row.priority).font(.callout).foregroundStyle(Palette.text).lineLimit(large ? 3 : 1)
                 .frame(maxWidth: starting && !large ? nil : .infinity, alignment: .leading)
                 .layoutPriority(starting ? 1 : 0)
             HStack(alignment: .firstTextBaseline, spacing: starting ? 0 : 5) {
@@ -602,11 +602,7 @@ struct ProjectsView: View {
             if copy {
                 ProjectTile(row, size: 18, model: model)
                     .overlay(alignment: .topTrailing) {
-                        if badge, let mark = row.priority {
-                            PriorityMark(mark).font(.system(size: 10)).fixedSize()
-                                .background { if mark == .urgent { Circle().fill(Palette.ground).padding(2) } }
-                                .offset(x: 5, y: -4)
-                        }
+                        if badge, let mark = row.priority { PriorityBadge(mark) }
                     }
                     .frame(width: Self.tile)
                     .accessibilityElement(children: .ignore)

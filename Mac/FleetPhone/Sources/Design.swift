@@ -29,6 +29,7 @@ enum Palette {
     private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> UIColor { UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: 1) }
     private static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widgets") == true
     static let lift = byScheme(light: UIColor(white: 0.93, alpha: 1), dark: UIColor(white: 0.07, alpha: 1))
+    static let firstSail = Color(red: 1, green: 0.46275, blue: 0.07059)
     static let sails = [Color(red: 0.27059, green: 0.78824, blue: 0.42353), Color(red: 0.22745, green: 0.66275, blue: 0.35294).opacity(0.8),
                         Color(red: 0.27451, green: 0.74902, blue: 0.41176).opacity(0.56)]
     static let well = byScheme(light: UIColor(white: 0.97, alpha: 1), dark: UIColor(white: 0.105, alpha: 1))
@@ -60,6 +61,7 @@ enum Palette {
     }
 
     static let amber = byScheme(light: rgb(128, 56, 0), dark: rgb(255, 159, 10))
+    static let amberFill = Color(red: 255 / 255, green: 159 / 255, blue: 10 / 255)
 
     static let landing = Color.blue
     static let cloud = star
@@ -176,11 +178,45 @@ struct PriorityMark: View {
     }
 
     static func color(_ priority: WorkspaceRow.Priority) -> Color { priority == .urgent ? Palette.red : Palette.star }
+}
 
-    static func named(_ name: String, _ priority: WorkspaceRow.Priority?) -> Text {
-        guard let priority else { return Text(name) }
-        let mark = Text(Image(systemName: priority.symbol).symbolRenderingMode(.monochrome)).font(.footnote.weight(.heavy)).foregroundStyle(color(priority))
-        return Text("\(mark) \(name)").accessibilityLabel("\(priority.title) \(name)")
+struct PriorityBadge: View {
+    let priority: WorkspaceRow.Priority
+    @ScaledMetric(relativeTo: .callout) private var size: CGFloat = 10
+
+    init(_ priority: WorkspaceRow.Priority) { self.priority = priority }
+
+    var body: some View {
+        PriorityMark(priority).font(.system(size: size)).fixedSize()
+            .background { if priority == .urgent { Circle().fill(Palette.ground).padding(2) } }
+            .offset(x: size / 2, y: -size * 0.4)
+    }
+}
+
+struct MarkedName: View {
+    let name: String
+    let priority: WorkspaceRow.Priority?
+
+    init(_ name: String, _ priority: WorkspaceRow.Priority?) { (self.name, self.priority) = (name, priority) }
+
+    var body: some View {
+        if let priority {
+            if let face = name.leadingEmoji {
+                Text(name)
+                    .overlay(alignment: .topLeading) {
+                        Text(String(face)).fixedSize().hidden().overlay(alignment: .topTrailing) {
+                            PriorityBadge(priority).offset(x: -2)
+                        }
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(priority.title) \(name)")
+            } else {
+                let mark = Text(Image(systemName: priority.symbol).symbolRenderingMode(.monochrome)).font(.footnote.weight(.heavy)).foregroundStyle(PriorityMark.color(priority))
+                Text("\(mark) \(name)").accessibilityLabel("\(priority.title) \(name)")
+            }
+        } else {
+            Text(name)
+        }
     }
 }
 
@@ -302,17 +338,17 @@ struct Glyph: View {
         ZStack {
             ForEach(Sails.paths.indices, id: \.self) { i in
                 if isGlass {
-                    Sail(index: i).fill(Color.white.opacity(reduced ? 1 : Self.whites[i]))
+                    Sail(index: i).fill((i == 0 ? Palette.firstSail : .white).opacity(reduced ? 1 : Self.strengths[i]))
                         .overlay(Sail(index: i).stroke(Color.white.opacity(0.3), lineWidth: 0.75))
                 } else {
-                    Sail(index: i).fill(Palette.sails[i])
+                    Sail(index: i).fill(i == 0 ? Palette.firstSail : Palette.sails[i])
                 }
             }
         }
         .frame(width: width, height: width * Sails.bounds.height / Sails.bounds.width)
     }
 
-    private static let whites = [0.97, 0.72, 0.44]
+    private static let strengths = [0.97, 0.72, 0.44]
 
     private nonisolated struct Sail: Shape {
         let index: Int

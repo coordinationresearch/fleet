@@ -85,6 +85,8 @@ struct Fold<Content: View>: View {
     var note: String = ""
     /// The key of a line the open chart draws, at the header's end, shown only while open.
     var key: TrendKey?
+    /// A control at the header's end, shown only while open and outside the header's own button.
+    var control: AnyView?
     /// Room between the title and its rows when open, so a fold reads as one block.
     var spacing: CGFloat = SectionTitle.below
     /// The number that opens and closes it from the keyboard.
@@ -94,42 +96,45 @@ struct Fold<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            Button { toggle() } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    SectionTitle(name)
-                    FoldChevron(open: open).keyOver(number)  // in its place, so a long summary keeps all its numbers
-                    Spacer(minLength: 8)
-                    // A closed fold says what's in it; an open one shows its rows, so the summary would repeat them.
-                    if !open {
-                        Group {
-                            if let accessory { accessory }
-                            if lines.isEmpty {
-                                Text(summary).font(.caption).monospacedDigit().foregroundStyle(level > 0 ? Theme.level(level) : .secondary).lineLimit(1)
-                            } else {
-                                ViewThatFits(in: .horizontal) {
-                                    ForEach(lines.indices, id: \.self) { i in
-                                        lines[i].fixedSize()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Button { toggle() } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        SectionTitle(name)
+                        FoldChevron(open: open).keyOver(number)  // in its place, so a long summary keeps all its numbers
+                        Spacer(minLength: 8)
+                        // A closed fold says what's in it; an open one shows its rows, so the summary would repeat them.
+                        if !open {
+                            Group {
+                                if let accessory { accessory }
+                                if lines.isEmpty {
+                                    Text(summary).font(.caption).monospacedDigit().foregroundStyle(level > 0 ? Theme.level(level) : .secondary).lineLimit(1)
+                                } else {
+                                    ViewThatFits(in: .horizontal) {
+                                        ForEach(lines.indices, id: \.self) { i in
+                                            lines[i].fixedSize()
+                                        }
+                                        lines[lines.count - 1].lineLimit(1)
                                     }
-                                    lines[lines.count - 1].lineLimit(1)
+                                    // Each part carries its own color, so a warning colors only its own number.
+                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                                 }
-                                // Each part carries its own color, so a warning colors only its own number.
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             }
+                            #if os(iOS)
+                            // The button's press animation otherwise leaves the old summary over the open fold.
+                            .transition(.identity)
+                            #endif
+                        } else {
+                            if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                            if let key { key }
                         }
-                        #if os(iOS)
-                        // The button's press animation otherwise leaves the old summary over the open fold.
-                        .transition(.identity)
-                        #endif
-                    } else {
-                        if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
-                        if let key { key }
                     }
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityValue(open ? "Expanded" : "Collapsed")
+                if open, let control { control }
             }
-            .buttonStyle(.plain)
-            .focusable(false)
-            .accessibilityValue(open ? "Expanded" : "Collapsed")
             if open { content().fadesIn() }
         }
         .sectionKey(number, name, open: open, toggle: toggle)

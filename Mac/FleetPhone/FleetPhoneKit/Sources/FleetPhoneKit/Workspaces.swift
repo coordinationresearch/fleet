@@ -252,17 +252,26 @@ public struct SessionTarget: Equatable, Sendable, Identifiable {
         self.init(found[0])
     }
 
-    public func facts(_ row: WorkspaceRow?, halted: Bool = false, icon: Bool = false, now: Date) -> String {
-        let stage = row.flatMap { $0.folder == .none ? $0.stage.flatMap { $0.isEmpty ? nil : $0.prefix(1).uppercased() + $0.dropFirst() } : $0.folder.title }
+    public struct Facts: Equatable, Sendable {
+        public var host: String?
+        public var icon: String?
+        public var stage: String?
+        public var time: String?
+
+        public var line: String { [host, stage, time].compactMap { $0 }.joined(separator: " · ") }
+    }
+
+    public func parts(_ row: WorkspaceRow?, halted: Bool = false, now: Date) -> Facts {
+        func said(_ text: String?) -> String? { text?.isEmpty == false ? text : nil }
+        let host = said(row?.host ?? host)
+        if let row, isStopped(row, halted: halted) { return Facts(host: host, stage: "Stopped") }
+        let stage = row.flatMap { $0.folder == .none ? $0.stage.map { $0.prefix(1).uppercased() + $0.dropFirst() } : $0.folder.title }
         let counts = row?.stage == "running" || row?.stage == "peek"
         let time = counts ? row?.countdown(now: now)?.words : row?.waitingSince.flatMap { Age.text(now.timeIntervalSince($0)) }
-        let stopped = row.map { isStopped($0, halted: halted) } ?? false
-        if icon, !stopped, let mark = row?.stageIcon {
-            let rest = [row?.host ?? host, time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-            return rest.isEmpty ? mark : "\(mark) \(rest)"
-        }
-        return [row?.host ?? host, stopped ? "Stopped" : stage, stopped ? nil : time].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        return Facts(host: host, icon: row?.stageIcon, stage: said(stage), time: said(time))
     }
+
+    public func facts(_ row: WorkspaceRow?, halted: Bool = false, now: Date) -> String { parts(row, halted: halted, now: now).line }
 
     public func isStopped(_ row: WorkspaceRow, halted: Bool) -> Bool { row.stage == "running" && halted && row.scheduled != true }
 }
