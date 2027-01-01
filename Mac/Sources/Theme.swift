@@ -10,6 +10,12 @@ import SwiftUI
 /// uses a meaning's name, at full strength unless it fades one itself. `scripts/palette_check.py` fails on a stock
 /// color or a color literal anywhere else, so a color that's missing gets a name here first.
 enum Theme {
+    /// The name of a choice beside the picked one.
+    #if os(macOS)
+    static let unpicked = Color.secondary.opacity(0.6)
+    #else
+    static let unpicked = Color.primary.opacity(0.7)
+    #endif
     /// Went through, or fine.
     static let green = Color(nsColor: .barGreen)
     /// A warning.
@@ -58,7 +64,7 @@ enum Theme {
     /// An account's use in the last 2 hours: yellow, which stands out between the bar's red and green.
     static let used2h = Color(nsColor: .cloudYellow)
     /// Codex, and wired memory beside the app's blue: teal, since Fleet draws no purple.
-    static let codex = Color(nsColor: .systemTeal)
+    static let codex = Color(nsColor: .codex)
     /// Quota that expired unused on Spend by day: light grey that reads on the dark popover.
     static let unused = Color(nsColor: .systemGray).opacity(0.9)
     static let track = Color.primary.opacity(0.12)
@@ -86,7 +92,7 @@ enum Theme {
             return out
         })
         #else
-        let stops: [PlatformColor] = [.systemGreen, .systemYellow, .systemOrange, .alertRed]
+        let stops: [PlatformColor] = [.barGreen, .heatYellow, .warning, .alertRed]
         let at = x * Double(stops.count - 1), i = min(Int(at), stops.count - 2)
         return Color(nsColor: stops[i].blended(withFraction: at - Double(i), of: stops[i + 1]) ?? stops[i])
         #endif
@@ -180,6 +186,28 @@ struct UsageBar: View {
     }
 }
 
+extension View {
+    /// The Mac's own second and third grays are for a plain popover, and too faint over the iPhone's pictures.
+    @ViewBuilder func pictureGrays() -> some View {
+        #if os(macOS)
+        self
+        #else
+        foregroundStyle(Color.primary, Color.primary.opacity(0.72), Color.primary.opacity(0.62))
+        #endif
+    }
+}
+
+extension ShapeStyle where Self == HierarchicalShapeStyle {
+    /// The label beside a small number: the third gray in the Mac's popover, the second over the iPhone's pictures.
+    static var smallLabel: HierarchicalShapeStyle {
+        #if os(macOS)
+        .tertiary
+        #else
+        .secondary
+        #endif
+    }
+}
+
 extension PlatformColor {
     /// A color with one value on a light background and another on a dark one.
     static func dynamic(_ name: String, light: PlatformColor, dark: PlatformColor) -> PlatformColor {
@@ -197,8 +225,14 @@ extension PlatformColor {
     static let compute = dynamic("compute", light: PlatformColor(srgbRed: 0.48, green: 0.48, blue: 0.48, alpha: 1),
                                  dark: PlatformColor(srgbRed: 0.79, green: 0.79, blue: 0.79, alpha: 1))
     static let tokens = PlatformColor.systemMint
+    #if os(macOS)
     static let warning = PlatformColor.systemOrange
     static let barGreen = PlatformColor.systemGreen
+    #else
+    /// On the iPhone's light pages Apple's are too pale to read as small words: 2 to 1. These are its `Palette`'s own.
+    static let warning = dynamic("warning", light: PlatformColor(srgbRed: 0.5, green: 0.22, blue: 0, alpha: 1), dark: .systemOrange)
+    static let barGreen = dynamic("barGreen", light: PlatformColor(srgbRed: 0.03, green: 0.345, blue: 0.12, alpha: 1), dark: .systemGreen)
+    #endif
     /// The menu bar's failures and stops, as a fill or a tint.
     static let barRed = PlatformColor.systemRed
     static let neutral = PlatformColor.systemGray
@@ -210,7 +244,11 @@ extension PlatformColor {
     /// A batch landing, on the queue's Q.
     static let landing = PlatformColor.systemBlue
     /// Codex's share of the pool's bar.
+    #if os(macOS)
     static let codex = PlatformColor.systemTeal
+    #else
+    static let codex = dynamic("codex", light: PlatformColor(srgbRed: 0, green: 0.33, blue: 0.4, alpha: 1), dark: .systemTeal)
+    #endif
 
     /// The Macs tile's and graphs' CPU and GPU, and memory: teal, so orange and red on a bar always mean a warning
     ///.
@@ -224,6 +262,14 @@ extension PlatformColor {
     static let batteryHeld = PlatformColor.systemOrange
     /// The battery saver's modes: Apple's Low Power yellow for Out, blue for Check-in.
     static let saverOut = PlatformColor.systemYellow
+    #if os(macOS)
+    /// Out's name and leaf, as words on the popover.
+    static let saverOutMark = PlatformColor.systemYellow
+    #else
+    /// The iPhone's light pages are too bright for yellow words.
+    static let heatYellow = dynamic("heatYellow", light: PlatformColor(srgbRed: 0.4, green: 0.3, blue: 0, alpha: 1), dark: .systemYellow)
+    static let saverOutMark = heatYellow
+    #endif
     static let saverCheckIn = PlatformColor.systemBlue
     /// On Out's yellow: near-black, and at the 20% warning a dark red, about 5:1, where the usual amber would vanish.
     static let saverInk = PlatformColor(white: 0, alpha: 0.88)
@@ -266,7 +312,12 @@ extension PlatformColor {
     static let barAmber = dynamic("barAmber", light: PlatformColor(srgbRed: 0.80, green: 0.42, blue: 0, alpha: 1), dark: .systemOrange)
     /// Red for text and fills: Apple's Increase Contrast reds, since systemRed's dark #FF453A sank into a dark popover
     /// or menu bar over a warm wallpaper.
-    static let alertRed = dynamic("alertRed", light: PlatformColor(srgbRed: 0.84, green: 0, blue: 0.08, alpha: 1),
+    #if os(macOS)
+    private static let lightRed = PlatformColor(srgbRed: 0.84, green: 0, blue: 0.08, alpha: 1)
+    #else
+    private static let lightRed = PlatformColor(srgbRed: 0.645, green: 0.03, blue: 0.04, alpha: 1)
+    #endif
+    static let alertRed = dynamic("alertRed", light: lightRed,
                                   dark: PlatformColor(srgbRed: 1, green: 0.41, blue: 0.38, alpha: 1))
     /// Gold for Cloud and attention, darkened on light backgrounds where systemYellow washes out.
     static let cloudYellow = dynamic("cloudYellow", light: PlatformColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1), dark: .systemYellow)

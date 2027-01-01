@@ -604,7 +604,7 @@ struct ProjectsView: View {
                     .overlay(alignment: .topTrailing) {
                         if badge, let mark = row.priority {
                             PriorityMark(mark).font(.system(size: 10)).fixedSize()
-                                .background { if mark == .urgent { Circle().fill(Palette.black).padding(2) } }
+                                .background { if mark == .urgent { Circle().fill(Palette.ground).padding(2) } }
                                 .offset(x: 5, y: -4)
                         }
                     }

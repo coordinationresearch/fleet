@@ -1,16 +1,19 @@
 #if DEBUG
 import AppKit
+import Network
 import SwiftUI
 
 /// `Fleet Dev --screenshots <dir>` draws the README's pictures offscreen and quits. scripts/screenshots.py runs it
 /// in a made-up home folder, so no real account, Mac, battery, project or workspace shows.
 @MainActor
 enum Screenshots {
-    static var directory: URL? { folder(after: "--screenshots") ?? updatesDirectory ?? macsDirectory }
+    static var directory: URL? { folder(after: "--screenshots") ?? updatesDirectory ?? macsDirectory ?? pairingDirectory }
     /// `--snapshot-macs <dir> --fixture <json>` draws the Macs popover and its item from one saved reading, in dark and light.
     private static var macsDirectory: URL? { folder(after: "--snapshot-macs") }
     /// `--snapshot-updates <dir>` draws the update row instead (scripts/screenshots.py --updates).
     private static var updatesDirectory: URL? { folder(after: "--snapshot-updates") }
+    /// `--snapshot-pairing <dir> -phoneLink` draws "Pair an iPhone": each popover's footer, and the window in every state.
+    private static var pairingDirectory: URL? { folder(after: "--snapshot-pairing") }
     private static func folder(after flag: String) -> URL? {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: flag), args.indices.contains(i + 1) else { return nil }
@@ -42,6 +45,7 @@ enum Screenshots {
     static func run(store: QuotasStore, to dir: URL) async {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if macsDirectory != nil { return drawMacs(to: dir) }
+        if pairingDirectory != nil { return drawPairing(to: dir) }
         let fixture = Readers.home.appendingPathComponent("macs.json")
         guard let data = try? Data(contentsOf: fixture), let reading = try? JSONDecoder().decode(MacsReading.self, from: data) else {
             FileHandle.standardError.write(Data("No macs.json in \(Readers.home.path): run scripts/screenshots.py\n".utf8))
@@ -62,6 +66,13 @@ enum Screenshots {
         let macs = MacsStore(reading: reading)
         macs.selected = reading.macs.first?.key
         if let first = reading.macs.first { await macs.readLong(first) }
+        // The other Macs' records are files here (scripts/screenshots.py), so no picture waits on ssh to a made-up Mac.
+        let minutes = Readers.home.appendingPathComponent("macs-minutes")
+        for mac in reading.macs.dropFirst() {
+            await macs.readLong(mac, minuteRows: { ssh, _ in
+                (try? String(contentsOf: minutes.appendingPathComponent("\(ssh).jsonl"), encoding: .utf8)).map(LoadHistory.parse)
+            }, hourlyRows: { _, _ in [] })
+        }
         popover(MacsView(store: macs, scrolls: false).environment(\.folds, Self.macs), "macs")
 
         guard let battery = demoBattery(now: .now) else {
@@ -140,6 +151,62 @@ enum Screenshots {
                 write(Image(nsImage: MacsItemController.image(s.reading)).padding(6), to: dir.appendingPathComponent(name + "-menubar" + end), light: light)
             }
         }
+        NSApp.terminate(nil)
+    }
+
+    /// Nothing here listens or pairs, and every name is made up.
+    private static func drawPairing(to dir: URL) {
+        let now = Date.now
+        func draw(_ view: some View, _ name: String) {
+            for light in [false, true] { write(view, to: dir.appendingPathComponent(name + (light ? "-light.png" : ".png")), light: light) }
+        }
+        let quotas = QuotasStore(), pipeline = PipelineStore(), macs = MacsStore(), battery = BatteryStore.remote()
+        let sub = #"{"at": "", "merges": {}, "queue": {"stopped": false, "batch": null, "waiting": []}, "agents": {}, "load": {}, "cloud": []}"#
+        var p = pipeline.state
+        p.reading = try? JSONDecoder().decode(PipelineReading.self, from: Data(sub.utf8))
+        p.updatedAt = now
+        pipeline.apply(p)
+        var q = quotas.state
+        q.updatedAt = now
+        quotas.apply(q)
+        var b = battery.state
+        b.updatedAt = now
+        battery.apply(b)
+        macs.show(MacsReading(macs: [], elapsed: 1.2), at: now)
+        draw(QuotasView(store: quotas, live: pipeline.live, scrolls: false), "footer-quotas")
+        draw(PipelineView(store: pipeline, scrolls: false), "footer-pipeline")
+        draw(MacsView(store: macs, scrolls: false), "footer-macs")
+        draw(BatteryView(store: battery, macs: macs), "footer-battery")
+
+        let code = PhoneCode(name: "Atlas", port: PhoneWire.port, addresses: ["atlas.local", "192.168.1.20", "100.64.0.7"],
+                             pin: Data((0..<32).map { _ in .random(in: 0...255) }), key: .random())
+        let showing = PhonePairing.Step.showing(text: (try? code?.text) ?? "", ends: now.addingTimeInterval(105))
+        func phone(_ name: String, daysAgo: Double) -> PairedPhone {
+            PairedPhone(id: .random(), name: name, paired: now.addingTimeInterval(-86_400 * daysAgo), parts: Set(PhonePart.allCases), check: Data())
+        }
+        let sam = phone("Sam's iPhone", daysAgo: 12), spare = phone("Kitchen iPhone", daysAgo: 1)
+        func page(_ name: String, _ step: PhonePairing.Step, _ phones: [PairedPhone] = [], problem: PhoneListener.Problem? = nil, kept: String? = nil,
+                  removing: PhoneID? = nil) {
+            let pairing = PhonePairing(allowed: false)
+            pairing.draw(step, .init(listening: true, phones: phones, problem: problem, kept: kept))
+            draw(PairPhonePage(pairing: pairing, removing: removing, scrolls: false), name)
+        }
+        page("window-code", showing)
+        page("window-two-paired", showing, [sam, spare])
+        page("window-remove", showing, [sam, spare], removing: sam.id)
+        page("window-pairing", .connecting)
+        page("window-paired", .paired(spare.name, spare.id), [sam, spare])
+        page("window-removed", .removed, [sam])
+        page("window-ended", .ended)
+        page("window-unfinished", .unfinished)
+        let problems: [(String, any Error)] = [
+            ("port-taken", PhoneListener.Problem.portTaken), ("network", PhoneListener.Problem.network(PhoneListener.words(.posix(.ENETDOWN)))),
+            ("no-address", PhoneListener.Problem.noAddress), ("not-saved", PhoneListener.Problem.notSaved), ("not-allowed", PhoneListener.Problem.notAllowed),
+            ("keychain", PhoneKeychain.Failure(status: -25308)),
+        ]
+        for (name, problem) in problems { page("problem-" + name, .failed(PhoneTrouble(problem))) }
+        page("problem-removal-not-saved", showing, [spare], kept: sam.name)
+        page("problem-port-taken-paired", .paired(spare.name, spare.id), [sam, spare], problem: .portTaken)
         NSApp.terminate(nil)
     }
 

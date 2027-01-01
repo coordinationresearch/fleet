@@ -1,5 +1,5 @@
 """What disk guard must keep: one test or more per guard, each failing without it. Temp folders and fakes only."""
-import contextlib, glob, importlib.util, json, os, shutil, sqlite3, stat, subprocess, sys, tempfile, time, unittest
+import contextlib, glob, importlib.util, json, os, shutil, socket, sqlite3, stat, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -253,6 +253,26 @@ class Checks(Base):
             self.open = [seen]
             self.assertTrue(dg.busy(os.path.join(self.d, "link")), seen)
             self.assertTrue(dg.busy(real), seen)
+
+    def test_a_socket_lsof_lists_under_var_or_tmp_is_open_by_its_real_name(self):
+        for bound in ("/var/folders/a/b/T/scoped_dirX/SingletonSocket", "/tmp/a/s.sock"):
+            self.open = [bound]
+            self.assertTrue(dg.busy("/private" + os.path.dirname(bound)), bound)
+            self.assertTrue(dg.busy(os.path.dirname(bound)), bound)
+            self.assertFalse(dg.busy("/private" + os.path.dirname(bound) + "2"), bound)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS's lsof and its /var link")
+    def test_an_old_folder_with_a_listening_socket_stays(self):
+        for p in mock._patch._active_patches[:]:
+            if getattr(p, "attribute", "") == "open_paths":
+                p.stop()
+        folder = tempfile.mkdtemp(dir="/tmp")  # bound by the link's name, as an app binds one in $TMPDIR
+        self.addCleanup(shutil.rmtree, folder, True)
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(os.path.join(folder, "s"))
+            s.listen()
+            self.assertFalse(dg.remove_old("/private" + folder, time.time() + 60))
+            self.assertTrue(os.path.exists(os.path.join(folder, "s")))
 
     def test_a_listing_is_reused_only_when_asked_and_only_briefly(self):
         clock, asked = [100.0], []
@@ -848,6 +868,42 @@ class Worktrees(Base):
         self.kept("notes.log")
         self.assertTrue(os.path.exists(f))
 
+    def no_snapshot(self):
+        """Fails the test when a worktree is walked whole or a snapshot of it is made."""
+        def touched(path, deep=True):
+            if deep:
+                self.fail("walked whole")
+            return 0
+        self.patch(snapshot=lambda path, name: self.fail("a snapshot was made"), last_touched=touched)
+
+    def test_what_git_can_refuse_needs_no_walk_or_snapshot(self):
+        # One ignored file used to cost a full walk and hash of the worktree it kept.
+        self.unland()
+        self.no_snapshot()
+        for rel in ("notes.log", "secret.local/deep/x", "new/notes.log"):
+            with self.subTest(rel):
+                f = self.put(rel, "only here")
+                self.kept(f"the snapshot doesn't hold {rel}")
+                os.remove(f)
+        gd = self.g("rev-parse", "--absolute-git-dir", cwd=self.wt).strip()
+        spew(os.path.join(gd, "MERGE_HEAD"), "w", "x")
+        self.kept("MERGE_HEAD")
+        self.assertEqual(self.refs(), {})
+
+    def test_an_early_look_that_finds_nothing_sure_leaves_it_to_the_snapshot(self):
+        # A file HEAD has is in the snapshot though git ignores it and the index dropped it. The rest may go with the folder.
+        for name in ("kept.log", ":(literal)odd.log"):
+            self.put(name, "in HEAD")
+            self.g("add", "-f", "./" + name, cwd=self.wt)
+        self.g("commit", "-qm", "mine", cwd=self.wt)
+        self.g("rm", "-q", "--cached", "./kept.log", "./:(literal)odd.log", cwd=self.wt)
+        self.put("secret.local/node_modules/p/index.js")
+        self.put("node_modules/p/notes.log")
+        os.makedirs(os.path.join(self.wt, "empty.local", "in"))
+        self.assertIsNone(dg.early_refusal(self.wt))
+        self.assertEqual(self.prune(), 1)
+        self.assertEqual(self.g("show", "refs/disk-guard/agent-x:kept.log"), "in HEAD")
+
     def test_ignored_folder_not_on_the_list_stays_until_it_lands(self):
         self.unland()
         self.put("secret.local/x")
@@ -892,6 +948,25 @@ class Worktrees(Base):
         self.assertTrue(any("links into it" in (r or "") for r in self.reasons()), self.events)
         os.unlink(os.path.join(user, "node_modules"))
         self.assertEqual(self.prune(), 1)
+
+    def test_a_link_that_kept_a_worktree_is_read_again_without_a_snapshot(self):
+        user, real, asked = self.add("mine"), dg.lent, []
+        self.remember_refusals()
+        self.put("node_modules/p/index.js")
+        self.link_modules(user, "../agent-x/node_modules")
+        self.patch(landed=lambda p: p == self.wt, pushed=lambda p: False,
+                   lent=lambda p: asked.append(p) or real(p), RULES="one version")
+        self.kept("links into it")
+        self.patch(RULES="the next version")
+        self.kept()
+        self.assertEqual(asked, [self.wt])
+        data = json.loads(slurp(dg.unsafe_file()))
+        data[self.wt]["at"] -= dg.UNSAFE_RETRY_HOURS * 3600 + 1
+        spew(dg.unsafe_file(), "w", json.dumps(data))
+        self.kept()
+        self.assertEqual(asked, [self.wt] * 2)
+        os.unlink(os.path.join(user, "node_modules"))
+        self.assertEqual(self.prune(), 1)  # at once, with the refusal minutes old
 
     def test_a_link_through_a_worktrees_own_link_keeps_it_too(self):
         user = self.add("mine")

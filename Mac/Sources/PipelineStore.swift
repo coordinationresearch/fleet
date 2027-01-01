@@ -90,7 +90,10 @@ struct PipelineReading: Codable, Equatable {
         guard let n = all.map(\.count).max() else { return [] }
         return (0..<n).map { i in all.reduce(0) { $0 + ($1.indices.contains(i) ? $1[i] : 0) } }
     }
-    var lastHour: Int { hours.last ?? 0 }
+    /// Nil while GitHub doesn't answer for one of the projects: its merges since the last read aren't known.
+    var lastHour: Int? { merges.values.contains { $0.stale == true } ? nil : hours.last ?? 0 }
+    /// What the menu bar item says aloud, where it draws a dash for an unknown count.
+    var landsSpoken: String { lastHour.map { "\($0) landed in the last hour, \(dayTotal) in 24 hours." } ?? "Lands in the last hour: unknown." }
 
     /// PR merges and lands in the last `seconds` (24 hours at most): from merge times when fleet.py sends them,
     /// else from whole hours, and nil under an hour without merge times.
@@ -175,6 +178,10 @@ final class PipelineStore {
     /// Every workspace on each Mac, from the waiting count's read, and when it came (the popover's Workspaces).
     private(set) var workspaces: [WaitingNow.MacWorkspaces]?
     private(set) var workspacesAt: Date?
+    #if DEBUG || FLEET_PUBLIC
+    /// Whether the last read had no lists. Only a paired iPhone is told (PhoneParts.swift).
+    private(set) var workspacesFailed = false
+    #endif
     /// The waiting reading while it's fresh, for the menu bar item.
     var waitingNow: WaitingNow? { waiting?.fresh() == true ? waiting : nil }
     /// What the popover shows beside it; nil where nothing has tried to read the count (the phone, an invented sample),
@@ -333,6 +340,9 @@ final class PipelineStore {
 
     /// A read with lists replaces the last ones and its time; one without keeps them, and the popover says how old.
     func showWorkspaces(_ macs: [WaitingNow.MacWorkspaces]?, at: Date = .now) {
+        #if DEBUG || FLEET_PUBLIC
+        if workspacesFailed != (macs == nil) { workspacesFailed = macs == nil }
+        #endif
         guard let macs else { return }
         if macs != workspaces { workspaces = macs }
         workspacesAt = at
@@ -389,7 +399,7 @@ extension PipelineStore {
     /// What reads on this Mac: the timers, the archive, the guards and clocks on each read, and the waiting count.
     static let localOnly: Set<String> = [
         "refreshing", "sessionsReadAt", "timer", "historyTimer", "log", "readingHistory",
-        "waiting", "waitingUnread", "workspaces", "workspacesAt",
+        "waiting", "waitingUnread", "workspaces", "workspacesAt", "workspacesFailed",
     ]
 
     var state: State {

@@ -186,11 +186,11 @@ final class PhoneLinkTests: XCTestCase {
         XCTAssertNil(book.admit(knock(a)), "out at once, though the save failed")
         XCTAssertThrowsError(try PhoneBook(store: store), "a vault that can't be read isn't an empty one")
         XCTAssertThrowsError(try book.saveAgain())
-        XCTAssert(book.unsaved)
+        XCTAssertEqual(book.unsaved, "A")
         store.fails = false
         XCTAssertEqual(store.saved?.phones.map(\.name), ["A"], "still saved, so it would be back after a restart")
         try book.saveAgain()
-        XCTAssertFalse(book.unsaved)
+        XCTAssertNil(book.unsaved)
         XCTAssertNil(store.saved)
     }
 
@@ -262,7 +262,7 @@ final class PhoneLinkTests: XCTestCase {
     private func connected(_ code: PhoneCode, _ answer: PairAnswer) async throws -> Phone {
         let phone = Phone(code)
         let up = await phone.connect()
-        XCTAssert(up)
+        XCTAssert(up, phone.why.why)
         await phone.send(knock(answer).data)
         return phone
     }
@@ -331,7 +331,7 @@ final class PhoneLinkTests: XCTestCase {
         let code = try await offer(l)
         try await Task.sleep(for: .seconds(0.8))
         let status = await l.status
-        XCTAssertEqual(status, .init())
+        XCTAssertEqual(status, .init(offer: .init(ask: 1, state: .expired)))
         let up = await Phone(code).connect()
         XCTAssertFalse(up)
     }
@@ -393,7 +393,7 @@ final class PhoneLinkTests: XCTestCase {
         let l = listener(limits: limits)
         let code = try await offer(l)
         let silent = Phone(code, tls: .tcp), idle = Phone(code)
-        for p in [silent, idle] { let up = await p.connect(); XCTAssert(up) }
+        for p in [silent, idle] { let up = await p.connect(); XCTAssert(up, p.why.why) }
         await idle.send(Data([1, 2, 3]))
         for p in [silent, idle] { let shut = await p.closes(within: 2); XCTAssert(shut) }
     }
@@ -586,6 +586,34 @@ final class PhoneLinkTests: XCTestCase {
         XCTAssertEqual(status, .init())
     }
 
+    /// The window numbers its calls, and they can arrive out of order.
+    func testALateCallFromBeforeIsRefused() async throws {
+        let l = listener(), at = ["192.168.1.20"]
+        await l.endOffer(2)
+        do { _ = try await l.offer(1, name: "Studio", addresses: at); XCTFail("a code from before the window closed") } catch {
+            XCTAssertEqual(error as? PhoneListener.Problem, .stopped)
+        }
+        let closed = await l.status
+        XCTAssertEqual(closed, .init())
+        let code = try await l.offer(3, name: "Studio", addresses: at)
+        await l.endOffer(2)
+        let answer = await Phone(code).pair("A")
+        XCTAssertNotNil(answer, "the end of an older code leaves this one alone")
+    }
+
+    /// The window closes in the moment the iPhone is saved. Its key is on the way, so it still gets it.
+    func testClosingRightAfterPairingKeepsTheIPhone() async throws {
+        let l = listener(), code = try await offer(l), phone = Phone(code)
+        let paired = Task { await phone.pair("A") }
+        for _ in 0..<1000 {
+            if case .paired = await l.status.offer?.state { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        await l.endOffer()
+        let answer = await paired.value, known = await l.status.phones.map(\.id)
+        XCTAssertEqual(known, [try XCTUnwrap(answer).id])
+    }
+
     func testOfTwoCodesAtOnceTheLaterWorks() async throws {
         let l = listener()
         _ = try await offer(l)
@@ -617,7 +645,7 @@ final class PhoneLinkTests: XCTestCase {
         XCTAssertNotNil(answer)
     }
 
-    /// The listener failing says so only when no removal is waiting to be saved.
+    /// The listener failing and a removal waiting to be saved are two things to say.
     func testATakenPortDoesntHideAnUnsavedRemoval() async throws {
         let other = listener(), code = try await offer(other)
         let store = MemoryStore()
@@ -632,12 +660,12 @@ final class PhoneLinkTests: XCTestCase {
         store.fails = true
         do { try await l.remove(a.id); XCTFail("it saved") } catch { XCTAssertEqual(error as? PhoneListener.Problem, .notSaved) }
         await taken()
-        let hidden = await l.status.problem
-        XCTAssertEqual(hidden, .notSaved)
+        let both = await l.status
+        XCTAssertEqual(both, .init(phones: both.phones, problem: .portTaken, kept: "A"))
         store.fails = false
         await taken()
-        let shown = await l.status.problem
-        XCTAssertEqual(shown, .portTaken, "once it's saved")
+        let shown = await l.status
+        XCTAssertEqual(shown, .init(phones: both.phones, problem: .portTaken), "once it's saved")
         XCTAssertEqual(store.saved?.phones.map(\.name), ["B"])
     }
 
@@ -649,12 +677,14 @@ final class PhoneLinkTests: XCTestCase {
         let shut = await phone.closes(within: 1)
         XCTAssert(shut)
         try await l.start()
-        let still = await l.status.problem
-        XCTAssertEqual(still, .notSaved)
+        let still = await l.status.kept
+        XCTAssertEqual(still, "Sam's iPhone")
         store.fails = false
         try await l.start()
         let after = await l.status
-        XCTAssertEqual(after, .init())
+        XCTAssertEqual(after.phones, [])
+        XCTAssertNil(after.kept)
+        XCTAssertFalse(after.listening)
         XCTAssertNil(store.saved)
     }
 
@@ -790,7 +820,7 @@ final class PhoneLinkTests: XCTestCase {
 }
 
 /// The vault in memory, which can be told to fail.
-private final class MemoryStore: PhoneVaultStore, @unchecked Sendable {
+final class MemoryStore: PhoneVaultStore, @unchecked Sendable {
     private let lock = NSLock()
     private var vault: PhoneVault?
     private var failing = false
@@ -803,13 +833,23 @@ private final class MemoryStore: PhoneVaultStore, @unchecked Sendable {
 }
 
 /// Whether an answer already came. Only its phone's queue touches it.
-private final class Once: @unchecked Sendable { var done = false }
+final class Once: @unchecked Sendable { var done = false }
+final class Why: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = "no answer in 10 s"
+    var why: String {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
+    }
+}
 
 /// A phone's end, in as few steps as slice 5's will need.
-private final class Phone: @unchecked Sendable {
+final class Phone: @unchecked Sendable {
     private let connection: NWConnection
     private let queue = DispatchQueue(label: "phone")
     private let code: PhoneCode
+    /// Why `connect` failed.
+    let why = Why()
 
     init(_ code: PhoneCode, tls: NWParameters? = nil) {
         self.code = code
@@ -839,11 +879,14 @@ private final class Phone: @unchecked Sendable {
     }
 
     func connect() async -> Bool {
+        let once = why
         let up = await first(within: 10, or: false) { [connection, queue] end in
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready: end(true)
-                case .waiting, .failed, .cancelled: end(false)
+                case .waiting, .failed, .cancelled:
+                    once.why = "\(state)"
+                    end(false)
                 default: break
                 }
             }
@@ -886,4 +929,15 @@ private final class Phone: @unchecked Sendable {
         await send(PhoneWire.frame(try! PhoneWire.encode(PairRequest(name: name))))
         return await frame().flatMap { try? PhoneWire.decode(PairAnswer.self, from: $0) }
     }
+}
+
+/// Calls in the order they're made, for tests that number nothing.
+extension PhoneListener {
+    func offer(name: String, addresses: [String]) async throws -> PhoneCode { try await offer(ask + 1, name: name, addresses: addresses) }
+    func endOffer() { endOffer(ask + 1) }
+}
+
+extension PhoneListener.Status {
+    /// A code an iPhone can still use.
+    var offering: Bool { offer?.state == .open }
 }

@@ -4596,7 +4596,11 @@ def copied(info, there_mac, command, link=None):
     if found.get("proto") != PROTOCOL:
         raise OffloadError(f"{name}'s heavy speaks version {found.get('proto')}, this one {PROTOCOL}; copy it over")
     # Local files the other Mac's main clone lacks go over the link on stdin, never on a command line.
+    # A rented Mac is never sent one, so a run that needs one its clone lacks goes elsewhere.
     has = set(found.get("has", []))
+    lacks = [n for n in local_files if n in frozen["files"] and n not in has]
+    if lacks and hostload.rented(there_mac):
+        raise NotStarted(f"{name} is rented and its clone lacks {', '.join(lacks)}")
     if "base" not in frozen and not pins:
         frozen["base"] = sender_base(info["top"], commit, project)
     serve = {"proto": PROTOCOL, "cache": cache, "mirror": mirror, "commit": commit, "main_clone": main_clone,

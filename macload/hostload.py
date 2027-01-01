@@ -89,6 +89,12 @@ SATURATED = 0.9     # share of CPU time in use at which a Mac's cores count as s
 UNSATURATED = 0.8   # share under which saturated cores stop counting as saturated (cpu_saturated's hysteresis)
 SETTLED_LOAD = 2.0  # one-minute load per core under which a worker's burst counts as over (slot_math's settled)
 SETTLED_CPU = 0.5   # and the share of CPU time in use it must be under too
+# (start, end) in epoch seconds of the trial in which a worker over its cap takes one job at a time while the threads ready to
+# run above macOS's background priority are under BUSY per core and its CPU is under SATURATED. None is off, and only the user
+# turns it on (docs/plans/background-load.md, slice 2). It ends by itself at its end.
+BACKGROUND_TRIAL = None
+READY_FRESH = 5.0   # seconds a count of ready threads is shared before the next reader takes one (0.4 s of ps)
+READY_PAIR = 30.0   # the most seconds between two counts that are read together
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
 CLEAR_RATIO = 0.5   # the other Mac must be at most this share of this one's load per core
 RENTED_FLOOR = 1.0  # load per core from which a worker with room still sends a run to a clear rented Mac (rented())
@@ -241,6 +247,7 @@ LAND_SLOT = "slotland.lock"
 # land slot is free (its reading's land_free) as room for one, so the choice of Mac sees the reserved slot too.
 LAND = [False]
 TICKS = os.path.join(STATE, "cpu-ticks.json")
+READY = os.path.join(STATE, "ready-threads.json")  # ordinary_ready's last two counts
 POWER_FILE = os.path.join(STATE, "power.json")  # nice.py's power tick (power_tick) writes it
 POWER = os.environ.get("MAC_LOAD_POWER") or POWER_FILE  # the one power_reading reads; the variable is for tests that start a real heavy
 CACHE = os.path.join(STATE, "remote-load.json")
@@ -658,6 +665,69 @@ def overloaded(r):
         return False
     load = r["per_core"]
     return bool(r.get("worker_capped")) or load >= RUNAWAY or (load >= BUSY and saturated(r))
+
+
+# A `ps -M` row from its start: user, pid and terminal on a process's first row, only the pid on the rest, then %CPU, the
+# thread's state, and its priority with its policy's letter ("R     4T"). A command's own words can't match.
+_THREAD = re.compile(r"^(?:\S+\s+\d+\s+\S+|\s+\d+)\s+[\d.,]+\s+([A-Z])\S*\s+(\d+)[A-Z]\s")
+BACKGROUND = 4  # macOS's lowest band: a thread at this priority or under runs only on time nothing else wants
+
+
+def ready_threads(text=None):
+    """The threads running or ready to run right now, which is what the load average counts, as (ordinary, background):
+    those over BACKGROUND, and those at it or under. (None, None) when they can't be read. A booting simulator adds
+    hundreds of background ones, which can close the Mac to builds at the load cap (docs/plans/background-load.md)."""
+    if text is None:
+        try:
+            text = subprocess.run(["/bin/ps", "-axM"], capture_output=True, text=True, errors="replace", timeout=10,
+                                  check=True, stdin=subprocess.DEVNULL).stdout
+        except (subprocess.SubprocessError, OSError):
+            return None, None
+    found = [m for m in map(_THREAD.match, text.splitlines()) if m]
+    if not found:
+        return None, None
+    ready = [int(m[2]) for m in found if m[1] == "R"]
+    low = sum(1 for priority in ready if priority <= BACKGROUND)
+    return len(ready) - low, low
+
+
+def background_trial(now=None):
+    """Whether BACKGROUND_TRIAL is on at now."""
+    return bool(BACKGROUND_TRIAL) and BACKGROUND_TRIAL[0] <= (time.time() if now is None else now) < BACKGROUND_TRIAL[1]
+
+
+def ordinary_ready(path=None, now=None, count=None):
+    """The higher of this Mac's last two counts of ordinary ready threads (ready_threads), taken READY_FRESH to READY_PAIR
+    seconds apart, or None when either is missing, so one quiet moment opens nothing. Every heavy that waits shares them
+    through READY. One that finds another counting, or can't count or save, gets None."""
+    path, clock = path or READY, now or time.time
+    fd = None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(os.path.splitext(path)[0] + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with open(path) as f:
+                kept = [(float(t), int(n)) for t, n in json.load(f)][-2:]
+        except (OSError, ValueError, TypeError):
+            kept = []
+        if not kept or not 0 <= clock() - kept[-1][0] < READY_FRESH:
+            ready = (count or ready_threads)()[0]
+            if ready is None:
+                return None
+            # The time it ended, so the next count starts READY_FRESH after it however slow this one was.
+            at = clock()
+            kept = [k for k in kept[-1:] if 0 < at - k[0] <= READY_PAIR] + [(at, ready)]
+            tmp = f"{path}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                json.dump(kept, f)
+            os.replace(tmp, path)
+        return max(n for _, n in kept) if len(kept) == 2 else None
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 # ---------------------------------------------------------------- UI holds
@@ -1790,6 +1860,12 @@ def slot_math(r, mac=None):
     # why the higher of the two loads is read.
     now, cpu = r.get("one_per_core"), r.get("cpu_busy")
     r["settled"] = high and now is not None and now < SETTLED_LOAD and cpu is not None and cpu < SETTLED_CPU
+    # Work at macOS's background priority gives way to a build, so a load made of it says nothing about room. resources()
+    # adds ordinary_ready only while BACKGROUND_TRIAL is on. RUNAWAY stays closed whatever the load is made of.
+    ready = r.get("ordinary_ready")
+    r["gives_way"] = bool(high and not r["settled"] and ready is not None and ready < BUSY * r["cores"]
+                          and cpu is not None and cpu < SATURATED and r["per_core"] < RUNAWAY)
+    r["settled"] = r["settled"] or r["gives_way"]
     r["worker_capped"] = high and not r["settled"]
     over = r.get("per_core") is not None and overloaded(r)
     if over:
@@ -1839,6 +1915,13 @@ def resources(mac=None, slot_dir=None, power=True):
     live thermal state and nice.py's last power tick (power_reading; a file read, no ioreg). heavy's slot count
     passes power=False: it holds take.lock while it reads, and slot math never uses them."""
     cores = os.cpu_count() or 1
+    mac, ready = mac or this_mac(), None
+    if background_trial():
+        # Counted first, since it can take seconds: the load, CPU and memory that slot_math decides on are read after it.
+        one, five, _ = os.getloadavg()
+        cap = worker_cap(mac)
+        if cap is not None and cap <= per_core(one, five, cores) < RUNAWAY:
+            ready = ordinary_ready()
     cpu = cpu_sample()
     idle = cpu["idle"]
     held_names, copying = [], []
@@ -1858,7 +1941,6 @@ def resources(mac=None, slot_dir=None, power=True):
     except Exception:  # noqa: BLE001 - any content of the shared file
         out.update(_table_math(process_table(max_age=0), holders))
     out.update(memory())
-    mac = mac or this_mac()
     saving = None
     if power:
         out["disk_free_gib"] = disk_free_gib()
@@ -1872,6 +1954,8 @@ def resources(mac=None, slot_dir=None, power=True):
     out["cores"] = cores
     one, five, _ = os.getloadavg()
     out["per_core"], out["one_per_core"] = round(per_core(one, five, cores), 2), round(one / cores, 2)
+    if ready is not None and background_trial():  # the trial can end while the count runs
+        out["ordinary_ready"] = ready
     slot_math(out, mac)
     del out["cores"]
     if saving:

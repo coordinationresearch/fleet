@@ -93,6 +93,7 @@ struct PipelineView: View {
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 Text(footer).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                 FooterVersion(follows: !footer.isEmpty)
+                PairPhoneButton()
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
         }
@@ -151,10 +152,11 @@ struct PipelineView: View {
     @ViewBuilder private func landingSection(_ r: PipelineReading) -> some View {
         let flow = store.flow.map { f in (reading: f, head: FlowHead(f, stage: flowStage, range: range, now: FlowReading.end(read: store.flowAt))) }
         let unreadLands = Self.unreadRepos(store.flow?.missing ?? [])
+            + Self.oldRead("land times", at: store.flowAt, failed: store.flowFailed)
         let slower = Self.slowRepos(store.flow?.slow ?? []).map { [Text($0).foregroundStyle(Theme.amber)] } ?? []
         if let flow {
             section("Landing", lines: Header.lines(slower + unreadLands.map { Text($0).foregroundStyle(Theme.amber) } + flow.head.parts, keep: 1 + slower.count + unreadLands.count),
-                    level: slower.isEmpty && unreadLands.isEmpty ? 0 : 1, opens: false, accessory: flow.head.bars, note: unreadLands.joined()) {
+                    level: slower.isEmpty && unreadLands.isEmpty ? 0 : 1, opens: false, accessory: flow.head.bars, note: unreadLands.joined(separator: " · ")) {
                 timeToLand(flow.reading)
             }
         }
@@ -215,6 +217,18 @@ struct PipelineView: View {
         missing.isEmpty ? [] : [missing.count == 1 ? "\(ProjectName.title(missing[0])) unread" : "\(missing.count) repos unread"]
     }
 
+    /// "land times read 3h ago", once reads have failed for half an hour, when FlowReading.end stops dating by the last one.
+    static func oldRead(_ what: String, at: Date?, failed: Bool, now: Date = .now) -> [String] {
+        guard failed, let at, now.timeIntervalSince(at) >= 1800 else { return [] }
+        return ["\(what) read \(MacsView.ago(now.timeIntervalSince(at))) ago"]
+    }
+
+    /// Macs whose session starts didn't read: a lone one by name, more as a count, as `unreadRepos`.
+    static func unreadMacs(_ hosts: [String], answered: [String]) -> [String] {
+        let missing = hosts.filter { !answered.contains($0) }
+        return missing.isEmpty ? [] : [missing.count == 1 ? "\(missing[0]) unread" : "\(missing.count) Macs unread"]
+    }
+
 
     /// Blockers' closed lines: the sessions on him, when the next batch is ready, the oldest wait, a stale read, and
     /// his share of the range. A late wait and a stale read are warnings and the batch is what he opens it for, so a
@@ -272,7 +286,7 @@ struct PipelineView: View {
     /// and the queue in its own section, so the header doesn't repeat them.
     private func header(_ r: PipelineReading) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HeroLine(value: "\(r.lastHour)", label: "landed in the last hour") {
+            HeroLine(value: r.lastHour.map { "\($0)" } ?? "–", label: "landed in the last hour") {
             }
             rangeRow(r).padding(.top, 4)
         }
@@ -309,7 +323,7 @@ struct PipelineView: View {
                 let d = min(90, s.days)
                 return (s, h.map { h in
                     let names = prs + (h.projects.map { Array($0.keys) } ?? ["Other"])
-                    return Dictionary(names.map { ($0, h.days($0, last: d).reduce(0, +)) }, uniquingKeysWith: +)
+                    return Dictionary(names.map { ($0, h.total($0, last: d)) }, uniquingKeysWith: +)
                 }, Double(d * 24))
             }
         }
@@ -350,14 +364,17 @@ struct PipelineView: View {
         let l = store.live.series
         // Each count named, in its kind's color as the chart draws it, and what the last 24 hours started: "today"
         // read 0 just after midnight. Agents splits the same sessions by Mac, so this header counts them by kind.
-        let started = store.starts.isEmpty ? nil : store.starts.filter { $0.kind == .yours && $0.at > Date.now.addingTimeInterval(-86400) }.count
+        let oldStarts = Self.oldRead("starts", at: store.sessionsAt, failed: store.sessionsFailed)
+            + (store.sessionsAt == nil ? [] : Self.unreadMacs(Self.hosts.map(\.name), answered: store.sessionMacs))
+        let started = store.starts.isEmpty || !oldStarts.isEmpty ? nil : store.starts.filter { $0.kind == .yours && $0.at > Date.now.addingTimeInterval(-86400) }.count
         // What's running now and the last hour's peak come first and never drop; the kinds, which the bars color, follow while they fit.
         let lines = l.map { l in
-            Header.lines([Header.num("\(l.now.total)", "agents now"), Header.num("\(l.peak())", "peak 1h"),
+            Header.lines([Header.num("\(l.now.total)", "agents now"), Header.num("\(l.peak())", "peak 1h")]
+                       + oldStarts.map { Text($0).foregroundStyle(Theme.amber) } + [
                         Header.num("\(l.now.sessions)", SessionKind.yours.color) + Text(" yours"),
                         Header.num("\(l.now.local - l.now.sessions)", SessionKind.subagent.color) + Text(" spawned"),
                         Header.num("\(l.now.total - l.now.local)", SessionKind.cloud.color) + Text(" cloud")]
-                       + (started.map { [Text("\($0) started in 24h")] } ?? []), keep: 2)
+                       + (started.map { [Text("\($0) started in 24h")] } ?? []), keep: 2 + oldStarts.count)
         } ?? []
         // The last two hours in 5-minute averages, stacked by kind in the line's colors, so the header shows the shape and not a flat run.
         let shape: [[(Double, Color)]] = l.map { l in
@@ -397,6 +414,10 @@ struct PipelineView: View {
         var fine: Bool, recent: Bool, days: Int, byDay: Bool
     }
 
+    /// Every name once, the "prs" projects' first. A repo nobody checks out can share one's name, and so can a project that
+    /// was moved to "prs" since the history began, and a dictionary made from a name twice stops the app.
+    nonisolated static func each(_ prs: [String], _ others: [String]) -> [String] { prs + others.filter { !prs.contains($0) } }
+
     private func landed(_ r: PipelineReading) -> Landed {
         let prs = r.merges.keys.filter { $0 != "Other" }.sorted()
         let o = r.merges["Other"]
@@ -410,7 +431,7 @@ struct PipelineView: View {
         let slots = fine ? range.minutes / 5 : recent ? (range <= .d1 ? max(1, Int(range.hours)) : 24) : 0
         // Each other project by name when the reading names them, else Other as one series.
         let projects: [String]? = recent ? o?.by_repo.map { Array($0.keys) } : h?.projects.map { Array($0.keys) }
-        let names = prs + (projects ?? (o != nil ? ["Other"] : []))
+        let names = Self.each(prs, projects ?? (o != nil ? ["Other"] : []))
         let series: [String: [Int]] = Dictionary(uniqueKeysWithValues: names.map { name in
             let stamps = prs.contains(name) || name == "Other" ? r.merges[name]?.merged_at : o?.by_repo?[name]
             if fine { return (name, stamps.map { PipelineReading.slots($0, size: 300, count: slots) } ?? []) }

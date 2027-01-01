@@ -119,6 +119,21 @@ def alive(pid):
         return False
 
 
+def kept(last, now):
+    """A project's last merges, marked stale, with its hours counted again from their times against `now`: copied as they
+    were, a merge from before GitHub stopped answering stayed in the last hour until it came back."""
+    last = last or {"hours": [0] * HOURS, "last_hour": [], "merged_at": []}
+    if last.get("merged_at") is None:
+        return {**last, "last_hour": [], "stale": True}
+    hours, stamps = [0] * HOURS, []
+    for t in last["merged_at"]:
+        ago = (now.timestamp() - t) / 3600
+        if 0 <= ago < HOURS:
+            hours[HOURS - 1 - int(ago)] += 1
+            stamps.append(t)
+    return {**last, "hours": hours, "last_hour": [], "merged_at": stamps, "stale": True}
+
+
 def merges(old, projects=None):
     """Merges per hour for the last 24 hours in each "prs" project, oldest first; the last slot is the last 60
     minutes. `merged_at` has each merge's Unix time, for Fleet's ranges under an hour."""
@@ -132,8 +147,7 @@ def merges(old, projects=None):
         try:
             prs = json.loads(raw)
         except json.JSONDecodeError:
-            out[name] = (old.get("merges") or {}).get(name) or {"hours": [0] * HOURS, "last_hour": [], "stale": True}
-            out[name]["stale"] = True
+            out[name] = kept((old.get("merges") or {}).get(name), now)
             continue
         hours = [0] * HOURS
         last = []
@@ -243,7 +257,8 @@ def lands(path, since, merged=None, ref=None):
 def project_lands(projects, since, prs):
     """{name: [land epochs]} since `since` for every project outside the repos `merges` counts: its reflog's lands,
     and for a checkout of a GitHub repo, that repo's PRs from `prs` (github_lands), with a project's ParaDev name. A
-    repo no project checks out, such as a small tools repo, counts under its own name. `prs` None (gh failed) counts
+    repo no project checks out, such as a small tools repo, counts under its own name, or its owner's and its own when a
+    configured project has that name. `prs` None (gh failed) counts
     reflogs alone, as before 2026-12-12. Two projects with one name add up. A "main" project (checkouts' `main`) counts
     its main branch's reflog alone, whatever its clone has checked out, and its GitHub PRs only through it."""
     skip = {os.path.realpath(p["path"]) for p in configured_projects() if p["lands"] == "prs"}
@@ -265,8 +280,11 @@ def project_lands(projects, since, prs):
         if stamps:
             name = p.get("name") or Path(path).name
             out[name] = sorted(out.get(name, []) + stamps)
+    taken = {p["name"] for p in configured_projects()}
     for s, mine in by_slug.items():
         name = s.split("/")[-1]
+        if name in taken:
+            name = s
         out[name] = sorted(out.get(name, []) + [t for t, _ in mine])
     return out
 
@@ -425,7 +443,7 @@ def main():
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(data))
     if "--text" in sys.argv:
-        m = sum(v["hours"][-1] for v in data["merges"].values())
+        m = "unknown" if any(v.get("stale") for v in data["merges"].values()) else sum(v["hours"][-1] for v in data["merges"].values())
         q = data["queue"]
         a = {k: (len(v["working"]), len(v["waiting"]), v["idle"]) if v else None for k, v in data["agents"].items()}
         stuck = [c["slug"] for c in cloud if c["flag"] == "look"]

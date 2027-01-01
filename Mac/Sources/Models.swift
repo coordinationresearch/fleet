@@ -76,9 +76,14 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var slot: Int?
     var email: String?
     /// When this sub's own read last answered, for a sub read apart from the rest of its kind, such as a second Codex
-    /// account: a failed read keeps its last reading, so this says how old that is. Nil for the others, which
-    /// `QuotasStore.readAt` dates by kind.
+    /// account, or a Claude account whose reading cswap hasn't renewed for 15 minutes: a failed read keeps its last
+    /// reading, so this says how old that is. Nil for the others, which `QuotasStore.readAt` dates by kind.
     var readAt: Date?
+    static let oldRead: TimeInterval = 15 * 60
+    /// The oldest last good read among `subs`, or nil when there are none: a sub's own `readAt`, else its kind's.
+    static func oldestRead(_ subs: [Sub], readAt: [Kind: Date]) -> Date? {
+        subs.map { $0.readAt ?? readAt[$0.kind] ?? .distantPast }.min()
+    }
     /// No weekly window yet: it starts with the account's first message.
     var unstarted: Bool { weekReset == nil && weekUsed <= 0 && !needsLogin }
     /// The service's own usage page, which a click on the row opens. claude.ai shows the account the browser is signed in as.

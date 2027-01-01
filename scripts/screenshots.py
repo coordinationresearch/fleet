@@ -318,6 +318,14 @@ def macs(home, charge):
         records.setdefault(time.strftime("%Y-%m-%d", time.localtime(r["ts"])), []).append(r)
     for day, rows in records.items():
         put(home + "/.local/share/fleet/mac-load/logs/load/%s.jsonl" % day, "".join(json.dumps(r) + "\n" for r in rows))
+    # The other Macs' last 3 hours, a record a minute, ending at the numbers above. Screenshots.swift reads them in
+    # place of each Mac's own records, which the app gets over ssh.
+    for name, _, _, _, per_core, cpu, gpu, mem, _, _ in looks[1:]:
+        rng = random.Random(name + "minutes")
+        c, g, x = drift(rng, 180, 0.3, 8), drift(rng, 180, 0.5, 10), drift(rng, 180, 0.04, 60)
+        put(home + "/macs-minutes/%s.jsonl" % name.lower(), "".join(json.dumps({
+            "ts": NOW - (179 - i) * 60, "busy": round(min(0.99, cpu / 100 * c[i] / c[-1]), 3), "per_core": round(per_core * c[i] / c[-1], 2),
+            "gpu": round(min(99, gpu * g[i] / g[-1])), "mem_used": round(min(96, mem * x[i] / x[-1]), 1)}) + "\n" for i in range(180)))
     # The 30- and 90-day ranges read sample.py --hourly: one averaged row an hour, oldest first.
     hours = [LAPTOP[i:i + 60] for i in range(0, MINUTES, 60)]
     hourly = [{k: round(sum(r[k] for r in rows) / len(rows), 3) for k in rows[0]} for rows in hours]

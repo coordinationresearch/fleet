@@ -240,6 +240,11 @@ public struct Glance: Decodable, Equatable, Sendable {
         public var pct: Int?
         public var state: String?
         public var minutes: Double?
+        public var target: Int?
+        private struct Target: Decodable {
+            let pct: Int
+            let minutes: Double
+        }
         public var level: Int
         public var mode: String?
         public var phones: [Phone] = []
@@ -277,7 +282,7 @@ public struct Glance: Decodable, Equatable, Sendable {
         }
 
         public init(at: Date? = nil, problem: String? = nil, mac: String? = nil, pct: Int? = nil, state: String? = nil,
-                    minutes: Double? = nil, level: Int = 0, mode: String? = nil, phones: [Phone] = []) {
+                    minutes: Double? = nil, target: Int? = nil, level: Int = 0, mode: String? = nil, phones: [Phone] = []) {
             self.phones = phones
             self.at = at
             self.problem = problem
@@ -285,11 +290,12 @@ public struct Glance: Decodable, Equatable, Sendable {
             self.pct = pct
             self.state = state
             self.minutes = minutes
+            self.target = target
             self.level = level
             self.mode = mode
         }
 
-        enum CodingKeys: String, CodingKey { case at, problem, mac, pct, state, minutes, level, mode, phones }
+        enum CodingKeys: String, CodingKey { case at, problem, mac, pct, state, minutes, target, level, mode, phones }
 
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -298,7 +304,13 @@ public struct Glance: Decodable, Equatable, Sendable {
             mac = try? c.decodeIfPresent(String.self, forKey: .mac)
             pct = try? c.decodeIfPresent(Int.self, forKey: .pct)
             state = try? c.decodeIfPresent(String.self, forKey: .state)
-            minutes = try? c.decodeIfPresent(Double.self, forKey: .minutes)
+            if state == "charging", let t = try? c.decode(Target.self, forKey: .target),
+               let pct, pct < t.pct, (1..<100).contains(t.pct), t.minutes >= 0, t.minutes < Double(Int.max) {
+                target = t.pct
+                minutes = t.minutes
+            } else {
+                minutes = try? c.decodeIfPresent(Double.self, forKey: .minutes)
+            }
             level = (try? c.decodeIfPresent(Int.self, forKey: .level)) ?? 0
             mode = try? c.decodeIfPresent(String.self, forKey: .mode)
             phones = (try? c.decodeIfPresent([Lossy<Phone>].self, forKey: .phones))?.compactMap(\.value) ?? []

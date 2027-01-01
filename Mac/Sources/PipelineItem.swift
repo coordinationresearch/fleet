@@ -237,7 +237,7 @@ final class PipelineItemController {
         guard let r = store.reading else { button.setAccessibilityLabel(urgentLine + "Loading"); button.toolTip = nil; return }
         let sessions = macs.map { "\($0.reduce(0) { $0 + $1.sessions }) sessions working on the Macs" } ?? "Reading the Macs"
         let onYou = !r.has("ParaDev") ? "" : waiting.map { " \($0.count) waiting on you." } ?? " Waiting on you: unknown."
-        button.toolTip = urgentLine + "\(r.lastHour) landed in the last hour, \(r.dayTotal) in 24 hours. \(sessions).\(onYou)"
+        button.toolTip = urgentLine + "\(r.landsSpoken) \(sessions).\(onYou)"
         button.setAccessibilityLabel(button.toolTip)
         // The text reads to VoiceOver only: a hover tooltip on the menu bar got in the way.
         button.toolTip = nil
@@ -279,7 +279,7 @@ final class PipelineItemController {
             NSMutableAttributedString(string: "Q", attributes: [.font: NSFont.systemFont(ofSize: 6, weight: .semibold),
                                                                  .foregroundColor: ink?.withAlphaComponent(0.7) ?? c, .kern: 1])
         }
-        let merged = text(r.map { "\($0.lastHour)" } ?? "–")
+        let merged = text(r?.lastHour.map { "\($0)" } ?? "–")
         let queue: NSMutableAttributedString? = Self.showsQueue ? {
             guard let q = r?.queue else {
                 let s = queueMark(.tertiaryLabelColor)

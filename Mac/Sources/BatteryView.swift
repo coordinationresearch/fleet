@@ -53,13 +53,13 @@ struct BatteryView: View {
     // MARK: header
 
     private func header(_ r: BatteryReading) -> some View {
-        let left = store.minutesLeft, toFull = store.minutesToFull
+        let left = store.minutesLeft
         let limit = store.limitState
         let lvl = BatteryItem.level(r, minutes: left?.minutes, limit: limit)
         // The time is the headline's label; where the estimate comes from is in its tooltip.
         let time: (String, String)? = switch r.state {
         case _ where limit.stops: nil  // coming down to the limit stops there, so no time to empty
-        case .charging: toFull.map { ((r.toppingOff ? "done in " : "full in ") + BatteryMath.words($0.minutes), $0.averaged ? "5-min rate" : "macOS") }
+        case .charging: store.chargeEstimate.map { (r.toppingOff ? "done in " + BatteryMath.words($0.minutes) : $0.time, $0.source) }
         case .battery: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "macOS") }
         case .draining: left.map { ("\(BatteryMath.words($0.minutes)) left", $0.averaged ? "5-min avg" : "now") }
         case .ac: nil
@@ -296,23 +296,23 @@ struct BatteryView: View {
 
     private var now: Date { store.asOf }
 
-    /// Where the charge is heading: to empty on battery or while draining, to full while charging.
+    /// Where the charge is heading: to empty while discharging, to the charge target while charging.
     /// The dashed line runs at most a third of the window ahead, ending part way when the target is further.
-    private var projection: (end: Date, pct: Double, full: Bool)? {
+    private var projection: (end: Date, pct: Double, destination: String?)? {
         guard let r = store.reading, !store.limitState.stops else { return nil }  // coming down to the limit stops there
-        let target: Double, minutes: Double
+        let target: Double, minutes: Double, destination: String
         switch r.state {
         case .battery, .draining:
             guard let m = store.minutesLeft?.minutes, m > 0 else { return nil }
-            target = 0; minutes = m
+            target = 0; minutes = m; destination = "empty"
         case .charging:
-            guard let m = store.minutesToFull?.minutes, m > 0 else { return nil }
-            target = 100; minutes = m
+            guard let charge = store.chargeEstimate, charge.minutes > 0 else { return nil }
+            target = Double(charge.target); minutes = charge.minutes; destination = charge.destination
         default: return nil
         }
         let ahead = min(minutes, Double(self.minutes) / 3)
         let pct = Double(r.pct) + (target - Double(r.pct)) * ahead / minutes
-        return (now.addingTimeInterval(ahead * 60), pct, ahead == minutes)
+        return (now.addingTimeInterval(ahead * 60), pct, ahead == minutes ? destination : nil)
     }
 
     private var domain: ClosedRange<Date> {
@@ -414,7 +414,7 @@ struct BatteryView: View {
             .filter { $0.t >= domain.lowerBound }
         let proj = projection
         let pct = store.reading.map { Double($0.pct) }
-        let ends = proj.flatMap { p in p.full ? (p.pct >= 100 ? "full " : "empty ") + p.end.formatted(date: .omitted, time: .shortened) : nil }
+        let ends = proj.flatMap { p in p.destination.map { $0 + " " + p.end.formatted(date: .omitted, time: .shortened) } }
         // At 10 minutes the samples sit about 5 pt apart, so each one's stretch of the strip is wider.
         let stripe: MarkDimension = range == .m10 ? 6 : 2
         let rate = Self.chargeRate(store.reading)
@@ -610,6 +610,7 @@ struct BatteryView: View {
             Text(store.updatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard))" } ?? "")
                 .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
             FooterVersion(follows: store.updatedAt != nil)
+            PairPhoneButton()
         }
     }
 

@@ -27,15 +27,16 @@ struct RootView: View {
     @State private var bottomInset: CGFloat = 0
     /// A finger moves the list, or the flick it gave.
     @State private var isScrolling = false
+    @Environment(\.scenePhase) private var phase
 
     private enum Tabs {
-        case inbox, settings
+        case inbox, fleet, settings
 
         static var opened: Tabs {
             #if DEBUG
             if States.opensSettings { return .settings }
             #endif
-            return .inbox
+            return Demos.opensFleet ? .fleet : .inbox
         }
     }
 
@@ -54,6 +55,13 @@ struct RootView: View {
                 Label { Text("Inbox") } icon: { Image(uiImage: TabIcon.inbox) }.environment(\.symbolVariants, .none)
             }
             .badge(model.waiting.badge(at: model.now(.now)).map { Text($0) })
+            Tab(value: Tabs.fleet) {
+                FleetTab(model: model, showing: tab == .fleet && phase == .active, across: nil)
+                    // Three numbers sit side by side on a card, so larger words than this run off the phone.
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            } label: {
+                Label { Text("Fleet") } icon: { Image(uiImage: TabIcon.fleet) }.environment(\.symbolVariants, .none)
+            }
             Tab(value: Tabs.settings) {
                 ConnectionPage(model: model, pairing: pairing)
             } label: {
@@ -61,6 +69,10 @@ struct RootView: View {
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .task { await FleetNav.shared.warm() }
+        .onChange(of: phase) { was, now in
+            if was == .background, now != .background { FleetNav.shared.returned() }
+        }
         .modifier(DemoMark(pairing: pairing))
         .modifier(AsksForParaDev(taps: .shared))
     }

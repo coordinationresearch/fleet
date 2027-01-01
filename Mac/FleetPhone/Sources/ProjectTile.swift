@@ -19,7 +19,7 @@ struct ProjectTile: View {
             Palette.tile(project.label)
             Text(project.tileLetters)
                 .font(.system(size: size * (project.detail == nil ? 0.5 : 0.42), weight: .bold, design: .rounded))
-                .foregroundStyle(Palette.text)
+                .foregroundStyle(Palette.onDark)
             if let image {
                 ZStack {
                     Palette.lift

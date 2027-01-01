@@ -165,8 +165,13 @@ struct Glance: Codable, Equatable {
         var pct: Int?
         /// battery, charging, full (on the charger, not charging) or draining.
         var state: String?
-        /// Minutes to full while charging, else minutes left, as the item draws them.
+        /// Older phones label charging minutes "to full". Send a limited charge as a pair they can skip.
         var minutes: Double?
+        struct Target: Codable, Equatable {
+            var pct: Int
+            var minutes: Double
+        }
+        var target: Target? = nil
         /// BatteryItem.level: 0 plain, 1 amber, 2 red.
         var level: Int
         /// The battery saver's mode: out, check-in, or nil.
@@ -180,6 +185,7 @@ struct Glance: Codable, Equatable {
             try c.encode(pct, forKey: .pct)
             try c.encode(state, forKey: .state)
             try c.encode(minutes, forKey: .minutes)
+            try c.encodeIfPresent(target, forKey: .target)
             try c.encode(level, forKey: .level)
             try c.encode(mode, forKey: .mode)
         }
@@ -241,7 +247,7 @@ extension Glance {
     /// The oldest last good read among the subs drawn, or nil when none is drawn: a sub read apart from its kind by its
     /// own `readAt`, every other by its provider's.
     static func readAt(drawn: [Sub], readAt: [Sub.Kind: Date]) -> Date? {
-        drawn.map { $0.readAt ?? readAt[$0.kind] ?? .distantPast }.min()
+        Sub.oldestRead(drawn, readAt: readAt)
     }
 
     /// The Pipeline item: the last 8 of the item's 24 hours, turned into one row per hour, and the sessions working on
@@ -274,7 +280,7 @@ extension Glance {
         let stale = (r?.merges ?? [:]).filter { $0.value.stale == true }.keys.sorted()
         if !stale.isEmpty { lines.append("GitHub didn't answer for \(stale.map(ProjectName.title).joined(separator: ", ")): merges are the last read") }
         return Pipeline(at: at?.timeIntervalSince1970, problem: lines.isEmpty ? nil : lines.joined(separator: "; "),
-                        last_hour: stale.isEmpty ? r?.lastHour : nil, projects: PipelineItem.barProjects, hours: hours,
+                        last_hour: r?.lastHour, projects: PipelineItem.barProjects, hours: hours,
                         queue: r.map { Pipeline.Queue(count: PipelineItem.queueCount($0.queue), state: PipelineItem.queueState($0.queue)) },
                         sessions: sessions, cloud: r?.building.count ?? 0, stuck: r?.stuck.count ?? 0)
     }
@@ -294,14 +300,20 @@ extension Glance {
         })
     }
 
-    /// The Battery item: the percent, minutes to full while charging and minutes left otherwise, the numbers' level
+    /// The Battery item: the percent, minutes to the target while charging and minutes left otherwise, the numbers' level
     /// against the charge limit, and the saver's mode when it's on.
-    static func battery(_ r: BatteryReading?, minutesLeft: Double?, minutesToFull: Double?, limit: LimitState, saver: String?,
+    static func battery(_ r: BatteryReading?, minutesLeft: Double?, charge: BatteryMath.Charge?, limit: LimitState, saver: String?,
                         mac: String?, at: Date?) -> Battery {
-        let minutes = r?.state == .charging ? minutesToFull : minutesLeft
+        let minutes = r?.state == .charging ? charge?.minutes : minutesLeft
+        let rounded = Self.number(minutes, 10)
+        var target: Battery.Target?
+        if r?.state == .charging, let charge, charge.target < 100, let rounded {
+            target = .init(pct: charge.target, minutes: rounded)
+        }
         let state = r.map { batteryState($0.state) }
         return Battery(at: at?.timeIntervalSince1970, problem: r == nil ? "No battery reading" : nil, mac: mac, pct: r?.pct, state: state,
-                       minutes: Self.number(minutes, 10), level: r.map { BatteryItem.level($0, minutes: minutes, limit: limit) } ?? 0,
+                       minutes: target == nil ? rounded : nil, target: target,
+                       level: r.map { BatteryItem.level($0, minutes: minutes, limit: limit) } ?? 0,
                        mode: saver == "out" || saver == "check-in" ? saver : nil)
     }
 
@@ -317,7 +329,7 @@ extension Glance {
 
     @MainActor
     static func battery(_ store: BatteryStore, mac: String?) -> Battery {
-        battery(store.reading, minutesLeft: store.minutesLeft?.minutes, minutesToFull: store.minutesToFull?.minutes,
+        battery(store.reading, minutesLeft: store.minutesLeft?.minutes, charge: store.chargeEstimate,
                 limit: store.limitState, saver: store.saver?.mode, mac: mac, at: store.updatedAt)
     }
 }

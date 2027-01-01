@@ -200,7 +200,8 @@ public struct BatteryCard: Equatable, Sendable {
         let clock = b.minutes.map(BatteryCard.clock)
         switch b.state {
         case "charging":
-            (state, symbol, symbolInk, time, timeLabel) = ("Charging", "bolt.fill", .plain, clock, clock == nil ? nil : "to full")
+            let label = b.target.map { "to \($0)%" } ?? "to full"
+            (state, symbol, symbolInk, time, timeLabel) = ("Charging", "bolt.fill", .plain, clock, clock == nil ? nil : label)
         case "draining":
             (state, symbol, symbolInk, time, timeLabel) = ("Draining on the charger", "bolt.fill", .warn, clock ?? "–:––", "left")
         case "full":

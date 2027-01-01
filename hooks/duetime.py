@@ -22,6 +22,9 @@ _ZONE = r"(?:\s*\(?(?:[a-z]{1,3}t|utc|gmt)\b\)?)?"
 # "5:41 PM", "17:41" or "9 AM". A bare "9" is no time.
 CLOCK = re.compile(r"(?<![\w:.])(?P<hour>2[0-3]|[01]?\d)(?::(?P<minute>[0-5]\d)(?!\d))?(?:\s*(?P<half>[ap])\.?m\b\.?)?", re.I)
 BEFORE = re.compile(r"\b" + _DAY + _PART + r"\s*,?\s*(?:(?:at|by|around)\s+)?~?$", re.I)
+# "tomorrow, January 1, 3:00 PM": the date repeats the day, and it hid the word from BEFORE.
+DATED = re.compile(r"\b(today|tonight|tomorrow)\b\s*,?\s*\(?(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*\.?\s+"
+                   r"\d{1,2}(?:st|nd|rd|th)?\b(?:,?\s*\d{4}\b)?\)?(?=\s*,?\s*(?:(?:at|by|around)\s+)?~?$)", re.I)
 AFTER = re.compile(_ZONE + r"\s*,?\s*(?:on\s+)?" + _DAY + _PART, re.I)
 SLEEPS = re.compile(r"\W*scheduled\b", re.I)
 HEAD = re.compile(r"(?<!\d):|:(?!\d\d)")  # the colon that ends the opening, not the one in a clock
@@ -56,7 +59,7 @@ def at(line, start):
 
 
 def _read(line, m):
-    before = BEFORE.search(line[:m.start()])
+    before = BEFORE.search(DATED.sub(r"\1", line[:m.start()]))
     after = None if before else AFTER.match(line[m.end():])
     said = before or after
     hour, half, day = int(m.group("hour")), (m.group("half") or "").lower() or None, None

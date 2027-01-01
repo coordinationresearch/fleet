@@ -86,6 +86,11 @@ final class PipelineProjectsTests: XCTestCase {
         XCTAssertEqual(bars[2][22], 4, "a project past the bars adds its PRs into Other")
         XCTAssertEqual(bars[2][19], 1, "a checkout named like a prs bar isn't its PRs, so it adds into Other")
         XCTAssertEqual(bars[2].reduce(0, +), 6)
+        XCTAssertEqual(r.lastHour, 2)
+        var old = r
+        old.merges["skiff"]?.stale = true
+        XCTAssertNil(old.lastHour, "one project GitHub didn't answer for leaves the whole count unknown")
+        XCTAssertEqual(old.landsSpoken, "Lands in the last hour: unknown.")
     }
 
     func testTheirColors() throws {

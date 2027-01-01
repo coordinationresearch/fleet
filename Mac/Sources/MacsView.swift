@@ -233,7 +233,7 @@ struct MacsView: View {
         let use = quiet == nil ? m.usage(mac) : MacsReading(macs: [shown]).usage(shown)
         let stops = stopLines(mac, off: off)
         return MachineRow(symbol: mac.symbol ?? "desktopcomputer", name: mac.name,
-                          perCore: shown.reachable ? shown.per_core : nil, history: store.twoHours(mac.key), span: mac.alone == true ? .m10 : .h2, bars: [.cpu(use.cpu), .memory(use.mem)],
+                          perCore: shown.reachable ? shown.per_core : nil, history: store.twoHours(mac.key), historyAt: store.longAt[mac.key], span: mac.alone == true ? .m10 : .h2, bars: [.cpu(use.cpu), .memory(use.mem)],
                           stopped: HealthAlert.corner(mac, now: Date().timeIntervalSince1970), dim: off, picked: on, number: number) {
             if off {
                 // A quiet Mac: how long since it answered, which its icons can't say.
@@ -1341,6 +1341,7 @@ struct MacsView: View {
             // Both lines, however short of room the popover is.
             footerWords.fixedSize(horizontal: false, vertical: true)
             FooterVersion(follows: !footerText.isEmpty)
+            PairPhoneButton()
         }
     }
 

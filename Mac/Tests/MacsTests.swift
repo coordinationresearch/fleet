@@ -577,6 +577,21 @@ final class HealthAlertTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(long.first?.first?.x), 0.9)
     }
 
+    func testALiveReadingJoinsAHistoryReadMinutesBefore() {
+        let now = Date(timeIntervalSince1970: 1_796_900_000)
+        func runs(_ minutesAgo: [Double], read: Double?) -> [Int] {
+            LoadSpark.runs(minutesAgo.map { .init(t: now.addingTimeInterval(-$0 * 60), values: [.cpu: 50]) }, \.cpu,
+                           readAt: read.map { now.addingTimeInterval(-$0 * 60) }, now: now).map(\.count)
+        }
+        XCTAssertEqual(runs([12, 11, 10, 0], read: 9), [4], "the other Macs' history is up to 10 minutes old")
+        XCTAssertEqual(runs([12, 11, 10, 1, 0], read: 9), [5])
+        XCTAssertEqual(runs([12, 11, 10, 0], read: 1), [3, 1], "it had stopped before its history was read")
+        XCTAssertEqual(runs([30, 29, 20, 19, 0], read: 19), [2, 2, 1], "a history too old to join")
+        XCTAssertEqual(runs([12, 11, 10, 0], read: nil), [3, 1])
+        let noGPU = [(10.0, 50.0), (6, nil), (2, nil), (0, 50)].map { LoadHistory.Bucket(t: now.addingTimeInterval(-$0.0 * 60), values: $0.1.map { [.cpu: 50, .gpu: $0] } ?? [.cpu: 50]) }
+        XCTAssertEqual(LoadSpark.runs(noGPU, \.gpu, readAt: now.addingTimeInterval(-9 * 60), now: now).map(\.count), [1, 1], "live readings said it had none")
+    }
+
     @MainActor
     func testAnAloneMacsMissedReadingAgesThenReadsUnknown() throws {
         let s = MacsStore(), t = Date(timeIntervalSince1970: 1_796_900_000)

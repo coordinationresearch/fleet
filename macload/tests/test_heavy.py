@@ -1995,6 +1995,95 @@ class BusyByCpu(unittest.TestCase):
         self.assertEqual(self.worker(**over, ram_gb=400)["room"], 0, "its memory gate still closes it")
         self.assertFalse(self.worker(**dict(over, per_core=3.0))["settled"], "a Mac under the cap keeps all its room")
 
+    @mock.patch.dict(heavy.hostload.MACS, {"Server": dict(heavy.hostload.MACS["Server"], min_slots=2, max_slots=5, extra_job_gb=None)})
+    def test_a_load_of_background_work_takes_one_job_at_a_time(self):
+        over = dict(per_core=6.4, one_per_core=7.0, cpu_busy=0.76, free_cores=9.0, free_gb=60.0, ordinary_ready=39)
+        r = self.worker(**over)
+        self.assertEqual((r["gives_way"], r["worker_capped"], r["overloaded"], r["room"]), (True, False, False, 1))
+        self.assertEqual(self.worker(**over, slots_recent=1)["room"], 0, "one new job each RECENT seconds")
+        self.assertEqual(self.worker(**over, ram_gb=400)["room"], 0, "its memory gate still closes it")
+        for shut in ({"ordinary_ready": 40}, {"ordinary_ready": None}, {"cpu_busy": 0.9}, {"cpu_busy": None}, {"per_core": 10.0}):
+            r = self.worker(**dict(over, **shut))
+            self.assertEqual((r["gives_way"], r["worker_capped"], r["room"]), (False, True, 0), shut)
+        del over["ordinary_ready"]
+        self.assertTrue(self.worker(**over)["worker_capped"], "a reading without the count keeps the cap")
+
+    def test_the_background_trial_is_off_and_counts_nothing_until_it_is_on(self):
+        h = heavy.hostload
+        self.assertIsNone(h.BACKGROUND_TRIAL, "only the user turns it on (docs/plans/background-load.md)")
+        cores = os.cpu_count() or 1
+
+        def read(trial, load=6.0, mac="Server"):
+            with mock.patch.object(h, "BACKGROUND_TRIAL", trial), mock.patch.object(h, "ordinary_ready", return_value=1) as count, \
+                    mock.patch.object(h.os, "getloadavg", return_value=(load * cores,) * 3):
+                return h.resources(mac, power=False).get("ordinary_ready"), count.call_count
+        now = time.time()
+        self.assertEqual(read(None), (None, 0))
+        self.assertEqual(read((now - 9, now - 1)), (None, 0), "it ends by itself")
+        self.assertEqual(read((now + 60, now + 90)), (None, 0))
+        on = (now - 1, now + 600)
+        self.assertEqual(read(on), (1, 1))
+        self.assertEqual(read(on, load=1.0), (None, 0), "a Mac under its cap pays for no count")
+        self.assertEqual(read(on, mac="Laptop"), (None, 0), "the daily Mac keeps its own rule")
+
+    def test_ordinary_ready_takes_the_higher_of_two_counts_a_few_seconds_apart(self):
+        h = heavy.hostload
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "ready.json")
+            took = []
+
+            def at(now, n):
+                return h.ordinary_ready(path, lambda: now, lambda: (took.append(now), (n, 9))[1])
+            self.assertIsNone(at(100.0, 50), "one count opens nothing")
+            self.assertIsNone(at(102.0, 1), "a shared count is no second one")
+            self.assertEqual(at(106.0, 20), 50)
+            self.assertEqual(at(108.0, 1), 50)
+            self.assertEqual(at(112.0, 30), 30)
+            self.assertEqual(took, [100.0, 106.0, 112.0])
+            self.assertIsNone(at(118.0, None), "a count that failed is unknown")
+            self.assertIsNone(at(200.0, 2), "the count before is too old to pair")
+            with open(os.path.join(d, "ready.lock")) as held:
+                h.fcntl.flock(held, h.fcntl.LOCK_EX)
+                self.assertIsNone(at(206.0, 2), "another is counting")
+            with open(path, "w") as f:
+                f.write("{broken")
+            self.assertIsNone(at(207.0, 3))
+            self.assertEqual(at(213.0, 4), 4)
+
+    def test_a_slow_count_is_dated_by_its_end(self):
+        h = heavy.hostload
+        with tempfile.TemporaryDirectory() as d:
+            path, clock = os.path.join(d, "ready.json"), [100.0]
+
+            def slow():
+                clock[0] += 8.0
+                return 2, 0
+            self.assertIsNone(h.ordinary_ready(path, lambda: clock[0], slow))
+            clock[0] += 1.0
+            self.assertIsNone(h.ordinary_ready(path, lambda: clock[0], self.fail), "one second after the first ended is the same lull")
+            clock[0] += 5.0
+            self.assertEqual(h.ordinary_ready(path, lambda: clock[0], slow), 2)
+
+    def test_a_count_that_outlasts_the_trial_opens_nothing(self):
+        h, cores = heavy.hostload, os.cpu_count() or 1
+        with mock.patch.object(h, "background_trial", side_effect=[True, False]), mock.patch.object(h, "ordinary_ready", return_value=1), \
+                mock.patch.object(h.os, "getloadavg", return_value=(6.0 * cores,) * 3):
+            self.assertNotIn("ordinary_ready", h.resources("Server", power=False))
+
+    def test_what_rises_while_the_threads_are_counted_keeps_the_cap(self):
+        h, cores = heavy.hostload, os.cpu_count() or 1
+        for load, idle, shut in ((6.0, 0.5, False), (11.0, 0.5, True), (6.0, 0.05, True)):
+            live = {"load": 6.0, "idle": 0.5}
+
+            def count():
+                live.update(load=load, idle=idle)
+                return 1
+            with mock.patch.object(h, "background_trial", return_value=True), mock.patch.object(h, "ordinary_ready", count), \
+                    mock.patch.object(h, "cpu_sample", lambda: {"idle": live["idle"], "saturated": None}), \
+                    mock.patch.object(h.os, "getloadavg", lambda: (live["load"] * cores,) * 3):
+                r = h.resources("Server", power=False)
+            self.assertEqual((r["gives_way"], r["worker_capped"]), (not shut, shut), (load, idle))
+
     def test_a_settled_reading_opens_no_daily_mac(self):
         r = heavy.hostload.slot_math({"cores": 18, "free_cores": 12.0, "free_gb": 60.0, "per_core": 4.8, "one_per_core": 0.3,
                                       "cpu_busy": 0.1, "slots_used": 0}, "Laptop")

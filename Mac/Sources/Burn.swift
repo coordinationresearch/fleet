@@ -64,6 +64,8 @@ struct Burn: Equatable, Sendable, Codable {
     struct Step: Equatable, Sendable, Codable { var at: Date; var points: Double }
 
     static func from(_ steps: [Step], subs: Int, now: Date, since first: Date? = nil, dark: Date? = nil) -> Burn {
+        // The log's times have no zone: flying west puts its newest lines hours ahead of now.
+        let steps = steps.filter { $0.at <= now }
         var perHour: [Int: Double] = [:]
         // The failing stretch holds no readings, so each window averages the part before it.
         let darkMinutes = dark.map { max(0, now.timeIntervalSince($0) / 60) } ?? 0

@@ -307,10 +307,10 @@ def scan_safe(path):
         return []
 
 
-def git(cwd, *args, check=False, env=None, input=None):
+def git(cwd, *args, check=False, env=None, input=None, timeout=600):
     """git with the repo's hooks and fsmonitor off: a hook can do anything."""
     return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", cwd, *args],
-                          capture_output=True, text=True, errors="surrogateescape", check=check, timeout=600,
+                          capture_output=True, text=True, errors="surrogateescape", check=check, timeout=timeout,
                           env=dict(env or os.environ, GIT_OPTIONAL_LOCKS="0"), input=input)
 
 
@@ -337,12 +337,18 @@ _listing = [0.0, None, None]
 def held_index(found):
     """Each open path and every folder above it. Matching a path against the whole listing took about 6 ms
     with Atlas's 29,000 open paths (2026-12-11), and the temp sweep asks for each of its thousands of entries.
-    The set answers the same question in one lookup per name."""
+    The set answers the same question in one lookup per name.
+    lsof gives a file's real path but a unix socket's as its program bound it, and /var, /tmp and /etc are links into
+    /private. An app's socket in $TMPDIR is listed under /var/folders while the sweep asks about /private/var/folders,
+    so each such path is indexed by both names. Without that the sweep removed a running app's single-instance
+    socket, and a second copy opened on the same database (2026-12-31)."""
     index = set()
-    for f in found:
-        while f and f not in index:
-            index.add(f)
-            f = f.rpartition("/")[0]
+    for listed in found:
+        real = ["/private" + listed] if listed.startswith(("/var/", "/tmp/", "/etc/")) else []
+        for f in [listed, *real]:
+            while f and f not in index:
+                index.add(f)
+                f = f.rpartition("/")[0]
     return index
 
 
@@ -635,6 +641,51 @@ def held(wt, sha, drop_ignored=False):
     return files, regen
 
 
+def first_unsaved(wt, rel, goes):
+    """The first file at or under rel that held would look for in the snapshot, or None. goes says which paths it lets go."""
+    todo = [rel]
+    while todo:
+        rel = todo.pop()
+        if goes(rel):
+            continue
+        full = os.path.join(wt, rel)
+        if not stat.S_ISDIR(lstat(full).st_mode):
+            return rel
+        with os.scandir(full) as entries:
+            todo += [os.path.join(rel, e.name) for e in entries]
+    return None
+
+
+def early_refusal(wt, drop_ignored=False):
+    """Why snapshot or remove_worktree would keep wt, when git can say so without a snapshot, else None, which allows
+    nothing: every check still runs before a removal. A file git ignores is never in the snapshot, and one git call lists
+    those. Without it, a big worktree is walked, hashed and compared in full only to be kept for one such file. Anything
+    held might let go is left to it."""
+    try:
+        check_worktree(wt)
+        if drop_ignored:
+            return None
+        built = built_here(wt)
+
+        def goes(rel):
+            parts = rel.split("/")
+            return any(p in REGENERABLE for p in parts) or built and (BUILT_FILES.fullmatch(rel) is not None or any(
+                BUILT_FOLDERS.fullmatch("/".join(parts[:n])) for n in range(1, len(parts) + 1)))
+        listed = ask(wt, "ls-files", "-o", "-i", "--exclude-standard", "--directory", "-z").split("\0")
+        for rel in filter(None, listed):
+            lost = first_unsaved(wt, rel.rstrip("/"), goes)
+            # A file HEAD has is in the snapshot even when git ignores it and the index dropped it.
+            # The ./ keeps git from reading a name that starts with : as one of its patterns.
+            if lost and git(wt, "check-ignore", "-q", "--", "./" + lost).returncode == 0 \
+                    and not ask(wt, "ls-tree", "-z", "--name-only", "HEAD", "--", "./" + lost):
+                return f"the snapshot doesn't hold {lost}"
+    except Keep as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
+        return f"couldn't be checked ({type(e).__name__})"
+    return None
+
+
 def keep_ref(path, name, sha):
     """Point a new ref at sha, never moving one that exists. Returns the ref's name."""
     failed = 0
@@ -734,8 +785,9 @@ def remove_worktree(path, sha, ref, drop_ignored=False, last=None):
     try:
         files, regen = held(path, sha, drop_ignored)
         check_worktree(path)
-        if lent(path):  # after the snapshot, which takes long enough for a new link
-            raise Keep("another worktree's node_modules links into it")
+        link = lent(path)  # after the snapshot, which takes long enough for a new link
+        if link:
+            raise Keep(LENT + link)
         if busy(path):
             raise Keep("in use")
         if ask(path, "rev-parse", "--verify", ref).strip() != sha:
@@ -909,17 +961,21 @@ def is_entry(path, named):
         return False
 
 
-def cache_worktrees(repos):
+def cache_worktrees(repos, stop=None):
     """[(repo, path, hours)] of the linked worktrees git lists for each of repos (main checkouts) that sit under one of
     CACHE_WORKTREE_ROOTS or a session's scratchpad, are the land queue's checkouts in the temp folder, or are a
-    loose_worktree, each once, with the hours untouched after which it may go."""
+    loose_worktree, each once, with the hours untouched after which it may go. Those found by stop (time.monotonic()),
+    when given."""
     roots = [os.path.realpath(os.path.expanduser(r)) for r in CACHE_WORKTREE_ROOTS]
     tmp = user_temp()
     folders = paradev_folders()
     out, seen = [], set()
     for repo in repos:
+        left = 600 if stop is None else min(600, stop - time.monotonic())
+        if left <= 0:
+            break
         try:
-            r = git(repo, "worktree", "list", "--porcelain", "-z")
+            r = git(repo, "worktree", "list", "--porcelain", "-z", timeout=left)
         except (OSError, subprocess.SubprocessError, ValueError):
             continue
         if r.returncode != 0:
@@ -1119,8 +1175,24 @@ def on_a_share(path, shares):
     return False
 
 
+LENT = "another worktree's node_modules links into it: "  # and the link
+
+
+def still_lent(last, path, now):
+    """True when the link that kept path under UNSAFE_RETRY_HOURS ago still leads into it. lent takes 6 to 8 seconds to find
+    one, after a snapshot, and a busy Mac would do that on every run. The link is read again each time, so a worktree
+    nobody borrows from any more is free at the next run."""
+    link, at = (last.get("link"), last.get("at")) if isinstance(last, dict) else (None, None)
+    if not isinstance(link, str) or not isinstance(at, (int, float)) or not 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
+        return False
+    try:
+        return os.path.islink(link) and passes_through(link, path)
+    except OSError:
+        return False
+
+
 def lent(path):
-    """True when a node_modules in another checkout links into path, so removing path would break that one's packages.
+    """The node_modules in another checkout that links into path, or None: removing path would break that one's packages.
     Forge on 2026-12-27: 30 worktrees linked to one's. Looks in every checkout of path's repo and every one
     REPO_GLOBS names, at its top, two folders down, and beside each package.json git tracks in path's repo. An untracked
     package deeper than that isn't seen: asking git for those took about 90 s a removal. Raises when git can't say."""
@@ -1140,8 +1212,8 @@ def lent(path):
         for folder in folders:
             link = os.path.join(folder, "node_modules")
             if os.path.islink(link) and passes_through(link, path):
-                return True
-    return False
+                return link
+    return None
 
 
 def prune_agent_worktrees(stale_hours):
@@ -1200,6 +1272,9 @@ def prune_agent_worktrees(stale_hours):
                 and 0 <= now - at < UNSAFE_RETRY_HOURS * 3600:
             still_unsafe[path] = last
             continue
+        if still_lent(last, path, now):
+            still_unsafe[path] = last
+            continue
         # Open now, by a listing up to a minute old: skip the git checks and the deep walk (the same day, 484
         # busy skips took 209 minutes). Only a skip comes of it; the fresh check below still decides a removal.
         if busy(path, reuse=BUSY_EARLY_REUSE):
@@ -1213,26 +1288,31 @@ def prune_agent_worktrees(stale_hours):
         on_main = landed(path)
         if (saved_only or not name.startswith("agent-")) and not on_main and not pushed(path):
             continue
-        touched = last_touched(path)
-        if touched is None or (now - touched) / 3600 < hours:
-            continue
-        if busy(path):
-            log("skip_busy", path=path)
-            continue
-        before = gib_free()
-        sha, ref, why = snapshot(path, name)
+        drop_ignored = on_main and not own
+        sha, ref, why = None, None, early_refusal(path, drop_ignored)
+        if not why:
+            touched = last_touched(path)
+            if touched is None or (now - touched) / 3600 < hours:
+                continue
+            if busy(path):
+                log("skip_busy", path=path)
+                continue
+            before = gib_free()
+            sha, ref, why = snapshot(path, name)
         # Taking the snapshot reads the index, so the age is read again, not assumed.
         if not why and not DRY:
             again = last_touched(path)
             why = ("touched since" if again is None or again != touched else None)
             # ParaDev can take in an existing worktree without touching its files, so its list is read again, last.
-            why = why or remove_worktree(path, sha, ref, on_main and not own, last=lambda: (
+            why = why or remove_worktree(path, sha, ref, drop_ignored, last=lambda: (
                 "a ParaDev workspace names it now" if path in loose and not loose_worktree(path, paradev_folders()) else None))
         if why:
             log("skip_unsafe", path=path, reason=why, ref=ref, sha=sha)
             # Only a state the checks saw: a quick read that moved since may have ended the refusal.
             if LASTING_REFUSAL.match(why) and last_touched(path, deep=False) == quick:
                 still_unsafe[path] = {"quick": quick, "at": now, "reason": why, "rules": by}
+            elif why.startswith(LENT):
+                still_unsafe[path] = {"at": now, "reason": why, "link": why[len(LENT):]}
             continue
         if not DRY:
             # The folder is gone, so git drops only its record; a lock, or a folder that came back, makes it refuse. Never `worktree prune`.

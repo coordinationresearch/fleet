@@ -30,7 +30,7 @@ enum States: String, CaseIterable {
         let demo = Model.demo()
         var status = demo.status
         func paired(_ reach: Reach, _ model: Model) -> Pairing { Pairing(mac: Pairing.demoMac(demo.status), reach: reach, model: model) }
-        func kept(_ reach: Reach) -> Pairing { paired(reach, Model(demo: .inbox, status: status, keptFor: Self.keptFor)) }
+        func kept(_ reach: Reach) -> Pairing { paired(reach, Model(demo: .inbox, status: status, fleet: demo.fleet, keptFor: Self.keptFor)) }
         func unpaired(_ reach: Reach) -> Pairing {
             let pairing = Pairing(reach: reach)
             pairing.lastName = "Studio"
@@ -60,9 +60,9 @@ enum States: String, CaseIterable {
         case .nothingWaits:
             status?.workspaces?.removeAll(where: \.isWaiting)
             status?.waitingCount = 0
-            return paired(.fine, Model(demo: .inbox, status: status))
+            return paired(.fine, Model(demo: .inbox, status: status, fleet: demo.fleet))
         case .noParaDev:
-            return paired(.noParaDev, Model(demo: .inbox, status: Status(at: status?.at)))
+            return paired(.noParaDev, Model(demo: .inbox, status: Status(at: status?.at), fleet: demo.fleet))
         case .noStageHook:
             let rows = status?.workspaces
             status?.workspaces = rows?.map {
@@ -72,7 +72,7 @@ enum States: String, CaseIterable {
             }
             status?.waitingCount = nil
             status?.waitingAt = nil
-            return paired(.noStageHook, Model(demo: .inbox, status: status))
+            return paired(.noStageHook, Model(demo: .inbox, status: status, fleet: demo.fleet))
         }
     }
 }

@@ -185,6 +185,14 @@ public struct StartedPress: Decodable, Equatable, Sendable, Identifiable {
     }
 }
 
+extension Status {
+    public var openable: [WorkspaceRow]? {
+        guard let rows = workspaces else { return nil }
+        let listed = Set(rows.map(\.id))
+        return rows + started.filter { $0.workspace.map { !listed.contains($0) } == true }.map { $0.row(projects: projects ?? []) }
+    }
+}
+
 public struct RecentSession: Equatable, Sendable, Identifiable {
     public let row: WorkspaceRow
     public let at: Date?

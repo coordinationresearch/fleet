@@ -56,10 +56,10 @@ struct InboxBlur: View {
     private func dark(_ most: Double) -> some View {
         let stops = (0...8).map { i in
             let t = Double(i) / 8
-            return Gradient.Stop(color: Palette.black.opacity(most * (1 - t * t * (3 - 2 * t))), location: t)
+            return Gradient.Stop(color: Palette.ground.opacity(most * (1 - t * t * (3 - 2 * t))), location: t)
         }
         return VStack(spacing: 0) {
-            Palette.black.opacity(most)
+            Palette.ground.opacity(most)
             LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom).frame(height: Self.inside + Self.past)
         }
     }

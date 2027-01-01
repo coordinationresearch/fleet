@@ -3,28 +3,36 @@ import SwiftUI
 
 
 enum Palette {
-    static let green = Color(red: 69 / 255, green: 218 / 255, blue: 90 / 255)
-    static let red = Color(red: 255 / 255, green: 69 / 255, blue: 58 / 255)
-    static let star = Color(red: 255 / 255, green: 214 / 255, blue: 10 / 255)
-    static let text = Color.white
-    static let secondary = Color.white.opacity(0.6)
-    static let tertiary = Color.white.opacity(0.38)
-    static let rule = Color.white.opacity(0.14)
-    static let quiet = Color.white.opacity(0.82)
-    static let quietDrawn = UIColor(quiet)
+    static let green = byScheme(light: rgb(8, 88, 30), dark: rgb(69, 218, 90))
+    static let greenFill = Color(red: 69 / 255, green: 218 / 255, blue: 90 / 255)
+    static let red = byScheme(light: rgb(164, 8, 10), dark: rgb(255, 69, 58))
+    static let redFill = Color(red: 255 / 255, green: 69 / 255, blue: 58 / 255)
+    static let star = byScheme(light: rgb(158, 104, 0), dark: rgb(255, 214, 10))
+    static let text = byScheme(light: .black, dark: .white)
+    static let secondary = byScheme(light: .black.withAlphaComponent(0.66), dark: .white.withAlphaComponent(0.6))
+    static let tertiary = byScheme(light: .black.withAlphaComponent(0.42), dark: .white.withAlphaComponent(0.38))
+    static let rule = Color(uiColor: ruleDrawn)
+    static let ruleDrawn = twoWays(light: .black.withAlphaComponent(0.14), dark: .white.withAlphaComponent(0.14))
+    static let quiet = Color(uiColor: quietDrawn)
+    static let quietDrawn = twoWays(light: .black.withAlphaComponent(0.8), dark: .white.withAlphaComponent(0.82))
     static let edgeBar = UIColor(secondary)
+    static let ground = byScheme(light: .white, dark: .black)
     static let black = Color.black
-    static let ink = byScheme(light: .black, dark: .white), inkGround = byScheme(light: .white, dark: .black)
+    static let onDark = Color.white
+    static let ink = text, inkGround = ground
     static let inkSecondary = byScheme(light: .black.withAlphaComponent(0.75), dark: .white.withAlphaComponent(0.6))
     static let inkUnderTitle = byScheme(light: .black.withAlphaComponent(0.75), dark: .white.withAlphaComponent(0.85))
-    private static func byScheme(light: UIColor, dark: UIColor) -> Color {
-        Color(uiColor: UIColor { $0.userInterfaceStyle == .light ? light : dark })
+    private static func byScheme(light: UIColor, dark: UIColor) -> Color { Color(uiColor: twoWays(light: light, dark: dark)) }
+    private static func twoWays(light: UIColor, dark: UIColor) -> UIColor {
+        isWidget ? dark : UIColor { @Sendable in $0.userInterfaceStyle == .light ? light : dark }
     }
-    static let lift = Color(white: 0.07)
+    private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> UIColor { UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: 1) }
+    private static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widgets") == true
+    static let lift = byScheme(light: UIColor(white: 0.93, alpha: 1), dark: UIColor(white: 0.07, alpha: 1))
     static let sails = [Color(red: 0.27059, green: 0.78824, blue: 0.42353), Color(red: 0.22745, green: 0.66275, blue: 0.35294).opacity(0.8),
                         Color(red: 0.27451, green: 0.74902, blue: 0.41176).opacity(0.56)]
-    static let well = Color(white: 0.105)
-    static let clearWell = Color.white.opacity(0.105)
+    static let well = byScheme(light: UIColor(white: 0.97, alpha: 1), dark: UIColor(white: 0.105, alpha: 1))
+    static let clearWell = byScheme(light: .black.withAlphaComponent(0.07), dark: .white.withAlphaComponent(0.105))
 
 
     static func color(_ tone: Tone) -> Color {
@@ -51,17 +59,17 @@ enum Palette {
         }
     }
 
-    static let amber = Color(red: 255 / 255, green: 159 / 255, blue: 10 / 255)
+    static let amber = byScheme(light: rgb(128, 56, 0), dark: rgb(255, 159, 10))
 
     static let landing = Color.blue
-    static let cloud = Color.yellow
-    static let saverOut = Color.yellow
+    static let cloud = star
+    static let saverOut = star
     static let saverCheckIn = Color.blue
 
     static func host(_ name: String?) -> Color {
         let named: [String: Color] = [
             "green": green, "teal": Color.teal, "blue": Color.blue, "indigo": Color.indigo, "purple": Color.purple,
-            "pink": Color.pink, "red": red, "orange": Color.orange, "yellow": Color.yellow, "mint": Color.mint,
+            "pink": Color.pink, "red": red, "orange": Color.orange, "yellow": star, "mint": Color.mint,
             "cyan": Color.cyan, "brown": Color.brown,
         ]
         let s = name?.lowercased() ?? ""
@@ -81,7 +89,10 @@ enum Palette {
 
     static func title(_ project: String) -> String { project }
 
-    static func project(_ name: String) -> Color { Color.teal }
+    static func project(_ name: String) -> Color {
+        let bars = [Color.blue, green, Color.indigo, Color.orange, Color.purple, Color.pink, Color.yellow]
+        return name == "Other" ? Color.teal : bars[Project.tileIndex(name, count: bars.count)]
+    }
 }
 
 extension Font {
@@ -214,19 +225,22 @@ enum TabIcon {
         }
     }
 
-    enum Dim {
-        private static let color = UIColor(white: 1, alpha: 0.5)
-        static let inbox = dim(TabIcon.inbox)
-        static let fleet = dim(TabIcon.fleet)
-        static let settings = dim(TabIcon.settings)
-        static let screens: UIImage = {
+    @MainActor
+    struct Dim {
+        private static let day = Dim(.black), night = Dim(.white)
+        static func on(_ scheme: ColorScheme) -> Dim { scheme == .light ? day : night }
+
+        let inbox, fleet, screens, settings: UIImage
+
+        private init(_ bright: UIColor) {
+            let color = bright.withAlphaComponent(0.5)
+            func dim(_ icon: UIImage) -> UIImage { icon.withTintColor(color, renderingMode: .alwaysOriginal) }
+            (inbox, fleet, settings) = (dim(TabIcon.inbox), dim(TabIcon.fleet), dim(TabIcon.settings))
             let configuration = UIImage.SymbolConfiguration(pointSize: 18, weight: .medium, scale: .large)
                 .applying(UIImage.SymbolConfiguration(hierarchicalColor: color))
-            guard let symbol = UIImage(systemName: Symbol.screens, withConfiguration: configuration) else { return UIImage() }
-            return UIGraphicsImageRenderer(size: symbol.size).image { _ in symbol.draw(at: .zero) }.withRenderingMode(.alwaysOriginal)
-        }()
-
-        private static func dim(_ icon: UIImage) -> UIImage { icon.withTintColor(color, renderingMode: .alwaysOriginal) }
+            let symbol = UIImage(systemName: Symbol.screens, withConfiguration: configuration) ?? UIImage()
+            screens = UIGraphicsImageRenderer(size: symbol.size).image { _ in symbol.draw(at: .zero) }.withRenderingMode(.alwaysOriginal)
+        }
     }
 
     private static func draw(_ size: CGSize, _ body: (CGContext) -> Void) -> UIImage {
@@ -250,10 +264,11 @@ enum TabIcon {
 }
 
 enum CountedIcon {
-    static func draw(_ name: String, _ count: Int) -> UIImage {
+    static func draw(_ name: String, _ count: Int, in scheme: ColorScheme) -> UIImage {
+        let traits = UITraitCollection(userInterfaceStyle: scheme == .light ? .light : .dark)
         let configuration = UIImage.SymbolConfiguration(pointSize: 17, weight: .medium, scale: .large)
         guard let symbol = UIImage(systemName: name, withConfiguration: configuration)?
-            .withTintColor(UIColor(Palette.text), renderingMode: .alwaysOriginal) else { return UIImage() }
+            .withTintColor(UIColor(Palette.text).resolvedColor(with: traits), renderingMode: .alwaysOriginal) else { return UIImage() }
         let words = NSAttributedString(string: "\(count)", attributes: [
             .font: UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold), .foregroundColor: UIColor(Palette.black)])
         let text = words.size(), size = CGSize(width: 38, height: 38)
@@ -264,7 +279,7 @@ enum CountedIcon {
             renderer.cgContext.setBlendMode(.clear)
             UIBezierPath(roundedRect: corner.insetBy(dx: -2, dy: -2), cornerRadius: 10.5).fill()
             renderer.cgContext.setBlendMode(.normal)
-            UIColor(Palette.green).setFill()
+            UIColor(Palette.greenFill).setFill()
             UIBezierPath(roundedRect: corner, cornerRadius: 8.5).fill()
             words.draw(at: CGPoint(x: corner.midX - text.width / 2, y: corner.midY - text.height / 2))
         }.withRenderingMode(.alwaysOriginal)
@@ -273,23 +288,36 @@ enum CountedIcon {
 
 struct Glyph: View {
     var width: CGFloat
+    var isGlass = false
     var glow = false
+    @Environment(\.accessibilityReduceTransparency) private var reduced
 
     var body: some View {
         sails
-            .background {
-                if glow { sails.scaleEffect(1.1).blur(radius: width * 0.16).opacity(0.55) }
-            }
+            .background { if glow { sails.scaleEffect(1.1).blur(radius: width * 0.16).opacity(0.55) } }
             .accessibilityHidden(true)
     }
 
     private var sails: some View {
-        Canvas { context, size in
-            for (path, color) in zip(Sails.paths(in: CGRect(origin: .zero, size: size)), Palette.sails) {
-                context.fill(Path(path), with: .color(color))
+        ZStack {
+            ForEach(Sails.paths.indices, id: \.self) { i in
+                if isGlass {
+                    Sail(index: i).fill(Color.white.opacity(reduced ? 1 : Self.whites[i]))
+                        .overlay(Sail(index: i).stroke(Color.white.opacity(0.3), lineWidth: 0.75))
+                } else {
+                    Sail(index: i).fill(Palette.sails[i])
+                }
             }
         }
         .frame(width: width, height: width * Sails.bounds.height / Sails.bounds.width)
+    }
+
+    private static let whites = [0.97, 0.72, 0.44]
+
+    private nonisolated struct Sail: Shape {
+        let index: Int
+
+        func path(in rect: CGRect) -> Path { Path(Sails.paths(in: rect)[index]) }
     }
 }
 
@@ -458,7 +486,7 @@ extension View {
     func noticeGlass(tint: Color? = nil) -> some View {
         self
             .glassEffect((tint.map { Glass.regular.tint($0) } ?? .regular).interactive(), in: .rect(cornerRadius: Metric.noticeRadius))
-            .background(Palette.black.opacity(0.6), in: .rect(cornerRadius: Metric.noticeRadius))
+            .background(Palette.ground.opacity(0.6), in: .rect(cornerRadius: Metric.noticeRadius))
     }
 
     func glassField() -> some View {

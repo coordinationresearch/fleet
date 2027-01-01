@@ -51,25 +51,43 @@ actor PhoneListener {
         case network(String)
         /// It has no `.local` name and no address a phone could reach.
         case noAddress
-        /// The Keychain refused. After a failed `remove` the phone is cut off now, and back when Fleet starts again unless a
-        /// later save works. Every call below tries it again, and this stays until one does.
+        /// The Keychain refused.
         case notSaved
         case stopped
     }
 
-    /// For the pairing sheet.
-    struct Status: Equatable, Sendable {
-        var listening = false
-        var offering = false
-        var phones: [PairedPhone] = []
-        var problem: Problem?
+    /// One code, and what became of it.
+    struct Offer: Equatable, Sendable {
+        enum State: Equatable, Sendable {
+            case open
+            /// An iPhone used it, and its name comes next.
+            case naming
+            case paired(PhoneID)
+            /// Nobody used it in time.
+            case expired
+            /// The iPhone that used it went away first.
+            case left
+            case failed(Problem)
+        }
+        /// The caller's number for it.
+        let ask: Int
+        var state = State.open
     }
 
-    #if FLEET_PUBLIC && !DEBUG
-    static let mayListen = true
-    #else
+    /// For the pairing window.
+    struct Status: Equatable, Sendable {
+        var listening = false
+        var offer: Offer?
+        var phones: [PairedPhone] = []
+        var problem: Problem?
+        /// The iPhone whose removal the Keychain refused. It's cut off now, and back when Fleet starts again unless a later
+        /// save works. Every call below tries it again.
+        var kept: String?
+    }
+
+    /// The iPhone app isn't out, so every build needs -phoneLink, and no release shows a button for an app nobody can get.
+    /// The public release that comes with the app always listens (docs/plans/public-iphone.md, slice 8).
     static let mayListen = CommandLine.arguments.contains("-phoneLink")
-    #endif
 
     private enum Stage: Equatable {
         case knocking
@@ -107,8 +125,9 @@ actor PhoneListener {
     private var lastLink = 0
     /// When each phone's last answers went out, at most `requestsASecond` of them.
     private var answers: [PhoneID: [ContinuousClock.Instant]] = [:]
-    /// Goes up with every offer and every end of one, so a call or timer that waited can tell the offer isn't its own.
-    private var offerNumber = 0
+    /// The highest number heard from the window. A lower one comes too late, and is refused.
+    private(set) var ask = 0
+    private var offer: Offer?
     /// Goes up each time listening stops, so a `listen` that waited can tell it's no longer wanted.
     private var stops = 0
     private var problem: Problem?
@@ -140,8 +159,7 @@ actor PhoneListener {
     // MARK: what the app calls
 
     var status: Status {
-        // A removal that isn't saved comes before any other problem, which may not hide it.
-        Status(listening: ready, offering: book?.offering ?? false, phones: book?.phones ?? [], problem: book?.unsaved == true ? .notSaved : problem)
+        Status(listening: ready, offer: offer, phones: book?.phones ?? [], problem: problem, kept: book?.unsaved)
     }
 
     /// At launch: listens if a phone is paired, and otherwise only reads the Keychain. Throws the store's own error when the
@@ -154,51 +172,62 @@ actor PhoneListener {
         tell()
     }
 
-    /// Opens pairing for 2 minutes and returns what the QR code holds. A new offer ends the one before, and cuts off a phone
-    /// that was still pairing with it.
-    func offer(name: String, addresses: [String]) async throws -> PhoneCode {
+    /// Opens pairing for 2 minutes and returns what the QR code holds. It takes the place of the offer before, and cuts off a
+    /// phone that was still pairing with that one.
+    ///
+    /// The window numbers what it asks for in the order its buttons were pressed, and its calls can arrive in another order.
+    /// So a code from before the window closed can never open after it.
+    func offer(_ n: Int, name: String, addresses: [String]) async throws -> PhoneCode {
+        guard heard(n) else { throw Problem.stopped }
         try open()
         problem = nil
         // Before the wait, or a connection closing meanwhile would find nothing to listen for and stop the listener.
         let now = ContinuousClock.now, life = Duration.seconds(limits.offer)
         guard let key = book?.open(for: life, now: now) else { throw Problem.stopped }
-        offerNumber += 1
-        let number = offerNumber
+        offer = Offer(ask: n)
         cutOffPairing()
         // On the clock the key expires on, which counts sleep and ignores a change to the Mac's time.
         Task { [weak self] in
             try? await Task.sleep(until: now + life, clock: .continuous)
-            await self?.expire(number)
+            await self?.expire(n)
         }
-        do { try await listen() } catch {
-            if offerNumber == number { endOffer() }
+        do {
+            try await listen()
+            guard offer == Offer(ask: n), let bound = listener?.port?.rawValue else { throw Problem.stopped }
+            guard let code = PhoneCode(name: name, port: bound, addresses: addresses, pin: pin, key: key) else { throw Problem.noAddress }
+            tell()
+            return code
+        } catch {
+            if offer?.ask == n { end() }
             throw error
         }
-        guard offerNumber == number, let bound = listener?.port?.rawValue else { throw Problem.stopped }
-        guard let code = PhoneCode(name: name, port: bound, addresses: addresses, pin: pin, key: key) else {
-            endOffer()
-            throw Problem.noAddress
-        }
-        tell()
-        return code
     }
 
-    /// Unlike `endOffer`, it lets a phone that used the key in time finish.
-    private func expire(_ number: Int) {
-        guard offerNumber == number else { return }
-        closeOffer()
+    /// The window closed, or wants another code. A phone that was still pairing is cut off.
+    func endOffer(_ n: Int) { if heard(n) { end() } }
+
+    private func heard(_ n: Int) -> Bool {
+        guard n >= ask else { return false }
+        ask = n
+        return true
+    }
+
+    private func end() {
+        offer = nil
+        book?.closeOffer()
+        cutOffPairing()
         settle()
     }
 
-    private func closeOffer() {
-        offerNumber += 1
+    /// Ends the code only. A phone that used it in time may finish.
+    private func closeOffer(_ n: Int? = nil, as state: Offer.State) {
+        guard offer?.state == .open, n == nil || offer?.ask == n else { return }
+        offer?.state = state
         book?.closeOffer()
     }
 
-    /// The pairing sheet closed. A phone that was still pairing is cut off.
-    func endOffer() {
-        closeOffer()
-        cutOffPairing()
+    private func expire(_ n: Int) {
+        closeOffer(n, as: .expired)
         settle()
     }
 
@@ -213,13 +242,13 @@ actor PhoneListener {
         answers[id] = nil
         defer { settle() }
         do { try book?.remove(id) } catch { throw Problem.notSaved }
-        if problem == .notSaved { problem = nil }
     }
 
     func update(_ readings: PhoneReadings) { self.readings = readings }
 
     func stop() {
-        closeOffer()
+        offer = nil
+        book?.closeOffer()
         for n in links.keys { close(n) }
         stopListening(.stopped)
         settle()
@@ -271,14 +300,19 @@ actor PhoneListener {
             untilReady.forEach { $0.resume() }
             untilReady = []
         case .failed(let error), .waiting(let error):
-            let why: Problem = error == .posix(.EADDRINUSE) ? .portTaken : .network("\(error)")
+            let why: Problem = error == .posix(.EADDRINUSE) ? .portTaken : .network(Self.words(error))
             problem = why
             // Its code can't be used now. A phone that's already connected keeps its connection.
-            closeOffer()
+            closeOffer(as: .failed(why))
             stopListening(why)
             tell()
         default: break
         }
+    }
+
+    /// "Network is down", where the error's own description starts with "POSIXErrorCode(rawValue: 50)".
+    static func words(_ error: NWError) -> String {
+        if case .posix(let code) = error { String(cString: strerror(code.rawValue)) } else { "\(error)" }
     }
 
     private func stopListening(_ why: Problem) {
@@ -339,6 +373,7 @@ actor PhoneListener {
         switch book?.admit(knock) {
         case .pairing:
             links[n]?.stage = .naming
+            offer?.state = .naming
             limit(n, to: limits.request)
             readFrame(n) { $0.named(n, $1) }
             tell()
@@ -354,12 +389,15 @@ actor PhoneListener {
     private func named(_ n: Int, _ data: Data) {
         guard links[n]?.stage == .naming, let request = try? PhoneWire.decode(PairRequest.self, from: data) else { return close(n) }
         guard let answer = try? book?.pair(name: request.name), let body = try? PhoneWire.encode(answer) else {
-            problem = .notSaved
+            offer?.state = .failed(.notSaved)
             return close(n)
         }
-        if problem == .notSaved { problem = nil }
+        // Paired, so closing the window or a new code no longer cuts it off before its key arrives.
+        links[n]?.stage = .paired(answer.id)
+        offer?.state = .paired(answer.id)
         send(n, body, failed: { me in
             // It never got the key, so nothing could use this record.
+            if me.offer?.state == .paired(answer.id) { me.offer?.state = .left }
             try? me.book?.remove(answer.id)
             me.settle()
         }) { $0.finish(n, within: $0.limits.pairing) }
@@ -480,6 +518,8 @@ actor PhoneListener {
         guard let link = links.removeValue(forKey: n) else { return false }
         link.connection.stateUpdateHandler = nil
         link.connection.forceCancel()
+        // One phone at most is naming, and a new code or the end of this one takes `offer` away before cutting it off.
+        if link.stage == .naming, offer?.state == .naming { offer?.state = .left }
         return true
     }
 }

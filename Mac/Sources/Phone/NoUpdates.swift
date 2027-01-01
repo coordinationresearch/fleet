@@ -11,3 +11,8 @@ struct FooterVersion: View {
     var follows = false
     var body: some View { EmptyView() }
 }
+
+/// Pairing starts on the Mac (PairView.swift).
+struct PairPhoneButton: View {
+    var body: some View { EmptyView() }
+}

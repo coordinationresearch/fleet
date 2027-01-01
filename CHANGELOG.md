@@ -2,6 +2,48 @@
 
 What each release of Fleet changed, newest first.
 
+## 0.7.2, 2027-01-01
+
+### What you'll notice
+
+Fleet 0.7.2 shows your own Mac's load with no repo to clone, and uses less of its processor.
+
+- The Macs item shows this Mac's load and memory right after you download Fleet. All it needs is Xcode's command line tools.
+- Each Mac in the Macs popover shows its last two hours of CPU and GPU, with memory beside them, once the collector is installed.
+- Fleet's popovers stop drawing a minute after you close them, so Fleet uses much less of your Mac's processor.
+
+### All changes
+
+#### Improved
+
+- **Build timing.** `heavy`'s log now counts the time a Mac spent asleep, and records when each command it runs on your own Mac starts.
+- **Disk guard.** If you turned it on, it now removes finished worktrees in repos whose main branch has another name, and ended sessions' temp folders sooner when space is low.
+- **Idle Xcode builds.** When space is low, Disk guard now also clears builds nobody has used for a while from worktrees in `~/Library/Caches`.
+- **Last words.** The stage hook can now give ParaDev's sidebar what each session last asked or reported. Run `hooks/install.sh` again to update.
+- **Lighter while closed.** Fleet's popovers stop drawing a minute after you close them, so Fleet uses much less of your Mac's processor.
+- **Load over time.** Each Mac in the Macs popover shows its last two hours of CPU and GPU, with memory beside them. Without the collector installed, it's the last 10 minutes.
+- **Shorter disk checks.** Disk guard now rules out a worktree it can't safely remove in about a second, where it used to copy and compare every file first.
+- **Your Mac without setup.** The Macs item shows this Mac's load and memory right after you download Fleet, with no repo to clone. It needs Xcode's command line tools.
+
+#### Fixed
+
+- **Burn after a flight.** Readings dated ahead of the clock no longer add to the rate or make a stopped log look current.
+- **Burn.** Fleet now counts quota used between a weekly reset and the first reading after it, even when it misses the zero reading.
+- **Charging time.** Battery now shows when your Mac will reach its charge limit and draws the dashed line to that percentage.
+- **Claude turned off.** On a Mac without claude-swap, turning off Claude in CodexBar now lets the menu bar show what's left on Codex or Devin.
+- **Dated times.** The stage hook now reads a time that comes after its date, such as "tomorrow, January 1, 3:00 PM".
+- **Finds new ParaDev installs.** The stage hook and Pipeline now look in ParaDev's current folder too.
+- **Last hour's lands.** Pipeline shows a dash instead of an old count while GitHub isn't answering.
+- **Old usage readings.** Quotas' footer says from when its oldest reading is when an account or service stops answering.
+- **Pipeline crash.** Opening Pipeline no longer quits Fleet when you merged in a repo that shares a project's name.
+- **Pipeline's old readings.** Landing and Sessions say how old their numbers are when reads fail, and which Mac's starts are missing.
+- **Running apps' sockets.** Disk guard no longer deletes a running app's socket from the temp folder, which could let a second copy of the app open.
+- **Same usernames.** Two Claude accounts whose emails start the same way now keep separate histories in Quotas.
+- **Seven-day totals.** Pipeline's 7d tile now counts the same hours as the chart below it.
+- **Spend.** The closed Spend card's 30-day and 90-day totals now include today's live Claude spend, as the open card's do.
+- **Waiting questions.** A session stays in Grill, Quick, Review or Peek when several background tasks finish in one turn, instead of moving to Running.
+- **Worktree tests.** Macs offers Stop for a runaway test in a scratch worktree, or in the copy sent to another Mac.
+
 ## 0.7.1, 2026-12-31
 
 ### What you'll notice

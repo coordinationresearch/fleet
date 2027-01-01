@@ -297,7 +297,7 @@ struct LivePace: Equatable, Sendable, Codable {
         guard hours >= 1 else { return nil }
         let window = [120, 720, 1440].last { Double($0) <= hours * 60 } ?? 120
         let since = now.addingTimeInterval(-Double(window) * 60)
-        let points = steps.reduce(0) { $0 + ($1.at > since ? $1.points : 0) }
+        let points = steps.reduce(0) { $0 + ($1.at > since && $1.at <= now ? $1.points : 0) }
         guard let dollars = series.usdMinutes[window], dollars > 1, points > 0 else { return nil }
         return LivePace(pointsPerDollar: points / dollars, hours: Double(window) / 60, capacity: Double(subs) * 100 / 168)
     }

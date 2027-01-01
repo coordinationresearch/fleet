@@ -140,6 +140,7 @@ struct ItemPopover: View {
     var body: some View {
         // No other iPhone is 500 points across.
         PhoneFit(design: item.width, width: width, most: isBeside || width > 500 ? 0.92 : .infinity) { popover }
+            .pictureGrays()
             .environment(\.controlsOn, false)
             .environment(\.cardsOpen, expandAll)
             .environment(\.foldsFade, foldsFade)

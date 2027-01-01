@@ -248,7 +248,35 @@ enum BatteryMath {
         return nil
     }
 
-    /// Minutes to full while charging, from the last 5 minutes' charge rate, else macOS's estimate.
+    struct Charge: Equatable, Sendable {
+        let target: Int
+        let minutes: Double
+        let source: String
+        var destination: String { target == 100 ? "full" : "\(target)%" }
+        var time: String { "\(destination) in \(BatteryMath.words(minutes))" }
+    }
+
+    /// Reserve macOS's estimate for 100%. For a lower target use the watts going into the battery.
+    static func charge(_ r: BatteryReading, to target: Int, recent: [BatterySample], now: Double) -> Charge? {
+        if target == 100 {
+            return minutesToFull(r, recent: recent, now: now).map {
+                Charge(target: 100, minutes: $0.minutes, source: $0.averaged ? "5-min rate" : "macOS")
+            }
+        }
+        guard r.state == .charging, (1..<100).contains(target), r.pct < target,
+              let have = r.remainingWh, have >= 0, let full = r.fullWh else { return nil }
+        let needed = full * Double(target) / 100 - have
+        guard needed > 0 else { return nil }
+        let avg = average(recent, now: now, where: { $0.ac && $0.batt > 0 })
+            .flatMap { $0.isFinite && $0 > 0.1 ? $0 : nil }
+        let rate = avg ?? r.batteryW
+        guard rate.isFinite, rate > 0.1 else { return nil }
+        let minutes = needed / rate * 60
+        guard minutes < Double(Int.max) else { return nil }
+        return Charge(target: target, minutes: minutes, source: avg == nil ? "current rate" : "5-min rate")
+    }
+
+    /// Minutes to full from macOS, falling back to the last 5 minutes' charge rate.
     static func minutesToFull(_ r: BatteryReading, recent: [BatterySample], now: Double) -> (minutes: Double, averaged: Bool)? {
         guard r.state == .charging else { return nil }
         // macOS's estimate first: charging slows near full (the current tapers once the cell reaches

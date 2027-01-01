@@ -18,6 +18,13 @@ import Observation
     private(set) var statusTrouble = ReadTrouble()
     private(set) var loading = false
 
+    /// The Fleet tab's cards, and why the last read of them failed.
+    private(set) var fleet = FleetReading()
+    private(set) var fleetTrouble = ReadTrouble()
+    private(set) var fleetLoading = false
+    /// The app has a Mac to read.
+    var hasToken: Bool { false }
+
     var listSort = ListSort(in: .standard) {
         didSet { if demo == nil { listSort.keep(in: .standard) } }
     }
@@ -35,22 +42,28 @@ import Observation
     private let keptFor: TimeInterval
 
     /// `keptFor` draws a demo as a reading kept from before, which nothing newer replaced.
-    init(demo: Demo? = nil, status: Status? = nil, keptFor: TimeInterval? = nil) {
+    init(demo: Demo? = nil, status: Status? = nil, fleet: FleetReading = FleetReading(), keptFor: TimeInterval? = nil) {
         self.demo = demo
         self.status = status
+        self.fleet = fleet
         self.keptFor = keptFor ?? 0
         if keptFor != nil { statusKeptAt = status?.at }
         if let status { waiting = WaitingCount(status, fetchedAt: status.at, failed: keptFor != nil) }
     }
 
-    /// The reading in demo.json.
+    /// The reading in demo.json as if made now, and the Fleet tab's invented ones at the same time (FleetDemo.swift).
     static func demo() -> Model {
+        let now = Date.now
         let data = Bundle.main.url(forResource: "demo", withExtension: "json").flatMap { try? Data(contentsOf: $0) }
-        return Model(demo: .inbox, status: data.flatMap { try? Status.decode($0) })
+        let status = data.flatMap { try? Status.decode(Data(FleetDemo.inbox(String(decoding: $0, as: UTF8.self), now: now).utf8)) }
+        return Model(demo: .inbox, status: status, fleet: .demo(at: now))
     }
 
     var projects: [Project] { status?.projects ?? [] }
     var queue: Queue { status.map { Queue($0) } ?? Queue() }
+
+    /// Reads the cards. The demo's stand still.
+    func refreshFleet() async {}
 
     func now(_ date: Date) -> Date { demo == nil ? date : status?.at?.addingTimeInterval(keptFor) ?? date }
 

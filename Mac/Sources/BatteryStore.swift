@@ -79,7 +79,7 @@ final class BatteryStore {
 
     /// A store with a fixed reading and history, for snapshots and tests. It reads and writes nothing.
     init(reading: BatteryReading, recent: [BatterySample], day: [BatterySample], users: [EnergyUser], now: Date, saver: SaverState? = nil,
-         awake: AwakeState? = nil, gauging: Bool = false, week: [BatteryHour]? = nil, days: [BatteryHour] = []) {
+         awake: AwakeState? = nil, limit: Int? = ChargeLimit.standard, gauging: Bool = false, week: [BatteryHour]? = nil, days: [BatteryHour] = []) {
         self.gauging = gauging
         saverReader = nil
         awakeReader = nil
@@ -91,7 +91,7 @@ final class BatteryStore {
         limits = nil
         defaults = nil
         topUp = ChargeTopUp()
-        limit = ChargeLimit.standard
+        self.limit = limit
         self.reading = reading
         self.recent = recent
         self.day = day
@@ -163,8 +163,10 @@ final class BatteryStore {
         reading.flatMap { BatteryMath.minutesLeft($0, recent: recent, now: (updatedAt ?? .now).timeIntervalSince1970) }
     }
 
-    var minutesToFull: (minutes: Double, averaged: Bool)? {
-        reading.flatMap { BatteryMath.minutesToFull($0, recent: recent, now: (updatedAt ?? .now).timeIntervalSince1970) }
+    var chargeEstimate: BatteryMath.Charge? {
+        guard let reading else { return nil }
+        // No limit to read is macOS without one, which charges to full.
+        return BatteryMath.charge(reading, to: toppingUp || gauging ? 100 : limit ?? 100, recent: recent, now: (updatedAt ?? .now).timeIntervalSince1970)
     }
 
     var today: (wh: Double, onBattery: Double) {
@@ -210,7 +212,7 @@ final class BatteryStore {
         // change in System Settings.
         if limitUnread || minute { readLimit() }
         if minute {
-            gauging = limits?.gauging() ?? false
+            if let limits { gauging = limits.gauging() }
             refreshSaver()
             var sample = sample
             sample.top = energy.top()

@@ -483,5 +483,50 @@ class Filing(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(stage.STATE)), ["log"])
 
 
+class ForTheSidebar(unittest.TestCase):
+    """`said`, which ParaDev's sidebar shows under each session's name."""
+
+    setUp, tearDown, fake = Filing.setUp, Filing.tearDown, Filing.fake
+
+    def said(self):
+        with patch.object(sys, "argv", ["session-stage.py", "said"]), patch("sys.stdout", io.StringIO()) as out, \
+                patch.object(stage, "cli", side_effect=AssertionError("said ran the CLI")):
+            stage.main()
+        got = json.loads(out.getvalue())
+        self.assertEqual(got["v"], 1)
+        return got["rows"]
+
+    def test_a_reply_gives_its_closing_line(self):
+        self.fake("🔧 Fix login")
+        stage.apply(WS, "submit", "", self.now - 60, prompt="fix the login")
+        stage.apply(WS, "stop", "Quick: merge the fix? Say yes.", self.now)
+        row = self.said()[WS]
+        self.assertEqual((row["kind"], row["at"], row["line"]), ("stop", self.now, "Quick: merge the fix? Say yes."))
+        self.assertLessEqual({"asked", "asked_at"}, set(row), "the sidebar drops every row when one lacks these")
+
+    def test_a_running_turn_gives_the_agents_newest_words(self):
+        self.fake("🔧 Fix login")
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now + 5))
+        path = transcript({"type": "assistant", "timestamp": at,
+                           "message": {"content": [{"type": "text", "text": "Reading the login\nform."}]}})
+        stage.apply(WS, "submit", "", self.now, prompt="fix the login", transcript=path)
+        row = self.said()[WS]
+        self.assertEqual((row["kind"], row["line"]), ("submit", "Reading the login form."))
+        os.remove(path)
+        self.assertEqual(self.said()[WS]["line"], "", "a transcript that's gone costs only the words")
+
+    def test_a_turn_that_failed_keeps_its_last_line(self):
+        with open(os.path.join(stage.STATE, WS + ".name.json"), "w") as f:
+            json.dump({"last_kind": "stop", "failed": True, "line": "API Error: 500", "said_at": self.now}, f)
+        row = self.said()[WS]
+        self.assertEqual(row["kind"], "failed")
+        self.assertTrue(row["line"])
+
+    def test_a_workspace_quiet_for_a_month_has_no_row(self):
+        with open(os.path.join(stage.STATE, WS + ".name.json"), "w") as f:
+            json.dump({"last_kind": "stop", "line": "Done: shipped.", "said_at": self.now - 31 * 86400}, f)
+        self.assertEqual(self.said(), {})
+
+
 if __name__ == "__main__":
     unittest.main()

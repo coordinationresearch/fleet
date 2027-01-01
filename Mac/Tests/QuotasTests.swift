@@ -105,6 +105,32 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(subs.map(\.name), ["dev", "dev@example.org", "solo", "dev@example.com", "account 17"])
     }
 
+    func testAnAccountCswapStoppedReadingIsDated() throws {
+        let json = """
+        {"accounts": [
+          {"number": 1, "alias": "a", "usageStatus": "ok", "usageAgeSeconds": 600, "usage": {"sevenDay": {"pct": 5}}},
+          {"number": 2, "alias": "b", "usageStatus": "ok", "usageAgeSeconds": 3000, "usage": {"sevenDay": {"pct": 6}}},
+          {"number": 3, "alias": "c", "usageStatus": "relogin_required", "lastGoodFetchedAt": "2020-01-01T00:00:00Z", "lastGoodUsage": {"sevenDay": {"pct": 7}}}
+        ]}
+        """
+        let subs = try Parse.claudeSubs(cswap: Data(json.utf8), now: now)
+        XCTAssertEqual(subs.map(\.readAt), [nil, now.addingTimeInterval(-3000), nil], "a signed-out account already says when it was read")
+        let oldest = Sub.oldestRead(subs, readAt: [.claude: now])
+        XCTAssertEqual(QuotasView.usageRead(now, oldest: oldest), "Usage \(Format.time(now)), some from \(LoginNotice.past(now.addingTimeInterval(-3000), now: now))")
+        XCTAssertEqual(QuotasView.usageRead(now, oldest: now.addingTimeInterval(-600)), "Usage \(Format.time(now))")
+    }
+
+    func testTwoUnaliasedAccountsWithOneUsernameKeepTheirOwnNames() throws {
+        let a = #"{"number": 3, "email": "dev@a.example"}"#, b = #"{"number": 8, "email": "dev@b.example"}"#
+        func names(_ list: String...) throws -> [Int: String] {
+            let subs = try Parse.claudeSubs(cswap: Data("{\"accounts\": [\(list.joined(separator: ", "))]}".utf8), now: now)
+            return Dictionary(uniqueKeysWithValues: subs.map { ($0.slot ?? 0, $0.name) })
+        }
+        XCTAssertEqual(try names(a, b), [3: "dev", 8: "account 8"])
+        XCTAssertEqual(try names(b, a), [3: "dev", 8: "account 8"])
+        XCTAssertEqual(try names(a, b, #"{"number": 9, "alias": "account 8"}"#), [3: "dev", 8: "account 8#", 9: "account 8"])
+    }
+
     func testFableLimitReadsFromScoped() throws {
         let json = """
         {"accounts": [
@@ -857,6 +883,8 @@ final class QuotasTests: XCTestCase {
         XCTAssertFalse(dead.covers(120))
         XCTAssertEqual(dead.stopped, steps.last?.at)
         XCTAssertNil(dead.rate(picked: 120))
+        let future = Burn.Step(at: dead.now.addingTimeInterval(1), points: 20)
+        XCTAssertEqual(Burn.from(steps + [future], subs: 7, now: dead.now), dead, "a line dated ahead of the clock")
     }
 
     func testHeaderSaysHowLongUntilDryWithin48Hours() {

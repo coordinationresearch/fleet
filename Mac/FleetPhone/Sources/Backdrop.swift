@@ -2,8 +2,11 @@ import SwiftUI
 
 struct Backdrop: View {
     enum Ground {
+        case welcome
+        case screens
         case cards
         case words
+        case labels
         case page
     }
 
@@ -11,9 +14,17 @@ struct Backdrop: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Palette.lift, Palette.black], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.45))
+            PlainGround()
         }
         .ignoresSafeArea()
+    }
+
+}
+
+
+struct PlainGround: View {
+    var body: some View {
+        LinearGradient(colors: [Palette.lift, Palette.ground], startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.45))
     }
 }
 

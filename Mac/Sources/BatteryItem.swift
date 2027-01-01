@@ -20,7 +20,7 @@ enum BatteryItem {
 
 #if os(macOS)
 /// The Battery menu bar item, for the Mac Fleet runs on. On the charger and not charging it's a
-/// battery icon. Charging adds a bolt, the percent, and time to full. On battery it's the percent
+/// battery icon. Charging adds a bolt, the percent, and time to the charge target. On battery it's the percent
 /// over time left. Draining on the charger adds an orange bolt, with the numbers in the label color. Against the charge
 /// limit (ChargeLimit): holding at it or coming down to it on the charger is the plain icon with a tick at the limit
 ///, and a limit that isn't holding (LimitState.notHolding)
@@ -54,10 +54,10 @@ final class BatteryItemController {
     private func show() {
         guard let button = item.button else { return }
         let r = store.reading
-        let left = store.minutesLeft?.minutes, toFull = store.minutesToFull?.minutes
+        let left = store.minutesLeft?.minutes, charge = store.chargeEstimate
         let limit = store.limitState
         let saver = store.saver?.mode
-        let image = Self.image(r, minutes: r?.state == .charging ? toFull : left, limit: limit, saver: saver)
+        let image = Self.image(r, minutes: r?.state == .charging ? charge?.minutes : left, limit: limit, saver: saver)
         button.image = image
         button.imagePosition = .imageOnly
         // The fill already holds macOS's padding, so the item is exactly the image's width.
@@ -81,14 +81,14 @@ final class BatteryItemController {
             button.toolTip = "\(r.pct)%, draining on the charger, so macOS's charge to full to recalibrate waits"
                 + (left.map { ", \(BatteryMath.words($0)) left" } ?? "") + ", \(draw)."
         case (.calibrating(let l), _): button.toolTip = "\(r.pct)%, macOS charging to full to recalibrate the battery, then back to the \(l)% limit"
-            + (toFull.map { ", full in \(BatteryMath.words($0))" } ?? "") + ", \(draw)."
+            + (charge.map { ", " + $0.time } ?? "") + ", \(draw)."
         default: break
         }
         if limit != .none { return }
         switch r.state {
         case .ac: button.toolTip = "\(r.pct)%, on the charger, \(draw)."
-        case .charging where r.toppingOff: button.toolTip = "100%, topping off the last few percent" + (toFull.map { ", done in \(BatteryMath.words($0))" } ?? "") + ", \(draw)."
-        case .charging: button.toolTip = "\(r.pct)%, charging" + (toFull.map { ", full in \(BatteryMath.words($0))" } ?? "") + ", \(draw)."
+        case .charging where r.toppingOff: button.toolTip = "100%, topping off the last few percent" + (charge.map { ", done in \(BatteryMath.words($0.minutes))" } ?? "") + ", \(draw)."
+        case .charging: button.toolTip = "\(r.pct)%, charging" + (charge.map { ", " + $0.time } ?? "") + ", \(draw)."
         case .battery: button.toolTip = "\(r.pct)% on battery" + (left.map { ", \(BatteryMath.words($0)) left" } ?? "") + ", \(draw)."
         case .draining: button.toolTip = "\(r.pct)%, draining on the charger" + (left.map { ", \(BatteryMath.words($0)) left" } ?? "") + ", \(draw)."
         }
@@ -247,7 +247,7 @@ enum SaverMark {
     /// doesn't use it: color there means warnings only.
     static func color(_ mode: String?) -> PlatformColor? {
         switch mode {
-        case "out": .saverOut
+        case "out": .saverOutMark
         case "check-in": .saverCheckIn
         default: nil
         }

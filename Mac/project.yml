@@ -9,8 +9,10 @@ settings:
   base:
     ARCHS: arm64
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.7.1"
-    CURRENT_PROJECT_VERSION: "8"
+    MARKETING_VERSION: "0.7.2"
+    CURRENT_PROJECT_VERSION: "9"
+    # The iPhone app's. Use one of your own to sign it: a bundle ID belongs to one team.
+    FLEET_PHONE_BUNDLE_ID: org.coordinationresearch.fleet.phone
     # Ad-hoc signing builds anywhere. Set DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY to sign with your own team.
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
@@ -82,6 +84,8 @@ targets:
     sources:
       - path: Tests
         excludes: [Fixtures]
+      # The iPhone app's invented readings, which FleetDemoTests reads as the Mac's own.
+      - PublicPhone/FleetDemo.swift
       - path: Tests/Fixtures
         buildPhase: resources
     dependencies:
@@ -102,20 +106,29 @@ targets:
       - FleetPhone/Sources/Cards.swift
       - FleetPhone/Sources/Design.swift
       - FleetPhone/Sources/EdgeBlur.swift
+      - FleetPhone/Sources/FleetBars.swift
+      - FleetPhone/Sources/FleetScreens.swift
+      - FleetPhone/Sources/FleetTab.swift
       - FleetPhone/Sources/Inbox.swift
       - FleetPhone/Sources/InboxBar.swift
       - FleetPhone/Sources/ProjectTile.swift
       - FleetPhone/Sources/ProjectsView.swift
+      - FleetPhone/Sources/PushedPage.swift
       - FleetPhone/Sources/ScrollBarEnds.swift
+      # The bars' corners, which FleetKit has too and keeps to itself.
+      - Sources/BarShape.swift
       - Icon/AppIcon.icon
+      - Privacy/PrivacyInfo.xcprivacy
     dependencies:
+      # The Mac's own popovers, for the item screens.
+      - target: FleetKit
       - package: FleetPhoneKit
     settings:
       base:
         PRODUCT_NAME: Fleet
         # The module keeps the target's name, apart from the Mac app's.
         PRODUCT_MODULE_NAME: FleetPhone
-        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.phone
+        PRODUCT_BUNDLE_IDENTIFIER: $(FLEET_PHONE_BUNDLE_ID)
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
@@ -137,6 +150,8 @@ targets:
       - path: Sources
         # The Mac app's updates and README pictures. Sources/Phone/NoUpdates.swift stands in for the first.
         excludes: [Updates.swift, Screenshots.swift]
+      # Apple reads one beside each program in the app.
+      - Privacy/PrivacyInfo.xcprivacy
     scheme: {}
     settings:
       base:

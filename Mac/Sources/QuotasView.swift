@@ -103,7 +103,7 @@ struct QuotasView: View {
             UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
             // The key's hint comes last, since it shows only while ⌘ is down and would push the version aside.
             HStack(alignment: .lastTextBaseline, spacing: 6) {
-                HStack(alignment: .lastTextBaseline, spacing: 4) { Text(fetched).monospacedDigit(); FooterVersion() }
+                HStack(alignment: .lastTextBaseline, spacing: 4) { Text(fetched).monospacedDigit(); FooterVersion(); PairPhoneButton() }
                 KeyHint("Refresh", "r").foregroundStyle(.secondary)
             }
             .font(.caption2).foregroundStyle(.tertiary)
@@ -287,12 +287,21 @@ struct QuotasView: View {
     }
 
     private var fetched: String {
-        let usageRead: String = store.updatedAt.map { "Usage \(Format.time($0))" } ?? "Usage not read"
+        let usageRead: String = store.updatedAt.map {
+            Self.usageRead($0, oldest: Sub.oldestRead(store.all.filter { !$0.needsLogin }, readAt: store.readAt))
+        } ?? "Usage not read"
         let usage: String = store.refreshing ? "Usage updating…" : usageRead
         let spend: String = store.spendUpdatedAt.map { "spend \(Format.time($0))" } ?? (store.spendLoading ? "spend loading…" : "spend not read")
         // Said once: in the headline when there's no reading to lead with.
         let problem: String = headlinesProblem ? "" : store.problem.map { " · \($0)" } ?? ""
         return "\(usage) · \(spend)\(problem)"
+    }
+
+    /// A refresh keeps the last reading of an account it couldn't read, so an old one says so beside the refresh's time.
+    static func usageRead(_ at: Date, oldest: Date?) -> String {
+        let usage = "Usage \(Format.time(at))"
+        guard let oldest, at.timeIntervalSince(oldest) > Sub.oldRead else { return usage }
+        return usage + (oldest == .distantPast ? ", some not read" : ", some from \(LoginNotice.past(oldest, now: at))")
     }
 
     // MARK: rows

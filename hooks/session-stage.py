@@ -2306,7 +2306,7 @@ def cron_lives(seen, began):
 
 def timed(command):
     """Whether a background command is a timer: it waits on the clock itself, or runs a script on this Mac that does."""
-    if TIMER.search(command):
+    if TIMER.search(command) or clock_only(command):  # clock_only: "date; sleep 5400; date", with nothing else beside it.
         return True
     for m in TIMER_FILE.finditer(command):
         path = m.group(2)
@@ -2687,6 +2687,84 @@ SWEEP_LIMIT = 140
 
 
 
+SAID_DAYS, SAID_MAX = 30, 900
+
+
+def said_text(text, most):
+    """Text on one line, cut to `most` characters at a word."""
+    t = " ".join((text or "").split())
+    return t if len(t) <= most else t[:most].rsplit(" ", 1)[0] + "…"
+
+
+
+
+def said_tail(path):
+    """The agent's newest words and his newest own prompt in a transcript's last 1 MB, each (epoch, text) or None."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 1_000_000))
+        tail = f.read()
+    agent = his = None
+    for l in reversed(tail.splitlines()):
+        if agent and his:
+            break
+        if b'"tool_result"' in l or b'"text"' not in l and b'"user"' not in l:  # Most records: skip parsing them.
+            continue
+        try:
+            o = json.loads(l)
+            if o.get("isSidechain") or o.get("isMeta") or o.get("isCompactSummary"):
+                continue
+            c, at = o["message"]["content"], stamp_of(o.get("timestamp"))
+            if isinstance(c, list):
+                c = "\n".join(p["text"] for p in c if p.get("type") == "text")
+            if at is None or not c.strip():
+                continue
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+        if o.get("type") == "assistant":
+            agent = agent or (at, c)
+        elif o.get("type") == "user" and owner_wrote(c):
+            his = his or (at, c)
+    return agent, his
+
+
+
+
+def said_command(args):
+    """`session-stage.py said`: one JSON line, {"v": 1, "rows": {<ws id>: {"kind", "at", "line", "asked", "asked_at"}}},
+    for each workspace with an event in the last SAID_DAYS. ParaDev's sidebar shows it under a session's name. `line` is the
+    reply's closing line, or while a turn runs (`kind` "submit") the agent's newest words in it, and `at` is when that
+    was said. This copy keeps no prompts, so `asked` is always "". Read-only. Exits 1 when the state folder can't be
+    listed."""
+    try:
+        names = sorted(os.listdir(STATE))
+    except FileNotFoundError:  # No session has run here since the install.
+        names = []
+    except OSError as e:
+        sys.exit(f"session-stage: can't list {STATE}: {e.strerror}")
+    since, rows = time.time() - SAID_DAYS * 86400, {}
+    for n in names:
+        ws_id = n[:-len(".name.json")]
+        if not n.endswith(".name.json") or not SAFE_ID.fullmatch(ws_id):
+            continue
+        st = load_names(ws_id)
+        st = st if isinstance(st, dict) else {}
+        kind, at = "failed" if st.get("failed") is True else st.get("last_kind"), st.get("said_at")
+        if kind not in ("stop", "submit", "failed") or not isinstance(at, (int, float)) or at < since:
+            continue
+        line = "" if kind == "submit" else st.get("line")
+        if kind == "submit":
+            try:
+                agent, _ = said_tail(st.get("transcript") or "")
+            except OSError:
+                agent = None
+            if agent and agent[0] >= at:
+                at, line = agent
+        rows[ws_id] = {"kind": kind, "at": at, "line": said_text(line if isinstance(line, str) else "", SAID_MAX),
+                       "asked": "", "asked_at": None}
+    print(json.dumps({"v": 1, "rows": rows}), flush=True)
+
+
 KEEP = object()
 
 
@@ -3026,7 +3104,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     given = ws_id, kind, line, stamp, prompt, transcript, swept, look, put_up, rollout
     blocked = os.path.exists(os.path.join(STATE, ws_id + ".blocked"))
     mine = kind == "submit" and owners(prompt)
-    chap = False
+    chap = sent = False
     known = load_names(ws_id)
     answered_stop = replied(ws_id, known)
     # A check-in's Peek or Review holds until his next own prompt, whatever later turns end on. Both
@@ -3054,7 +3132,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
     first_run = (kind == "submit" and ws is not None and "automation" not in known
                  and (ws.get("tags") or "").lower() == AUTOMATION)
     cron = bool(known.get("automation")) or first_run
-    answered = bool(known.get("answered")) or (cron and mine and not first_run)
+    answered = bool(known.get("answered")) or (cron and (mine or sent) and not first_run)
     new_page = kind == "page" and put_up
     page = not (cron and not answered) and (new_page or (not mine and known.get("page")))
     seen = False
@@ -3103,7 +3181,7 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
             os.replace(tmp, os.path.join(STATE, ws_id + ".held"))
             return RUN
     # A workspace he parked stays there until he writes to it himself.
-    if ws and not mine and stage_now(ws, known.get("icon")) == LATER.lower():
+    if ws and not mine and not sent and stage_now(ws, known.get("icon")) == LATER.lower():
         log(f"{ws_id[:8]} {kind} -> kept in {LATER} | {ws['name']} | {line[:80]}")
         return
     if ws and stage_now(ws, load_names(ws_id).get("icon")) != target.lower():
@@ -3240,6 +3318,8 @@ def file_event(locks, ws_id, kind, line, stamp, prompt, transcript, swept, look,
         st.pop("asks", None)
     if kind == "submit":
         st["woke"] = not (mine or chap)
+        if sent:
+            st["page_sent"] = sent
     elif kind == "stop" and stage_of(line) not in RUNS:
         st.pop("run_line", None)
     elif kind == "stop":
@@ -3520,6 +3600,8 @@ def main():
         return priority_command(sys.argv[2:])
     if kind == "name":
         return name_command(sys.argv[2:])
+    if kind == "said":
+        return said_command(sys.argv[2:])
     event = json.loads(sys.stdin.read() or "{}")
     ws_id = os.environ.get("SUPERSET_WORKSPACE_ID")
     if kind not in ("submit", "stop", "blocked", "resume", "page", "failed") or not ws_id \

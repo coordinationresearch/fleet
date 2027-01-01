@@ -22,6 +22,7 @@ enum Parse {
         var active: Bool?
         var usage: Usage?
         var usageStatus: String?
+        var usageAgeSeconds: Double?
         /// cswap's last good reading, kept when the account's login has expired.
         var lastGoodUsage: Usage?
         var lastGoodFetchedAt: String?
@@ -41,13 +42,23 @@ enum Parse {
     static func claudeSubs(cswap data: Data, now: Date) throws -> [Sub] {
         let list = try JSONDecoder().decode(CswapList.self, from: data)
         let aliases = Set(list.accounts.compactMap(\.alias))
+        // Two accounts can't share a name: history keeps one reading a name. The lower slot has the short one, so the
+        // account that was there first keeps its history when the second comes in.
+        var short: [String: Int] = [:]
+        for a in list.accounts where a.alias == nil {
+            if let n = a.email?.components(separatedBy: "@").first { short[n] = min(short[n] ?? a.number, a.number) }
+        }
         let locked = list.accounts.contains { $0.usageStatus == "keychain_unavailable" }
         return list.accounts.map { a in
             // An account without an alias goes by its email's local part, else the whole email, else its slot:
             // the first that no account's alias already has (dev@example.org beside "dev", 2026-12-13).
-            let fallback = a.email.flatMap { email in
-                [email.components(separatedBy: "@").first ?? email, email].first { !aliases.contains($0) }
+            let fallback = a.email.flatMap { email -> String? in
+                let first = email.components(separatedBy: "@").first ?? email
+                if !aliases.contains(first), short[first] != a.number { return nil }
+                return [first, email].first { !aliases.contains($0) }
             }
+            var slot = "account \(a.number)"
+            while aliases.contains(slot) { slot += "#" }
             // An account whose login expired has no current usage. Its last reading
             // still holds until that week resets: it can't be used in the meantime.
             let stale = a.usage == nil && a.lastGoodUsage != nil
@@ -57,8 +68,10 @@ enum Parse {
             if stale, let r = date(fable?.resetsAt), r <= now { fable = nil }
             if stale, let r = date(week?.resetsAt), r <= now { week = nil }
             let reset = date(week?.resetsAt)
+            let out = a.signedOut(now, locked: locked)
+            let read = a.usage != nil ? a.usageAgeSeconds.map { now.addingTimeInterval(-$0) } : date(a.lastGoodFetchedAt)
             return Sub(
-                name: a.alias ?? fallback ?? "account \(a.number)",
+                name: a.alias ?? fallback ?? slot,
                 kind: .claude,
                 active: a.active ?? false,
                 weekUsed: week?.pct ?? 0,
@@ -68,12 +81,14 @@ enum Parse {
                 sessionReset: date(session?.resetsAt),
                 fableUsed: fable?.pct,
                 fableReset: date(fable?.resetsAt),
-                needsLogin: a.signedOut(now, locked: locked),
+                needsLogin: out,
                 lastGood: stale ? date(a.lastGoodFetchedAt) : nil,
                 disabled: a.disabled,
                 loginUnread: locked ? true : nil,
                 slot: a.number,
-                email: a.email
+                email: a.email,
+                // cswap answers from its store while its fetches fail. It polls each account within about 11 minutes.
+                readAt: out ? nil : read.flatMap { now.timeIntervalSince($0) > Sub.oldRead ? $0 : nil }
             )
         }
     }

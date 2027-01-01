@@ -216,6 +216,7 @@ struct FlowPanel: View {
             stageRow
             chart
         }
+        .pictureGrays()
     }
 
     /// Every repo's median per stage in one row, over the slow repos by name; hovering either opens the table by repo beside
@@ -257,7 +258,7 @@ struct FlowPanel: View {
                     HStack(spacing: gap) {
                         ForEach(medians, id: \.0) { label, time in
                             HStack(spacing: gap / 3) {
-                                Text(label).foregroundStyle(.tertiary)
+                                Text(label).foregroundStyle(.smallLabel)
                                 Text(time).foregroundStyle(.secondary)
                             }
                         }
@@ -426,7 +427,7 @@ struct FlowPanel: View {
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
-                    if usual != nil { Text("last \(FlowReading.duration(window / 60))").foregroundStyle(.tertiary) }
+                    if usual != nil { Text("last \(FlowReading.duration(window / 60))").foregroundStyle(.smallLabel) }
                     if let latest {
                         Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median)) } ?? .secondary)
                         Text(FlowReading.duration(latest.median)).fontWeight(.semibold)
@@ -435,7 +436,7 @@ struct FlowPanel: View {
                         Text("p90 \(FlowReading.duration(latest.p90))")
                             .foregroundStyle(usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90)) } ?? .secondary)
                     } else if usual != nil {
-                        Text("too few changes").foregroundStyle(.tertiary)
+                        Text("too few changes").foregroundStyle(.smallLabel)
                     }
                     if let usual {
                         Self.swatch(Self.ruleStroke, .secondary).padding(.leading, 3)
@@ -448,7 +449,7 @@ struct FlowPanel: View {
                 ForEach(FlowReading.charted, id: \.0) { key, label in
                     Button { stage = key } label: {
                         Text(label).font(.caption.weight(stage == key ? .semibold : .regular))
-                            .foregroundStyle(stage == key ? Color.primary : Color.secondary.opacity(0.6))
+                            .foregroundStyle(stage == key ? Color.primary : Theme.unpicked)
                     }
                     .buttonStyle(.plain)
                 }

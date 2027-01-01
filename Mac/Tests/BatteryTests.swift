@@ -181,6 +181,43 @@ final class BatteryTests: XCTestCase {
         XCTAssertNil(BatteryMath.minutesToFull(reading(amps: -1), recent: [], now: now))
     }
 
+    @MainActor func testChargingToTheLimit() throws {
+        let now = Date(timeIntervalSince1970: 1000)
+        var r = reading(pct: 64, external: true, charging: true, amps: 4, macMinutes: 197)
+        r.remainingMAh = 5120  // 64% of 8000 mAh at 12 V
+        let recent = samples(24, seconds: 300, now: 1000, ac: true)
+        let store = BatteryStore(reading: r, recent: recent, day: [], users: [], now: now)
+        let charge = try XCTUnwrap(store.chargeEstimate)
+        XCTAssertEqual(charge.target, 80)
+        XCTAssertEqual(charge.minutes, 38.4, accuracy: 0.01, "15.36 Wh to go at 24 W")
+        XCTAssertEqual(charge.time, "80% in 38m")
+        XCTAssertEqual(charge.source, "5-min rate")
+
+        var s = store.state
+        s.limit = 85
+        s.recent = []
+        store.apply(s)
+        XCTAssertEqual(store.chargeEstimate?.minutes ?? 0, 25.2, accuracy: 0.01, "1680 mAh at 4 A")
+        s.gauging = true
+        store.apply(s)
+        XCTAssertEqual(store.chargeEstimate?.minutes, 197)
+        s.gauging = false
+        s.topUp.restore = 85
+        store.apply(s)
+        XCTAssertEqual(store.chargeEstimate?.target, 100)
+        s.topUp.restore = nil
+        s.limit = 64
+        store.apply(s)
+        XCTAssertNil(store.chargeEstimate)
+        s.limit = nil
+        store.apply(s)
+        XCTAssertEqual(store.chargeEstimate?.target, 100, "a Mac with no limit to read charges to full")
+        s.limit = 80
+        s.reading?.maxMAh = nil
+        store.apply(s)
+        XCTAssertNil(store.chargeEstimate, "macOS's time to full can't stand in for missing capacity")
+    }
+
     func testAlarmFiresEachMarkOncePerDischarge() {
         var a = BatteryAlarm()
         var t = 0.0

@@ -13,6 +13,8 @@ struct MachineRow<Status: View>: View {
     /// Two hours of its CPU and GPU, for a machine that has them: the graph, with `bars`' last one, its memory, standing beside
     /// it. Without, the bars lie on top of each other.
     var history: [LoadHistory.Bucket]?
+    /// When that history was last read. What's newer in it was read live.
+    var historyAt: Date?
     /// How far back that graph goes: 10 minutes for a Mac with no clone, which keeps no records.
     var span: TimeRange = .h2
     /// CPU and memory in use now, each 0 to 100 or nil when unknown.
@@ -38,7 +40,7 @@ struct MachineRow<Status: View>: View {
             LoadTile(perCore: perCore, stopped: stopped, dim: dim)
             if let history {
                 HStack(spacing: 5) {
-                    LoadSpark(buckets: history, span: span)
+                    LoadSpark(buckets: history, span: span, readAt: historyAt)
                         .background(Theme.track.opacity(0.5))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                     if let memory = bars.last { UpBar(fill: dim ? .init(value: nil, color: memory.color) : memory) }
@@ -217,17 +219,21 @@ struct UpBar: View {
 struct LoadSpark: View {
     var buckets: [LoadHistory.Bucket]
     var span: TimeRange = .h2
+    var readAt: Date?
     var now: Date = .now
 
     /// Longer than this between two readings is a gap.
     static let gap: TimeInterval = 200
+    /// Except from a history that was whole when it was read to the first live reading since: the other Macs' comes every
+    /// 10 minutes (HistoryCopy.due).
+    static let readGap: TimeInterval = 15 * 60
 
     var body: some View {
         Canvas { ctx, size in
             let cpu = Color(nsColor: MacsItem.cpuColor)
             let heat = Gradient(stops: [.init(color: Theme.red, location: 0.06), .init(color: Theme.amber, location: 0.24), .init(color: cpu, location: 0.4)])
             let shade = GraphicsContext.Shading.linearGradient(heat, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height))
-            for run in Self.runs(buckets, \.cpu, span: span, now: now) {
+            for run in Self.runs(buckets, \.cpu, span: span, readAt: readAt, now: now) {
                 let line = Self.path(run, in: size)
                 var area = line
                 area.addLine(to: CGPoint(x: run[run.count - 1].x * size.width, y: size.height))
@@ -238,7 +244,7 @@ struct LoadSpark: View {
                 under.fill(area, with: shade)
                 ctx.stroke(line, with: shade, style: StrokeStyle(lineWidth: 1.2, lineJoin: .round))
             }
-            for run in Self.runs(buckets, \.gpu, span: span, now: now) {
+            for run in Self.runs(buckets, \.gpu, span: span, readAt: readAt, now: now) {
                 ctx.stroke(Self.path(run, in: size), with: .color(Theme.gpu), style: StrokeStyle(lineWidth: 1, lineJoin: .round))
             }
         }
@@ -246,12 +252,14 @@ struct LoadSpark: View {
     }
 
     /// The readings of the last `span` as unbroken lines, x from 0 to 1 and y in percent, each evened out over its neighbors.
-    static func runs(_ buckets: [LoadHistory.Bucket], _ of: KeyPath<LoadHistory.Bucket, Double?>, span: TimeRange = .h2, now: Date) -> [[CGPoint]] {
+    static func runs(_ buckets: [LoadHistory.Bucket], _ of: KeyPath<LoadHistory.Bucket, Double?>, span: TimeRange = .h2, readAt: Date? = nil, now: Date) -> [[CGPoint]] {
         let span = span.seconds, from = now.addingTimeInterval(-span)
         var runs: [[(t: Date, v: Double)]] = []
+        var before: Date?
         for b in buckets where b.t >= from && b.t <= now.addingTimeInterval(60) {
+            defer { before = b.t }
             guard let v = b[keyPath: of] else { continue }
-            if let last = runs.last?.last, b.t.timeIntervalSince(last.t) <= gap { runs[runs.count - 1].append((b.t, v)) } else { runs.append([(b.t, v)]) }
+            if let last = runs.last?.last, b.t.timeIntervalSince(last.t) <= (last.t == before && sinceRead(last.t, b.t, readAt) ? readGap : gap) { runs[runs.count - 1].append((b.t, v)) } else { runs.append([(b.t, v)]) }
         }
         return runs.map { run in
             run.indices.map { i in
@@ -259,6 +267,11 @@ struct LoadSpark: View {
                 return CGPoint(x: min(1, run[i].t.timeIntervalSince(from) / span), y: near.reduce(0) { $0 + $1.v } / Double(near.count))
             }
         }
+    }
+
+    private static func sinceRead(_ last: Date, _ next: Date, _ readAt: Date?) -> Bool {
+        guard let readAt else { return false }
+        return last >= readAt.addingTimeInterval(-gap) && last <= readAt && next > readAt
     }
 
     private static func path(_ run: [CGPoint], in size: CGSize) -> Path {

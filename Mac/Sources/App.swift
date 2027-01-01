@@ -125,6 +125,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         pipelinePopover.contentViewController = NSHostingController(rootView: PipelineView(store: pipeline).environment(\.folds, folds))
         pipeline.live.subs = { [unowned self] in max(self.store.claude.count, 1) }
         pipeline.start()
+        #if DEBUG || FLEET_PUBLIC
+        PairPhoneWindow.shared.beforeShow = { [weak self] in self?.closePopovers() }
+        PhonePairing.shared.start(usage: store, pipeline: pipeline, macs: macs, battery: BatteryStore.present ? battery : nil)
+        #endif
         hotKeys = [
             HotKey(keyCode: kVK_ANSI_RightBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.togglePopover() },
             HotKey(keyCode: kVK_ANSI_LeftBracket, modifiers: cmdKey | controlKey) { [weak self] in self?.toggleMacs() },

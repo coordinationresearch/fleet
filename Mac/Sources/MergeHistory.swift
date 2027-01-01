@@ -41,6 +41,12 @@ struct MergeHistory: Codable, Equatable, Sendable {
         return Array(repeating: 0, count: max(0, n - totals.count)) + totals.suffix(n)
     }
 
+    /// What the chart's bars over the last `n` days add up to: 168 hours for 7d, calendar days beyond. Seven calendar
+    /// days would leave out up to a day the chart shows.
+    func total(_ repo: String, last n: Int, now: Date = .now) -> Int {
+        (n <= 7 ? hours(repo, last: n * 24, now: now) : days(repo, last: n)).reduce(0, +)
+    }
+
     /// One day's 24 hours, midnight first; zeros outside the history.
     func day(_ repo: String, of date: Date, calendar: Calendar = .current) -> [Int] {
         let all = repos[repo] ?? projects?[repo] ?? []

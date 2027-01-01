@@ -61,6 +61,12 @@ class ProjectLands(unittest.TestCase):
              mock.patch.object(fleet, "lands", side_effect=lands):
             return fleet.project_lands(self.PROJECTS, 0, prs), seen
 
+    def test_a_repo_nobody_checks_out_never_takes_a_configured_projects_name(self):
+        # The popover draws both lists in one chart, and the phone app stopped on a name that was in each.
+        with mock.patch.object(fleet, "configured_projects", lambda: [{"name": "tidepool", "path": "/tidepool", "lands": "prs"}]):
+            out, _ = self.run_with([("someone/tidepool", 100, "a"), ("someone/tools", 200, "b")])
+        self.assertEqual((out.get("someone/tidepool"), out.get("tidepool"), out["tools"]), ([100], None, [200]))
+
     def test_prs_count_under_the_project_that_checks_out_their_repo(self):
         prs = [("o/kitesite", 100, "a"), ("o/kitesite", 200, "b"), ("acme/website", 300, "c"),
                ("o/tools", 400, "d")]
@@ -134,6 +140,18 @@ class PipelineProjects(unittest.TestCase):
         self.assertEqual(list(got), ["orchard"])
         self.assertEqual(calls, [os.path.expanduser("~/code/orchard")])
         self.assertEqual((got["orchard"]["hours"][-1], got["orchard"]["last_hour"]), (1, [7]))
+
+    def test_merges_age_out_of_the_last_hour_while_github_doesnt_answer(self):
+        projects = fleet.pipeline_projects(self.write(FIXTURE))
+        now = fleet.datetime.now(fleet.timezone.utc).timestamp()
+        early, late, gone = int(now - 90 * 60), int(now - 30 * 60), int(now - 25 * 3600)
+        hours = [0] * (fleet.HOURS - 1) + [2]
+        old = {"merges": {"orchard": {"hours": hours, "last_hour": [7, 8], "merged_at": [gone, early, late], "stale": False}}}
+        with mock.patch.object(fleet, "sh", return_value=""):
+            got = fleet.merges(old, projects)["orchard"]
+            none = fleet.merges({}, projects)["orchard"]
+        self.assertEqual((got["hours"][-3:], got["last_hour"], got["merged_at"], got["stale"]), ([0, 1, 1], [], [early, late], True))
+        self.assertEqual((sum(none["hours"]), none["stale"]), (0, True))
 
     def test_a_main_project_counts_its_clone_once_under_its_own_name(self):
         projects = fleet.pipeline_projects(self.write(FIXTURE))

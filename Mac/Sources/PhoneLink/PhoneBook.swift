@@ -69,8 +69,8 @@ struct PhoneBook {
     private let store: any PhoneVaultStore
     private(set) var vault: PhoneVault
     private var offer: Offer?
-    /// A phone was removed and the store refused to save it, so it would be back after a restart.
-    private(set) var unsaved = false
+    /// The name of a phone that was removed while the store refused to save that, so it would be back after a restart.
+    private(set) var unsaved: String?
 
     init(store: any PhoneVaultStore) throws {
         self.store = store
@@ -115,23 +115,24 @@ struct PhoneBook {
         next.phones.append(PairedPhone(id: answer.id, name: name, paired: now, parts: Set(PhonePart.allCases), check: Data(answer.key.hash)))
         try store.save(next)
         vault = next
-        unsaved = false
+        unsaved = nil
         return answer
     }
 
     /// Forgets a phone. It's gone from memory even when the save throws, but then it would be back after a restart, so the
     /// caller has to say so. With no phone left nothing stays saved.
     mutating func remove(_ id: PhoneID) throws {
+        guard let gone = phone(id) else { return try saveAgain() }
         vault.phones.removeAll { $0.id == id }
-        unsaved = true
+        unsaved = gone.name
         try saveAgain()
     }
 
     /// Saves a removal that couldn't be saved before.
     mutating func saveAgain() throws {
-        guard unsaved else { return }
+        guard unsaved != nil else { return }
         try store.save(vault.phones.isEmpty ? nil : vault)
-        unsaved = false
+        unsaved = nil
     }
 
     /// A new identity once no phone knows the old one. The listener calls this only when it has stopped: a phone that's

@@ -63,7 +63,7 @@ NEVER_PATHS = []
 SHARED_RUNTIMES = re.compile(r"(?!)")
 # ParaDev moved ~/.superset to ~/.paradev on 2026-11-05 (a symlink keeps the
 # old name), so processes show either path.
-WORKTREE_DIRS = ["/.superset/worktrees/", "/.paradev/worktrees/", "/.claude/worktrees/"]
+WORKTREE_DIRS = ["/.superset/worktrees/", "/.paradev/worktrees/", "/.claude/worktrees/", "/.scratch/worktrees/"]
 
 # ---------------------------------------------------------------- kernel reads
 
@@ -495,15 +495,15 @@ def xcode_label(label, p):
     project's build, and until 2026-12-29 the report named them all after the project that listed it."""
     project = _BUILD_PROJECT.search(p.args or "")
     for text in (project and os.path.normpath(os.path.join(p.cwd or "/", project.group(1))), p.cwd):
-        m = _OFFLOAD.search(text or "")
-        loc = "%s/%s" % m.groups() if m else (location(text) or (None, None))[1]
+        loc = (location(text) or (None, None))[1]
         if loc:
             return "%s (%s)" % (label, loc)
     return label
 
 
 def in_worktree(text):
-    return any(d in text for d in WORKTREE_DIRS) or any(rx.search(text) for _, _, rx in TEMP_TREES)
+    return (any(d in text for d in WORKTREE_DIRS) or any(rx.search(text) for _, _, rx in TEMP_TREES)
+            or _OFFLOAD.search(text) is not None)
 
 
 def exempt_pids(table, kids=None, keep=None):
@@ -532,6 +532,7 @@ def exempt_pids(table, kids=None, keep=None):
 
 _SUPERSET_WT = re.compile(r"/\.(?:superset|paradev)/worktrees/([^/\s]+)/([^/\s]+)")
 _CLAUDE_WT = re.compile(r"/(?:([^/\s]+)/)?([^/\s]+)/\.claude/worktrees/([^/\s]+)")
+_SCRATCH_WT = re.compile(r"/((?:[^/\s]+/)?([^/\s]+))/\.scratch/worktrees/([^/\s]+)")
 _MAIN_CHECKOUT = re.compile(r"/Desktop/Repos/([^/\s]+)")
 
 
@@ -546,6 +547,9 @@ def location(text):
     Keys starting wt: or tmp: are worktrees; repo: is a main checkout."""
     if not text:
         return None
+    m = _SCRATCH_WT.search(text)  # first: it can be inside another worktree
+    if m:
+        return ("wt:%s/.scratch/%s" % m.group(1, 3), "%s %s" % (REPO_NAMES.get(m.group(2), short_ws(m.group(2))), m.group(3)))
     m = _SUPERSET_WT.search(text)
     if m:
         repo = REPO_NAMES.get(m.group(1), m.group(1))
@@ -559,6 +563,9 @@ def location(text):
         if m:
             tag = m.group(1) if m.groups() else ""
             return ("tmp:%s:%s:%s" % (name, label, tag), "%s %s %s" % (name, label, tag[:8]))
+    m = _OFFLOAD.search(text)
+    if m:
+        return ("tmp:offload:%s/%s" % m.groups(), "%s/%s" % m.groups())
     m = _MAIN_CHECKOUT.search(text)
     if m:
         return ("repo:" + m.group(1), "%s main checkout" % REPO_NAMES.get(m.group(1), m.group(1)))
