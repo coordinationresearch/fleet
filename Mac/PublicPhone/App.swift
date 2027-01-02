@@ -47,7 +47,7 @@ struct RootView: View {
     }
 
     var body: some View {
-        TabView(selection: $tab) {
+        TabView(selection: $tab.plays { $0 == $1 ? nil : .jump }) {
             Tab(value: Tabs.inbox) {
                 inbox
             } label: {

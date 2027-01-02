@@ -11,7 +11,7 @@
   {"id": "robot", "name": "Tin Robot"}
  ],
  "workspaces": [
-  {"id": "seed-search", "name": "🌱 Seed search", "project": "Larkspur", "project_id": "larkspur", "host": "Studio", "stage": "quick", "priority": "urgent", "wait_since": 1797286080, "created_at": 1797268440, "read_at": 1797286420},
+  {"id": "seed-search", "name": "🌱 Seed search", "project": "Larkspur", "project_id": "larkspur", "host": "Studio", "stage": "quick", "priority": "urgent", "wait_since": 1797286080, "step_by": 1797289140, "created_at": 1797268440, "read_at": 1797286420},
   {"id": "frost-alerts", "name": "❄️ Frost alerts", "project": "Larkspur", "project_id": "larkspur", "host": "Studio", "stage": "review", "wait_since": 1797283320, "created_at": 1797192840, "read_at": 1797286420},
   {"id": "bed-planner", "name": "🪴 Bed planner drag", "project": "Larkspur", "project_id": "larkspur", "host": "Studio", "stage": "running", "due_at": 1797287160, "created_at": 1797282240, "read_at": 1797286420},
   {"id": "plant-photos", "name": "📷 Plant photo import", "project": "Larkspur", "project_id": "larkspur", "host": "Studio", "stage": "done", "wait_since": 1797280740, "created_at": 1797261240, "read_at": 1797286420},

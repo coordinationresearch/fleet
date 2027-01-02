@@ -1,5 +1,7 @@
 # XcodeGen spec for Fleet. Run `xcodegen generate` here, then open Fleet.xcodeproj or use scripts/build.sh.
 name: Fleet
+# The launcher, a second app inside this one. This file's version is its version too.
+include: [../Launcher/public.yml]
 options:
   deploymentTarget:
     macOS: "15.0"
@@ -55,8 +57,17 @@ targets:
             destination: resources
             subpath: mac-load
       - Icon/AppIcon.icon
+      # The launcher's own lock, to see whether another launcher runs, and the two files it reads.
+      - ../Launcher/Sources/Core/InstanceLock.swift
+      - ../Launcher/Sources/Core/PublicValues.swift
+      - ../Launcher/Sources/Core/AppID.swift
     dependencies:
       - package: Sparkle
+      - target: FleetLauncher
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet
@@ -109,6 +120,7 @@ targets:
       - FleetPhone/Sources/FleetBars.swift
       - FleetPhone/Sources/FleetScreens.swift
       - FleetPhone/Sources/FleetTab.swift
+      - FleetPhone/Sources/Haptic.swift
       - FleetPhone/Sources/Inbox.swift
       - FleetPhone/Sources/InboxBar.swift
       - FleetPhone/Sources/ProjectTile.swift

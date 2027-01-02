@@ -284,7 +284,10 @@ struct ProjectsView: View {
         .accessibilityHidden(true)
     }
 
-    private func press(_ project: CleanList.Project) { choose { $0.press(project: project.id, hasOwnRows: project.hasOwnRows) } }
+    private func press(_ project: CleanList.Project) {
+        Haptic.fold(opening: !project.isOpen)
+        choose { $0.press(project: project.id, hasOwnRows: project.hasOwnRows) }
+    }
 
     private func name(of project: CleanList.Project) -> some View {
         Button { press(project) } label: {
@@ -307,7 +310,10 @@ struct ProjectsView: View {
 
     private func counts(_ project: CleanList.Project) -> some View {
         ForEach(project.counts) { one in
-            Button { choose { $0.toggle(one.stage, in: project.id) } } label: {
+            Button {
+                Haptic.toggle.play()
+                choose { $0.toggle(one.stage, in: project.id) }
+            } label: {
                 Text("\(one.stage.icon ?? "")\(one.count)")
                     .font(.footnote.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Palette.text)
@@ -422,6 +428,7 @@ struct ProjectsView: View {
     private func showMore(_ count: Int, _ what: String = "more", of key: String, folds: Bool = false) -> some View {
         let less = folds && whole.contains(key)
         return Button {
+            Haptic.fold(opening: !less)
             withAnimation(reduceMotion ? nil : .spring(duration: 0.3)) {
                 if less { whole.remove(key); inboxList?.scrollTo(key, anchor: .top) } else { whole.insert(key) }
             }
@@ -463,6 +470,7 @@ struct ProjectsView: View {
     private func age(_ one: RecentSession) -> String? { one.at.map { Age.text(now.timeIntervalSince($0)) ?? "now" } }
 
     private func tap(_ id: String) {
+        Haptic.fold(opening: !folds.isOpen(id))
         withAnimation(reduceMotion ? nil : .spring(duration: 0.3)) { folds.tap(id) }
         if model.demo == nil { folds.keep(in: .standard) }
     }
@@ -683,7 +691,7 @@ struct ProjectsView: View {
     }
 
     private func open(_ session: SessionTarget, in card: String, row: Int? = nil, among: [String]) {
-        SessionNav.shared.open(session, model: model, run: SessionOrder(onScreen, from: session, in: card, row: row), among: among)
+        SessionNav.shared.open(session, model: model, run: SessionOrder(onScreen, from: session, in: card, row: row), among: among, isTap: true)
     }
 
     private func tapEarly(_ id: String) {

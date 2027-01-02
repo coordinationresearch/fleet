@@ -12,8 +12,9 @@ import SwiftUI
     /// The last tap found no ParaDev app on this iPhone.
     var needsParaDev = false
 
-    func open(_ target: SessionTarget?, model: Model, run: SessionOrder? = nil, among: [String] = []) {
+    func open(_ target: SessionTarget?, model: Model, run: SessionOrder? = nil, among: [String] = [], isTap: Bool = false) {
         guard let target else { return }
+        if isTap { Haptic.jump.play() }
         Opens.session(target).go { [self] in if !$0 { needsParaDev = true } }
     }
 }

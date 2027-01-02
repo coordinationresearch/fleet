@@ -1,0 +1,87 @@
+# The launcher as Fleet's download carries it. One file for every project that builds it: it works by itself
+# (`xcodegen -s public.yml`), and another project takes its targets with `include`.
+name: FleetLauncher
+settings:
+  base:
+    # A project that includes this file gives its own.
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  # Static, so the app is one file to sign, and no test loads another build's framework by the same name.
+  FleetLauncherCore:
+    type: library.static
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources/Core
+        excludes: [Private]
+    settings:
+      base: &swift
+        ARCHS: arm64
+        SWIFT_VERSION: "6.0"
+        SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+        DEAD_CODE_STRIPPING: YES
+        PRODUCT_NAME: LauncherCore
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.launcher.core
+        GENERATE_INFOPLIST_FILE: YES
+      configs: &public
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG FLEET_PUBLIC
+        Release:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: FLEET_PUBLIC
+  FleetLauncher:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: Sources/App
+        excludes: [Private]
+      - ../Mac/Icon/AppIcon.icon
+    dependencies:
+      - target: FleetLauncherCore
+    info:
+      path: Generated/FleetLauncher-Info.plist
+      properties:
+        CFBundleDisplayName: $(PRODUCT_NAME)
+        CFBundleName: $(PRODUCT_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSUIElement: true
+        LSApplicationCategoryType: public.app-category.developer-tools
+    settings:
+      base:
+        <<: *swift
+        # The app's name, which macOS shows in its permission prompts. The code reads it from here.
+        PRODUCT_NAME: Fleet Launcher
+        PRODUCT_MODULE_NAME: FleetLauncher
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.launcher$(LAUNCHER_ID_SUFFIX)
+        # An ad hoc build keeps its own permissions. A signed release passes this empty.
+        LAUNCHER_ID_SUFFIX: .dev
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        ENABLE_HARDENED_RUNTIME: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+      configs: *public
+  FleetLauncherTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - Tests/Public
+    dependencies:
+      - target: FleetLauncherCore
+    settings:
+      base:
+        <<: *swift
+        PRODUCT_NAME: FleetLauncherTests
+        PRODUCT_BUNDLE_IDENTIFIER: org.coordinationresearch.fleet.launcher.tests
+      configs: *public
+schemes:
+  FleetLauncher:
+    build:
+      targets:
+        FleetLauncher: all
+        FleetLauncherTests: [test]
+    test:
+      targets: [FleetLauncherTests]

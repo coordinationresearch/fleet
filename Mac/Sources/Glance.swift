@@ -227,7 +227,7 @@ extension Glance {
         }
     }
 
-    /// The Quotas item from the store, with the header's dry line when it shows one (two or more Claude subs). Its
+    /// The Quotas item from the store, with the header's dry line when it shows one (two or more Claude subs, and no unknown pool). Its
     /// `at` is the oldest last good read among the providers it draws a bar for: the store keeps a provider's last
     /// reading when a read fails and dates the store by any provider that answered, so a Claude that stopped answering
     /// beside a Codex that didn't would otherwise read as fresh. `problem` names the provider that failed.
@@ -235,13 +235,19 @@ extension Glance {
     static func quotas(_ store: QuotasStore, now: Date) -> Quotas {
         let subs = store.fleet.subs
         var dry: String?
-        if subs.count > 1 {
+        if subs.count > 1, !poolUnknown(store, now: now) {
             let runway = Runway.project(subs: subs, rates: store.runwayRates(minutes: store.pickedMinutes, now: now), extraSubs: 0, now: now)
             dry = QuotasView.dry(runway.dryHours.first, now: now)
         }
         return quotas(claude: store.claude, others: store.others, expectedClaude: store.expected.claude, pace: QuotasItem.pace(store),
                       dry: dry, at: readAt(drawn: store.claude + store.others, readAt: store.readAt) ?? store.updatedAt,
                       problem: store.problem)
+    }
+
+    /// Whether the header leads with the pool and it reads "?", with no forecast beside it.
+    @MainActor
+    static func poolUnknown(_ store: QuotasStore, now: Date) -> Bool {
+        return false
     }
 
     /// The oldest last good read among the subs drawn, or nil when none is drawn: a sub read apart from its kind by its

@@ -56,6 +56,7 @@ How I run my own agents around it – the turn-ending rules, the hooks that enfo
 - For the Macs item, on each Mac: Xcode's command line tools (`xcode-select --install`), whose Python runs the collector. Without them the item says so, and Fleet never opens the installer itself.
 - For Macs beyond this one: SSH from this Mac to each other Mac by an alias in `~/.ssh/config`, with key login.
 - For Pipeline's Lands and Landing: the [GitHub CLI](https://cli.github.com) (`gh`), signed in. For its waiting sessions, Workspaces and Blockers: ParaDev and the stage hook below.
+- For the optional [launcher](#launcher-optional): macOS 26, ParaDev and the stage hook.
 
 ## Install
 
@@ -172,6 +173,53 @@ Projects come from the same `macload/projects.json` that `heavy` reads, with two
 
 `lands` is `prs` (pull requests merged on GitHub) or `main` (fast-forwards and merges on main, from the main clone's reflog). `color` is one of `hosts.json`'s color names or `#rrggbb`. The first three projects with `lands` get their own bars; everything else, including every other PR your `gh` account merged, adds into Other. Run `macload/install.sh` again after editing it.
 
+## Launcher (optional)
+
+A panel over whatever you're doing that starts ParaDev sessions, finds running ones, and shows a card when one waits on you. It comes inside the Fleet you download, as an app of its own named Fleet Launcher. It's off until you turn it on.
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-prompt-dark.png">
+<img src="docs/images/launcher-prompt-light.png" width="760" alt="The launcher's panel with a prompt typed in it. Under the prompt are the project, Garden, and the model the session starts with.">
+</picture>
+
+Press <kbd>⌃</kbd><kbd>⌥</kbd><kbd>N</kbd> to open it.
+
+- **Start a session.** Type a prompt and press Return. The row under it says which project and model it starts with, and each can be changed there or with `@` and `/` in the prompt. Screenshots from the last 3 minutes are attached, and you can remove them.
+- **See the queue.** <kbd>↓</kbd> on the empty field lists the sessions that wait on you, then the ones running. Return opens the one you pick.
+- **Find a session.** <kbd>Tab</kbd> lists your threads, and typing finds one by its name or by what was said in it. <kbd>⌘</kbd><kbd>Return</kbd> writes a follow-up to it. A message that couldn't be sent is kept, and the panel shows it until you send or discard it.
+- **Cards.** Within a minute of stopping to wait on you, a session marked 🚨 shows a card, which stays until you open or dismiss it. One marked ⭐ shows for a few seconds, and once more 30 minutes later if it still waits. To mark one, type the emoji before the workspace's name, or run `~/.claude/hooks/fleet/session-stage.py priority urgent` (or `important`, `normal`) in it. With ParaDev in front and no input for 5 seconds, the card counts down from 3 and opens the 🚨 session by itself. Any input stops it.
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-queue-dark.png">
+<img src="docs/images/launcher-queue-light.png" width="760" alt="The launcher's queue: five sessions that wait on you and one that runs, each with its stage, its name and how long it has been there. The first is marked urgent and the second important.">
+</picture>
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-card-dark.png">
+<img src="docs/images/launcher-card-light.png" width="440" alt="The launcher's card, with an urgent session and the question it asks above an important one.">
+</picture>
+
+What it needs:
+
+- macOS 26. On macOS 15 Fleet works as before, without the launcher.
+- [ParaDev](https://github.com/ParadevAI/Paradev), signed in, with a project. Its app comes with the `paradev` command that the launcher runs. With [ParaFleet](https://github.com/coordinationresearch/parafleet) installed beside it, sessions open there.
+- For the cards and the queue, the [stage hook](#stage-hook-see-what-each-session-waits-on), which works with Claude Code. If you installed it before the launcher came out, run `hooks/install.sh` from a current copy of this repository again. Until then no cards show.
+
+To turn it on, open the Pipeline popover from the menu bar and use the switch above its footer:
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-switch-dark.png">
+<img src="docs/images/launcher-switch-light.png" width="408" alt="The launcher's row in the Pipeline popover: its name, the word On, and a switch.">
+</picture>
+
+Fleet then opens the launcher whenever Fleet starts, and quits it when Fleet quits. The same switch turns it off. That deletes nothing, so the messages it kept are there when you turn it on again. macOS asks once whether it may read your Desktop, or wherever you save screenshots. If you say no, only the automatic screenshots stop. Allow Fleet Launcher under Accessibility in System Settings if you want no card for the session already on your screen.
+
+What it doesn't do:
+
+- It works with the sessions on one Mac, the one it runs on.
+- It answers no questions. Picking one in the queue opens its session, and you answer there.
+- It sends follow-ups to Claude Code only. For a Codex session it opens the thread and keeps your words in the field.
+
 ## Fan and power controls (optional)
 
 Fleet shows fan speeds and power mode without these. To change them from the app, each Mac needs a helper that runs as root. Nothing installs one until you run its installer, and the Macs popover's "Copy install command" gives you the line for each Mac. Read the scripts first.
@@ -215,6 +263,9 @@ Fleet's Macs popover shows its last run, and Fleet notifies you if the disk is s
 - `~/.local/share/fleet/mac-load/logs/load/`: one JSON line per minute per Mac, kept until you delete it.
 - `~/.local/state/session-stage/`: the stage hook's state and log.
 - `~/.local/state/fleet/`: Pipeline's last reading and its caches of merges, land times and session starts.
+- `~/.local/state/paradev-launcher/`: the launcher's messages and prompts that haven't arrived yet, in `messages` and `launches`, and how long its last openings took.
+- `~/.local/state/pinned-priority/`: which marked sessions wait on you, for the launcher's cards, with a log of how each wait ended.
+- `~/Library/Caches/org.coordinationresearch.fleet.launcher/`: copies of the pictures and files you attach, deleted after 3 days once sent, and project pictures.
 - `~/Library/Application Support/Fleet/`: Quotas' readings and spend history, and the battery, Macs and live-session archives the installed app on the `daily` Mac writes.
 
 Fleet makes two kinds of network requests of its own:
@@ -222,13 +273,30 @@ Fleet makes two kinds of network requests of its own:
 - **Updates,** in the app you download from Releases, after 0.6.1. Once a day, and when you press Update, it asks `https://fleet.coordination.inc/appcast.xml` for the newest version, and that address redirects to GitHub. The request names Fleet's version and Sparkle's, and sends nothing about you or your Mac. As with any web request, both servers see the address it comes from. GitHub sends the new version only after you press Install Update.
 - **The speed test** in a Mac's Network section, which runs macOS's `networkQuality` (about 1 GB) when you ask for it.
 
-Otherwise it runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
+The launcher, when it's on, makes two more:
+
+- **Project pictures.** For a project with a GitHub repository and no icon of its own in ParaDev, it asks `github.com` for the owner's avatar once a day, which tells GitHub that owner's name.
+- **The AI project picker,** only if you give it a key. Without one, it picks the project your prompt names, or else the best match by your recent work, and what you type goes only to the session you start or write to.
+
+To turn the AI picker on, put a [Vercel AI Gateway](https://vercel.com/docs/ai-gateway) key in `~/.config/fleet/gateway.key`. The launcher then sends these to Vercel, which passes them to Anthropic, or to OpenAI when Anthropic doesn't answer:
+
+- While you type a prompt: the prompt, the names of the apps your attached screenshots show, and for each project its name, the first 900 characters of its README, `CLAUDE.md` or `AGENTS.md`, its recent workspaces' names and how many sessions it had in two weeks.
+- While you look for a thread: what you typed, and your threads' names and projects.
+- After `route:`, which finds the thread a message belongs to: the message, and for up to 100 threads the name, the project, and the start of your first message, your newest one and the agent's last reply.
+
+It first takes out what looks like a password, key or token in what you typed, and any long unbroken string or login in a thread's text. That is pattern matching, so it can miss one, and project names and READMEs go as they are. Screenshots themselves are never sent there. Vercel bills you for each request. Delete the file to turn the picker off.
+
+While ParaFleet is installed, the launcher also answers it over a socket in `~/.local/state/paradev-launcher` that only your account can open. ParaFleet asks it which project a new session is about and for your latest screenshots.
+
+Otherwise Fleet runs CodexBar, `cswap` and `gh` locally, and reads other Macs over your own SSH.
 
 ## Tests
 
 ```sh
 scripts/test.sh
 ```
+
+On a Mac older than macOS 26 it builds the launcher, skips the launcher's own tests, and says so. Every other test runs.
 
 ## License
 

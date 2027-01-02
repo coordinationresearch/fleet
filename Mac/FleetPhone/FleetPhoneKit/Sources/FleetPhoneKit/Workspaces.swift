@@ -20,6 +20,7 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
     public var line: String?
     public var waitingSince: Date?
     public var waitSince: Date?
+    public var stepBy: Date?
     public var question: String?
     public var page: Page?
     public var readAt: Date?
@@ -62,7 +63,7 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case id, name, project, host, stage, peek, scheduled, done, line, question, page, old, priority, action
         case hostID = "host_id", dueAt = "due_at", waitingSince = "waiting_since", readAt = "read_at", hookAt = "hook_at"
-        case waitSince = "wait_since", createdAt = "created_at", projectID = "project_id"
+        case waitSince = "wait_since", stepBy = "step_by", createdAt = "created_at", projectID = "project_id"
         case promptedAt = "owner", privatePage = "private_page", pages, privateList = "private_list"
     }
 
@@ -71,7 +72,7 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
                 waitingSince: Date? = nil, question: String? = nil, page: Page? = nil, readAt: Date? = nil, hookAt: Date? = nil,
                 old: Bool = false, waitSince: Date? = nil, priority: Priority? = nil,
                 createdAt: Date? = nil, projectID: String? = nil, promptedAt: Date? = nil,
-                privatePage: PrivateRow? = nil, action: PreparedAction? = nil) {
+                privatePage: PrivateRow? = nil, action: PreparedAction? = nil, stepBy: Date? = nil) {
         self.id = id
         self.name = name
         self.project = project
@@ -88,6 +89,7 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
         self.hookAt = hookAt
         self.old = old
         self.waitSince = waitSince
+        self.stepBy = stepBy
         self.priority = priority
         self.createdAt = createdAt
         self.projectID = projectID
@@ -115,6 +117,7 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
         hookAt = Stamp.read(c, .hookAt)
         old = (try? c.decodeIfPresent(Bool.self, forKey: .old)) ?? false
         waitSince = Stamp.read(c, .waitSince)
+        stepBy = Stamp.read(c, .stepBy)
         priority = (try? c.decodeIfPresent(String.self, forKey: .priority)).flatMap(Priority.init)
         createdAt = Stamp.read(c, .createdAt)
         projectID = try? c.decodeIfPresent(String.self, forKey: .projectID)
@@ -136,6 +139,11 @@ public struct WorkspaceRow: Decodable, Equatable, Sendable, Identifiable {
         return RowTime(due: dueAt, now: now)
     }
 
+    public func stepTime(now: Date) -> RowTime? {
+        guard isWaiting, let stepBy, stepBy > now else { return nil }
+        return RowTime(step: stepBy, now: now)
+    }
+
     public func isLate(now: Date) -> Bool {
         guard let dueAt, dueAt <= now else { return false }
         guard let read = hookAt ?? readAt else { return true }
@@ -153,10 +161,16 @@ public struct RowTime: Equatable, Sendable {
 
     public var text: String
     public var tone: Tone
+    public var isStep = false
 
     public init(text: String, tone: Tone) {
         self.text = text
         self.tone = tone
+    }
+
+    init(step by: Date, now: Date) {
+        self.init(text: Self.left(by.timeIntervalSince(now)), tone: .soon)
+        isStep = true
     }
 
     init(due: Date, now: Date) {
@@ -267,7 +281,7 @@ public struct SessionTarget: Equatable, Sendable, Identifiable {
         if let row, isStopped(row, halted: halted) { return Facts(host: host, stage: "Stopped") }
         let stage = row.flatMap { $0.folder == .none ? $0.stage.map { $0.prefix(1).uppercased() + $0.dropFirst() } : $0.folder.title }
         let counts = row?.stage == "running" || row?.stage == "peek"
-        let time = counts ? row?.countdown(now: now)?.words : row?.waitingSince.flatMap { Age.text(now.timeIntervalSince($0)) }
+        let time = counts ? row?.countdown(now: now)?.words : row?.stepTime(now: now)?.words ?? row?.waitingSince.flatMap { Age.text(now.timeIntervalSince($0)) }
         return Facts(host: host, icon: row?.stageIcon, stage: said(stage), time: said(time))
     }
 

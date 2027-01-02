@@ -31,6 +31,8 @@ Commands:
       in "🚨 👀 🚀 Launch post", and pins a foldered workspace. The name is the setting: a mark typed by hand counts.
   `session-stage.py name "<emoji and title>" [--workspace <id>]`: a session renames its own workspace when its subject
       changes. The mark, stage and clock stay, and search still finds the old name.
+  `session-stage.py facts [<ws id>…]` and `session-stage.py prompts`: read-only, for the launcher. Each prints one JSON
+      line: what every marked workspace waits on, and the words of each workspace's thread for its search.
 
 A long run gets a check-in: a "Running until" stop goes back for a four-line summary when the user last wrote to
 the workspace 6 hours ago, or a "done ~H:MM" it gave passed an hour ago, while he's around (he wrote to any
@@ -2672,6 +2674,8 @@ def held_since(ws_id):
         return 0
 
 
+ASK_MAX = 140  # characters of a stop's own last line
+FAILED_ASK = "Stopped on an API error"
 SAFE_ID = re.compile(r"[\w-]{1,80}")
 RECHECK_AFTER = 1  # seconds: an apply slower than this reads the name again before it writes.
 STALL_AFTER = 10 * 60  # seconds on one dialog or API-error stop before the sweep's own ⭐.
@@ -2685,6 +2689,200 @@ REDRAW_BUDGET = 120
 SWEEP_LIMIT = 140
 
 
+def mark_facts(st):
+    """What `facts` says about the mark besides its level: `due`, {"by": epoch seconds, "cost": words} or None, and
+    `auto`, the kind of a mark that isn't his, such as "dialog" or "failed", or None."""
+    due, auto = st.get("due"), st.get("auto")
+    return {"due": {"by": due["by"], "cost": due.get("cost")} if isinstance(due, dict) and due.get("by") else None,
+            "auto": auto.get("kind") if isinstance(auto, dict) else None}
+
+
+def facts_row(ws_id, st):
+    """One workspace's facts for `facts`: what the launcher derives a wait from."""
+    said = st.get("said_at")
+    said = said if isinstance(said, (int, float)) and not isinstance(said, bool) else None
+    kind = "failed" if st.get("failed") is True else st.get("last_kind") if st.get("last_kind") in ("stop", "submit") \
+        else None
+    kind = kind if said is not None else None
+    icon = st.get("icon") if isinstance(st.get("icon"), str) else ""
+    word = next((f.split(" ", 1)[1].lower() for f in STAGES if icon and f.startswith(icon)), None)
+    line = st.get("line") if isinstance(st.get("line"), str) else ""
+    try:
+        os.lstat(os.path.join(STATE, ws_id + ".blocked"))
+        blocked = True
+    except FileNotFoundError:
+        blocked = False
+    except OSError:
+        blocked = None  # Unknown, never read as closed.
+    level, name = st.get("priority"), st.get("last_set")
+    row = {"ws": ws_id, "priority": level if level in MARKS else None, "name": name if isinstance(name, str) else None,
+           "said_at": said, "kind": kind, "stage": word, "line": FAILED_ASK if kind == "failed" else line[:ASK_MAX],
+           "mine": mark_time(os.path.join(STATE, ws_id + ".mine")), "blocked": blocked}
+    return {**row, **mark_facts(st)}
+
+
+def facts_command(args):
+    """`session-stage.py facts [<ws id>…]`: one JSON line, {"v": 1, "at", "rows": […]}, a row per workspace whose
+    cached `priority` is set, plus each id given that has a state file. The launcher runs it beside each `ws list` of
+    this Mac, for its cards. `at` is taken before any file is read, so a marker or `.mine` written before it is in the
+    read. Read-only: no CLI, no lock (save_names writes whole). A state folder that can't be listed fails the command
+    (exit 1, nothing on stdout), so the launcher counts the read as failed rather than as a Mac with nothing marked; a
+    missing one is a Mac with no state yet."""
+    at = time.time()
+    try:
+        names = os.listdir(STATE)
+    except FileNotFoundError:
+        names = []
+    except OSError as e:
+        sys.exit(f"facts: can't list {STATE}: {e}")
+    wanted = set(args)
+    ids = [n[:-len(".name.json")] for n in sorted(names) if n.endswith(".name.json")]
+    found = {"v": 1, "at": at}
+    rows = []
+    for ws_id in dict.fromkeys(ids):
+        if not SAFE_ID.fullmatch(ws_id):
+            continue
+        st = load_names(ws_id)
+        st = st if isinstance(st, dict) else {}
+        if st.get("priority") in MARKS or ws_id in wanted:
+            rows.append(facts_row(ws_id, st))
+    print(json.dumps({**found, "rows": rows}), flush=True)
+
+
+PROMPT_MAX = 600
+PROMPTS_CACHE = "prompts.cache.json"
+SEARCH_REACH = 1_000_000  # prompts_command reads every thread while he types.
+
+
+WORDS_SHAPE = 3  # Raise it when what prompts_command keeps of a transcript changes, and each one is read again.
+# Markdown's bold and inline code, both ends on one line. A path's ** (src/**/*.ts) and **kwargs stay.
+BOLD = re.compile(r"(?<![\w/*(])\*\*(?=[^\s*/])([^\n]*?[^\s*/])\*\*(?![\w/*])")
+CODE = re.compile(r"(?<!`)`(?=[^\s`])([^\n`]*)`(?!`)")
+BULLET = re.compile(r"^[ \t]*[-*] +(?=\S)", re.M)
+
+
+def plain_reply(text):
+    """An agent's reply as search shows it: without the bold, code and list marks."""
+    return CODE.sub(r"\1", BOLD.sub(r"\1", BULLET.sub("", text)))
+
+
+def agent_replies(path):
+    """What the agent told him lately: the text of each reply in the transcript's last 1 MB, oldest first."""
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - 1_000_000))
+        tail = f.read()
+    out = []
+    for l in tail.splitlines():
+        if b'"assistant"' not in l or b'"text"' not in l:  # Most records are tool calls: skip parsing them.
+            continue
+        try:
+            o = json.loads(l)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("type") != "assistant" or o.get("isSidechain"):
+            continue
+        message = o.get("message")
+        c = message.get("content") if isinstance(message, dict) else None
+        if isinstance(c, list):
+            text = "\n".join(p["text"] for p in c
+                             if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
+            if text.strip():
+                out.append(plain_reply(text))
+    return out
+
+
+def folded(texts):
+    """Each text on one line, cut to PROMPT_MAX characters at a word's end with "…", without blanks or repeats."""
+    seen = []
+    for t in texts:
+        t = " ".join((t or "").split())
+        if len(t) > PROMPT_MAX:
+            t = t[:PROMPT_MAX]
+            end = t.rfind(" ", PROMPT_MAX - 40)  # A longer word, such as a link, is cut inside.
+            t = t[:end if end > 0 else PROMPT_MAX - 1] + "…"
+        if t and t not in seen:
+            seen.append(t)
+    return "\n".join(seen)
+
+
+def claude_words(path, hit):
+    """prompts_command's cache entry for a Claude transcript, {"key", "text", "said"}, or None when it can't be read. `hit`
+    is the last one, which stands while the file is unchanged."""
+    if not isinstance(path, str):
+        return None
+    try:
+        info = os.stat(path)
+        key = [path, info.st_size, info.st_mtime, WORDS_SHAPE]
+        if hit and hit.get("key") == key:
+            return hit
+        replies = folded(agent_replies(path))
+        try:
+            first, last = owner_prompts(path, says_the_work, SEARCH_REACH)
+            text = folded([first] + last)
+        except (AttributeError, TypeError):  # An odd record costs only this thread's prompts.
+            text = ""
+    except OSError:
+        return None
+    return {"key": key, "text": text, "said": replies}
+
+
+def prompts_command(args):
+    """`session-stage.py prompts`: one JSON line, {"v": 1, "rows": {<ws id>: <text>}, "said": {<ws id>: <text>},
+    "names": {<ws id>: <text>}}. `names` is what the workspace was called before, one a line, oldest first.
+    `rows` is his own first prompt and last three in each workspace's newest transcript, `said` the agent's recent
+    replies (agent_replies), each cut to PROMPT_MAX characters. The launcher's Jump to mode searches both beside the
+    workspace names, archived workspaces' too. A transcript read once is kept in prompts.cache.json under its size and
+    mtime, so a later run reads only what changed. Read-only apart from that cache; a transcript that can't be read
+    leaves its workspace out. Exits 1 when the state folder can't be listed, so a caller never takes that for no
+    prompts."""
+    try:
+        names = os.listdir(STATE)
+    except OSError as e:
+        sys.exit(f"session-stage: can't list {STATE}: {e.strerror}")
+    cache_path = os.path.join(STATE, PROMPTS_CACHE)
+    try:
+        with open(cache_path) as f:
+            os.fchmod(f.fileno(), 0o600)  # One made before 2026-12-31 could be read by others.
+            cache = json.load(f)
+        cache = cache if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        cache = {}
+    rows, said, former, kept = {}, {}, {}, {}
+
+    def entry(slot):
+        hit = cache.get(slot)
+        key = hit.get("key") if isinstance(hit, dict) else None
+        return hit if isinstance(key, list) and len(key) > 2 and isinstance(key[0], str) and isinstance(key[2], (int, float)) \
+            and all(isinstance(hit.get(k), str) for k in ("text", "said")) else None
+    for n in sorted(names):
+        if not n.endswith(".name.json"):
+            continue
+        ws_id = n[:-len(".name.json")]
+        st = load_names(ws_id) if SAFE_ID.fullmatch(ws_id) else None
+        if not isinstance(st, dict):
+            continue
+        if former_names(st):
+            former[ws_id] = "\n".join(former_names(st))
+        found = {ws_id: claude_words(st.get("transcript"), entry(ws_id))}
+        found = {slot: got for slot, got in found.items() if got}
+        kept.update(found)
+        newest_last = sorted(found.values(), key=lambda got: got["key"][2])
+        for out, part in ((rows, "text"), (said, "said")):
+            words = "\n".join(got[part] for got in newest_last if got[part])
+            if words:
+                out[ws_id] = words
+    if kept != cache:
+        try:
+            tmp = f"{cache_path}.{os.getpid()}.tmp"  # Two launchers may run this at once.
+            # His alone, as the transcripts it copies from are.
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                os.fchmod(f.fileno(), 0o600)  # A file an older run left keeps its mode.
+                json.dump(kept, f)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    print(json.dumps({"v": 1, "rows": rows, "said": said, "names": former}), flush=True)
 
 
 SAID_DAYS, SAID_MAX = 30, 900
@@ -3600,6 +3798,10 @@ def main():
         return priority_command(sys.argv[2:])
     if kind == "name":
         return name_command(sys.argv[2:])
+    if kind == "facts":
+        return facts_command(sys.argv[2:])
+    if kind == "prompts":
+        return prompts_command(sys.argv[2:])
     if kind == "said":
         return said_command(sys.argv[2:])
     event = json.loads(sys.stdin.read() or "{}")

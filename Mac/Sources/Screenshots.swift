@@ -100,6 +100,11 @@ enum Screenshots {
         }
         write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: dir.appendingPathComponent("menubar.png"))
         write(bar.padding(.horizontal, 12).padding(.vertical, 5), to: parts.appendingPathComponent("menubar.png"), clear: true)
+        LauncherSwitch.shared.draw(LauncherApp(in: .main)?.name, .on)
+        for light in [false, true] {
+            write(LauncherRow().frame(width: 380).padding(14), to: dir.appendingPathComponent("launcher-switch-\(light ? "light" : "dark").png"), light: light)
+        }
+        LauncherSwitch.shared.draw(nil)
         // Each item alone, on a clear background, for scripts/compose.swift to set in a menu bar over a wallpaper.
         let items: [(String, NSImage)] = [
             ("pipeline", pipelineItem),
@@ -217,6 +222,15 @@ enum Screenshots {
             for light in [false, true] {
                 write(view, to: dir.appendingPathComponent("\(name)-\(row)-\(light ? "light" : "dark").png"), light: light)
             }
+            guard name == "pipeline" else { continue }
+            // The launcher's row in each state, over the update row and alone.
+            for state in LauncherState.allCases {
+                LauncherSwitch.shared.draw(LauncherApp(in: .main)?.name, state)
+                for light in [false, true] {
+                    write(view, to: dir.appendingPathComponent("launcher-\(state)-\(row)-\(light ? "light" : "dark").png"), light: light)
+                }
+            }
+            LauncherSwitch.shared.draw(nil)
         }
     }
 

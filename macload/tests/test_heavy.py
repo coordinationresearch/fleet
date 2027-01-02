@@ -2008,23 +2008,42 @@ class BusyByCpu(unittest.TestCase):
         del over["ordinary_ready"]
         self.assertTrue(self.worker(**over)["worker_capped"], "a reading without the count keeps the cap")
 
-    def test_the_background_trial_is_off_and_counts_nothing_until_it_is_on(self):
+    def test_the_background_trial_counts_nothing_until_it_is_on(self):
         h = heavy.hostload
-        self.assertIsNone(h.BACKGROUND_TRIAL, "only the user turns it on (docs/plans/background-load.md)")
+        start, end = 1700000000, 1700086400
         cores = os.cpu_count() or 1
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+
+        def renew(start, at):
+            open(h.trial_lease(start), "w").close()
+            os.utime(h.trial_lease(start), (at, at))
 
         def read(trial, load=6.0, mac="Server"):
             with mock.patch.object(h, "BACKGROUND_TRIAL", trial), mock.patch.object(h, "ordinary_ready", return_value=1) as count, \
                     mock.patch.object(h.os, "getloadavg", return_value=(load * cores,) * 3):
                 return h.resources(mac, power=False).get("ordinary_ready"), count.call_count
-        now = time.time()
-        self.assertEqual(read(None), (None, 0))
-        self.assertEqual(read((now - 9, now - 1)), (None, 0), "it ends by itself")
-        self.assertEqual(read((now + 60, now + 90)), (None, 0))
-        on = (now - 1, now + 600)
-        self.assertEqual(read(on), (1, 1))
-        self.assertEqual(read(on, load=1.0), (None, 0), "a Mac under its cap pays for no count")
-        self.assertEqual(read(on, mac="Laptop"), (None, 0), "the daily Mac keeps its own rule")
+        with mock.patch.object(h, "STATE", folder.name):
+            with mock.patch.object(h, "BACKGROUND_TRIAL", (start, end)):
+                for at, on in ((start - 1, False), (start, True), (end - 1, True), (end, False)):
+                    renew(start, at)
+                    self.assertEqual(h.background_trial(at), on, at)
+                self.assertFalse(h.background_trial(end - 1 - h.TRIAL_LEASE), "renewed by a clock far ahead")
+            now = time.time()
+            self.assertEqual(read(None), (None, 0))
+            on = (now - 1, now + 600)
+            self.assertEqual(read(on), (None, 0), "nothing has turned it on here")
+            renew(on[0] - 5, now)
+            self.assertEqual(read(on), (None, 0), "another trial's lease")
+            renew(on[0], now - h.TRIAL_LEASE - 1)
+            self.assertEqual(read(on), (None, 0), "nobody renewed it")
+            renew(on[0], now)
+            self.assertEqual(read(on), (1, 1))
+            self.assertEqual(read(on, load=1.0), (None, 0), "a Mac under its cap pays for no count")
+            self.assertEqual(read(on, mac="Laptop"), (None, 0), "the daily Mac keeps its own rule")
+            for other in ((now - 9, now - 1), (now + 60, now + 90)):
+                renew(other[0], now)
+                self.assertEqual(read(other), (None, 0), "outside its hours")
 
     def test_ordinary_ready_takes_the_higher_of_two_counts_a_few_seconds_apart(self):
         h = heavy.hostload

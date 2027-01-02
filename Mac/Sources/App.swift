@@ -111,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         QuotasHistoryWindow.shared.beforeShow = { [weak self] in self?.closePopovers() }
         Updates.shared.beforeShow = { [weak self] in self?.closePopovers() }
         Updates.shared.start()
+        LauncherSwitch.shared.start()
         store.start()
         // Created third, so it sits left of the usage item.
         macsItem = MacsItemController(store: macs, target: self, action: #selector(toggleMacs))
@@ -246,6 +247,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if (notification.object as? NSPopover) === macsPopover { macs.popoverClosed() }
     }
 
+
+    func applicationWillTerminate(_ notification: Notification) { LauncherSwitch.shared.quitNow() }
 
     /// Hands focus back to the app that was in front, once no popover is left open. A switch
     /// between popovers shows the next one before this runs, and a click into another app has

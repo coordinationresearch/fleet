@@ -19,6 +19,7 @@ struct DemoReadingTests {
         #expect(Set(rows.compactMap(\.stage)) == ["quick", "grill", "review", "running", "done", "later"])
         #expect(rows.contains { $0.stage == nil })
         #expect(Set(rows.compactMap(\.priority)) == [.urgent, .high])
+        #expect(rows.contains { $0.tag(now: now)?.isStep == true }, "a step that runs out")
         #expect(rows.contains { !$0.scheduled && $0.countdown(now: now) != nil })
         #expect(rows.contains { $0.scheduled && $0.countdown(now: now) != nil })
         #expect(rows.contains { $0.peek })

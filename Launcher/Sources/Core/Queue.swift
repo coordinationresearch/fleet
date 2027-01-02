@@ -390,6 +390,14 @@ nonisolated public struct QueueItem: Sendable, Hashable, Identifiable {
     /// The tag less its wait or lateness, which `late` and the age show.
     public var queueTag: String? { late == nil && tagged.late != nil ? tagged.whole : tagged.tag }
 
+    /// Its tag is the time left on a step of yours that runs out, drawn with a sand timer. The hook
+    /// gives a run's last 5 minutes the same 🟠, but only a session waiting on you has a step, and a step has no finish
+    /// time: a run's name can stay a moment after its folder changes.
+    public var hasStepTime: Bool {
+        guard stage == .quick || stage == .grill || stage == .review, let tag = tagged.whole else { return false }
+        return tag.hasPrefix("🟠 ") && TagParts(tag).finish == nil
+    }
+
     /// A session at work shows its time left or usage limit in place of its age; one waiting on you keeps its wait.
     public var showsAge: Bool {
         guard stage == .running || stage == .peek || stage == .scheduled else { return true }

@@ -37,7 +37,7 @@ struct FleetTab: View {
             if let across {
                 split(across).onAppear { isStacked = false }
             } else {
-                NavigationStack(path: isStacked ? $nav.path : .constant([])) {
+                NavigationStack(path: isStacked ? $nav.path.plays { $1.count > $0.count ? .jump : nil } : .constant([])) {
                     tab
                         .toolbarVisibility(barsOnSide ? .visible : .hidden, for: .navigationBar)
                         .navigationDestination(for: FleetPage.self) { screen($0) }

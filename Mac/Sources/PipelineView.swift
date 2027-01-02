@@ -89,6 +89,7 @@ struct PipelineView: View {
                 Text(store.refreshing ? "Reading fleet.py…" : (store.problem ?? "No reading yet"))
                     .foregroundStyle(.secondary).padding(14)
             }
+            LauncherRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
             UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
             HStack(alignment: .lastTextBaseline, spacing: 4) {
                 Text(footer).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()

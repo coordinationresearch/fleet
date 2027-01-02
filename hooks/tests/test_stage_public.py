@@ -528,5 +528,86 @@ class ForTheSidebar(unittest.TestCase):
         self.assertEqual(self.said(), {})
 
 
+class ForTheLauncher(unittest.TestCase):
+    """`facts` and `prompts`, which only read."""
+
+    setUp, tearDown, fake = Filing.setUp, Filing.tearDown, Filing.fake
+
+    def printed(self, *command):
+        with patch.object(sys, "argv", ["session-stage.py", *command]), patch("sys.stdout", io.StringIO()) as out, \
+                patch.object(stage, "cli", side_effect=AssertionError(f"{command[0]} ran the CLI")):
+            stage.main()
+        return json.loads(out.getvalue())
+
+    def seed(self, ws=WS, **st):
+        with open(os.path.join(stage.STATE, ws + ".name.json"), "w") as f:
+            json.dump(st, f)
+
+    def test_a_marked_workspace_says_what_it_waits_on(self):
+        self.fake("🚨 🔧 Fix login")
+        self.assertEqual(self.printed("facts")["rows"], [], "no hook event yet")
+        stage.apply(WS, "submit", "", self.now - 60, prompt="fix the login")
+        stage.apply(WS, "stop", "Quick: merge the fix? Say yes.", self.now)
+        before = self.files()
+        got = self.printed("facts")
+        self.assertEqual(self.files(), before, "it writes nothing")
+        self.assertEqual(got["v"], 1)
+        self.assertGreaterEqual(got["at"], self.now)
+        [row] = got["rows"]
+        self.assertEqual({k: row[k] for k in ("ws", "priority", "kind", "stage", "line", "blocked", "due", "auto")},
+                         {"ws": WS, "priority": "urgent", "kind": "stop", "stage": "quick",
+                          "line": "Quick: merge the fix? Say yes.", "blocked": False, "due": None, "auto": None})
+        self.assertEqual(row["said_at"], self.now)
+        self.assertEqual(row["name"], "🔧 Fix login", "without the mark and the stage's icon")
+
+    def files(self):
+        return {n: os.stat(os.path.join(stage.STATE, n)).st_mtime_ns for n in os.listdir(stage.STATE)}
+
+    def test_an_open_dialog_a_failed_turn_and_his_last_prompt(self):
+        self.seed(priority="high", said_at=self.now, last_kind="submit", icon="🏃")
+        for end in (".blocked", ".mine"):
+            open(os.path.join(stage.STATE, WS + end), "w").close()
+        os.utime(os.path.join(stage.STATE, WS + ".mine"), (self.now, self.now - 5))
+        [row] = self.printed("facts")["rows"]
+        self.assertEqual((row["priority"], row["kind"], row["stage"], row["blocked"]), ("high", "submit", "running", True))
+        self.assertAlmostEqual(row["mine"], self.now - 5, places=3)
+        self.seed(priority="high", said_at=self.now, last_kind="stop", failed=True, line="API Error: 500")
+        [row] = self.printed("facts")["rows"]
+        self.assertEqual((row["kind"], row["line"]), ("failed", stage.FAILED_ASK))
+
+    def test_an_unmarked_workspace_only_when_asked_for(self):
+        self.seed(said_at=self.now, last_kind="stop", icon="👀", line="Review: the page.")
+        self.assertEqual(self.printed("facts")["rows"], [])
+        got = self.printed("facts", WS, "../x", "never-seen")["rows"]
+        self.assertEqual([(r["ws"], r["priority"], r["stage"]) for r in got], [(WS, None, "review")])
+
+    def test_a_state_folder_it_cannot_list_is_a_failure(self):
+        for command in ("facts", "prompts"):
+            with patch.object(stage.os, "listdir", side_effect=PermissionError(13, "Permission denied")), \
+                    self.assertRaises(SystemExit) as stopped:
+                self.printed(command)
+            self.assertIn("can't list", str(stopped.exception.code))
+
+    def test_the_words_of_each_thread(self):
+        def said(role, text):
+            return {"type": role, "message": {"content": text if role == "user" else [{"type": "text", "text": text}]}}
+        path = transcript(said("user", "Fix the   greenhouse vents"), said("assistant", "The **vents** open at `22` degrees."),
+                          said("user", "<task-notification>done</task-notification>"), said("user", "Now the night setting"))
+        self.seed(transcript=path, last_set="🌱 Night vents", history=["🌱 Vents"])
+        self.seed("a-gone", transcript=os.path.join(HOME, "gone.jsonl"))
+        left = os.path.join(stage.STATE, f"{stage.PROMPTS_CACHE}.{os.getpid()}.tmp")
+        open(left, "w").close()
+        os.chmod(left, 0o644)  # an older run with this pid ended before its rename
+        want = {"v": 1, "rows": {WS: "Fix the greenhouse vents\nNow the night setting"},
+                "said": {WS: "The vents open at 22 degrees."}, "names": {WS: "🌱 Vents"}}
+        self.assertEqual(self.printed("prompts"), want)
+        cache = os.path.join(stage.STATE, stage.PROMPTS_CACHE)
+        self.assertEqual(os.stat(cache).st_mode & 0o777, 0o600, "his words are his alone")
+        os.chmod(cache, 0o644)  # as an older hook left it
+        with patch.object(stage, "owner_prompts", side_effect=AssertionError("read again")):
+            self.assertEqual(self.printed("prompts"), want, "an unchanged transcript is read once")
+        self.assertEqual(os.stat(cache).st_mode & 0o777, 0o600, "one that needs no write is closed too")
+
+
 if __name__ == "__main__":
     unittest.main()

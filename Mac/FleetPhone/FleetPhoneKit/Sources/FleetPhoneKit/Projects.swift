@@ -253,6 +253,7 @@ extension WorkspaceRow {
 
     public func tag(now: Date) -> RowTime? {
         if stage == "running" || stage == "peek" { return countdown(now: now) }
+        if let step = stepTime(now: now) { return step }
         guard isWaiting || stage == "done" else { return nil }
         return (waitSince ?? waitingSince).flatMap { Age.text(now.timeIntervalSince($0)) }.map { RowTime(text: $0, tone: .waited) }
     }

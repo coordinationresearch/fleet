@@ -139,9 +139,14 @@ struct RowNumber: View {
     let time: RowTime
 
     var body: some View {
-        Text(time.text).monospacedDigit().lineLimit(1).fixedSize()
-            .foregroundStyle(color)
-            .accessibilityLabel(time.words)
+        HStack(spacing: 2) {
+            if time.isStep { Image(systemName: "hourglass").imageScale(.small) }
+            Text(time.text).monospacedDigit().lineLimit(1)
+        }
+        .fixedSize()
+        .foregroundStyle(color)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(time.words)
     }
 
     private var color: Color {

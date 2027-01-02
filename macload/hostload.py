@@ -91,8 +91,10 @@ SETTLED_LOAD = 2.0  # one-minute load per core under which a worker's burst coun
 SETTLED_CPU = 0.5   # and the share of CPU time in use it must be under too
 # (start, end) in epoch seconds of the trial in which a worker over its cap takes one job at a time while the threads ready to
 # run above macOS's background priority are under BUSY per core and its CPU is under SATURATED. None is off, and only the user
-# turns it on (docs/plans/background-load.md, slice 2). It ends by itself at its end.
+# turns it on (docs/plans/background-load.md, slice 2). It runs on a Mac only while its lease there is renewed, and never past
+# its end.
 BACKGROUND_TRIAL = None
+TRIAL_LEASE = 1800.0  # seconds a renewal lasts
 READY_FRESH = 5.0   # seconds a count of ready threads is shared before the next reader takes one (0.4 s of ps)
 READY_PAIR = 30.0   # the most seconds between two counts that are read together
 RUNAWAY = 10.0      # load per core that counts as overloaded whatever the CPU reads
@@ -691,9 +693,20 @@ def ready_threads(text=None):
     return len(ready) - low, low
 
 
+def trial_lease(start):
+    """The file whose date keeps the trial that began at start running on this Mac."""
+    return os.path.join(STATE, "background-trial-%d.on" % start)
+
+
 def background_trial(now=None):
-    """Whether BACKGROUND_TRIAL is on at now."""
-    return bool(BACKGROUND_TRIAL) and BACKGROUND_TRIAL[0] <= (time.time() if now is None else now) < BACKGROUND_TRIAL[1]
+    """Whether BACKGROUND_TRIAL is on here at now: inside its hours and renewed in the last TRIAL_LEASE seconds."""
+    now = time.time() if now is None else now
+    if not BACKGROUND_TRIAL or not BACKGROUND_TRIAL[0] <= now < BACKGROUND_TRIAL[1]:
+        return False
+    try:
+        return abs(now - os.stat(trial_lease(BACKGROUND_TRIAL[0])).st_mtime) < TRIAL_LEASE
+    except OSError:
+        return False
 
 
 def ordinary_ready(path=None, now=None, count=None):

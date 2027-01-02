@@ -24,12 +24,17 @@ enum QuotasItem {
     }
 
     /// The pool's number for the item (one-builder-pool.md, decision 1): its percent left, nil while unknown, and each
-    /// family's part of the pool's full size, drawn as a split bar beside the number as the header draws one under it.
+    /// family's part of the pool's full size, drawn as a split bar beside the number as the header draws one under it,
+    /// dimmed at its last size while it's unknown.
     struct PoolMark: Equatable {
         var percent: Int?
         var claude: Double
         var codex: Double
+        var claudeOld = false
+        var codexOld = false
     }
+    /// The opacity of a part of the split bar whose reading is too old.
+    static let dimmed = 0.35
 
 }
 
@@ -151,13 +156,15 @@ final class StatusItemController {
         return NSImage.bar(NSSize(width: total, height: h)) { _ in
             let y0 = (h - barH) / 2
             /// A bar's colors, each a height from the bottom drawn over the one before it, cut to one shape as in the popover.
-            func stack(_ parts: [(NSColor, CGFloat)], x: CGFloat, y: CGFloat, height: CGFloat) {
+            /// `apart` starts each where the next ends, so nothing shows through a dimmed one.
+            func stack(_ parts: [(NSColor, CGFloat)], x: CGFloat, y: CGFloat, height: CGFloat, apart: Bool = false) {
                 let r = BarShape.corner(barW)
                 NSGraphicsContext.saveGraphicsState()
                 NSBezierPath(roundedRect: NSRect(x: x, y: y, width: barW, height: height), xRadius: r, yRadius: r).addClip()
-                for (color, tall) in parts {
+                for (i, (color, tall)) in parts.enumerated() {
+                    let from = apart && i + 1 < parts.count ? parts[i + 1].1 : 0
                     color.setFill()
-                    NSRect(x: x, y: y, width: barW, height: tall).fill()
+                    NSRect(x: x, y: y + from, width: barW, height: max(0, tall - from)).fill()
                 }
                 NSGraphicsContext.restoreGraphicsState()
             }
@@ -192,9 +199,9 @@ final class StatusItemController {
             if let pool {
                 let c = barH * min(1, max(0, pool.claude)), k = barH * min(1, max(0, pool.codex))
                 var parts: [(NSColor, CGFloat)] = [(.alertRed, barH)]
-                if c + k > 0.5 { parts.append((.codex, max(2, c + k))) }
-                if c > 0.5 { parts.append((.barGreen, max(2, c))) }
-                stack(parts, x: x, y: y0, height: barH)
+                if c + k > 0.5 { parts.append((pool.codexOld ? .codex.faded(QuotasItem.dimmed) : .codex, max(2, c + k))) }
+                if c > 0.5 { parts.append((pool.claudeOld ? .barGreen.faded(QuotasItem.dimmed) : .barGreen, max(2, c))) }
+                stack(parts, x: x, y: y0, height: barH, apart: pool.claudeOld || pool.codexOld)
                 x += splitW
             }
             func vertical(_ t: NSAttributedString, width w: CGFloat) {

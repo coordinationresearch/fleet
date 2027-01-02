@@ -7,6 +7,9 @@
 
 With a desktop picture (--wallpaper or FLEET_WALLPAPER) it also writes fleet.jpg, the README's picture.
 
+On macOS 26 it draws the launcher inside that app too, in dark and light: launcher-prompt, launcher-queue, launcher-card and
+its switch's row, launcher-switch.
+
 --clear writes the same five pictures into <dir> instead, with no window color behind them, only the popovers' own
 text, charts and rows on a transparent background, for a web page that sets them on its own glass. docs/images is
 left alone.
@@ -23,9 +26,11 @@ picture shows a working day whatever time it's drawn.
 """
 import copy
 import datetime
+import glob
 import json
 import math
 import os
+import platform
 import random
 import shutil
 import subprocess
@@ -484,6 +489,55 @@ def pipeline(home):
         put(out + "starts-%s.json" % mac.lower(), json.dumps({"host": mac, "at": at, "kind": kind, "id": ids, "kb": [40] * len(at)}))
 
 
+# The launcher's projects, and its workspaces: stage, minutes in it, name with its mark, project, and the line it ended on.
+GARDEN = ["Garden", "my-app", "web", "infra"]
+THREADS = [("✋ quick", 9, "🚨 ✋ 🐛 Crash on resume", "my-app", "Quick: ship the fix in tonight's release?"),
+           ("🔥 grill", 24, "⭐ 🔥 🎨 Settings redesign", "web", "Grill: answer Q1 to Q3"),
+           ("✋ quick", 38, "✋ 🔧 Fix login", "my-app", "Quick: keep the old sign-in page?"),
+           ("👀 review", 12, "👀 🌱 Raised beds", "Garden", "Review: do the late beds stand out?"),
+           ("👀 review", 31, "👀 🧭 Nav bar", "web", "Review: is the bar small enough?"),
+           ("🏃 running", 6, "🏃 🧪 Flaky test", "infra", "Running until 4:10")]
+
+
+def launcher(home):
+    """ParaDev's command and the stage hook, as the launcher runs them, each printing invented sessions."""
+    host = "0000-demo"
+    rows = [{"id": "ws-%d" % i, "name": name, "projectId": "p-" + project, "hostId": host, "tags": stage,
+             "updatedAt": iso(NOW - m * 60), "lastActivityAt": iso(NOW - m * 60), "createdAt": iso(NOW - DAY)}
+            for i, (stage, m, name, project, _) in enumerate(THREADS)]
+    prints(home + "/.paradev/bin/paradev", [
+        ("projects list", [{"id": "p-" + name, "name": name} for name in GARDEN]), ("--archived", []), ("ws list", rows)])
+    facts = [{"ws": "ws-%d" % i, "priority": "urgent" if "🚨" in name else "high", "name": name, "said_at": NOW - m * 60, "kind": "stop",
+              "stage": stage.split()[1], "line": line, "mine": NOW - m * 60 - 600, "blocked": False, "due": None, "auto": None}
+             for i, (stage, m, name, _, line) in enumerate(THREADS) if name[0] in "🚨⭐"]
+    prints(home + "/.claude/hooks/fleet/session-stage.py", [
+        ("facts", {"v": 1, "at": NOW, "rows": facts}), ("prompts", {"v": 1, "rows": {}, "said": {}, "names": {}})])
+    wait = lambda i: {"id": "ws-%d" % i, "name": THREADS[i][2].split(" ", 2)[2], "ask": THREADS[i][4], "minutes_ago": THREADS[i][1]}
+    put(home + "/card.json", json.dumps({"urgent": [wait(0)], "important": [wait(1)]}))
+
+
+def draw_launcher(app, home, env, renders):
+    """Its pictures by their name in docs/images, drawn by the launcher in `app`. None below the macOS it needs."""
+    if int(platform.mac_ver()[0].split(".")[0]) < 26:
+        print("The launcher needs macOS 26, so its pictures aren't drawn here.")
+        return {}
+    # A Debug build keeps libraries beside the program.
+    inside = [f for f in glob.glob(os.path.join(app, "Contents/Helpers/*.app/Contents/MacOS/*")) if not f.endswith(".dylib")]
+    if len(inside) != 1:
+        sys.exit("No launcher in %s: rebuild it (scripts/test.sh)" % app)
+    launcher(home)
+    panels, cards = os.path.join(renders, "launcher"), os.path.join(renders, "cards")
+    # On a clear background, since GitHub's page is white or nearly black.
+    for folder, more in ((panels, []), (cards, ["--urgent-fixture", home + "/card.json"])):
+        subprocess.run([inside[0], "--snapshot", folder, "--clear"] + more, env=env, check=True, timeout=180)
+    drawn = {"launcher-switch-dark.png": os.path.join(renders, "launcher-switch-dark.png"),
+             "launcher-switch-light.png": os.path.join(renders, "launcher-switch-light.png")}
+    for name, folder, file in (("prompt", panels, "prompt"), ("queue", panels, "queue"), ("card", cards, "card-mixed")):
+        drawn["launcher-%s-dark.png" % name] = os.path.join(folder, file + ".png")
+        drawn["launcher-%s-light.png" % name] = os.path.join(folder, file + "-light.png")
+    return drawn
+
+
 def main():
     argv = sys.argv[1:]
     wallpaper = os.environ.get("FLEET_WALLPAPER")
@@ -521,6 +575,8 @@ def main():
             # All of them or none, so a picture that wasn't drawn never leaves an older one in its place.
             views = ("quotas", "battery", "macs", "pipeline", "macs-long-footer", "narrowest-long-footer", "battery-unread")
             drawn = [f"{view}-{row}-{look}.png" for view in views for row in ("row", "no-row") for look in ("light", "dark")]
+            drawn += [f"launcher-{state}-{row}-{look}.png" for state in ("off", "starting", "on", "stopped", "another")
+                      for row in ("row", "no-row") for look in ("light", "dark")]
             missing = [n for n in drawn if not os.path.exists(os.path.join(renders, n))]
             if missing:
                 sys.exit("not drawn: " + ", ".join(missing))
@@ -533,7 +589,9 @@ def main():
         names = ("macs.png", "quotas.png", "battery.png", "pipeline.png", "menubar.png")
         sources = {n: os.path.join(renders, "parts", n if n == "menubar.png" else "pop-" + n) if clear else os.path.join(renders, n)
                    for n in names}
-        # All five or none, so a build from before the clear strip leaves the folder as it was.
+        if not clear:
+            sources.update(draw_launcher(app, home, env, renders))
+        # All of them or none, so a build from before the clear strip leaves the folder as it was.
         missing = [p for p in sources.values() if not os.path.exists(p)]
         if missing:
             sys.exit("The app didn't draw %s: rebuild it (scripts/test.sh)" % ", ".join(os.path.relpath(p, renders) for p in missing))
