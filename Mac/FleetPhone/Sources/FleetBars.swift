@@ -7,13 +7,13 @@ struct QuotaBar: View {
     var tick: Double?
     let height: CGFloat
     var width: CGFloat = 22
-    var used: Color = Palette.red
+    var used: Color = Palette.redBar
 
     var body: some View {
-        (left > 0.005 ? used : Palette.red)
+        (left > 0.005 ? used : Palette.redBar)
             .overlay(alignment: .bottom) {
                 if left > 0.005 {
-                    Palette.green.frame(height: max(2, height * left))
+                    Palette.greenBar.frame(height: max(2, height * left))
                 }
             }
             .clipShape(BarShape())

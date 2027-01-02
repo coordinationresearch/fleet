@@ -403,11 +403,13 @@ struct FlowPanel: View {
     }
 
     /// The color of a line, and of its number in the caption, at `ratio` times the usual: green to 0.75, amber from 1.25, red from 2.5, blended between.
-    private static func shade(_ ratio: Double) -> Color {
+    /// The line takes the graph's colors (`mark`) and the number a word's.
+    private static func shade(_ ratio: Double, mark: Bool = false) -> Color {
         func blend(_ a: Color, _ b: Color, _ from: Double, _ to: Double) -> Color {
             a.mix(with: b, by: min(1, max(0, log(ratio / from) / log(to / from))))
         }
-        return ratio < 1.25 ? blend(Theme.green, Theme.amber, 0.75, 1.25) : blend(Theme.amber, Theme.red, 1.6, FlowReading.farSlower)
+        let green = mark ? Theme.greenMark : Theme.green, amber = mark ? Theme.amberMark : Theme.amber, red = mark ? Theme.redMark : Theme.red
+        return ratio < 1.25 ? blend(green, amber, 0.75, 1.25) : blend(amber, red, 1.6, FlowReading.farSlower)
     }
 
     /// `shade` up a chart whose log scale is `range`.
@@ -415,7 +417,7 @@ struct FlowPanel: View {
         let span = log(range.upperBound / range.lowerBound)
         let turns = [0.75, 1.25, 1.6, FlowReading.farSlower].map { $0 * usual }.filter { range.contains($0) }
         return LinearGradient(stops: ([range.lowerBound] + turns + [range.upperBound]).map {
-            .init(color: shade($0 / usual), location: log($0 / range.lowerBound) / span)
+            .init(color: shade($0 / usual, mark: true), location: log($0 / range.lowerBound) / span)
         }, startPoint: .bottom, endPoint: .top)
     }
 
@@ -429,10 +431,10 @@ struct FlowPanel: View {
                 HStack(spacing: 4) {
                     if usual != nil { Text("last \(FlowReading.duration(window / 60))").foregroundStyle(.smallLabel) }
                     if let latest {
-                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median)) } ?? .secondary)
+                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median), mark: true) } ?? .secondary)
                         Text(FlowReading.duration(latest.median)).fontWeight(.semibold)
                             .foregroundStyle(usual.map { Self.shade(FlowReading.ratio(latest.median, $0.median)) } ?? .secondary)
-                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90)) } ?? .secondary).padding(.leading, 3)
+                        Self.swatch(Self.lineStroke, usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90), mark: true) } ?? .secondary).padding(.leading, 3)
                         Text("p90 \(FlowReading.duration(latest.p90))")
                             .foregroundStyle(usual.map { Self.shade(FlowReading.ratio(latest.p90, $0.p90)) } ?? .secondary)
                     } else if usual != nil {

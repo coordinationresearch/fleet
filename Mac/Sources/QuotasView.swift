@@ -38,7 +38,6 @@ struct QuotasView: View {
     private var shown: String? { hovered ?? expanded }
     @State private var extra: Int?
     @State private var day: String?
-    @State private var contentHeight: CGFloat = 600
 
     init(store: QuotasStore, live: LiveStore? = nil, spendALand: AnyView? = nil, startedBy: ((Bool, Date?, Double?) -> AnyView)? = nil, scrolls: Bool = true, initialExpanded: String? = nil,
          headerOnly: Bool = false) {
@@ -103,7 +102,7 @@ struct QuotasView: View {
             UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 10)
             // The key's hint comes last, since it shows only while ⌘ is down and would push the version aside.
             HStack(alignment: .lastTextBaseline, spacing: 6) {
-                HStack(alignment: .lastTextBaseline, spacing: 4) { Text(fetched).monospacedDigit(); FooterVersion(); PairPhoneButton() }
+                HStack(alignment: .lastTextBaseline, spacing: 4) { EachMinute { Text(fetched) }.monospacedDigit(); FooterVersion(); PairPhoneButton() }
                 KeyHint("Refresh", "r").foregroundStyle(.secondary)
             }
             .font(.caption2).foregroundStyle(.tertiary)
@@ -136,11 +135,7 @@ struct QuotasView: View {
     var body: some View {
         Group {
             if scrolls {
-                ScrollView {
-                    content.onGeometryChange(for: CGFloat.self, of: \.size.height) { contentHeight = $0 }
-                }
-                .scrollIndicators(.never)
-                .frame(height: min(contentHeight, maxHeight))
+                PopoverScroll(maxHeight: maxHeight, content: content)
             } else {
                 content
             }
@@ -262,12 +257,11 @@ struct QuotasView: View {
         zone == .over ? Theme.red : Theme.green
     }
 
-    /// When the runway first runs dry, `hour` hours from now: within 48 hours how long until, further off when
+    /// When the runway first runs dry, `hour` hours from now: within 48 hours how long until, further off in days
     ///. In whole hours however close, since the runway is worked out by the hour.
     static func dry(_ hour: Int?, now: Date = .now) -> String {
         guard let hour else { return "lasts the week" }
-        let at = now.addingTimeInterval(Double(hour) * 3600)
-        return hour < 48 ? "dry in \(hour)h" : "dry " + Format.when(at, now: now)
+        return "dry in " + (hour < 48 ? "\(hour)h" : Format.span(hours: Double(hour)))
     }
 
     /// The phone's copy before its first quotas part: it reads no accounts itself, and the line over the screen says
@@ -291,17 +285,17 @@ struct QuotasView: View {
             Self.usageRead($0, oldest: Sub.oldestRead(store.all.filter { !$0.needsLogin }, readAt: store.readAt))
         } ?? "Usage not read"
         let usage: String = store.refreshing ? "Usage updating…" : usageRead
-        let spend: String = store.spendUpdatedAt.map { "spend \(Format.time($0))" } ?? (store.spendLoading ? "spend loading…" : "spend not read")
+        let spend: String = store.spendUpdatedAt.map { "spend \(Format.ago($0))" } ?? (store.spendLoading ? "spend loading…" : "spend not read")
         // Said once: in the headline when there's no reading to lead with.
         let problem: String = headlinesProblem ? "" : store.problem.map { " · \($0)" } ?? ""
         return "\(usage) · \(spend)\(problem)"
     }
 
     /// A refresh keeps the last reading of an account it couldn't read, so an old one says so beside the refresh's time.
-    static func usageRead(_ at: Date, oldest: Date?) -> String {
-        let usage = "Usage \(Format.time(at))"
+    static func usageRead(_ at: Date, oldest: Date?, now: Date = .now) -> String {
+        let usage = "Usage \(Format.ago(at, now: now))"
         guard let oldest, at.timeIntervalSince(oldest) > Sub.oldRead else { return usage }
-        return usage + (oldest == .distantPast ? ", some not read" : ", some from \(LoginNotice.past(oldest, now: at))")
+        return usage + (oldest == .distantPast ? ", some not read" : ", some from \(Format.ago(oldest, now: now))")
     }
 
     // MARK: rows
@@ -419,8 +413,8 @@ struct QuotasView: View {
             .buttonStyle(.plain)
             .focusable(false)
             .accessibilityValue(open ? "Expanded" : "Collapsed")
-            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, open ? SectionTitle.below - 4 : 2)
-            if open { VStack(alignment: .leading, spacing: 0) { ForEach(subs) { sub in
+            .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
+            FoldRows(open: open, spacing: SectionTitle.below - 6) { VStack(alignment: .leading, spacing: 0) { ForEach(subs) { sub in
                 SubRow(sub: sub, selected: sub.id == selected, widths: columns, expiring: Band.lost(sub, in: lost) ?? 0, unread: unread(sub)) {
                     #if os(iOS)
                     // The tap that ends the long press opening its curve opens nothing.
@@ -440,7 +434,7 @@ struct QuotasView: View {
                             .frame(width: 340 * widen).padding(16)
                     }
             }
-            }.fadesIn() }
+            } }
         }
         .padding(.bottom, 6)
     }
@@ -462,7 +456,7 @@ struct QuotasView: View {
     /// The columns the Claude and Other folds share, so the bars take the rest. The name's holds the longest name,
     /// up to about 8 characters, then room for RecentUse's numbers whether or not any account has some:
     /// sized to what was there, every bar moved 53 points when the first numbers came in.
-    /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews Jan 00" is 60 points wider than any
+    /// Bills sizes its own (`costWidths`): the rented Macs' "$000.00, renews in 00d" is 60 points wider than any
     /// sub's text, and shared columns took that from every Claude bar.
     private var widths: SubRow.Widths {
         let name = PlatformFont.systemFont(ofSize: Platform.bodySize, weight: .medium)
@@ -533,7 +527,7 @@ struct LeftLine: View {
         case .devin: sub.label
         }
         HeroLine(value: "\(Int(sub.left.rounded()))%", valueColor: Theme.color(sub.status), label: "of \(name) left this week") {
-            if let reset = sub.weekReset { Text("resets \(Format.when(reset))").foregroundStyle(.secondary) }
+            if let reset = sub.weekReset { EachMinute { Text("resets \(Format.within(reset))") }.foregroundStyle(.secondary) }
         }
     }
 }
@@ -551,7 +545,7 @@ struct BurnRow: View {
 
     static func color(_ r: Double) -> Color { r > 1.1 ? Theme.red : r >= 0.9 ? Theme.amber : Theme.green }
     /// The tiles' blended color: green at 70% of what the subs sustain, yellow at 90%, amber at 110%, red at 130%.
-    static func heat(_ r: Double) -> Color { Theme.heat((r - 0.7) / 0.6) }
+    static func heat(_ r: Double, mark: Bool = false) -> Color { Theme.heat((r - 0.7) / 0.6, mark: mark) }
 
     var body: some View {
         RangeTiles(tiles: Burn.windows.compactMap { m in
@@ -566,10 +560,10 @@ struct BurnRow: View {
                 let perHour = burn.perHour[m] ?? 0, r = band.ratio(perHour), c = QuotasView.color(band.zone(perHour))
                 return RangeTile(range: range, value: Format.vsTarget(r), valueColor: c, fill: min(r, 2) / 2, color: c, mark: 0.5)
             }
-            return RangeTile(range: range, value: Format.vsTarget(r), valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r), mark: 0.5)
+            return RangeTile(range: range, value: Format.vsTarget(r), valueColor: Self.heat(r), fill: min(r, 2) / 2, color: Self.heat(r, mark: true), mark: 0.5)
         }, picked: picked, pick: pick)
-        .tip(burn.stopped.map { "cswap's log stopped \(Format.day($0)) \(Format.time($0))" }
-              ?? burn.dark.map { "cswap's usage reads failing since \(Format.time($0))" } ?? "")
+        .tip(burn.stopped.map { "cswap's log stopped \(Format.ago($0))" }
+              ?? burn.dark.map { "cswap's usage reads failing for \(Format.age($0))" } ?? "")
     }
 }
 
@@ -645,7 +639,7 @@ struct PaceSection: View {
         let resets = band.resets
         guard let last = resets.last else { return nil }
         let count = resets.count == 1 ? "the free reset being" : "all \(resets.count) free resets being"
-        return "The top of the green counts on \(count) used by \(Format.when(last.reset))."
+        return "The top of the green counts on \(count) used within \(Format.until(last.reset))."
     }
 
 
@@ -654,7 +648,7 @@ struct PaceSection: View {
         return switch band.zoneNow(now) { case .under: Theme.amber; case .inside: Theme.green; case .over: Theme.red }
     }
     var word: String {
-        if let unread { return "unread since \(Format.when(unread))" }
+        if let unread { return "unread for \(Format.age(unread))" }
         return switch band.zoneNow(now) { case .under: "\(rate(band.floor - now))/h too slow"; case .inside: "on pace"; case .over: "\(rate(now - band.ceilingNow))/h too fast" }
     }
 }
@@ -782,9 +776,8 @@ struct SubRow: View {
             }
             .contentShape(Rectangle())
             .onTapGesture(perform: onTap)
-            let lines = [Offer.rowLine(sub)].compactMap { $0 } + sub.extras
-            if !lines.isEmpty {
-                EachMinute { Text(([Offer.rowLine(sub)].compactMap { $0 } + sub.extras).joined(separator: " · ")) }
+            if Offer.rowLine(sub) != nil || !sub.lines().isEmpty {
+                EachMinute { Text(([Offer.rowLine(sub)].compactMap { $0 } + sub.lines()).joined(separator: " · ")) }
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     .contentShape(Rectangle())
                     .onTapGesture(perform: onTap)
@@ -844,9 +837,9 @@ struct AccountBars: View {
         HStack(alignment: .bottom, spacing: 1) {
             ForEach(sorted ? subs.sorted { ($0.needsLogin ? -1 : $0.left) > ($1.needsLogin ? -1 : $1.left) } : subs) { sub in
                 ZStack(alignment: .bottom) {
-                    Rectangle().fill(sub.needsLogin || sub.weekUsed < 0 ? Theme.track : Theme.red)
+                    Rectangle().fill(sub.needsLogin || sub.weekUsed < 0 ? Theme.track : Theme.redMark)
                     if !sub.needsLogin, sub.weekUsed >= 0, sub.left > 0.5 {
-                        Rectangle().fill(Theme.green).frame(height: max(2, h * sub.left / 100))
+                        Rectangle().fill(Theme.greenMark).frame(height: max(2, h * sub.left / 100))
                     }
                 }
                 .frame(width: 3, height: h)
@@ -929,7 +922,7 @@ struct SubDetail: View {
                 // Each line starts with the mark it explains on the chart.
                 VStack(alignment: .leading, spacing: 6) {
                     if expiring > 0.5 {
-                        line(Rectangle().fill(Theme.amber).frame(width: 4, height: 12), Text(Self.unused(expiring)).fontWeight(.semibold).foregroundStyle(Theme.amber)
+                        line(Rectangle().fill(Theme.amberMark).frame(width: 4, height: 12), Text(Self.unused(expiring)).fontWeight(.semibold).foregroundStyle(Theme.amber)
                             + Text(" if all accounts together keep the last 24 hours' pace").foregroundStyle(.secondary))
                     }
                     if let says {
@@ -982,7 +975,7 @@ struct SubDetail: View {
                 // With the login out here, the last reading is the line under the curve, with its time.
                 Text(sub.needsLogin ? "unknown" : "\(Int(sub.left))% left").font(.headline)
                 if let reset = sub.weekReset {
-                    EachMinute { Text("resets \(Format.when(reset)) · \(Format.until(reset))") }.font(.caption).foregroundStyle(.secondary)
+                    EachMinute { Text("resets \(Format.within(reset))") }.font(.caption).foregroundStyle(.secondary)
                 }
             }
             .fixedSize()
@@ -990,7 +983,7 @@ struct SubDetail: View {
     }
 
     private func chart(_ curve: [UsagePoint], _ start: Date, _ reset: Date, _ last: UsagePoint, unused: Double) -> some View {
-        let color = Theme.color(sub.status)
+        let color = Theme.mark(Theme.color(sub.status))
         // Percent left, counting down from 100; the dashed line is even pace.
         return Chart {
             ForEach(Array(curve.enumerated()), id: \.offset) { _, p in
@@ -1009,7 +1002,7 @@ struct SubDetail: View {
             if unused > 0.5 {
                 // What would still be there when it expires: at the week's end, or at an unused free reset's.
                 RuleMark(x: .value("t", min(reset, Offer.deadline(sub, now: .now) ?? reset)), yStart: .value("none", 0), yEnd: .value("left", unused))
-                    .foregroundStyle(Theme.amber).lineStyle(StrokeStyle(lineWidth: 4))
+                    .foregroundStyle(Theme.amberMark).lineStyle(StrokeStyle(lineWidth: 4))
                     .offset(x: -2)  // Inside the plot: a line is drawn half on each side of its time.
             }
             PointMark(x: .value("t", last.at), y: .value("left", 100 - last.used)).foregroundStyle(color).symbolSize(55)
@@ -1061,9 +1054,9 @@ struct SubDetail: View {
     /// The line under the curve: what it leads with, then the rest.
     static func verdict(_ sub: Sub, curve: [UsagePoint], now: Date = .now) -> (String, String)? {
         if sub.needsLogin {
-            return sub.weekReset == nil ? nil : ("\(Int(sub.left))% left", " at the last reading" + (sub.lastGood.map { ", \(LoginNotice.past($0, now: now))" } ?? ""))
+            return sub.weekReset == nil ? nil : ("\(Int(sub.left))% left", " at the last reading" + (sub.lastGood.map { ", \(Format.ago($0, now: now))" } ?? ""))
         }
-        if sub.isFull { return ranOut(curve).map { ("Ran out", " \(LoginNotice.past($0, now: now))") } }
+        if sub.isFull { return ranOut(curve).map { ("Ran out", " \(Format.ago($0, now: now))") } }
         if sub.unstarted { return ("Not started.", " The week begins with this account's first message.") }
         guard let pace = sub.pace, sub.weekReset != nil else { return nil }
         // Where the dashes are now, in the header's percent: a difference read as a share, and "6 pts under" sat beside a line
@@ -1104,7 +1097,7 @@ struct SubDetail: View {
             }
             .frame(height: 5)
             // Used, since the bar fills with use: "100% left" beside an empty bar read as a contradiction.
-            (Text("\(Int(min(100, max(0, used)).rounded(.up)))%").fontWeight(.semibold) + Text(" used" + (reset.flatMap { $0 > .now ? " · \(Format.when($0))" : nil } ?? "")).foregroundStyle(.secondary))
+            (Text("\(Int(min(100, max(0, used)).rounded(.up)))%").fontWeight(.semibold) + Text(" used" + (reset.flatMap { $0 > .now ? " · resets \(Format.within($0))" : nil } ?? "")).foregroundStyle(.secondary))
                 .fixedSize().gridColumnAlignment(.trailing)
         }
     }

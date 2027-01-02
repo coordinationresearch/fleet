@@ -197,7 +197,7 @@ struct PairPhonePage: View {
             Image(systemName: "iphone").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(phone.name).lineLimit(1)
-                Text("Paired \(phone.paired.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary)
+                Text("Paired \(Format.ago(phone.paired))").font(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
             Button("Remove") { removing = phone.id }.controlSize(.small).accessibilityLabel("Remove \(phone.name)")

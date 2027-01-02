@@ -85,7 +85,7 @@ struct EmptyState: View {
             } else {
                 Image(systemName: "questionmark.circle.fill").foregroundStyle(Palette.tertiary)
             }
-            Text(line)
+            TimelineView(.periodic(from: .now, by: 15)) { Text(line($0.date)) }
                 .font(.body.weight(.medium))
                 .foregroundStyle(Palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -94,10 +94,10 @@ struct EmptyState: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var line: String {
+    private func line(_ now: Date) -> String {
         switch calm {
-        case .nothing(let at): "Nothing waiting on you, as of \(at.formatted(date: .omitted, time: .shortened))"
-        case .unknown(let at?): "Waiting count unknown since \(at.formatted(date: .omitted, time: .shortened))"
+        case .nothing(let at): "Nothing waiting on you, as of \(Ago.text(at, now: now))"
+        case .unknown(let at?): "Waiting count unknown, last read \(Ago.text(at, now: now))"
         case .unknown(nil): "Waiting count unknown"
         }
     }

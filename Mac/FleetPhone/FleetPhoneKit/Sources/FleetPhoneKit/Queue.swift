@@ -81,7 +81,7 @@ public struct Queue: Equatable, Sendable {
     public func oldLines(now: Date) -> [OldLine] {
         let each = oldMacs.map { mac in
             OldLine(text: "\(mac.host) · " + (mac.readAt.map { Freshness.old(now.timeIntervalSince($0)) } ?? "old"),
-                    spoken: "\(mac.host)'s sessions are from its last read" + (mac.readAt.map { " at \($0.formatted(date: .omitted, time: .shortened))" } ?? ""))
+                    spoken: "\(mac.host)'s sessions are from its last read" + (mac.readAt.map { ", \(Ago.text($0, now: now))" } ?? ""))
         }
         guard each.count > 2 else { return each }
         let ages = oldMacs.compactMap(\.readAt).map { now.timeIntervalSince($0) }

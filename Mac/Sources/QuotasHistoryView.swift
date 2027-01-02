@@ -454,7 +454,7 @@ struct HistoryLanes: View {
             c.stroke(Path { $0.move(to: CGPoint(x: x, y: r.maxY)); $0.addLine(to: CGPoint(x: x, y: r.maxY - 5)) }, with: .color(.secondary), lineWidth: 1)
             guard e.points >= 10 else { continue }
             let top = min(y(QuotasHistory.worth(e.points, at: e.at)), r.maxY - 7)
-            c.fill(BarShape().path(in: CGRect(x: x - 2, y: top, width: 4, height: r.maxY - top)), with: .color(Theme.red))
+            c.fill(BarShape().path(in: CGRect(x: x - 2, y: top, width: 4, height: r.maxY - top)), with: .color(Theme.redMark))
             if let last = lost.last, x - last.end < 34 { lost[lost.count - 1].end = x; lost[lost.count - 1].sum += e.points } else { lost.append((x, x, e.points)) }
         }
         for l in lost { small("\u{2212}\(Format.count(l.sum))", Theme.red, CGPoint(x: l.end + 4, y: r.maxY - 1)) }
@@ -502,7 +502,7 @@ struct HistoryLanes: View {
         for b in bars {
             let x = axis.x(b.from), top = y(b.pace)
             c.fill(BarShape().path(in: CGRect(x: x + 0.5, y: top, width: max(1, axis.x(b.to) - x - 1), height: max(0.5, r.maxY - top))),
-                   with: .color(BurnRow.heat(b.pace)))
+                   with: .color(BurnRow.heat(b.pace, mark: true)))
         }
         c.stroke(Path { $0.move(to: CGPoint(x: 0, y: y(1))); $0.addLine(to: CGPoint(x: axis.x(0), y: y(1))) }, with: .color(.primary.opacity(0.7)),
                  style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -538,11 +538,11 @@ struct HistoryLanes: View {
         for (k, login) in model.history.codex.enumerated() {
             for points in runs({ login.left.indices.contains($0) ? login.left[$0] : nil }) {
                 let line = WorthLine.path(points, axis: axis, y: y)
-                if k == 0 { c.fill(area(line, points, r), with: .color(Theme.codex.opacity(0.2))) }
-                c.stroke(line, with: .color(Theme.codex.opacity(k == 0 ? 1 : 0.6)), style: StrokeStyle(lineWidth: k == 0 ? 1.8 : 1.2, lineJoin: .round))
+                if k == 0 { c.fill(area(line, points, r), with: .color(Theme.codexMark.opacity(0.2))) }
+                c.stroke(line, with: .color(Theme.codexMark.opacity(k == 0 ? 1 : 0.6)), style: StrokeStyle(lineWidth: k == 0 ? 1.8 : 1.2, lineJoin: .round))
             }
             for t in login.early where shows(model.hour(t)) {
-                c.fill(Path(ellipseIn: CGRect(x: axis.x(model.hour(t)) - 3, y: r.minY, width: 6, height: 6)), with: .color(Theme.green))
+                c.fill(Path(ellipseIn: CGRect(x: axis.x(model.hour(t)) - 3, y: r.minY, width: 6, height: 6)), with: .color(Theme.greenMark))
             }
         }
     }
@@ -555,8 +555,8 @@ struct HistoryLanes: View {
             for b in balance.dropFirst() { steps += [.init(h: model.hour(b.at), points: steps.last?.points ?? 0), .init(h: model.hour(b.at), points: b.left)] }
             steps.append(.init(h: 0, points: last.left))
             let line = WorthLine.path(steps, axis: axis, y: y)
-            c.fill(area(line, steps, r), with: .color(Theme.codex.opacity(0.2)))
-            c.stroke(line, with: .color(Theme.codex), lineWidth: 1.6)
+            c.fill(area(line, steps, r), with: .color(Theme.codexMark.opacity(0.2)))
+            c.stroke(line, with: .color(Theme.codexMark), lineWidth: 1.6)
         }
         guard let api = model.history.api, let most = api.values.max(), most > 0 else { return }
         let y = scale(r, most * 1.1)
@@ -572,6 +572,18 @@ struct HistoryLanes: View {
 enum RangeText {
     /// "2026-12-24" as "Dec 24".
     static func day(_ key: String) -> String { Format.day(Archive.noon(key)) }
+
+    /// How long ago a day was, in whole days: "today", "yesterday", "9d ago". A day has no hour, so "4h ago" would claim one.
+    static func ago(_ key: String, now: Date = .now) -> String {
+        let n = back(key, now: now)
+        return n <= 0 ? "today" : n == 1 ? "yesterday" : "\(n)d ago"
+    }
+
+    /// Whole days from `key` to now.
+    static func back(_ key: String, now: Date = .now) -> Int {
+        let cal = Calendar.current
+        return cal.dateComponents([.day], from: cal.startOfDay(for: Archive.noon(key)), to: cal.startOfDay(for: now)).day ?? 0
+    }
 
     /// "Dec 21–28", or "Nov 28–Dec 5".
     static func days(_ a: Date, _ b: Date) -> String {

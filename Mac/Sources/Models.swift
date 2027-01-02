@@ -28,8 +28,14 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     /// Percent of the account's Fable limit used, a limit inside the week: Fable's use counts against both.
     var fableUsed: Double?
     var fableReset: Date?
-    /// Short lines shown under the row: credits, reset credits, extra usage.
+    /// Short lines shown under the row: credits, extra usage. Nothing in one counts from now: a reading can stay on screen
+    /// for hours after a failed refresh, so what does is a date below, and `lines` says how far off it is.
     var extras: [String] = []
+    /// Codex's full resets to spend, and when the first of them expires. Optional, as is the next, since an older feed has neither.
+    var fullResets: Int?
+    var resetExpires: Date?
+    /// When there's an hour of balance readings to say what was spent, while there isn't yet.
+    var spendShows: Date?
     /// cswap can't read this account until it's logged in again.
     var needsLogin = false
     /// When the numbers here were read, for a login that's out: cswap keeps the last reading that worked.
@@ -40,6 +46,14 @@ struct Sub: Identifiable, Equatable, Sendable, Codable {
     var loginUnread: Bool?
     /// Codex credits or Devin's extra-usage dollars left, recorded so Fleet can show what was spent.
     var balance: Double?
+    /// The lines under the row as they read at `now`.
+    func lines(now: Date = .now) -> [String] {
+        let resets = fullResets.map { n in
+            "\(n) full reset\(n == 1 ? "" : "s")" + (resetExpires.map { $0 > now ? " · expires \(Format.within($0, now: now))" : " · expired" } ?? "")
+        }
+        let spend = spendShows.flatMap { $0 > now ? "spend shows \(Format.within($0, now: now))" : nil }
+        return [resets].compactMap { $0 } + extras + [spend].compactMap { $0 }
+    }
     /// The sub with its balance at zero when this read had none. CodexBar leaves Codex's credits and
     /// Devin's extra usage out of its output once they reach zero, so a sub that had one would lose
     /// the line, and the last drop would never count as spent.

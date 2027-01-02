@@ -34,7 +34,7 @@ public struct FleetItemScreen<Header: View>: View {
     @State private var position = ScrollPosition(edge: .top)
     /// The slide in is under way, so building the popover, 0.1 to 0.3 s of the main thread, no longer holds up its start.
     @State private var arrived = false
-    /// The popover has been up a moment, so a fold opened from here on fades its rows in.
+    /// The popover has been up a moment, so a section he opens or closes from here on moves.
     @State private var settled = false
 
     /// The popover's picture, which slides in ahead of it (FleetStills). Nil until one is taken.
@@ -66,7 +66,7 @@ public struct FleetItemScreen<Header: View>: View {
                     } action: { pastHeader = $0 }
                     if arrived {
                         ItemPopover(item: item, feed: feed, expandAll: expandAll, width: g.size.width - 2 * ItemPopover.gutter,
-                                    isBeside: isBeside, foldsFade: settled)
+                                    isBeside: isBeside, foldsMove: settled)
                             .padding(.horizontal, ItemPopover.gutter)
                             .transition(.opacity)
                     } else if let still, abs(still.size.width - (g.size.width - 2 * ItemPopover.gutter)) < 1 {

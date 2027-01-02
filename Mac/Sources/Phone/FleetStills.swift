@@ -99,7 +99,7 @@ final class FleetStills {
     /// Draws the popover as its screen does, in the window behind the app: ImageRenderer leaves out what UIKit draws.
     private static func draw(_ item: FleetItem, _ feed: FleetFeed, tint: Color, in window: UIWindow) -> UIImage? {
         let size = CGSize(width: window.bounds.width - 2 * ItemPopover.gutter, height: window.bounds.height)
-        let host = UIHostingController(rootView: ItemPopover(item: item, feed: feed, expandAll: false, width: size.width, foldsFade: false)
+        let host = UIHostingController(rootView: ItemPopover(item: item, feed: feed, expandAll: false, width: size.width, foldsMove: false)
             .frame(width: size.width, height: size.height, alignment: .top)
             .clipped()
             .tint(tint))
@@ -131,8 +131,8 @@ struct ItemPopover: View {
     let width: CGFloat
     /// Beside the Fleet tab's cards, on an open iPhone Duo.
     var isBeside = false
-    /// Whether a fold's rows fade in: only for the folds he opens himself, once the screen is up.
-    let foldsFade: Bool
+    /// Whether a section's rows move as it opens and closes: only for the folds he opens himself, once the screen is up.
+    let foldsMove: Bool
 
     /// The screen's edge to the popover, whose own padding then lines its text up with the app's 20 pt gutter.
     static let gutter: CGFloat = 8
@@ -143,12 +143,12 @@ struct ItemPopover: View {
             .pictureGrays()
             .environment(\.controlsOn, false)
             .environment(\.cardsOpen, expandAll)
-            .environment(\.foldsFade, foldsFade)
+            .environment(\.foldsMove, foldsMove)
             .environment(\.folds, feed.folds)
     }
 
-    init(item: FleetItem, feed: FleetFeed, expandAll: Bool, width: CGFloat, isBeside: Bool = false, foldsFade: Bool) {
-        (self.item, self.feed, self.expandAll, self.width, self.isBeside, self.foldsFade) = (item, feed, expandAll, width, isBeside, foldsFade)
+    init(item: FleetItem, feed: FleetFeed, expandAll: Bool, width: CGFloat, isBeside: Bool = false, foldsMove: Bool) {
+        (self.item, self.feed, self.expandAll, self.width, self.isBeside, self.foldsMove) = (item, feed, expandAll, width, isBeside, foldsMove)
     }
 
     @ViewBuilder

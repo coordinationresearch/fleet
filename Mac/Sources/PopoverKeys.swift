@@ -149,11 +149,18 @@ private final class KeySourceView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func viewDidMoveToWindow() { if window != nil { PopoverKeys.shared.add(self) } }
 
-    /// Opens the section if it's closed, then scrolls its top into view once it has drawn.
+    /// The scroll still to come, one for every section, so an earlier key's can't undo a later one's.
+    private static var scrolling: Task<Void, Never>?
+
+    /// Opens the section if it's closed, then scrolls its top into view once it has drawn, its rows all the way open.
     func show() {
-        if !isOpen { toggle() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self else { return }
+        let opens = !isOpen
+        if opens { toggle() }
+        Self.scrolling?.cancel()
+        Self.scrolling = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(0.05 + (opens && !Platform.reduceMotion ? Animation.foldTime : 0)))
+            // Closed again before it had opened: he has moved on.
+            guard !Task.isCancelled, let self, isOpen || !opens else { return }
             scrollToVisible(NSRect(x: 0, y: 0, width: bounds.width, height: min(bounds.height, 160)))
         }
     }

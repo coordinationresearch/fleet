@@ -147,7 +147,7 @@ enum Parse {
         }
         if let rc = u.codexResetCredits, let n = rc.availableCount, n > 0 {
             let exp = rc.credits?.compactMap { $0.status == "available" ? date($0.expires_at) : nil }.min()
-            sub.extras.append("\(n) full reset\(n == 1 ? "" : "s")" + (exp.map { " · expires \(Format.day($0))" } ?? ""))
+            (sub.fullResets, sub.resetExpires) = (n, exp)
         }
         if let remaining = p.credits?.remaining ?? u.providerCost?.balance, remaining > 0 {
             sub.extras.append("\(Format.short(remaining)) credits")
@@ -252,12 +252,9 @@ enum Format {
     /// "17,785": every digit, for a hover that backs up a short number.
     static func count(_ v: Double) -> String { Int(v.rounded()).formatted() }
 
-    static func time(_ d: Date, zone: TimeZone = .current) -> String {
+    static func time(_ d: Date) -> String {
         let f = DateFormatter()
-        f.timeZone = zone
-        var calendar = Calendar.current
-        calendar.timeZone = zone
-        f.dateFormat = calendar.component(.minute, from: d) == 0 ? "ha" : "h:mma"
+        f.dateFormat = Calendar.current.component(.minute, from: d) == 0 ? "ha" : "h:mma"
         f.amSymbol = "am"; f.pmSymbol = "pm"
         return f.string(from: d)
     }
@@ -268,15 +265,6 @@ enum Format {
         if calendar.isDate(d, inSameDayAs: now) { return time(d) }
         if let next = calendar.date(byAdding: .day, value: 1, to: now), calendar.isDate(d, inSameDayAs: next) { return "tmrw " + time(d) }
         return weekday(d) + " " + time(d)
-    }
-    /// `when` on another zone's clock.
-    static func when(_ d: Date, now: Date, zone: TimeZone) -> String {
-        var calendar = Calendar.current
-        calendar.timeZone = zone
-        if calendar.isDate(d, inSameDayAs: now) { return time(d, zone: zone) }
-        var day = Date.FormatStyle.dateTime.weekday(.abbreviated)
-        day.timeZone = zone
-        return d.formatted(day) + " " + time(d, zone: zone)
     }
     static func weekday(_ d: Date) -> String { d.formatted(.dateTime.weekday(.abbreviated)) }
     static func day(_ d: Date) -> String { d.formatted(.dateTime.month(.abbreviated).day()) }
@@ -292,5 +280,20 @@ enum Format {
         let tenths = (minutes / 6).rounded(rule)
         return tenths < 100 ? String(format: "%gh", tenths / 10) : "\(Int((minutes / 60).rounded(rule)))h"
     }
+    /// "just now", "5m ago", "3h ago", "4d ago", "5mo ago". A past time is always this, and never a clock time or a date
+    ///, except in a push, which is read later than it's written, and on a chart's axis. The phone
+    /// has the same steps in `Ago`. From 91 minutes it's 2h, as `span` has it: 1h would look younger than the 90m before it.
+    static func ago(_ d: Date, now: Date = .now) -> String { now.timeIntervalSince(d) < 60 ? "just now" : age(d, now: now) + " ago" }
+    static func ago(_ ts: Double, now: Date = .now) -> String { ago(Date(timeIntervalSince1970: ts), now: now) }
+    /// `ago` without the "ago", for "armed for 3h".
+    static func age(_ d: Date, now: Date = .now) -> String {
+        let m = Int(min(max(0, now.timeIntervalSince(d)), 1e10) / 60)
+        if m <= 90 { return "\(m)m" }
+        if m < 72 * 60 { return "\(max(2, m / 60))h" }
+        return m < 60 * 1440 ? "\(m / 1440)d" : "\(m / 43_200)mo"
+    }
+    static func age(_ ts: Double, now: Date = .now) -> String { age(Date(timeIntervalSince1970: ts), now: now) }
+    /// "in 3h", or "now" once it has come.
+    static func within(_ d: Date, now: Date = .now) -> String { d > now ? "in " + until(d, now: now) : "now" }
     static func until(_ d: Date, now: Date = .now) -> String { span(hours: d.timeIntervalSince(now) / 3600) }
 }

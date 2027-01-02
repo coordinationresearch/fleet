@@ -17,28 +17,134 @@ struct SectionTitle: View {
 extension Animation {
     /// The chevron's spring: quick, with a little overshoot, on the chevron's turn alone.
     static let chevron = Animation.spring(duration: 0.26, bounce: 0.4)
+    /// A section opening or closing: no overshoot, since the popover's window moves with it.
+    static let fold = Animation.smooth(duration: foldTime)
+    static let foldTime = 0.3
 }
 
-/// Fades its content in when it appears, as a details window does: the layout snaps at once and only
-/// opacity animates. Each popover follows its content's size, so animating a fold's height resized the popover
-/// every frame and everything above and below the fold slid around.
-private struct FadeIn: ViewModifier {
-    @Environment(\.foldsFade) private var fades
-    @State private var shown = Platform.reduceMotion
-    func body(content: Content) -> some View {
-        content.opacity(shown || !fades ? 1 : 0).onAppear { withAnimation(.snappy(duration: 0.2)) { shown = true } }
+/// The rows under a section's header. They open downward from it and close back up into it, fading as they go.
+///
+/// The rows take up more or less room at every frame, so the popover's window grows and shrinks with them and everything
+/// under them keeps its distance from the window's bottom edge. A plain `withAnimation` around the toggle doesn't do
+/// that: SwiftUI gives the window the final size at the first frame and moves only the drawing, so the sections below
+/// ran up to 300 pt behind the window and slid around.
+struct FoldRows<Content: View>: View {
+    var open: Bool
+    /// Room between the header and the first row, which comes and goes with the rows.
+    var spacing: CGFloat
+    @ViewBuilder var content: () -> Content
+
+    @Environment(\.foldsMove) private var moves
+    /// Whether the rows are drawn, which they still are while they close.
+    @State private var here: Bool
+    /// How much of the rows shows, 0 to 1.
+    @State private var shown: CGFloat
+    @State private var onScreen = false
+
+    init(open: Bool, spacing: CGFloat, @ViewBuilder content: @escaping () -> Content) {
+        (self.open, self.spacing, self.content) = (open, spacing, content)
+        _here = State(initialValue: open)
+        _shown = State(initialValue: open ? 1 : 0)
+    }
+
+    var body: some View {
+        // The stack stays while it's empty, so the change below is seen with no rows drawn.
+        VStack(alignment: .leading, spacing: 0) {
+            if here {
+                RowsReveal(shown: shown) { VStack(alignment: .leading, spacing: spacing) { content() }.padding(.top, spacing) }
+                    .clipShape(RowsEdge(shown: shown))
+                    .opacity(shown)
+                    .modifier(RowsClicks(shown: shown))
+            }
+        }
+        .onAppear { onScreen = true }
+        .onDisappear { onScreen = false }
+        .onChange(of: open) {
+            // A section that changes while its popover is closed is already open or closed when the popover comes up.
+            guard moves, onScreen, !Platform.reduceMotion else {
+                (here, shown) = (open, open ? 1 : 0)
+                return
+            }
+            if open { here = true }
+            withAnimation(.fold, completionCriteria: .removed) { shown = open ? 1 : 0 } completion: {
+                // Opened again before it had closed: the rows stay.
+                if shown == 0 { here = false }
+            }
+        }
+    }
+}
+
+/// Takes `shown` of its rows' height and lays them out whole from the top, so no row squeezes as the section moves.
+private struct RowsReveal: Layout {
+    var shown: CGFloat
+    var animatableData: CGFloat {
+        get { shown }
+        set { shown = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let rows = subviews.first?.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) else { return .zero }
+        return CGSize(width: rows.width, height: Self.height(rows.height, shown: shown))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+
+    /// The room given up is in whole points: a window is never half a point tall, and a height it had to round moved the
+    /// headers above by half a point and back.
+    static func height(_ whole: CGFloat, shown: CGFloat) -> CGFloat {
+        shown >= 1 ? whole : max(0, whole - ((1 - max(0, shown)) * whole).rounded())
+    }
+}
+
+/// The rows take clicks, and VoiceOver reads them, only once they're all there. `RowsEdge` cuts only their drawing, so
+/// while they move, the hidden ones lie over the section below and would take its clicks.
+private struct RowsClicks: ViewModifier, @MainActor Animatable {
+    var shown: CGFloat
+    var animatableData: CGFloat {
+        get { shown }
+        set { shown = newValue }
+    }
+
+    func body(content: Content) -> some View { content.allowsHitTesting(shown >= 1).accessibilityHidden(shown < 1) }
+}
+
+/// Cuts the rows off at their bottom edge while they move. Open, it cuts nothing, so a row can draw past its own edge.
+private struct RowsEdge: Shape {
+    var shown: CGFloat
+    var animatableData: CGFloat {
+        get { shown }
+        set { shown = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let past: CGFloat = 400
+        return Path(CGRect(x: rect.minX - past, y: rect.minY - past, width: rect.width + 2 * past,
+                           height: rect.height + past + (shown >= 1 ? past : 0)))
     }
 }
 
 extension EnvironmentValues {
-    /// False draws a fold's rows at full strength from the first frame, for a popover that shows whole at once (a phone
-    /// screen's picture, and the popover that takes its place).
-    @Entry var foldsFade = true
+    /// False opens and closes a section at once, for a popover that shows whole from the first frame (a phone screen's
+    /// picture, and the popover that takes its place) and for a check that reads the rows right after a press.
+    @Entry var foldsMove = true
 }
 
-extension View {
-    /// A fold's rows: they fade in once the fold has opened, and go at once when it closes.
-    func fadesIn() -> some View { modifier(FadeIn()) }
+/// A popover's content at its own height, scrolling once it's taller than the screen leaves room for. It keeps that
+/// height itself, so a section that opens doesn't make the popover build all its sections again at every frame.
+struct PopoverScroll<Content: View>: View {
+    var maxHeight: CGFloat
+    var content: Content
+    @State private var height: CGFloat = 500
+
+    var body: some View {
+        ScrollView {
+            content.onGeometryChange(for: CGFloat.self, of: \.size.height) { height = $0 }
+        }
+        .scrollIndicators(.never)
+        .frame(height: min(height, maxHeight))
+    }
 }
 
 /// The parts of a fold header's line. Every header names each number (a bare "12" or "66°" says nothing), puts what
@@ -70,7 +176,7 @@ enum Header {
 
 /// A popover section that folds to its header: its name, a chevron after it, a small graphic, and its numbers in
 /// one line, so a closed section still says what's in it. The Macs and Pipeline popovers both use it.
-/// Opening snaps the layout and fades the rows in; the chevron turns on its own spring.
+/// The rows open and close as `FoldRows` says; the chevron turns on its own spring.
 struct Fold<Content: View>: View {
     var name: String
     var summary: String = ""
@@ -95,7 +201,7 @@ struct Fold<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: spacing) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Button { toggle() } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -135,7 +241,7 @@ struct Fold<Content: View>: View {
                 .accessibilityValue(open ? "Expanded" : "Collapsed")
                 if open, let control { control }
             }
-            if open { content().fadesIn() }
+            FoldRows(open: open, spacing: spacing, content: content)
         }
         .sectionKey(number, name, open: open, toggle: toggle)
     }
@@ -253,7 +359,7 @@ struct PartsBar: View {
                 Capsule().fill(Theme.track)
                 HStack(spacing: 0) {
                     ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                        Rectangle().fill(p.1).frame(width: g.size.width * max(p.0, 0) / total)
+                        Rectangle().fill(Theme.mark(p.1)).frame(width: g.size.width * max(p.0, 0) / total)
                     }
                 }
                 .clipShape(Capsule())
@@ -276,7 +382,7 @@ struct StackedMiniBars: View {
                 } else {
                     VStack(spacing: 0) {
                         ForEach(Array(bars[i].enumerated().reversed()), id: \.offset) { _, p in
-                            Rectangle().fill(p.1).frame(width: 2, height: 11 * CGFloat(max(p.0, 0) / peak))
+                            Rectangle().fill(Theme.mark(p.1)).frame(width: 2, height: 11 * CGFloat(max(p.0, 0) / peak))
                         }
                     }
                     .frame(minHeight: 1.5)
@@ -307,7 +413,7 @@ struct MiniBars: View {
         let peak = max(self.peak ?? values.max() ?? 1, 0.0001)
         HStack(alignment: .bottom, spacing: 1) {
             ForEach(Array(values.enumerated()), id: \.offset) { i, v in
-                let bar = BarShape().fill(v < 0 ? .clear : v == 0 && !colorsZeros ? Theme.track : colors?[safe: i] ?? color)
+                let bar = BarShape().fill(v < 0 ? .clear : v == 0 && !colorsZeros ? Theme.track : Theme.mark(colors?[safe: i] ?? color))
                     .frame(width: self.peak == nil ? 2 : 3, height: v <= 0 ? 1 : max(1.5, 11 * CGFloat(min(v, peak) / peak)))
                 if self.peak != nil {
                     ZStack(alignment: .bottom) { BarShape().fill(Theme.track).frame(width: 3, height: 11); bar }
@@ -360,9 +466,9 @@ struct MiniMeter: View {
         let x = { (v: Double) in self.width * CGFloat(min(max(v, 0), top) / top) }
         ZStack(alignment: .leading) {
             HStack(spacing: 0) {
-                Rectangle().fill(Theme.amber.opacity(0.45)).frame(width: x(floor))
-                Rectangle().fill(Theme.green.opacity(0.6)).frame(width: max(0, x(ceiling) - x(floor)))
-                Rectangle().fill(Theme.red.opacity(0.45))
+                Rectangle().fill(Theme.amberMark.opacity(0.45)).frame(width: x(floor))
+                Rectangle().fill(Theme.greenMark.opacity(0.6)).frame(width: max(0, x(ceiling) - x(floor)))
+                Rectangle().fill(Theme.redMark.opacity(0.45))
             }
             .frame(width: width, height: 6).clipShape(Capsule())
             RoundedRectangle(cornerRadius: 1).fill(Color.primary).frame(width: 2, height: 10)

@@ -14,23 +14,28 @@ struct ProjectTile: View {
 
     var body: some View {
         let pixels = Int((size * scale).rounded(.up))
-        let image = picture.flatMap { shelf?.image($0, pixels: pixels) }
+        let drawn = picture.flatMap { shelf?.picture($0, pixels: pixels) }
         ZStack {
-            Palette.tile(project.label)
-            Text(project.tileLetters)
-                .font(.system(size: size * (project.detail == nil ? 0.5 : 0.42), weight: .bold, design: .rounded))
-                .foregroundStyle(Palette.onDark)
-            if let image {
+            if drawn?.isTile != true {
                 ZStack {
-                    Palette.lift
-                    image.resizable().scaledToFill()
+                    Palette.tile(project.label)
+                    Text(project.tileLetters)
+                        .font(.system(size: size * (project.detail == nil ? 0.5 : 0.42), weight: .bold, design: .rounded))
+                        .foregroundStyle(Palette.onDark)
+                }
+                .transition(.opacity)
+            }
+            if let drawn {
+                ZStack {
+                    if !drawn.isTile { Palette.lift }
+                    drawn.image.resizable().scaledToFill()
                 }
                 .transition(.opacity)
             }
         }
         .frame(width: size, height: size)
         .clipShape(Self.shape(size))
-        .animation(.easeOut(duration: 0.2), value: image != nil)
+        .animation(.easeOut(duration: 0.2), value: drawn != nil)
         .task(id: picture.map { "\($0)/\(pixels)" }) {
             if let picture { shelf?.want(picture, pixels: pixels) }
         }

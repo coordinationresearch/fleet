@@ -329,7 +329,7 @@ import Testing
         let runner = Held { $0.first == (asked ? "/cli" : "/usr/bin/python3") }
         let m = model(runner), first = store()
         typed(m)
-        let press = Task { try await press(m, first, runner) }
+        let pressing = Task { try await press(m, first, runner) }
         await runner.isHolding()
 
         let beside = store(pid: 2, alive: true)
@@ -347,8 +347,8 @@ import Testing
         #expect(again.query.isEmpty)
         #expect(again.press(.enter) == .stay)
         #expect(again.query == "garden: fix the timer" && again.attachments == [shot])
-        press.cancel()
-        _ = await press.result  // before its folder goes
+        pressing.cancel()
+        _ = await pressing.result  // before its folder goes
     }
 
     @Test func onlyYourAccountReadsAPromptAndNoneStays() async throws {

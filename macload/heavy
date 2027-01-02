@@ -1452,6 +1452,7 @@ class Slots:
         self.others = []  # the other runs in line at the last try
         self.token = None  # the name of this run's ask file here, when it came from another Mac (Ask)
         self.turn = None  # note_turn's, for a start that may still fail
+        self.above, self.above_at = None, 0.0  # this process and those above it, as look() read them for this try, and when
         self.confirm = None  # serve_run: asks the sender whether this is still the active edit
         self.took = None  # "land", "edit" or "ordinary": what it took its slot as
         self.offer_why = None
@@ -1501,6 +1502,7 @@ class Slots:
         self.why, self.passing, self.stopped = None, bool(held), False
         if not self.land:
             self.who.project()  # before the lock: it may run git
+        self.look(patient=self.word is None)
         turn, let_word = self.take_turn(), None
         try:
             mine = self.own_ask()  # first: it says when this run started waiting
@@ -1657,6 +1659,8 @@ class Slots:
         nothing yet. The other runs still being copied don't count here: when memory falls, two that did would both give back.
         start: it begins now, so its slot counts as new again for every later claim. That and the check are one step under take.lock, or
         two runs copied at once would each start on the same memory."""
+        if start and self.mine:
+            self.look()
         turn = self.take_turn() if start and self.mine else None
         try:
             new = self.is_new()
@@ -1744,7 +1748,8 @@ class Slots:
         landing = [ask for ask in asks if ask.land]
         lands = sorted(lands + [(ask.place.ns, ask.place.token, f"on {ask.place.mac}", ask.body.get("stuck") is True) for ask in landing])
         unfit, passed = [ask for ask in landing if ask in short], set()
-        own = [*self.under_own_hold(), *self.let_by] if lands and not self.land else []
+        above = self.above if time.monotonic() - self.above_at <= hostload.PROCS_MAX_AGE else None  # a long wait for the lock: read again
+        own = [*self.under_own_hold(above), *self.let_by] if lands and not self.land else []
         if own:
             # Its own hold may be what stops them, and then each side would wait for the other (Atlas, 2026-12-29). The hold that let
             # this run in stops them too, and the run would wait out its opening for them. One elsewhere that
@@ -1824,11 +1829,24 @@ class Slots:
             self.why = yield_text(ahead, me)
         return busy, top, ahead or None
 
-    def under_own_hold(self):
-        """The holds that this process or one above it has on this Mac for a UI check, which its own runs go through."""
+    def under_own_hold(self, above=None):
+        """The holds that this process or one above it has on this Mac for a UI check, which its own runs go through. above: what look()
+        read of them for this try."""
         held = hostload.holds()
-        above = hostload.ancestors() if held else ()
+        above = (above or hostload.ancestors()) if held else ()
         return [hold for hold in held if hold["pid"] in above]
+
+    def look(self, patient=False):
+        """Before take.lock: what this try would run ps for while it holds it. patient: no other Mac waits for the answer."""
+        look = getattr(self.counter, "look", None)
+        if look:
+            look(patient)
+        self.above = None  # each try reads them again: a process whose parent ended has others above it
+        try:
+            if not self.land and os.listdir(hostload.HOLD_DIR) and any(n.startswith(("land-", "ask-")) for n in os.listdir(self.folder)):
+                self.above, self.above_at = hostload.ancestors(), time.monotonic()
+        except OSError:
+            pass  # no folder, so no hold or nobody in line
 
     @property
     def stops(self):
@@ -1981,6 +1999,8 @@ class Slots:
     def admit(self, mac, how, n, receipt=None):
         """answer_ask's decision: (whether a slot here is this run's own until it comes, why not). n is the word's number."""
         hold = "" if how != "ask" else self.shut()
+        if how == "ask" and not self.land and not hold:
+            self.look()
         turn = self.take_turn(ASK_LOCK_WAIT)
         if turn is None:
             return False, "another heavy there holds take.lock"
@@ -2305,10 +2325,14 @@ class Slots:
         if not turn.take():
             WAIT.begin(f"a slot on {mac_name(self.here_mac())}: another heavy holds take.lock")
             since = time.monotonic()
+            touched = since - 1.0
             while not turn.take():
-                if limit is not None and time.monotonic() - since >= limit:
+                now = time.monotonic()
+                if limit is not None and now - since >= limit:
                     return None
-                self.line.touch()
+                if now - touched >= 1.0:
+                    touched = now
+                    self.line.touch()
                 time.sleep(0.05)
         return turn
 
@@ -2388,7 +2412,8 @@ def slot_count(mac, env=None):
 
     def computed():
         try:
-            r = hostload.resources(mac, SLOT_DIR, False)  # power=False: no ioreg under take.lock
+            # power=False: no ioreg under take.lock, and with seen no ps.
+            r = hostload.resources(mac, SLOT_DIR, False, **({"seen": computed.seen} if computed.seen else {}))
             computed.gate = r.get("mem_gate")  # Slots reads it: a gated Mac's land slot stays shut too
             computed.shut = bool(r.get("mem_gate")) and not GATE_OPEN[0]  # no slot for this run, though others may get one
             new, copying = r.get("slots_recent", 0), r.get("slots_copying", 0)  # no slot is in both
@@ -2414,6 +2439,13 @@ def slot_count(mac, env=None):
         except Exception:  # noqa: BLE001
             computed.gate, computed.shut, computed.short, computed.both, computed.own = None, False, None, None, None
             return DEFAULT_SLOTS
+
+    def look(patient):
+        try:
+            computed.seen = hostload.look(mac, patient)
+        except Exception:  # noqa: BLE001 - computed() reads for itself
+            computed.seen = None
+    computed.look, computed.seen = look, None
     computed.gate, computed.shut, computed.short, computed.both, computed.own = None, False, None, None, None
     return computed
 

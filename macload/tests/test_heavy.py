@@ -358,7 +358,7 @@ class SlotCount(unittest.TestCase):
 
     def test_computed_count_falls_back(self):
         saved = heavy.hostload.resources
-        heavy.hostload.resources = lambda *_a: 1 / 0
+        heavy.hostload.resources = lambda *_a, **_k: 1 / 0
         try:
             self.assertEqual(heavy.slot_count("Server", {})(), heavy.DEFAULT_SLOTS)
         finally:
@@ -455,9 +455,9 @@ class Untracked(unittest.TestCase):
     def test_heavy_leaves_untracked_their_slots_but_at_least_one(self):
         saved = heavy.hostload.resources
         try:
-            heavy.hostload.resources = lambda *_a: {"slots": 3, "slots_untracked": 1}
+            heavy.hostload.resources = lambda *_a, **_k: {"slots": 3, "slots_untracked": 1}
             self.assertEqual(heavy.slot_count("Laptop", {})(), 2)
-            heavy.hostload.resources = lambda *_a: {"slots": 2, "slots_untracked": 4}
+            heavy.hostload.resources = lambda *_a, **_k: {"slots": 2, "slots_untracked": 4}
             self.assertEqual(heavy.slot_count("Server", {})(), 1)
         finally:
             heavy.hostload.resources = saved
@@ -569,9 +569,9 @@ class RealUse(unittest.TestCase):
     def test_slot_count_uses_room(self):
         saved = heavy.hostload.resources
         try:
-            heavy.hostload.resources = lambda *_a: {"slots": 5, "slots_used": 3, "room": 2, "slots_untracked": 0}
+            heavy.hostload.resources = lambda *_a, **_k: {"slots": 5, "slots_used": 3, "room": 2, "slots_untracked": 0}
             self.assertEqual(heavy.slot_count("Server", {})(), 5)
-            heavy.hostload.resources = lambda *_a: {"slots": 1, "slots_used": 0, "room": 0, "slots_untracked": 3}
+            heavy.hostload.resources = lambda *_a, **_k: {"slots": 1, "slots_used": 0, "room": 0, "slots_untracked": 3}
             self.assertEqual(heavy.slot_count("Server", {})(), 1)
         finally:
             heavy.hostload.resources = saved
@@ -1007,7 +1007,7 @@ class LandQueue(Alone):
 
     def test_the_count_leaves_out_the_land_slot(self):
         saved = heavy.hostload.resources
-        heavy.hostload.resources = lambda *_a: {"slots_used": 2, "land_free": False, "room_any": 0}
+        heavy.hostload.resources = lambda *_a, **_k: {"slots_used": 2, "land_free": False, "room_any": 0}
         try:
             self.assertEqual(heavy.slot_count("Server", {})(), 1, "one numbered slot held, one land job")
         finally:
@@ -1477,7 +1477,7 @@ heavy.POLL, heavy.LINE_FRESH, heavy.JITTER = float(sys.argv[2]), float(sys.argv[
 heavy.hostload.this_mac = lambda: "Server"
 heavy.hostload.saver_state = lambda mac=None, **_kw: None
 if sys.argv[4] == "gated":
-    heavy.hostload.resources = lambda *_a: {"slots_used": heavy.hostload.slots_in_use(heavy.SLOT_DIR)[0], "land_free": True,
+    heavy.hostload.resources = lambda *_a, **_k: {"slots_used": heavy.hostload.slots_in_use(heavy.SLOT_DIR)[0], "land_free": True,
                                             "mem_gate": "swap at 37 GB", "room": 0}
 sys.exit(heavy.run_main(sys.argv[5:]))
 """
@@ -1667,7 +1667,7 @@ class SlotLine(Alone):
         saved = heavy.GATE_OPEN[0]
         self.addCleanup(heavy.GATE_OPEN.__setitem__, 0, saved)
         self.assertEqual(self.slots().take(), 1)
-        with mock.patch.object(heavy.hostload, "resources", lambda *_a: reading):
+        with mock.patch.object(heavy.hostload, "resources", lambda *_a, **_k: reading):
             slots = self.slots(count=heavy.slot_count("Server", {}))
             heavy.GATE_OPEN[0] = True
             self.assertIsNone(slots.take())
@@ -3132,12 +3132,12 @@ class MemoryGates(Alone):
     def test_slot_count_honors_the_gate(self):
         saved, gate = self.hostload.resources, heavy.GATE_OPEN[0]
         try:
-            self.hostload.resources = lambda *_a: dict(math("Atlas", swap_gb=30.0), slots_used=0)
+            self.hostload.resources = lambda *_a, **_k: dict(math("Atlas", swap_gb=30.0), slots_used=0)
             heavy.GATE_OPEN[0] = False
             self.assertEqual(heavy.slot_count("Atlas", {})(), 0, "a gated Mac starts nothing new")
             heavy.GATE_OPEN[0] = True
             self.assertEqual(heavy.slot_count("Atlas", {})(), 1, "one at a time when the run has nowhere else to go")
-            self.hostload.resources = lambda *_a: math("Atlas", free_gb=40.0)
+            self.hostload.resources = lambda *_a, **_k: math("Atlas", free_gb=40.0)
             heavy.GATE_OPEN[0] = False
             self.assertEqual(heavy.slot_count("Atlas", {})(), 4)
         finally:
@@ -3570,6 +3570,147 @@ class SharedProcessTable(unittest.TestCase):
                     self.hostload.resources(None, slots, False)
         ps = [c[0][0][:2] for c in run.call_args_list if c[0][0][0] == "/bin/ps"]
         self.assertEqual(sorted(ps), [["/bin/ps", "-ax"], ["/bin/ps", "-x"]])
+
+    def look(self, ps, **kw):
+        with mock.patch.object(self.hostload, "PROCS", self.path), mock.patch.object(self.hostload.subprocess, "run", ps):
+            return self.hostload.look("Server", **kw)
+
+    def test_a_look_takes_an_older_table_while_another_reads(self):
+        self.write(time.time() - 12)
+        fd = self.hold_lock()
+        try:
+            ps, started = FakePs(), time.monotonic()
+            found = self.look(ps, patient=True)
+            self.assertLess(time.monotonic() - started, 0.5, "no wait")
+            self.assertEqual((ps.count(), found["table"]["rows"]), (0, [[7, 1, 12.5]]))
+            self.assertEqual(self.table(ps)["rows"][0][0], 1, "every other reader still wants a new one")
+            self.write(time.time() - self.hostload.LOOK_KEPT - 1)
+            with mock.patch.object(self.hostload, "LOOK_SOON", 0.1):
+                self.assertEqual(self.look(FakePs())["table"]["rows"][0][0], 1, "too old for a look too")
+        finally:
+            os.close(fd)
+
+    def test_a_look_whose_ps_fails_takes_the_older_table(self):
+        self.write(time.time() - 12)
+        ps = FakePs(ax=subprocess.TimeoutExpired("ps", 3))
+        self.assertEqual(self.look(ps)["table"]["rows"], [[7, 1, 12.5]])
+        self.assertIsNone(self.table(FakePs(ax=OSError("fork")))["rows"], "no other reader does")
+        self.write(time.time() - self.hostload.LOOK_KEPT - 1)
+        self.assertIsNone(self.look(ps)["table"]["rows"])
+
+    def test_twenty_looks_during_a_slow_read_start_one(self):
+        import threading
+        ps, found = FakePs(delay=1.5), []  # longer than PROCS_WAIT, after which each used to read for itself
+        with mock.patch.object(self.hostload, "PROCS", self.path), mock.patch.object(self.hostload.subprocess, "run", ps):
+            threads = [threading.Thread(target=lambda own=i % 2: found.append(self.hostload.look("Server", bool(own)))) for i in range(20)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((ps.count(), len(found)), (2, 20))
+        self.assertEqual({len(f["table"]["rows"]) for f in found}, {3})
+
+    def test_what_a_look_saw_stands_for_ps_until_it_is_old(self):
+        slots = os.path.join(self.dir, "slots")
+        os.mkdir(slots)
+        lock = heavy.FileLock(os.path.join(slots, "slot1.lock"))
+        self.assertTrue(lock.take())
+        now, kept = time.time(), self.hostload.LOOK_KEPT
+
+        def read(age, ready=1):
+            ps = FakePs()
+            seen = {"at": now - age, "ready": ready, "table": {"v": 1, "ts": now - age, "rows": [], "untracked": [], "sims": []}}
+            with mock.patch.object(self.hostload, "PROCS", self.path), \
+                    mock.patch.object(self.hostload, "TICKS", os.path.join(self.dir, "ticks.json")), \
+                    mock.patch.object(self.hostload, "background_trial", return_value=True), \
+                    mock.patch.object(self.hostload, "ordinary_ready", side_effect=AssertionError("counted under the lock")), \
+                    mock.patch.object(self.hostload, "memory", return_value={"free_gb": 12.3}), \
+                    mock.patch.object(self.hostload.subprocess, "run", ps):
+                return self.hostload.resources("Server", slots, False, seen=seen), ps.count()
+        try:
+            r, ran = read(kept - 5)
+            self.assertEqual((ran, r["slot_weights"], r["free_gb"]), (0, [1.0], 12.3), "a slot taken after the look counts as a whole job")
+            self.assertEqual(r.get("ordinary_ready"), None, "a thread count from before a long wait for the lock opens nothing")
+            self.assertEqual(read(1)[0]["ordinary_ready"], 1)
+            self.write(now - 2, untracked=[{"pid": 9, "cmd": "npm run build", "cpu": 400.0, "secs": 3}])
+            r, ran = read(kept - 5)
+            self.assertEqual((ran, r["slots_untracked"]), (0, 1), "a build another run has seen since counts")
+            self.assertEqual(read(1)[0]["slots_untracked"], 0, "this look is the newer one")
+            r, ran = read(kept + 5)
+            self.assertEqual((ran, r.get("ordinary_ready")), (0, None), "another run's newer table, and no old thread count")
+            os.remove(self.path)
+            self.assertEqual(read(kept + 5)[1], 2)
+        finally:
+            lock.release()
+
+    def test_each_try_reads_again_whose_hold_it_is_under(self):
+        slots = heavy.Slots(lambda: 1, folder=self.dir, out=lambda _text: None, saver=lambda: None, land=False)
+        holds = os.path.join(self.dir, "holds")
+        os.mkdir(holds)
+        open(os.path.join(holds, "77"), "w").close()
+        hold = {"pid": 77, "what": "glass", "since": 1.0}
+        with mock.patch.object(self.hostload, "HOLD_DIR", holds), mock.patch.object(self.hostload, "holds", return_value=[hold]), \
+                mock.patch.object(self.hostload, "ancestors", side_effect=[{1, 77}, {1}, {1}]) as above:
+            slots.look()
+            self.assertEqual((above.call_count, slots.above), (0, None), "nobody is in line to go by")
+            open(os.path.join(self.dir, f"land-{1:020d}-5.wait"), "w").close()
+            slots.look()
+            self.assertEqual(slots.under_own_hold(slots.above), [hold])
+            slots.look()
+            self.assertEqual(slots.under_own_hold(slots.above), [], "its parent ended, so that hold isn't its own any more")
+            self.assertEqual(slots.under_own_hold(), [], "outside a try it is read live")
+
+    def test_a_long_wait_for_the_lock_reads_again_whose_hold_it_is_under(self):
+        slots = heavy.Slots(lambda: 2, folder=self.dir, out=lambda _text: None, saver=lambda: None, land=False)
+        slots.arrive()
+        landing = heavy.FileLock(os.path.join(self.dir, f"land-{1:020d}-{os.getpid()}.wait"))
+        self.assertTrue(landing.take())
+        try:
+            for waited, asked in ((1.0, {1, 77}), (60.0, None)):
+                slots.above, slots.above_at = {1, 77}, time.monotonic() - waited
+                with mock.patch.object(slots, "under_own_hold", return_value=[]) as own:
+                    slots.clear(slots.place())
+                own.assert_called_once_with(asked)
+        finally:
+            landing.release()
+
+    def test_no_try_runs_ps_while_it_holds_take_lock(self):
+        slots, holds = os.path.join(self.dir, "slots"), os.path.join(self.dir, "holds")
+        os.mkdir(slots)
+        os.mkdir(holds)
+        real, wrong, tables = subprocess.run, [], []
+
+        def run(argv, **kw):
+            if argv[:2] == ["/bin/ps", "-ax"]:
+                tables.append(argv)
+                if heavy.held_elsewhere(os.path.join(slots, "take.lock")):
+                    wrong.append(argv)
+            return real(argv, **kw)
+        with open(os.path.join(holds, str(os.getpid())), "w") as f:
+            json.dump({"what": "glass", "since": time.time(), "start": self.hostload.process_start(os.getpid())}, f)
+        landing = heavy.FileLock(os.path.join(slots, f"land-{1:020d}-{os.getpid()}.wait"))
+        self.assertTrue(landing.take())
+        try:
+            for trial in (False, True):
+                self.write(time.time() - 60)
+                with mock.patch.object(self.hostload, "PROCS", self.path), mock.patch.object(self.hostload, "HOLD_DIR", holds), \
+                        mock.patch.object(self.hostload, "READY", os.path.join(self.dir, f"ready-{trial}.json")), \
+                        mock.patch.object(self.hostload, "background_trial", return_value=trial), \
+                        mock.patch.object(self.hostload.os, "getloadavg", return_value=(6.0 * (os.cpu_count() or 1),) * 3), \
+                        mock.patch.object(self.hostload.subprocess, "run", run), mock.patch.object(heavy, "SLOT_DIR", slots):
+                    tries = heavy.Slots(heavy.slot_count("Server", {}), folder=slots, out=lambda _text: None, saver=lambda: None, land=False)
+                    tries.take()
+                    tries.release()
+                    self.write(time.time() - 60)
+                    tries = heavy.Slots(heavy.slot_count("Server", {}), folder=slots, out=lambda _text: None, saver=lambda: None, land=False)
+                    tries.token = "ab" * 8
+                    tries.arrive()
+                    tries.admit("Atlas", "ask", 1)
+                    tries.release()
+        finally:
+            landing.release()
+        self.assertGreaterEqual(len(tables), 4)
+        self.assertEqual(wrong, [])
 
     def test_max_age_zero_always_reads(self):
         fresh = self.write(time.time())

@@ -17,7 +17,6 @@ struct MacsView: View {
     /// The popover's one range in minutes (TimeRange): the Mac's charts and the land servers' history both draw it
     ///.
     @AppStorage("macsGraphMinutes") private var graphMinutes = TimeRange.h2.minutes
-    @State private var contentHeight: CGFloat = 400
     @FocusState private var focused: Bool
     @Environment(\.popoverWiden) private var widen
     @Environment(\.popoverWidth) private var roomy
@@ -28,11 +27,7 @@ struct MacsView: View {
     var body: some View {
         Group {
             if scrolls {
-                ScrollView {
-                    content.onGeometryChange(for: CGFloat.self, of: \.size.height) { contentHeight = $0 }
-                }
-                .scrollIndicators(.never)
-                .frame(height: min(contentHeight, maxHeight))
+                PopoverScroll(maxHeight: maxHeight, content: content)
             } else {
                 content
             }
@@ -368,7 +363,7 @@ struct MacsView: View {
             }
             if let last = quiet?.entry, let ts = quiet?.ts {
                 VStack(alignment: .leading, spacing: SectionTitle.below) {
-                    Text("Last reading, \(MacsReading.Quiet.clock(ts))").font(.caption).foregroundStyle(.secondary)
+                    EachMinute { Text("Last reading, \(Format.ago(ts))") }.font(.caption).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 12) {
                         if let r = last.readings {
                             cpu(last, r.cpu, m)
@@ -554,7 +549,7 @@ struct MacsView: View {
                     .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
                     .shown(controlsOn)
                     Text(fanState(f, mode: mode)).font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
-                        .tip(f.since.map { "Since " + Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened) } ?? "")
+                        .tip(f.since.map { "For " + Format.age($0) } ?? "")
                     Spacer(minLength: 0)
                 }
                 // Beside the word, in the label column's spare room.
@@ -620,7 +615,7 @@ struct MacsView: View {
     }
 
     private func fanState(_ f: MacsReading.Fans, mode: String) -> String {
-        let since = f.since.map { " " + Date(timeIntervalSince1970: $0).formatted(date: .omitted, time: .shortened) } ?? ""
+        let since = f.since.map { " for " + Format.age($0) } ?? ""
         switch mode {
         case "pinned": return f.forced == true ? "at max" : "pinning…"
         case "follow":
@@ -681,10 +676,10 @@ struct MacsView: View {
                   .perCore, height: 40, limit: limit)
             if let c {
                 label("Time") {
-                    Stacked(parts: [(c.user ?? 0, cpuColor), (c.system ?? 0, Theme.red.opacity(0.8))], total: 100)
+                    Stacked(parts: [(c.user ?? 0, cpuColor), (c.system ?? 0, Theme.redMark.opacity(0.8))], total: 100)
                     trail {
                         key(cpuColor, String(format: "%.0f", c.user ?? 0), "user")
-                        key(Theme.red.opacity(0.8), String(format: "%.0f", c.system ?? 0), "sys")
+                        key(Theme.redMark.opacity(0.8), String(format: "%.0f", c.system ?? 0), "sys")
                         key(Theme.track, String(format: "%.0f", c.idle ?? 0), "idle")
                     }
                 }
@@ -1030,7 +1025,7 @@ struct MacsView: View {
                     label("Behind", width: Self.healthNames) { Text(behind.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary).lineLimit(3); Spacer(minLength: 0) }
                 }
                 if let t = h.time {
-                    label("Checked", width: Self.healthNames) { Text(Format.time(Date(timeIntervalSince1970: t))).font(.caption2).foregroundStyle(.tertiary); Spacer(minLength: 0) }
+                    label("Checked", width: Self.healthNames) { Text(Format.ago(t)).font(.caption2).foregroundStyle(.tertiary); Spacer(minLength: 0) }
                 }
             }
         }
@@ -1039,8 +1034,8 @@ struct MacsView: View {
     /// Disk guard's last run in one line: when, what it removed, and its problems.
     static func guardLine(_ g: MacsReading.DiskGuard, now: Double) -> String {
         guard let ts = g.ts else { return "waiting for its next run" }
-        let when = DiskAlert.fresh(g, now: now) ? "ran " + Format.time(Date(timeIntervalSince1970: ts))
-            : "hasn't run since " + Format.time(Date(timeIntervalSince1970: ts))
+        let when = DiskAlert.fresh(g, now: now) ? "ran " + Format.ago(ts, now: Date(timeIntervalSince1970: now))
+            : "hasn't run for " + Format.age(ts, now: Date(timeIntervalSince1970: now))
         var parts = [when]
         if let n = g.worktrees_removed, n > 0 { parts.append("removed \(n) worktree\(n == 1 ? "" : "s")") }
         if let n = g.offloaded, n > 0 { parts.append("offloaded \(n)") }
@@ -1346,13 +1341,13 @@ struct MacsView: View {
     }
 
     private var footerWords: some View {
-        Text(footerText).font(.caption2).foregroundStyle(.tertiary).monospacedDigit().lineLimit(2).multilineTextAlignment(.trailing)
+        EachMinute { Text(footerText) }.font(.caption2).foregroundStyle(.tertiary).monospacedDigit().lineLimit(2).multilineTextAlignment(.trailing)
     }
 
     private var footerText: String {
         if let a = store.acting { return "\(a)…" }
         var parts: [String] = []
-        if let t = store.updatedAt { parts.append("Updated \(t.formatted(date: .omitted, time: .standard))") }
+        if let t = store.updatedAt { parts.append("Updated \(Format.ago(t))") }
         if let e = store.reading?.elapsed { parts.append(String(format: "read in %.1f s", e)) }
         // With no reading the popover's body already says it.
         if store.reading != nil, let p = store.problem { parts.append(p) }
@@ -1396,7 +1391,7 @@ struct MacsView: View {
     /// A colored square for the part of a bar it names, its number, and its name.
     private func key(_ c: Color, _ value: String, _ name: String) -> some View {
         HStack(spacing: 3) {
-            RoundedRectangle(cornerRadius: 1).fill(c).frame(width: 6, height: 6)
+            RoundedRectangle(cornerRadius: 1).fill(Theme.mark(c)).frame(width: 6, height: 6)
             Text(value).font(.caption.weight(.semibold)).monospacedDigit()
             Text(name).font(.caption2).foregroundStyle(.tertiary)
         }
@@ -1424,7 +1419,7 @@ struct MacsView: View {
 
     private func legend(_ name: String, _ bytes: Double?, _ c: Color) -> some View {
         HStack(spacing: 3) {
-            RoundedRectangle(cornerRadius: 1).fill(c).frame(width: 6, height: 6)
+            RoundedRectangle(cornerRadius: 1).fill(Theme.mark(c)).frame(width: 6, height: 6)
             Text(String(format: "%@ %.1f", name, (bytes ?? 0) / gib)).font(.caption2).monospacedDigit().foregroundStyle(.secondary)
         }
     }
@@ -1450,7 +1445,7 @@ private struct Bar: View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track)
-                Capsule().fill(color).frame(width: g.size.width * min(max(value, 0), 100) / 100)
+                Capsule().fill(Theme.mark(color)).frame(width: g.size.width * min(max(value, 0), 100) / 100)
             }
         }
         .frame(height: 6)
@@ -1467,7 +1462,7 @@ private struct Stacked: View {
                 Capsule().fill(Theme.track)
                 HStack(spacing: 0) {
                     ForEach(Array(parts.enumerated()), id: \.offset) { _, p in
-                        Rectangle().fill(p.1).frame(width: g.size.width * min(max(p.0 / max(total, 1), 0), 1))
+                        Rectangle().fill(Theme.mark(p.1)).frame(width: g.size.width * min(max(p.0 / max(total, 1), 0), 1))
                     }
                 }
                 .clipShape(Capsule())
@@ -1488,7 +1483,7 @@ struct LoadMeter: View {
             let w = g.size.width
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track).frame(width: w)
-                Capsule().fill(c).frame(width: w * min(perCore / 6, 1))
+                Capsule().fill(Theme.mark(c)).frame(width: w * min(perCore / 6, 1))
                 ForEach([2.0, 4.0], id: \.self) { mark in
                     Rectangle().fill(Color.primary.opacity(0.45)).frame(width: 1, height: 10).offset(x: w * mark / 6)
                 }
@@ -1540,7 +1535,7 @@ private struct Pips: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(0..<on, id: \.self) { _ in RoundedRectangle(cornerRadius: 1).fill(Theme.claude).frame(width: 5, height: 8) }
-            ForEach(0..<amber, id: \.self) { _ in RoundedRectangle(cornerRadius: 1).fill(Theme.amber).frame(width: 5, height: 8) }
+            ForEach(0..<amber, id: \.self) { _ in RoundedRectangle(cornerRadius: 1).fill(Theme.amberMark).frame(width: 5, height: 8) }
         }
     }
 }
@@ -1630,7 +1625,7 @@ struct TrendChart: View {
                 ForEach(Array(lines.enumerated()), id: \.offset) { j, l in
                     HStack(spacing: 3) {
                         if let heat = l.heat {
-                            RoundedRectangle(cornerRadius: 1).fill(LinearGradient(colors: heat.map(\.color), startPoint: .leading, endPoint: .trailing))
+                            RoundedRectangle(cornerRadius: 1).fill(LinearGradient(colors: heat.map { Theme.mark($0.color) }, startPoint: .leading, endPoint: .trailing))
                                 .frame(width: 8, height: 3)
                         } else {
                             RoundedRectangle(cornerRadius: 1).fill(l.color).frame(width: 8, height: 3)
@@ -1714,13 +1709,13 @@ struct TrendChart: View {
                             ForEach(spans.filter { $0.upperBound > start && $0.lowerBound < now }, id: \.lowerBound) { s in
                                 if let a = proxy.position(forX: max(s.lowerBound, start)), let b = proxy.position(forX: min(s.upperBound, now)) {
                                     let w = max(2, b - a)
-                                    Rectangle().fill(flagColor.opacity(0.1)).frame(width: w, height: f.height).position(x: f.minX + a + w / 2, y: f.midY)
-                                    Rectangle().fill(flagColor).frame(width: w, height: 3).position(x: f.minX + a + w / 2, y: f.minY + 1.5)
+                                    Rectangle().fill(Theme.mark(flagColor).opacity(0.1)).frame(width: w, height: f.height).position(x: f.minX + a + w / 2, y: f.midY)
+                                    Rectangle().fill(Theme.mark(flagColor)).frame(width: w, height: 3).position(x: f.minX + a + w / 2, y: f.minY + 1.5)
                                 }
                             }
                             ForEach(Self.bands(flags.filter { $0.addingTimeInterval(size) > start }, size: size), id: \.lowerBound) { s in
                                 if let a = proxy.position(forX: max(s.lowerBound, start)), let b = proxy.position(forX: min(s.upperBound, now)) {
-                                    Rectangle().fill(flagColor).frame(width: max(1, b - a), height: 3)
+                                    Rectangle().fill(Theme.mark(flagColor)).frame(width: max(1, b - a), height: 3)
                                         .position(x: f.minX + (a + b) / 2, y: f.minY + 1.5)
                                 }
                             }
@@ -1781,7 +1776,7 @@ struct TrendChart: View {
     nonisolated static func gradient(_ heat: [Heat], at fraction: (Double) -> Double) -> (stops: [Gradient.Stop], from: Double, to: Double) {
         let from = fraction(heat.first?.v ?? 0), to = fraction(heat.last?.v ?? 1)
         let span = to - from == 0 ? 1 : to - from
-        return (heat.map { Gradient.Stop(color: $0.color, location: min(max((fraction($0.v) - from) / span, 0), 1)) }, from, to)
+        return (heat.map { Gradient.Stop(color: Theme.mark($0.color), location: min(max((fraction($0.v) - from) / span, 0), 1)) }, from, to)
     }
 
     /// Load per core's colors: the CPU's blue to three quarters of the limit, amber at it, red past it, deep red at twice it.
@@ -1859,7 +1854,7 @@ struct TrendChart: View {
 
     /// Each line's name, color, fill and heat, from whichever way in.
     private var keys: [(name: String, color: Color, fill: Bool, heat: [Heat]?)] {
-        usesSeries ? (series ?? []).map { ($0.name, $0.color, $0.fill, $0.heat) } : lines.map { ($0.name, $0.color, $0.fill, $0.heat) }
+        usesSeries ? (series ?? []).map { ($0.name, Theme.mark($0.color), $0.fill, $0.heat) } : lines.map { ($0.name, Theme.mark($0.color), $0.fill, $0.heat) }
     }
 
     /// The divisor and unit the legend and axis show values in.
@@ -1968,15 +1963,15 @@ struct ReachStrip: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 1) {
                 ForEach(0..<Self.count, id: \.self) { i in
-                    BarShape().fill(Self.color(rows[i])).frame(height: 18)
+                    BarShape().fill(Theme.mark(Self.color(rows[i]))).frame(height: 18)
                 }
             }
             HStack {
                 Text("24 hours ago")
                 Spacer()
                 if let a = quiet.answered {
-                    // Counting started when this menu.py was installed, so name when the share starts until it has a day.
-                    let since = (quiet.reach ?? []).first?.first.flatMap { $0 > first ? " since " + MacsReading.Quiet.clock($0, now: now) : nil } ?? ""
+                    // Counting started when this menu.py was installed, so say how long that is until it has a day.
+                    let since = (quiet.reach ?? []).first?.first.flatMap { $0 > first ? " in " + Format.age($0, now: now) : nil } ?? ""
                     Text("answered \(Int((a * 100).rounded()))%\(since)").monospacedDigit()
                 }
                 Spacer()

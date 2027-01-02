@@ -310,18 +310,16 @@ final class BlockersTests: XCTestCase {
         let now = Date(timeIntervalSince1970: base)
         let json = #"{"count": 14, "oldest": null, "batch": {"since": \#(base - 3000), "new": 4, "ready": false, "ready_at": \#(base + 1700)}}"#
         var b = try XCTUnwrap(JSONDecoder().decode(WaitingNow.self, from: Data(json.utf8)).batch)
-        let about = Format.time(Date(timeIntervalSince1970: ((base + 1700) / 600).rounded() * 600))
-        let since = Format.time(Date(timeIntervalSince1970: base - 3000))
-        XCTAssertEqual(b.line(now: now), "4 new since \(since), next batch ~\(about)")
-        XCTAssertEqual(b.short(now: now), "batch ~\(about)")
+        XCTAssertEqual(b.line(now: now), "4 new in 50m, next batch in ~30m")
+        XCTAssertEqual(b.short(now: now), "batch in ~30m")
         let due = Date(timeIntervalSince1970: base + 3000)
-        XCTAssertEqual(b.line(now: due), "4 new since \(since), next batch soon")
+        XCTAssertEqual(b.line(now: due), "4 new in 2h, next batch soon")
         XCTAssertEqual(b.short(now: due), "batch soon")
         b.readyAt = nil
-        XCTAssertEqual(b.line(now: now), "4 new since \(since), none coming")
+        XCTAssertEqual(b.line(now: now), "4 new in 50m, none coming")
         XCTAssertNil(b.short(now: now))
         b.ready = true
-        XCTAssertEqual(b.line(now: now), "Batch ready: 4 new since \(since)")
+        XCTAssertEqual(b.line(now: now), "Batch ready: 4 new in 50m")
         b = .init(since: base - 60, new: 1, ready: false, readyAt: base + 1700)
         XCTAssertEqual(b.line(now: now), "In a batch now")
         XCTAssertNil(b.short(now: now))

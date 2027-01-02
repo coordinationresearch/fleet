@@ -327,12 +327,6 @@ struct MacsReading: Codable, Equatable {
             guard let entry, entry.loadLevel >= 2, let pc = entry.per_core else { return nil }
             return "It was overloaded when it went quiet: \(MacsItem.loadText(pc)) per core."
         }
-
-        static func clock(_ ts: Double, now: Date = .now) -> String {
-            let d = Date(timeIntervalSince1970: ts)
-            return Calendar.current.isDate(d, inSameDayAs: now) ? d.formatted(date: .omitted, time: .shortened)
-                : d.formatted(.dateTime.month(.abbreviated).day().hour().minute())
-        }
     }
 
     var macs: [Mac]

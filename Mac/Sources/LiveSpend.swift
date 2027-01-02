@@ -225,11 +225,11 @@ struct LiveSpend: View {
         Plot {
             ForEach(Array(buckets.enumerated()), id: \.offset) { i, v in
                 span(i, 0, v)
-                    .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amber)
+                    .foregroundStyle(line.map { Self.barColor(v / max($0, 0.01)) } ?? Theme.amberMark)
             }
             // Codex's dollars on top of Claude's. The line is what the Claude subs sustain, so they don't color against it.
             ForEach(Array(codex.enumerated()), id: \.offset) { i, v in
-                if v > 0 { span(i, buckets[safe: i] ?? 0, (buckets[safe: i] ?? 0) + v).foregroundStyle(Theme.codex) }
+                if v > 0 { span(i, buckets[safe: i] ?? 0, (buckets[safe: i] ?? 0) + v).foregroundStyle(Theme.codexMark) }
             }
             // Fable's dollars as the bottom of each bar, in indigo.
             ForEach(Array(fable.enumerated()), id: \.offset) { i, v in
@@ -313,9 +313,9 @@ struct LiveSpend: View {
     /// A bar's color against the line: the pace bands, with red heating from red-orange at 1.1× to full red at
     /// 2.5× and over. Opacity read as maroon on the dark popover, so it blends hue and stays opaque.
     static func barColor(_ ratio: Double) -> Color {
-        guard ratio >= 1.1 else { return color(ratio) }
+        guard ratio >= 1.1 else { return Theme.mark(color(ratio)) }
         let f = 0.4 + 0.6 * min((ratio - 1.1) / 1.4, 1)
-        return Color(nsColor: PlatformColor.warning.blended(withFraction: f, of: .alertRed) ?? .alertRed)
+        return Color(nsColor: PlatformColor.amberMark.blended(withFraction: f, of: .redMark) ?? .redMark)
     }
 
     /// "$0.55", "$61.6", "$616", "$5k".

@@ -23,6 +23,18 @@ enum Theme {
     /// A failure, or what stops work.
     static let red = Color(nsColor: .alertRed)
 
+    /// The same four as a graph's mark: a bar, a line, a band or its key. On the iPhone's light pages the colors above are
+    /// dark enough to read as small words, 4.7 to 1 on white, so a mark takes Apple's bright one
+    ///. On the Mac, and in the dark, a mark and a word are one color.
+    static let greenMark = Color(nsColor: .greenMark)
+    static let amberMark = Color(nsColor: .amberMark)
+    static let redMark = Color(nsColor: .redMark)
+    static let codexMark = Color(nsColor: .codexMark)
+    /// A color a view was handed, as a mark. Any other color, and one already faded, is itself.
+    static func mark(_ color: Color) -> Color {
+        color == green ? greenMark : color == amber ? amberMark : color == red ? redMark : color == codex ? codexMark : color
+    }
+
     /// An agent at work.
     static let working = Color(nsColor: .working)
     /// Waiting on the user, and the sessions they started. Its own name beside `cloud`, which draws the same yellow.
@@ -32,7 +44,7 @@ enum Theme {
     /// Waiting for tokens.
     static let tokens = Color(nsColor: .tokens)
     /// GPU in the two-hour load lines, where the CPU beside it can be blue, amber or red.
-    static let gpu = Color(nsColor: .barGreen)
+    static let gpu = Color(nsColor: .greenMark)
 
     /// Cloud sessions.
     static let cloud = Color(nsColor: .cloudYellow)
@@ -77,7 +89,8 @@ enum Theme {
 
     /// A color that moves with the value: green at 0, yellow at 1/3, amber at 2/3, red at 1, blended between and clamped
     /// outside. The range tiles use it so a tile's color says how high its number is, not just which side of a line.
-    static func heat(_ x: Double) -> Color {
+    /// `mark` is for a bar beside the number, which is a word.
+    static func heat(_ x: Double, mark: Bool = false) -> Color {
         let x = min(max(x, 0), 1)
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
@@ -92,7 +105,7 @@ enum Theme {
             return out
         })
         #else
-        let stops: [PlatformColor] = [.barGreen, .heatYellow, .warning, .alertRed]
+        let stops: [PlatformColor] = mark ? [.greenMark, .cloudYellow, .amberMark, .redMark] : [.barGreen, .heatYellow, .warning, .alertRed]
         let at = x * Double(stops.count - 1), i = min(Int(at), stops.count - 2)
         return Color(nsColor: stops[i].blended(withFraction: at - Double(i), of: stops[i + 1]) ?? stops[i])
         #endif
@@ -157,12 +170,12 @@ struct UsageBar: View {
     private func split(_ used: Double, height: CGFloat) -> some View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
-                Capsule().fill(Theme.green)
+                Capsule().fill(Theme.greenMark)
                 if expiring > 0 {
                     let w = g.size.width * min(expiring, 100 - used) / 100
-                    Rectangle().fill(Theme.amber).frame(width: w).offset(x: g.size.width - w)
+                    Rectangle().fill(Theme.amberMark).frame(width: w).offset(x: g.size.width - w)
                 }
-                Capsule().fill(Theme.red).frame(width: g.size.width * min(max(used, 0), 100) / 100)
+                Capsule().fill(Theme.redMark).frame(width: g.size.width * min(max(used, 0), 100) / 100)
                 // What the last 2 hours used, at the end of what's used.
                 // Nothing on a week just reset: that use was the last week's.
                 if let recent = sub.used2h, used > 0 {
@@ -230,8 +243,8 @@ extension PlatformColor {
     static let barGreen = PlatformColor.systemGreen
     #else
     /// On the iPhone's light pages Apple's are too pale to read as small words: 2 to 1. These are its `Palette`'s own.
-    static let warning = dynamic("warning", light: PlatformColor(srgbRed: 0.5, green: 0.22, blue: 0, alpha: 1), dark: .systemOrange)
-    static let barGreen = dynamic("barGreen", light: PlatformColor(srgbRed: 0.03, green: 0.345, blue: 0.12, alpha: 1), dark: .systemGreen)
+    static let warning = dynamic("warning", light: PlatformColor(srgbRed: 184 / 255, green: 88 / 255, blue: 0 / 255, alpha: 1), dark: .systemOrange)
+    static let barGreen = dynamic("barGreen", light: PlatformColor(srgbRed: 0 / 255, green: 133 / 255, blue: 49 / 255, alpha: 1), dark: .systemGreen)
     #endif
     /// The menu bar's failures and stops, as a fill or a tint.
     static let barRed = PlatformColor.systemRed
@@ -247,7 +260,7 @@ extension PlatformColor {
     #if os(macOS)
     static let codex = PlatformColor.systemTeal
     #else
-    static let codex = dynamic("codex", light: PlatformColor(srgbRed: 0, green: 0.33, blue: 0.4, alpha: 1), dark: .systemTeal)
+    static let codex = dynamic("codex", light: PlatformColor(srgbRed: 0 / 255, green: 126 / 255, blue: 151 / 255, alpha: 1), dark: .systemTeal)
     #endif
 
     /// The Macs tile's and graphs' CPU and GPU, and memory: teal, so orange and red on a bar always mean a warning
@@ -267,7 +280,7 @@ extension PlatformColor {
     static let saverOutMark = PlatformColor.systemYellow
     #else
     /// The iPhone's light pages are too bright for yellow words.
-    static let heatYellow = dynamic("heatYellow", light: PlatformColor(srgbRed: 0.4, green: 0.3, blue: 0, alpha: 1), dark: .systemYellow)
+    static let heatYellow = dynamic("heatYellow", light: PlatformColor(srgbRed: 155 / 255, green: 106 / 255, blue: 0 / 255, alpha: 1), dark: .systemYellow)
     static let saverOutMark = heatYellow
     #endif
     static let saverCheckIn = PlatformColor.systemBlue
@@ -315,10 +328,19 @@ extension PlatformColor {
     #if os(macOS)
     private static let lightRed = PlatformColor(srgbRed: 0.84, green: 0, blue: 0.08, alpha: 1)
     #else
-    private static let lightRed = PlatformColor(srgbRed: 0.645, green: 0.03, blue: 0.04, alpha: 1)
+    private static let lightRed = PlatformColor(srgbRed: 226 / 255, green: 32 / 255, blue: 28 / 255, alpha: 1)
     #endif
     static let alertRed = dynamic("alertRed", light: lightRed,
                                   dark: PlatformColor(srgbRed: 1, green: 0.41, blue: 0.38, alpha: 1))
+    /// Green, amber, red and Codex's teal as a graph's mark (`Theme.greenMark`).
+    #if os(macOS)
+    static let greenMark = barGreen, amberMark = warning, redMark = alertRed, codexMark = codex
+    #else
+    static let greenMark = dynamic("greenMark", light: PlatformColor(srgbRed: 52 / 255, green: 199 / 255, blue: 89 / 255, alpha: 1), dark: barGreen)
+    static let amberMark = dynamic("amberMark", light: PlatformColor(srgbRed: 1, green: 149 / 255, blue: 0, alpha: 1), dark: warning)
+    static let redMark = dynamic("redMark", light: PlatformColor(srgbRed: 1, green: 59 / 255, blue: 48 / 255, alpha: 1), dark: alertRed)
+    static let codexMark = dynamic("codexMark", light: PlatformColor(srgbRed: 48 / 255, green: 176 / 255, blue: 199 / 255, alpha: 1), dark: codex)
+    #endif
     /// Gold for Cloud and attention, darkened on light backgrounds where systemYellow washes out.
     static let cloudYellow = dynamic("cloudYellow", light: PlatformColor(srgbRed: 0.85, green: 0.65, blue: 0, alpha: 1), dark: .systemYellow)
 }

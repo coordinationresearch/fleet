@@ -24,7 +24,6 @@ struct PipelineView: View {
     var folds = FoldState("Pipeline")
     /// The Merged bar under the pointer, as its offset from the newest slot (0), whose breakdown shows beside the popover.
     @State private var mergeHover: Int?
-    @State private var contentHeight: CGFloat = 500
     /// The stage Flow's header and chart show, picked in its chart.
     @AppStorage("flowStage") private var flowStage = "landing"
     @Environment(\.popoverWiden) private var widen
@@ -36,11 +35,7 @@ struct PipelineView: View {
     var body: some View {
         Group {
             if scrolls {
-                ScrollView {
-                    content.onGeometryChange(for: CGFloat.self, of: \.size.height) { contentHeight = $0 }
-                }
-                .scrollIndicators(.never)
-                .frame(height: min(contentHeight, maxHeight))
+                PopoverScroll(maxHeight: maxHeight, content: content)
             } else {
                 content
             }
@@ -92,7 +87,7 @@ struct PipelineView: View {
             LauncherRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
             UpdateRow().padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 2)
             HStack(alignment: .lastTextBaseline, spacing: 4) {
-                Text(footer).font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
+                EachMinute { Text(footer) }.font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
                 FooterVersion(follows: !footer.isEmpty)
                 PairPhoneButton()
             }
@@ -118,7 +113,7 @@ struct PipelineView: View {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(drift, id: \.host) { d in
                     HStack(spacing: 6) {
-                        Circle().fill(Theme.amber).frame(width: 6, height: 6)
+                        Circle().fill(Theme.amberMark).frame(width: 6, height: 6)
                         Text(Self.driftLine(d)).font(.caption).fixedSize()
                         Text(d.error).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
@@ -278,7 +273,7 @@ struct PipelineView: View {
 
 
     private var footer: String {
-        let when = store.refreshing ? "Updating…" : store.updatedAt.map { "Updated \(Format.time($0))" } ?? "Not read yet"
+        let when = store.refreshing ? "Updating…" : store.updatedAt.map { "Updated \(Format.ago($0))" } ?? "Not read yet"
         return when + (store.problem.map { " · \($0)" } ?? "")
     }
 
@@ -847,9 +842,9 @@ private struct StageDots: View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 7, maximum: 7), spacing: 2)], alignment: .leading, spacing: 2) {
             ForEach(items.indices, id: \.self) { i in
                 if let tip = items[i].1 {
-                    RoundedRectangle(cornerRadius: 1.5).fill(items[i].0).frame(width: 7, height: 7).tip(tip)
+                    RoundedRectangle(cornerRadius: 1.5).fill(Theme.mark(items[i].0)).frame(width: 7, height: 7).tip(tip)
                 } else {
-                    RoundedRectangle(cornerRadius: 1.5).fill(items[i].0).frame(width: 7, height: 7)
+                    RoundedRectangle(cornerRadius: 1.5).fill(Theme.mark(items[i].0)).frame(width: 7, height: 7)
                 }
             }
         }
@@ -867,7 +862,7 @@ private struct StepBar: View {
         HStack(spacing: 3) {
             ForEach(steps.indices, id: \.self) { i in
                 VStack(alignment: .leading, spacing: 2) {
-                    Capsule().fill(i < at ? Theme.green : i == at ? Theme.claude : Theme.track).frame(height: 4)
+                    Capsule().fill(i < at ? Theme.greenMark : i == at ? Theme.claude : Theme.track).frame(height: 4)
                     Text(steps[i] == "tc" ? "typecheck" : steps[i]).font(.caption2)
                         .foregroundStyle(i == at ? .primary : .tertiary)
                 }

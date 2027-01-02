@@ -257,6 +257,8 @@ ON_TRACK, DUE_SOON_DOT, OVERDUE, WAITING = "🟢", "🟠", "🔴", "⏳"
 # A turn a usage limit cut off files as Quick, since nothing continues it here, and its tag says why.
 LIMIT_TAG = "⚠️ limit"
 USAGE_LIMIT = "usage_limit_reached"
+PROMPT_HOOKS = 10  # seconds his prompt's hooks can take before Claude Code writes its row: their longest set timeout
+PROMPT_LAG = 2  # seconds his prompt's hook can start after the prompt's own row
 USAGE_ROW_WAIT = 3.0  # seconds usage_failure waits for a limit row written after the hook ran
 DUE_SOON = 5 * 60
 _SPAN = r"(?:\d+(?:\.\d)?[mhd](?:\d+m)?(?: late)?|due now)"
@@ -411,7 +413,9 @@ def owners(prompt):
 # …", "user reported …"). owners() still counts them for names; the check-in's clock doesn't.
 FROM_SESSION = re.compile(r"^\[?(the owner\b|owner (reported|reports|wants)\b|"
                           r"owner's answer, given \d{4}-\d\d-\d\d\b|"
-                          r"from (the )?[\w .#-]{1,40} (session|workspace|agent)\b)", re.I)
+                          r"from (the )?[\w .#-]{1,40} (session|workspace|agent)\b)|"
+                          # How the IDE ends a message that another session's agent sent.
+                          r"(?-i:(?<=\S\s\s)\(Sent by an agent, not by the user: paradev://workspace/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)\s*\Z)", re.I)
 
 
 def owner_wrote(prompt):
@@ -3689,6 +3693,76 @@ def supersede(ws_id, name):
 
 
 
+def his_next(ws_id, path, now):
+    """Whether a message he sent still waited in Claude Code's queue when this stop's hook started, at `now`. His `submit`
+    can run as he sends it, before the stop, and nothing fires when the message leaves the queue and its turn starts. So
+    the stop, though later, isn't the newest word: on 2027-01-01 it filed a working session in Done for two minutes, until he wrote again.
+    The queue's rows say what waits. Claude Code writes a message's row only once its hooks ran, so while his own mark
+    (<ws>.mine) has no row yet, this looks again until PROMPT_HOOKS after the mark. When the message's turn never starts,
+    the sweep files the stop (missed_stop)."""
+    mine = mark_time(os.path.join(STATE, ws_id + ".mine"))
+    if mine is not None and mine > now:  # That submit is newer than this stop and wins by itself.
+        mine = None
+    while True:
+        waiting, landed = his_queue(path, now, mine)
+        if waiting or landed or mine is None or time.time() >= mine + PROMPT_HOOKS:
+            return waiting
+        time.sleep(0.25)
+
+
+def his_queue(path, now, mine):
+    """(whether a message of his waits in the queue at `now`, whether the prompt he marked at `mine` has its row), from
+    the transcript's rows in order. A `remove` names the message it took. A `dequeue` doesn't, so the `user` row it
+    starts says which. A turn he typed also drops what was queued before it: the session restarted and lost its queue.
+    A slash command never counts, since /compact starts no turn."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - WROTE_TAIL))
+            rows = f.read().splitlines()
+    except (OSError, TypeError):
+        return False, True
+    queue, landed = [], False
+    for raw in rows:
+        if b'"tool_result"' in raw or not any(k in raw for k in (b'"queue-operation"', b'"user"', b'"queued_command"',
+                                                                 b'"SessionStart:resume"')):
+            continue
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        at = stamp_of(o.get("timestamp")) if isinstance(o, dict) else None
+        if not at or o.get("isMeta") or o.get("isSidechain") or o.get("isCompactSummary"):
+            continue
+        kind, operation = o.get("type"), o.get("operation")
+        sub = {k: o[k] if isinstance(o.get(k), dict) else {} for k in ("message", "attachment")}
+        said = words_in(o.get("content") or sub["message"].get("content") or sub["attachment"].get("prompt"))
+        late = at > now
+        if mine and at >= mine - PROMPT_LAG and owners(said):
+            first, landed = not landed, True
+            # The marked message's own row can come after the stop's hook started.
+            late = late and not (first and operation == "enqueue" and at <= mine + PROMPT_HOOKS)
+        if late:
+            continue
+        if sub["attachment"].get("hookName") == "SessionStart:resume" or operation == "popAll":
+            queue = []
+        elif operation == "enqueue":
+            if owners(said) and not said.lstrip().startswith("/") and not says_open(said):
+                queue.append((at, said))
+        elif operation == "remove" or kind == "user":
+            took = next((q for q in queue if q[1] == said), None)
+            if took:
+                queue.remove(took)
+            sent = o["sentAtMs"] / 1000 if type(o.get("sentAtMs")) in (int, float) else (
+                at if o.get("promptSource") in ("typed", "suggestion_accepted") else 0)
+            queue = [q for q in queue if q[0] >= sent]
+    return bool(queue), landed
+
+
+def says_open(said):
+    """Whether it's only "open", which Fleet answers itself, so it starts no turn."""
+    return False
+
+
 def between_turns(path, now):
     """Whether the transcript's last turn finished and nothing has started since: its newest turn row is the end's own
     (turn_duration, or a stop_hook_summary that sent nothing back). A queue-operation row says nothing: a queued prompt
@@ -4134,6 +4208,9 @@ def child(ws_id, kind, line, stamp, event, parent, marker_open, mine, look=False
     rollout = None
     if kind == "failed" and AGENT != "codex" and idle_failure(event, stamp):  # Claude only: reads Claude's transcript rows.
         log(f"{ws_id[:8]} failed skipped: its turn had already finished ({event.get('error')})")
+        return
+    if kind == "stop" and AGENT != "codex" and his_next(ws_id, event.get("transcript_path"), stamp):  # Claude only: its queue.
+        log(f"{ws_id[:8]} stop skipped: his next message was already queued | {line[:80]}")
         return
     if kind == "failed" and usage_failure(event, stamp):
         line = USAGE_LIMIT  # Before the notice: a usage limit isn't an ask, so it must not alert High.

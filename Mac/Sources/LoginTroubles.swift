@@ -140,13 +140,6 @@ struct LoginNotice: Equatable {
         return "Log in with Claude Code \(troubles.count > 1 ? "on each" : "there"), then run cswap add"
     }
 
-    /// "7:40pm" today, "yesterday 7:40pm", "Wed 7:40pm" within the week, else "Dec 15".
-    static func past(_ d: Date, now: Date, calendar: Calendar = .current) -> String {
-        if calendar.isDate(d, inSameDayAs: now) { return Format.time(d) }
-        if let y = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(d, inSameDayAs: y) { return "yesterday " + Format.time(d) }
-        return now.timeIntervalSince(d) < 6 * 86_400 ? Format.weekday(d) + " " + Format.time(d) : Format.day(d)
-    }
-
     /// "12 min", "3 hours", "10 days".
     static func age(_ since: Date, now: Date) -> String {
         let m = max(1, Int(now.timeIntervalSince(since) / 60)), h = m / 60

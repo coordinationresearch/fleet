@@ -201,7 +201,7 @@ final class QuotasStore {
         }
         let span = now.timeIntervalSince(day.from)
         if span < 3600 {
-            s.extras.append("spend shows from \(Format.time(day.from.addingTimeInterval(3600)))")
+            s.spendShows = day.from.addingTimeInterval(3600)
         } else if span < 86_400 {
             s.extras.append("\(fmt(day.spent)) spent in \(Int(span / 3600))h")
         } else {

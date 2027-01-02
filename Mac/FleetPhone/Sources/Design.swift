@@ -3,11 +3,11 @@ import SwiftUI
 
 
 enum Palette {
-    static let green = byScheme(light: rgb(8, 88, 30), dark: rgb(69, 218, 90))
+    static let green = byScheme(light: rgb(0, 133, 49), dark: rgb(69, 218, 90))
     static let greenFill = Color(red: 69 / 255, green: 218 / 255, blue: 90 / 255)
-    static let red = byScheme(light: rgb(164, 8, 10), dark: rgb(255, 69, 58))
+    static let red = byScheme(light: rgb(226, 32, 28), dark: rgb(255, 69, 58))
     static let redFill = Color(red: 255 / 255, green: 69 / 255, blue: 58 / 255)
-    static let star = byScheme(light: rgb(158, 104, 0), dark: rgb(255, 214, 10))
+    static let star = byScheme(light: rgb(155, 106, 0), dark: rgb(255, 214, 10))
     static let text = byScheme(light: .black, dark: .white)
     static let secondary = byScheme(light: .black.withAlphaComponent(0.66), dark: .white.withAlphaComponent(0.6))
     static let tertiary = byScheme(light: .black.withAlphaComponent(0.42), dark: .white.withAlphaComponent(0.38))
@@ -26,6 +26,16 @@ enum Palette {
     private static func twoWays(light: UIColor, dark: UIColor) -> UIColor {
         isWidget ? dark : UIColor { @Sendable in $0.userInterfaceStyle == .light ? light : dark }
     }
+    static let greenBar = byScheme(light: rgb(52, 199, 89), dark: rgb(69, 218, 90))
+    static let redBar = byScheme(light: rgb(255, 59, 48), dark: rgb(255, 69, 58))
+    static let amberBar = byScheme(light: rgb(255, 149, 0), dark: rgb(255, 159, 10))
+    static let blueBar = byScheme(light: rgb(0, 122, 255), dark: .systemBlue)
+    static let orangeBar = byScheme(light: rgb(255, 149, 0), dark: .systemOrange)
+    static let cloudBar = byScheme(light: rgb(217, 166, 0), dark: rgb(255, 214, 10))
+    static let tealBar = byScheme(light: rgb(48, 176, 199), dark: .systemTeal)
+    static let greenBig = byScheme(light: rgb(0, 148, 54), dark: rgb(69, 218, 90))
+    static let redBig = byScheme(light: rgb(226, 32, 28), dark: rgb(255, 69, 58))
+    static let amberBig = byScheme(light: rgb(214, 102, 0), dark: rgb(255, 159, 10))
     private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat) -> UIColor { UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: 1) }
     private static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widgets") == true
     static let lift = byScheme(light: UIColor(white: 0.93, alpha: 1), dark: UIColor(white: 0.07, alpha: 1))
@@ -60,7 +70,26 @@ enum Palette {
         }
     }
 
-    static let amber = byScheme(light: rgb(128, 56, 0), dark: rgb(255, 159, 10))
+    static func bar(_ ink: Ink) -> Color {
+        switch ink {
+        case .good: greenBar
+        case .warn: amberBar
+        case .bad: redBar
+        case .cloud: cloudBar
+        default: color(ink)
+        }
+    }
+
+    static func big(_ ink: Ink) -> Color {
+        switch ink {
+        case .good: greenBig
+        case .warn: amberBig
+        case .bad: redBig
+        default: color(ink)
+        }
+    }
+
+    static let amber = byScheme(light: rgb(184, 88, 0), dark: rgb(255, 159, 10))
     static let amberFill = Color(red: 255 / 255, green: 159 / 255, blue: 10 / 255)
 
     static let landing = Color.blue
@@ -70,8 +99,8 @@ enum Palette {
 
     static func host(_ name: String?) -> Color {
         let named: [String: Color] = [
-            "green": green, "teal": Color.teal, "blue": Color.blue, "indigo": Color.indigo, "purple": Color.purple,
-            "pink": Color.pink, "red": red, "orange": Color.orange, "yellow": star, "mint": Color.mint,
+            "green": greenBar, "teal": tealBar, "blue": blueBar, "indigo": Color.indigo, "purple": Color.purple,
+            "pink": Color.pink, "red": redBar, "orange": orangeBar, "yellow": star, "mint": Color.mint,
             "cyan": Color.cyan, "brown": Color.brown,
         ]
         let s = name?.lowercased() ?? ""
@@ -92,8 +121,8 @@ enum Palette {
     static func title(_ project: String) -> String { project }
 
     static func project(_ name: String) -> Color {
-        let bars = [Color.blue, green, Color.indigo, Color.orange, Color.purple, Color.pink, Color.yellow]
-        return name == "Other" ? Color.teal : bars[Project.tileIndex(name, count: bars.count)]
+        let bars = [blueBar, greenBar, Color.indigo, orangeBar, Color.purple, Color.pink, Color.yellow]
+        return name == "Other" ? tealBar : bars[Project.tileIndex(name, count: bars.count)]
     }
 }
 

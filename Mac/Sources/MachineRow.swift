@@ -197,7 +197,7 @@ struct UseBar: View {
             ZStack(alignment: .leading) {
                 Capsule().fill(Theme.track)
                 if let v = fill.value, v > 0 {
-                    Capsule().fill(fill.color).frame(width: min(g.size.width, max(3, g.size.width * min(v, 100) / 100)))
+                    Capsule().fill(Theme.mark(fill.color)).frame(width: min(g.size.width, max(3, g.size.width * min(v, 100) / 100)))
                 }
             }
         }
@@ -214,7 +214,7 @@ struct UpBar: View {
             ZStack(alignment: .bottom) {
                 Capsule().fill(Theme.track)
                 if let v = fill.value, v > 0 {
-                    Capsule().fill(fill.color).frame(height: min(g.size.height, max(3, g.size.height * min(v, 100) / 100)))
+                    Capsule().fill(Theme.mark(fill.color)).frame(height: min(g.size.height, max(3, g.size.height * min(v, 100) / 100)))
                 }
             }
         }
@@ -239,7 +239,7 @@ struct LoadSpark: View {
     var body: some View {
         Canvas { ctx, size in
             let cpu = Color(nsColor: MacsItem.cpuColor)
-            let heat = Gradient(stops: [.init(color: Theme.red, location: 0.06), .init(color: Theme.amber, location: 0.24), .init(color: cpu, location: 0.4)])
+            let heat = Gradient(stops: [.init(color: Theme.redMark, location: 0.06), .init(color: Theme.amberMark, location: 0.24), .init(color: cpu, location: 0.4)])
             let shade = GraphicsContext.Shading.linearGradient(heat, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height))
             for run in Self.runs(buckets, \.cpu, span: span, readAt: readAt, now: now) {
                 let line = Self.path(run, in: size)

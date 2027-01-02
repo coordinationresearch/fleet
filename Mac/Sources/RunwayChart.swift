@@ -185,7 +185,7 @@ struct RunwayChart: View {
         var s = RangeText.days(when(from), when(to))
         if let low = lines.lowest(from: from, to: to) {
             let pct = Int((low.left / Double(low.accounts)).rounded())
-            s += " · low **\(pct)%** \(Format.day(when(low.h))), \(Int(low.left.rounded())) of \((low.accounts * 100).formatted()) pts"
+            s += " · low **\(pct)%** \(Format.ago(when(low.h), now: lines.now)), \(Int(low.left.rounded())) of \((low.accounts * 100).formatted()) pts"
         }
         return (try? AttributedString(markdown: s)) ?? AttributedString(s)
     }
@@ -267,7 +267,7 @@ struct RunwayCanvas: View, Animatable {
         for (h, need) in lines.needs.sorted(by: { $0.key < $1.key }) where shows(Double(h)) {
             let short = lines.extra > 0 && need > lines.extra
             c.fill(Path(roundedRect: CGRect(x: axis.x(Double(h)), y: Self.head, width: axis.perHour * axis.ahead + 0.3, height: bottom - Self.head), cornerRadius: 1),  // Not a bar: an hour that joins the next one
-                   with: .color(short ? Theme.session.opacity(0.5) : Theme.red.opacity(InsightsSections.shade(need))))
+                   with: .color(short ? Theme.session.opacity(0.5) : Theme.redMark.opacity(InsightsSections.shade(need))))
         }
         let past = lines.past.filter { shows($0.h) }
         // A new run wherever the readings skip an hour, so a gap stays open.
@@ -284,7 +284,7 @@ struct RunwayCanvas: View, Animatable {
             c.stroke(WorthLine.path(WorthLine.at(steps, zero: lines.now), axis: axis, y: y), with: .color(.primary.opacity(0.45)), lineWidth: 1)
             for (a, b) in zip(run, run.dropFirst()) {
                 let piece = WorthLine.at([.init(h: a.h, points: a.left), .init(h: b.h, points: b.left)], zero: lines.now)
-                c.stroke(WorthLine.path(piece, axis: axis, y: y), with: .color(a.pace.map { BurnRow.heat($0) } ?? Theme.claude),
+                c.stroke(WorthLine.path(piece, axis: axis, y: y), with: .color(a.pace.map { BurnRow.heat($0, mark: true) } ?? Theme.claude),
                          style: StrokeStyle(lineWidth: 2, lineCap: .round))
             }
         }
@@ -307,8 +307,8 @@ struct RunwayCanvas: View, Animatable {
             let full = [WorthLine.Point(h: 0, points: Double(lines.subs * 100)), .init(h: Double(Runway.hours), points: Double(lines.subs * 100))]
             c.stroke(WorthLine.path(WorthLine.at(full, zero: lines.now), axis: axis, y: y), with: .color(.primary.opacity(0.45)), lineWidth: 1)
             if lines.extra > 0 { line(lines.plus, Theme.session, StrokeStyle(lineWidth: 1.5, dash: [4, 3])) }
-            line(lines.floor, Theme.amber.opacity(0.8), StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
-            line(lines.ceiling, Theme.red.opacity(0.8), StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+            line(lines.floor, Theme.amberMark.opacity(0.8), StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
+            line(lines.ceiling, Theme.redMark.opacity(0.8), StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
             line(lines.base, .primary, StrokeStyle(lineWidth: 2, lineJoin: .round))
             if let w = lines.weakest, shows(Double(w)), let p = lines.base.first(where: { $0.hour == w }) {
                 let at = CGPoint(x: axis.x(Double(w) + 0.5), y: y(p.left / Offer.cost(when(Double(w)))))
@@ -358,7 +358,7 @@ enum FreeMark {
     }
 
     static func draw(_ c: GraphicsContext, at p: CGPoint, count: Int, floor: Double, axis: HourAxis, edges: [Double]) {
-        c.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(Theme.green))
+        c.fill(Path(ellipseIn: CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)), with: .color(Theme.greenMark))
         let label = c.resolve(Text("↻\(count)").font(.caption2.weight(.semibold)).foregroundStyle(Theme.green))
         let x = center(dot: p.x, width: label.measure(in: CGSize(width: 100, height: 40)).width, edges: edges, in: axis.left...(axis.left + max(0, axis.width)))
         c.draw(label, at: CGPoint(x: x, y: max(floor + 6, p.y - 11)))

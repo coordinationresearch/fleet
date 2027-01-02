@@ -7,7 +7,7 @@ public struct NoCount: Equatable, Sendable {
     public init(since: Date?, now: Date) {
         let age = since.flatMap { Age.text(now.timeIntervalSince($0)) }
         text = age.map { "No waiting count for \($0)" } ?? (since == nil ? "No waiting count yet" : "No waiting count")
-        spoken = since.map { "Waiting count unknown since \($0.formatted(date: .omitted, time: .shortened))" } ?? "Waiting count unknown"
+        spoken = since.map { "Waiting count unknown, last read \(Ago.text($0, now: now))" } ?? "Waiting count unknown"
     }
 }
 

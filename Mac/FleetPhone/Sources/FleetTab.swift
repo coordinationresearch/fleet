@@ -148,13 +148,11 @@ struct FleetTab: View {
     private var status: some View {
         HStack(spacing: 6) {
             if let up = reading.reply?.upstream {
-                let time = up.fetchedAt.map { $0.formatted(date: .omitted, time: .shortened) }
-                if up.ok {
-                    Text(time.map { "Updated \($0)" } ?? "Updated")
-                } else {
-                    Circle().fill(Palette.red).frame(width: 7, height: 7)
-                    Text(["\(up.host ?? "The feed") didn't answer", time.map { "last read \($0)" }].compactMap { $0 }
-                        .joined(separator: " · "))
+                if !up.ok { Circle().fill(Palette.red).frame(width: 7, height: 7) }
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    let ago = up.fetchedAt.map { Ago.text($0, now: context.date) }
+                    Text(up.ok ? ago.map { "Updated \($0)" } ?? "Updated"
+                         : ["\(up.host ?? "The feed") didn't answer", ago.map { "last read \($0)" }].compactMap { $0 }.joined(separator: " · "))
                 }
             }
             if model.fleetLoading { ProgressView().controlSize(.mini) }
@@ -368,8 +366,8 @@ private struct QuotasFace: View {
         HStack(alignment: .top, spacing: 20) {
             Grid(alignment: .topLeading, horizontalSpacing: 18, verticalSpacing: 10) {
                 GridRow {
-                    Stat(value: card.left, label: "left this week", color: ink(card.leftInk))
-                    if let pace = card.pace { Stat(value: pace, label: "pace", color: ink(card.paceInk)) }
+                    Stat(value: card.left, label: "left this week", color: Palette.big(card.leftInk))
+                    if let pace = card.pace { Stat(value: pace, label: "pace", color: Palette.big(card.paceInk)) }
                 }
                 GridRow {
                     if let room = card.roomShort { Stat(value: room, label: "have room") }
@@ -387,8 +385,8 @@ private struct QuotasFace: View {
     private var stacked: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: 12) {
-                Stat(value: card.left, label: "left this week", color: ink(card.leftInk))
-                if let pace = card.pace { Stat(value: pace, label: "pace", color: ink(card.paceInk)) }
+                Stat(value: card.left, label: "left this week", color: Palette.big(card.leftInk))
+                if let pace = card.pace { Stat(value: pace, label: "pace", color: Palette.big(card.paceInk)) }
                 if let room = card.roomShort { Stat(value: room, label: "have room") }
             }
             if !card.bars.isEmpty || !card.others.isEmpty { AccountBars(bars: card.bars, others: card.others) }
@@ -454,7 +452,7 @@ private struct PipelineFace: View {
                     GridRow { Stat(value: card.lastHour, label: "last hour"); queue }
                     GridRow {
                         Stat(value: card.working.map(String.init) ?? "–", label: "working")
-                        Stat(value: "\(card.stuck)", label: "stuck", color: card.stuck > 0 ? Palette.red : Palette.tertiary)
+                        Stat(value: "\(card.stuck)", label: "stuck", color: card.stuck > 0 ? Palette.redBig : Palette.tertiary)
                     }
                 }
                 .fixedSize()
@@ -473,7 +471,7 @@ private struct PipelineFace: View {
                 Stat(value: card.lastHour, label: "last hour")
                 queue
                 Stat(value: card.working.map(String.init) ?? "–", label: "working")
-                Stat(value: "\(card.stuck)", label: "stuck", color: card.stuck > 0 ? Palette.red : Palette.tertiary)
+                Stat(value: "\(card.stuck)", label: "stuck", color: card.stuck > 0 ? Palette.redBig : Palette.tertiary)
             }
             MergeBars(card: card)
             Legend(items: card.projects.map { .init(label: Palette.title($0), color: Palette.color(Ink.project($0))) })
@@ -484,7 +482,7 @@ private struct PipelineFace: View {
     @ViewBuilder private var sessions: some View {
         if !card.counts.isEmpty {
             Legend(items: card.counts.filter { $0.label != "stuck" }
-                .map { .init(label: "\($0.label) \($0.n)", color: ink($0.ink), square: true) })
+                .map { .init(label: "\($0.label) \($0.n)", color: Palette.bar($0.ink), square: true) })
         }
         if let line = card.sessionsLine {
             Text(line)
@@ -504,7 +502,7 @@ private struct MergeBars: View {
         VStack(spacing: 3) {
             LandColumns(card: card, height: height)
             HStack {
-                Text("8 h ago")
+                Text("8h ago")
                 Spacer()
                 Text("now")
             }
@@ -600,7 +598,7 @@ private struct MacsFace: View {
 
     private func barColor(_ row: MacsCard.Row) -> Color {
         if row.heldStale { return Palette.secondary }
-        return row.loadInk == .plain ? Palette.green : ink(row.loadInk)
+        return Palette.bar(row.loadInk == .plain ? .good : row.loadInk)
     }
 
     @ViewBuilder

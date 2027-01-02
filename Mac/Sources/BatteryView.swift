@@ -198,10 +198,10 @@ struct BatteryView: View {
         return RangeTiles(tiles: avgs.map { r, w in
             // Green at 40% of the adapter (or of the busiest range on battery), yellow at 60%, amber at 80%, red at full.
             let share = (w ?? 0) / max(top, 1)
-            let color = Theme.heat((share - 0.4) / 0.6)
+            let heat = (share - 0.4) / 0.6
             let short = r > .d7 && w == nil
-            return RangeTile(range: r, value: w.map { "\(Int($0.rounded())) W" } ?? (short ? "–" : "…"), valueColor: w == nil ? .primary : color,
-                             fill: share, color: color)
+            return RangeTile(range: r, value: w.map { "\(Int($0.rounded())) W" } ?? (short ? "–" : "…"), valueColor: w == nil ? .primary : Theme.heat(heat),
+                             fill: share, color: Theme.heat(heat, mark: true))
         }, picked: minutes) { minutes = $0 }
     }
 
@@ -245,7 +245,7 @@ struct BatteryView: View {
                 RectangleMark(x: .value("t", h.t, unit: longUnit), y: .value("peak", h.peak), height: 1).foregroundStyle(Theme.claude.opacity(0.5))
             }
             if let adapterW {
-                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amber.opacity(0.7))
+                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amberMark.opacity(0.7))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
             }
         }
@@ -265,15 +265,15 @@ struct BatteryView: View {
         return Chart {
             ForEach(hours) { h in
                 RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", h.low), yEnd: .value("%", max(h.high, h.low + 1)))
-                    .foregroundStyle(Theme.green.opacity(0.25)).barCorners()
-                LineMark(x: .value("t", h.t.addingTimeInterval(longUnit == .day ? 43200 : 1800)), y: .value("%", h.last)).foregroundStyle(Theme.green)
+                    .foregroundStyle(Theme.greenMark.opacity(0.25)).barCorners()
+                LineMark(x: .value("t", h.t.addingTimeInterval(longUnit == .day ? 43200 : 1800)), y: .value("%", h.last)).foregroundStyle(Theme.greenMark)
                     .lineStyle(StrokeStyle(lineWidth: 1))
                 if h.onBattery > 0 {
                     RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.onBattery + 1))
-                        .foregroundStyle(Theme.amber).barCorners()
+                        .foregroundStyle(Theme.amberMark).barCorners()
                 } else if h.short > 0 {
                     RectangleMark(x: .value("t", h.t, unit: longUnit), yStart: .value("%", 0), yEnd: .value("%", 6 * h.short + 1))
-                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity)).barCorners()
+                        .foregroundStyle(Theme.amberMark.opacity(Self.shortOpacity)).barCorners()
                 }
             }
         }
@@ -350,7 +350,7 @@ struct BatteryView: View {
     /// The gradient runs from its first stop's wattage to its last, which may lie past the mark's edges, so each
     /// color stays at its own wattage rather than being squeezed into the mark.
     static func drawGradient(lo: Double, hi: Double, adapterW: Double, opacity: Double = 1) -> LinearGradient {
-        let heat = TrendChart.drawHeat(adapterW: adapterW, base: Theme.claude).map { TrendChart.Heat(v: $0.v, color: $0.color.opacity(opacity)) }
+        let heat = TrendChart.drawHeat(adapterW: adapterW, base: Theme.claude).map { TrendChart.Heat(v: $0.v, color: Theme.mark($0.color).opacity(opacity)) }
         // A flat line has no height to spread a gradient over: it takes the color of the last mark it reached.
         let span = hi - lo
         guard span > 0 else {
@@ -373,7 +373,7 @@ struct BatteryView: View {
                 LineMark(x: .value("t", p.t), y: .value("W", p.v)).foregroundStyle(line).lineStyle(StrokeStyle(lineWidth: 1))
             }
             if let adapterW {
-                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amber.opacity(0.7))
+                RuleMark(y: .value("adapter", adapterW)).foregroundStyle(Theme.amberMark.opacity(0.7))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 2]))
             }
         }
@@ -414,7 +414,7 @@ struct BatteryView: View {
             .filter { $0.t >= domain.lowerBound }
         let proj = projection
         let pct = store.reading.map { Double($0.pct) }
-        let ends = proj.flatMap { p in p.destination.map { $0 + " " + p.end.formatted(date: .omitted, time: .shortened) } }
+        let ends = proj.flatMap { p in p.destination.map { $0 + " " + Format.within(p.end) } }
         // At 10 minutes the samples sit about 5 pt apart, so each one's stretch of the strip is wider.
         let stripe: MarkDimension = range == .m10 ? 6 : 2
         let rate = Self.chargeRate(store.reading)
@@ -424,23 +424,23 @@ struct BatteryView: View {
                     note: note, spacing: 10) {
             Chart {
                 ForEach(pts) { p in
-                    AreaMark(x: .value("t", p.t), y: .value("%", p.v)).foregroundStyle(Theme.green.opacity(0.12))
-                    LineMark(x: .value("t", p.t), y: .value("%", p.v), series: .value("s", "charge")).foregroundStyle(Theme.green).lineStyle(StrokeStyle(lineWidth: 1))
+                    AreaMark(x: .value("t", p.t), y: .value("%", p.v)).foregroundStyle(Theme.greenMark.opacity(0.12))
+                    LineMark(x: .value("t", p.t), y: .value("%", p.v), series: .value("s", "charge")).foregroundStyle(Theme.greenMark).lineStyle(StrokeStyle(lineWidth: 1))
                 }
                 ForEach(pts.filter { !$0.ac }) { p in
                     RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe)  // Not a bar: it joins the next one
-                        .foregroundStyle(Theme.amber)
+                        .foregroundStyle(Theme.amberMark)
                 }
                 ForEach(pts.filter(\.short)) { p in
                     RectangleMark(x: .value("t", p.t), yStart: .value("%", 0), yEnd: .value("%", 6), width: stripe)  // Not a bar: it joins the next one
-                        .foregroundStyle(Theme.amber.opacity(Self.shortOpacity))
+                        .foregroundStyle(Theme.amberMark.opacity(Self.shortOpacity))
                 }
                 if let proj, let pct {
                     LineMark(x: .value("t", now), y: .value("%", pct), series: .value("s", "projection"))
-                        .foregroundStyle(proj.pct < pct ? Theme.amber : Theme.green)
+                        .foregroundStyle(proj.pct < pct ? Theme.amberMark : Theme.greenMark)
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                     LineMark(x: .value("t", proj.end), y: .value("%", proj.pct), series: .value("s", "projection"))
-                        .foregroundStyle(proj.pct < pct ? Theme.amber : Theme.green)
+                        .foregroundStyle(proj.pct < pct ? Theme.amberMark : Theme.greenMark)
                         .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                     RuleMark(x: .value("now", now)).foregroundStyle(.secondary.opacity(0.4)).lineStyle(StrokeStyle(lineWidth: 0.5))
                 }
@@ -585,14 +585,14 @@ struct BatteryView: View {
         // Energy impact has no unit, so the first names what the number is.
         let named = users.prefix(3).enumerated().map { i, u in Text(ProjectName.row(u.command) + " ") + Header.num("\(Int(u.power.rounded()))") + Text(i == 0 ? " energy" : "") }
         return fold("Energy", summary: waiting, lines: Header.lines(named),
-                    note: users.isEmpty ? waiting : recorded.map { Format.time($0.at) } ?? "", spacing: 6) {
+                    note: users.isEmpty ? waiting : recorded.map { Format.ago($0.at) } ?? "", spacing: 6) {
             ForEach(users.prefix(6)) { u in
                 HStack(spacing: 8) {
                     Text(String(format: "%.0f", u.power)).font(.caption.weight(.semibold)).monospacedDigit()
                         .frame(width: 34 * widen, alignment: .trailing)
                     ZStack(alignment: .leading) {
                         GeometryReader { g in
-                            BarShape().fill(Theme.amber.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
+                            BarShape().fill(Theme.amberMark.opacity(0.22)).frame(width: max(2, g.size.width * u.power / top))
                         }
                         Text(ProjectName.row(u.command)).font(.caption).lineLimit(1).truncationMode(.middle).padding(.horizontal, 5)
                     }
@@ -607,7 +607,7 @@ struct BatteryView: View {
     private var footer: some View {
         HStack(spacing: 4) {
             Spacer()
-            Text(store.updatedAt.map { "Updated \($0.formatted(date: .omitted, time: .standard))" } ?? "")
+            EachMinute { Text(store.updatedAt.map { "Updated \(Format.ago($0))" } ?? "") }
                 .font(.caption2).foregroundStyle(.tertiary).monospacedDigit()
             FooterVersion(follows: store.updatedAt != nil)
             PairPhoneButton()
@@ -642,7 +642,7 @@ private struct Bar: View {
         GeometryReader { g in
             ZStack(alignment: .leading) {
                 Capsule().fill(track)
-                Capsule().fill(color).frame(width: g.size.width * min(max(value, 0), 100) / 100)
+                Capsule().fill(Theme.mark(color)).frame(width: g.size.width * min(max(value, 0), 100) / 100)
             }
         }
         .frame(height: height)
@@ -764,7 +764,7 @@ struct BatteryMeter: View {
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.6), lineWidth: 2)
                 GeometryReader { g in
-                    RoundedRectangle(cornerRadius: 4).fill(color)
+                    RoundedRectangle(cornerRadius: 4).fill(Theme.mark(color))
                         .frame(width: max(0, (g.size.width - 8) * min(max(pct, 0), 100) / 100))
                         .padding(4)
                 }

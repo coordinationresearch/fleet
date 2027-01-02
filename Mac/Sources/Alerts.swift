@@ -520,7 +520,7 @@ nonisolated enum HealthAlert {
         if !fresh(h, now: now) {
             // The medic's notes were merged when the check last ran, so they're as old as it is.
             for i in out.indices { out[i].medic = nil }
-            out.insert(.init(name: "Health check", ok: false, detail: h.time.map { "last ran " + Format.time(Date(timeIntervalSince1970: $0)) } ?? "never ran"), at: 0)
+            out.insert(.init(name: "Health check", ok: false, detail: h.time.map { "last ran " + Format.ago($0) } ?? "never ran"), at: 0)
         }
         return out
     }

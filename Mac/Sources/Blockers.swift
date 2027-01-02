@@ -282,7 +282,7 @@ struct BlockersReading: Codable, Equatable {
         [("Working", \.busy, Theme.working.opacity(0.70)),
          ("Compute", \.queued, Theme.compute),
          ("Tokens", \.tokens, Theme.tokens),
-         ("Systems", \.systems, Theme.red),
+         ("Systems", \.systems, Theme.redMark),
          ("You", \.owner, Theme.attention.opacity(0.66))]
     }
 
@@ -399,18 +399,18 @@ struct WaitingNow: Codable, Equatable {
 
         func working(now: Date = .now) -> Bool { now.timeIntervalSince1970 - since < Self.gap }
 
-        /// "~3:10pm" to the nearest 10 minutes, since the forecast is off by about that much, or "soon" once
-        /// that time has come.
+        /// "in ~40m" to the nearest 10 minutes, since the forecast is off by about that much, or "soon" once that
+        /// time has come.
         func about(now: Date = .now) -> String? {
             readyAt.map { t in
-                let at = Date(timeIntervalSince1970: (t / 600).rounded() * 600)
-                return at > now ? "~" + Format.time(at) : "soon"
+                let left = ((t - now.timeIntervalSince1970) / 600).rounded() * 600
+                return left > 0 ? "in ~" + Format.span(hours: left / 3600) : "soon"
             }
         }
 
         /// The open section's line. Ready wins over working, so a batch that fills while he works still says so.
         func line(now: Date = .now) -> String {
-            let came = "\(new) new since \(Format.time(Date(timeIntervalSince1970: since)))"
+            let came = "\(new) new in \(Format.age(since, now: now))"
             if ready { return "Batch ready: \(came)" }
             if working(now: now) { return "In a batch now" }
             return came + (about(now: now).map { ", next batch \($0)" } ?? ", none coming")

@@ -38,14 +38,15 @@ struct InboxBar: View {
 struct InboxSubtitle: View {
     let model: Model
 
-    var label: String { [sessions, updated].compactMap { $0 }.joined(separator: " · ") }
+    var label: String { label(.now) }
+    private func label(_ now: Date) -> String { [sessions, updated(now)].compactMap { $0 }.joined(separator: " · ") }
 
     private var sessions: String? { model.status?.sessionCount.map { "\($0)" + ($0 == 1 ? " session" : " sessions") } }
-    private var updated: String { model.status?.at.map { "Updated \($0.formatted(date: .omitted, time: .shortened))" } ?? "Not read yet" }
+    private func updated(_ now: Date) -> String { model.status?.at.map { "Updated \(Ago.text($0, now: now))" } ?? "Not read yet" }
 
-    private var text: Text {
-        guard let count = model.status?.sessionCount else { return Text(verbatim: updated) }
-        return Text("\(Text(verbatim: "\(count)").fontWeight(.bold))\(Text(verbatim: (count == 1 ? " session · " : " sessions · ") + updated))")
+    private func text(_ now: Date) -> Text {
+        guard let count = model.status?.sessionCount else { return Text(verbatim: updated(now)) }
+        return Text("\(Text(verbatim: "\(count)").fontWeight(.bold))\(Text(verbatim: (count == 1 ? " session · " : " sessions · ") + updated(now)))")
     }
 
     var body: some View {
@@ -56,10 +57,13 @@ struct InboxSubtitle: View {
                 Circle().fill(model.status?.at != nil && model.statusKeptAt == nil ? Palette.green : Palette.tertiary)
                     .frame(width: 7, height: 7)
             }
-            ViewThatFits(in: .horizontal) {
-                text.font(.footnote.weight(.medium)).accessibilityLabel(label)
-                text.font(.caption2.weight(.medium)).accessibilityLabel(label)
-                text.font(.footnote.weight(.medium)).minimumScaleFactor(0.5).accessibilityLabel(label)
+            TimelineView(.periodic(from: .now, by: 15)) { context in
+                let text = text(context.date), label = label(context.date)
+                ViewThatFits(in: .horizontal) {
+                    text.font(.footnote.weight(.medium)).accessibilityLabel(label)
+                    text.font(.caption2.weight(.medium)).accessibilityLabel(label)
+                    text.font(.footnote.weight(.medium)).minimumScaleFactor(0.5).accessibilityLabel(label)
+                }
             }
             .foregroundStyle(Palette.quiet)
             .lineLimit(1)

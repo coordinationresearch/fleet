@@ -116,8 +116,8 @@ final class QuotasTests: XCTestCase {
         let subs = try Parse.claudeSubs(cswap: Data(json.utf8), now: now)
         XCTAssertEqual(subs.map(\.readAt), [nil, now.addingTimeInterval(-3000), nil], "a signed-out account already says when it was read")
         let oldest = Sub.oldestRead(subs, readAt: [.claude: now])
-        XCTAssertEqual(QuotasView.usageRead(now, oldest: oldest), "Usage \(Format.time(now)), some from \(LoginNotice.past(now.addingTimeInterval(-3000), now: now))")
-        XCTAssertEqual(QuotasView.usageRead(now, oldest: now.addingTimeInterval(-600)), "Usage \(Format.time(now))")
+        XCTAssertEqual(QuotasView.usageRead(now, oldest: oldest, now: now.addingTimeInterval(120)), "Usage 2m ago, some from 52m ago")
+        XCTAssertEqual(QuotasView.usageRead(now, oldest: now.addingTimeInterval(-600), now: now), "Usage just now")
     }
 
     func testTwoUnaliasedAccountsWithOneUsernameKeepTheirOwnNames() throws {
@@ -172,9 +172,10 @@ final class QuotasTests: XCTestCase {
         let sub = try XCTUnwrap(Parse.providerSub(fixture("codex"), kind: .codex, now: now))
         XCTAssertEqual(sub.weekUsed, 98)
         XCTAssertEqual(sub.pace, 61)
-        XCTAssertEqual(sub.extras.count, 2)
-        XCTAssertTrue(sub.extras[0].hasPrefix("1 full reset · expires Dec 12"), sub.extras[0])
-        XCTAssertEqual(sub.extras[1], "17.8k credits")
+        let expires = try XCTUnwrap(sub.resetExpires)
+        XCTAssertEqual(sub.lines(now: expires.addingTimeInterval(-3 * 3600)), ["1 full reset · expires in 3h", "17.8k credits"])
+        XCTAssertEqual(sub.lines(now: expires.addingTimeInterval(60)), ["1 full reset · expired", "17.8k credits"],
+                       "a reading kept after failed refreshes still counts from now")
     }
 
     func testEachKindOpensItsUsagePage() {
@@ -339,6 +340,8 @@ final class QuotasTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         XCTAssertEqual(Format.until(now.addingTimeInterval(91 * 60), now: now), "2h")
         XCTAssertEqual(Format.until(now.addingTimeInterval(90 * 60), now: now), "90m")
+        XCTAssertEqual([90, 91, 119, 180].map { Format.age(now.addingTimeInterval(-60 * $0), now: now) }, ["90m", "2h", "2h", "3h"],
+                       "an age never looks younger as it grows")
         XCTAssertEqual(Format.until(now.addingTimeInterval(31 * 60), now: now), "31m")
         XCTAssertEqual(Format.until(now.addingTimeInterval(-60), now: now), "0m")
     }
@@ -571,7 +574,7 @@ final class QuotasTests: XCTestCase {
     @MainActor func testPaceUnreadGetsNoVerdict() {
         let band = Band.from(subs: [Sub(name: "a", kind: .claude, weekUsed: 40, weekReset: now.addingTimeInterval(60 * 3600))], forecast: [1], now: now)
         XCTAssertEqual(PaceSection(band: band, now: 1, window: 240, past: []).word, "on pace")
-        XCTAssertEqual(PaceSection(band: band, now: 1, window: 240, past: [], unread: now).word, "unread since \(Format.when(now))")
+        XCTAssertEqual(PaceSection(band: band, now: 1, window: 240, past: [], unread: now).word, "unread for \(Format.age(now))")
         // A gap shorter than the chart's hour leaves the 4 hours' pace standing.
         let burn = { (minutes: Double) in Burn(perHour: [240: 1], capacity: 1, now: self.now, dark: self.now.addingTimeInterval(-minutes * 60)) }
         XCTAssertNil(burn(11).paceUnread)
@@ -892,7 +895,7 @@ final class QuotasTests: XCTestCase {
         XCTAssertEqual(QuotasView.dry(nil, now: now), "lasts the week")
         XCTAssertEqual(QuotasView.dry(31, now: now), "dry in 31h")
         XCTAssertEqual(QuotasView.dry(47, now: now), "dry in 47h")
-        XCTAssertEqual(QuotasView.dry(60, now: now), "dry " + Format.when(now.addingTimeInterval(60 * 3600), now: now))
+        XCTAssertEqual(QuotasView.dry(60, now: now), "dry in 60h")
     }
 
     /// 2026-12-09: cswap's reads failed with "network" for every account from 19:44 to 23:09, and the 2h tile read

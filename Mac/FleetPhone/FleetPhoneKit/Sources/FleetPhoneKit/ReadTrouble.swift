@@ -39,7 +39,8 @@ public struct ReadTrouble: Equatable, Sendable {
         guard let since else { return nil }
         if let refusal { return refusal }
         guard failures > 0, now.timeIntervalSince(since) >= Self.grace else { return nil }
-        return "Your Mac isn't answering, since \(since.formatted(date: .omitted, time: .shortened))"
+        let silent = now.timeIntervalSince(since), says = silent < 60 ? "isn't answering" : "hasn't answered for \(Ago.span(silent))"
+        return "Your Mac \(says)"
     }
 
     public func quiet(at now: Date) -> Bool { since != nil && line(at: now) == nil }

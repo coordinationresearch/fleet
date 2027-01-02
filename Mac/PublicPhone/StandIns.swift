@@ -29,7 +29,12 @@ extension View {
 
 /// Projects' pictures. There are none, so `ProjectTile` draws its letter.
 @MainActor final class PictureShelf {
-    func image(_ hash: String, pixels: Int) -> Image? { nil }
+    struct Picture {
+        let image: Image
+        let isTile: Bool
+    }
+
+    func picture(_ hash: String, pixels: Int) -> Picture? { nil }
     func want(_ hash: String, pixels: Int) {}
 }
 

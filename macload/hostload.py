@@ -258,6 +258,9 @@ CACHE = os.path.join(STATE, "remote-load.json")
 PROCS = os.environ.get("MAC_LOAD_PROCS") or os.path.join(STATE, "process-table.json")
 PROCS_MAX_AGE = 5.0  # seconds a shared table stands for a new reading: under heavy's 7 s poll
 PROCS_WAIT = 1.0     # seconds a reader waits for another process's refresh before it reads for itself
+LOOK_KEPT = 20.0     # seconds a table look() read still counts: under RECENT, so a slot taken since is a whole job anyway
+LOOK_SOON = 3.0      # seconds any other look() waits for a refresh, as long as its own ps may take, so a burst of asks runs few
+LOOK_WAIT = 10.0     # seconds a patient look() gives ps, which took over 3 on Atlas at 10 per core
 # One file per holding pid, named by the pid. MAC_LOAD_HOLD_DIR moves it, for tests.
 HOLD_DIR = os.environ.get("MAC_LOAD_HOLD_DIR") or os.path.join(STATE, "ui-hold")
 # A hold older than this lapses unless renewed (taken again; `ui-hold run` renews its own). MAC_LOAD_HOLD_MAX_AGE
@@ -1601,11 +1604,11 @@ def under_caller(rows):
     return rows
 
 
-def process_rows(strict=False):
+def process_rows(strict=False, timeout=3):
     """This Mac's processes for untracked_jobs, from one ps. strict, for a reading other processes share
     (read_processes), raises when ps exits nonzero or lists no process, since a partial table hides jobs."""
     done = subprocess.run(["/bin/ps", "-ax", "-o", "pid=,ppid=,pcpu=,etime=,command="], capture_output=True,
-                          text=True, timeout=3, stdin=subprocess.DEVNULL, env=PS_ENV)
+                          text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=PS_ENV)
     if strict and done.returncode:
         raise subprocess.CalledProcessError(done.returncode, done.args)
     out = done.stdout
@@ -1627,13 +1630,13 @@ def process_rows(strict=False):
 SSHD = re.compile(r"(?:/usr/(?:sbin|libexec)/)?sshd(?:-session|-auth)?(?::|\s|$)")
 
 
-def read_processes():
+def read_processes(timeout=3):
     """{"v": 1, "ts", "rows": [[pid, ppid, cpu]], "untracked": untracked_jobs, "sims": booted_simulators} from
     this Mac's two ps, with ts taken before the first, or None when ps -ax fails, exits nonzero or lists nothing.
     "sims" is None when ps -x failed or exited nonzero."""
     ts = time.time()
     try:
-        rows = process_rows(strict=True)
+        rows = process_rows(strict=True, timeout=timeout)
     except (subprocess.SubprocessError, OSError):
         return None
     try:
@@ -1692,7 +1695,7 @@ def _table_file(path, now, max_age):
     return table if ok and 0 <= age <= max_age else None
 
 
-def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
+def process_table(max_age=PROCS_MAX_AGE, path=None, now=None, stale=0, patient=False):
     """This Mac's process table as read_processes() gives it, shared through PROCS by every process that asks
     within max_age seconds of one another (docs/plans/heavy-express.md, D20 to D22): with 38 heavies waiting, each
     running its own two ps every 7 s took 0.75 of 18 cores on 2026-12-14.
@@ -1701,10 +1704,14 @@ def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
     beside it: it reads the file again, runs both ps and replaces the file. A caller that finds the lock held waits
     up to PROCS_WAIT for the refresh and reads for itself, writing nothing, when there is still none. A failed ps is
     never written, a failed write still returns the reading, and max_age 0 reads and writes nothing. When ps -ax
-    fails, "rows" is None and "untracked" empty, as resources() had them before."""
+    fails, "rows" is None and "untracked" empty, as resources() had them before.
+
+    stale, for look(): a caller that finds another one refreshing, or whose own ps fails, takes a table up to that many
+    seconds old. patient: the refresher's ps and the wait for it get LOOK_WAIT seconds."""
     if max_age > 0:
         path = path or PROCS
         clock = time.time if now is None else (lambda: now)
+        old = max(max_age, stale)
         found = _table_file(path, clock(), max_age)
         if found:
             return found
@@ -1715,7 +1722,11 @@ def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             if fd is not None:
-                deadline = time.monotonic() + PROCS_WAIT
+                found = _table_file(path, clock(), old) if stale else None
+                if found:
+                    os.close(fd)
+                    return found
+                deadline = time.monotonic() + (LOOK_WAIT if patient else LOOK_SOON if stale else PROCS_WAIT)
                 while time.monotonic() < deadline:
                     time.sleep(0.05)
                     try:
@@ -1725,7 +1736,7 @@ def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
                         pass
                 os.close(fd)
                 fd = None
-                found = _table_file(path, clock(), max_age)
+                found = _table_file(path, clock(), old)
                 if found:
                     return found
         if fd is not None:
@@ -1733,7 +1744,7 @@ def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
                 found = _table_file(path, clock(), max_age)  # another refresher finished between the read and the lock
                 if found:
                     return found
-                table = read_processes()
+                table = read_processes(LOOK_WAIT) if patient else read_processes()
                 if table is not None and table["sims"] is not None:
                     try:
                         tmp = path + ".tmp"
@@ -1745,7 +1756,8 @@ def process_table(max_age=PROCS_MAX_AGE, path=None, now=None):
                     return table
             finally:
                 os.close(fd)
-            return _own_table(table)
+            found = _table_file(path, clock(), old) if stale and table is None else None
+            return found or _own_table(table)
     return _own_table(read_processes())
 
 
@@ -1923,18 +1935,44 @@ def _table_math(table, holders):
     return out
 
 
-def resources(mac=None, slot_dir=None, power=True):
+def trial_ready(mac):
+    """ordinary_ready() on a worker that the load cap closes and the background load trial may open, else None."""
+    if not background_trial():
+        return None
+    one, five, _ = os.getloadavg()
+    cap = worker_cap(mac)
+    return ordinary_ready() if cap is not None and cap <= per_core(one, five, os.cpu_count() or 1) < RUNAWAY else None
+
+
+def look(mac=None, patient=False):
+    """What resources() needs ps for, as its seen. heavy looks just before it takes take.lock. Until 2027-01-01 it ran ps
+    while it held the lock: with Atlas at 10 per core that took 1.2 s a turn, so each of 96 waiting runs had its turn every
+    two minutes, and a slot kept for a run elsewhere (ASK_KEPT, 29 s) ended before that run looked again."""
+    ready = trial_ready(mac or this_mac())
+    return {"at": time.time(), "ready": ready, "table": process_table(stale=LOOK_KEPT, patient=patient)}
+
+
+def _seen_table(seen):
+    """The newer of seen's process table and the one another run has shared since, or a new reading when both are over LOOK_KEPT
+    old. That one runs ps under heavy's take.lock, as every try did before, and only for a try that waited that long for it."""
+    now = time.time()
+    age = now - seen["table"]["ts"]
+    kept = seen["table"] if 0 <= age <= LOOK_KEPT else None
+    return _table_file(PROCS, now, age if kept else LOOK_KEPT) or kept or process_table()
+
+
+def resources(mac=None, slot_dir=None, power=True, seen=None):
     """This Mac's free cores, memory, swap, booted simulators, and slots, with the slot math, and with power its
     live thermal state and nice.py's last power tick (power_reading; a file read, no ioreg). heavy's slot count
-    passes power=False: it holds take.lock while it reads, and slot math never uses them."""
+    passes power=False: it holds take.lock while it reads, and slot math never uses them. It passes seen, what it read
+    before the lock (look), so no ps runs here."""
     cores = os.cpu_count() or 1
-    mac, ready = mac or this_mac(), None
-    if background_trial():
-        # Counted first, since it can take seconds: the load, CPU and memory that slot_math decides on are read after it.
-        one, five, _ = os.getloadavg()
-        cap = worker_cap(mac)
-        if cap is not None and cap <= per_core(one, five, cores) < RUNAWAY:
-            ready = ordinary_ready()
+    mac = mac or this_mac()
+    # Counted first, since it can take seconds: the load, CPU and memory that slot_math decides on are read after it.
+    if seen is None:
+        ready = trial_ready(mac)
+    else:
+        ready = seen["ready"] if 0 <= time.time() - seen["at"] <= READY_FRESH else None  # an older count opens nothing
     cpu = cpu_sample()
     idle = cpu["idle"]
     held_names, copying = [], []
@@ -1950,7 +1988,7 @@ def resources(mac=None, slot_dir=None, power=True):
     # slot taken since the table was read counts as a whole job (job_weight's fresh), so none goes uncounted. Whatever
     # in the shared table makes the math fail, this call reads its own, so the memory read below always happens.
     try:
-        out.update(_table_math(process_table(), holders))
+        out.update(_table_math(process_table() if seen is None else _seen_table(seen), holders))
     except Exception:  # noqa: BLE001 - any content of the shared file
         out.update(_table_math(process_table(max_age=0), holders))
     out.update(memory())

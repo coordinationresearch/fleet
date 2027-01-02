@@ -95,19 +95,19 @@ struct InsightsSections: View, Equatable {
                 .sheet(isPresented: $historyShown) { QuotasHistoryPage(store: store) }
                 #endif
             HStack(spacing: 6) {
-                Legend(colors: [BurnRow.heat(0.7), BurnRow.heat(1), BurnRow.heat(1.3)], text: "Pace")
+                Legend(colors: [0.7, 1, 1.3].map { BurnRow.heat($0, mark: true) }, text: "Pace")
                 HStack(spacing: 4) {
                     Rectangle().fill(Color.secondary).frame(width: 1.5, height: 8)
                     Text("Reset").foregroundStyle(.secondary).lineLimit(1).fixedSize()
                 }
                 if store.band != nil {
-                    Legend(color: Theme.amber, text: "Floor")
-                    Legend(color: Theme.red, text: "Ceiling")
+                    Legend(color: Theme.amberMark, text: "Floor")
+                    Legend(color: Theme.redMark, text: "Ceiling")
                 }
                 Legend(color: .primary, text: fleet.subs.count == 1 ? "1 sub" : "\(fleet.subs.count) subs")
                 if extra > 0 { Legend(color: Theme.session, text: "+\(extra)") }
                 // Empty hours run light to dark by how many extra subs would fill them, as one gradient like Pace's.
-                Legend(colors: (1...6).map { k in extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.red.opacity(Self.shade(k)) },
+                Legend(colors: (1...6).map { k in extra > 0 && k > extra ? Theme.session.opacity(0.5) : Theme.redMark.opacity(Self.shade(k)) },
                        text: "Empty")
             }
             .font(.caption)
@@ -133,7 +133,7 @@ struct InsightsSections: View, Equatable {
 
     private func runwayLine(_ base: Runway, _ plus: Runway, needs: [Int: Int], weakest: Int?) -> AttributedString {
         var s: String
-        let at = { (h: Int) in Format.when(now.addingTimeInterval(Double(h) * 3600), now: now) }
+        let at = { (h: Int) in Format.within(now.addingTimeInterval(Double(h) * 3600), now: now) }
         if let w = weakest, let k = needs[w] {
             let fix = k > 5 ? "more than +5" : "+\(k)"
             s = "Weakest **\(at(w))**, needs **\(fix)**. \(base.dryHours.count)h empty this week."
@@ -237,7 +237,7 @@ struct InsightsSections: View, Equatable {
                         BarMark(x: .value("day", d.date), y: .value("spend", d.claude))
                             .foregroundStyle(claudeColor(d.claude))
                         BarMark(x: .value("day", d.date), y: .value("spend", d.codex))
-                            .foregroundStyle(Theme.codex)
+                            .foregroundStyle(Theme.codexMark)
                         // Quota that expired unused that day, stacked on the spend in the same dollars.
                         BarMark(x: .value("day", d.date), y: .value("spend", wasted(d.date)))
                             .foregroundStyle(Theme.unused)
@@ -334,7 +334,7 @@ struct Card<Summary: View, Note: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: SectionTitle.below) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Button { folds.click(key, from: open) } label: {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -349,7 +349,7 @@ struct Card<Summary: View, Note: View, Content: View>: View {
                 Spacer()
                 if open { note().font(.caption) } else { summary().font(.caption) }
             }
-            if open { content().fadesIn() }
+            FoldRows(open: open, spacing: SectionTitle.below, content: content)
         }
         .padding(.horizontal, 4).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -396,7 +396,7 @@ struct Legend: View {
     var body: some View {
         HStack(spacing: 4) {
             RoundedRectangle(cornerRadius: round ? 4 : 2)
-                .fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                .fill(LinearGradient(colors: colors.map(Theme.mark), startPoint: .leading, endPoint: .trailing))
                 .frame(width: colors.count > 1 ? 14 : 8, height: 8)
             Text(text).foregroundStyle(.secondary).lineLimit(1).fixedSize()
         }
