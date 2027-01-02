@@ -11,8 +11,8 @@ settings:
   base:
     ARCHS: arm64
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "0.7.2"
-    CURRENT_PROJECT_VERSION: "9"
+    MARKETING_VERSION: "0.8.0"
+    CURRENT_PROJECT_VERSION: "10"
     # The iPhone app's. Use one of your own to sign it: a bundle ID belongs to one team.
     FLEET_PHONE_BUNDLE_ID: org.coordinationresearch.fleet.phone
     # Ad-hoc signing builds anywhere. Set DEVELOPMENT_TEAM and CODE_SIGN_IDENTITY to sign with your own team.

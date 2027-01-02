@@ -2,6 +2,34 @@
 
 What each release of Fleet changed, newest first.
 
+## 0.8.0, 2027-01-01
+
+### What you'll notice
+
+Fleet 0.8.0 comes with Fleet Launcher, a panel that starts and finds your ParaDev sessions from any app.
+
+- Press ⌃⌥N, type what you want done, and press Return. ParaDev starts the session while you stay where you are.
+- Press ↓ in the launcher to see which sessions wait on you, or Tab to find one by what was said in it.
+- It's off until you turn it on in Pipeline, and needs macOS 26 and ParaDev.
+
+### All changes
+
+#### New
+
+- **Fleet Launcher.** Press ⌃⌥N in any app to start a ParaDev session, find a thread, or see what waits on you. Turn it on in Pipeline.
+
+#### Improved
+
+- **App icon.** The first of the three sails is orange, as on the website.
+- **Machine icons.** Every Mac and iPhone in the Macs list has an outline icon, with no grey fill on its screen.
+- **Quick commands start sooner.** heavy lets a command use the express slot after one run under 60 seconds, not three under 20.
+- **Sections that move.** Sections in the popovers open and close smoothly, and the popover grows and shrinks with them.
+- **Times as ages.** Readings, resets and renewals say "5m ago" or "in 3h" instead of a clock time or a date.
+
+#### Fixed
+
+- **Gaps in Quotas.** An account Fleet can't refresh for a while keeps its last reading in Runway and History, instead of showing no use and then a jump.
+
 ## 0.7.2, 2027-01-01
 
 ### What you'll notice
